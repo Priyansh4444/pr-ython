@@ -1,7 +1,7 @@
 //! Syntax tree for the supported Python subset. Names are resolved to slots after parsing.
 
 use super::value::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +180,8 @@ pub enum StmtKind {
     Assign(Vec<Expr>, Expr),
     AugAssign(Expr, BinOp, Expr),
     /// Annotated assignment without a value only declares the name.
-    AnnAssign(Expr, Option<Expr>),
+    /// The flag marks `ClassVar`/`InitVar` annotations (relevant to dataclasses).
+    AnnAssign(Expr, Option<Expr>, bool),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>, Vec<Stmt>),
     For(Expr, Expr, Vec<Stmt>, Vec<Stmt>),
@@ -196,7 +197,9 @@ pub enum StmtKind {
         finally: Vec<Stmt>,
     },
     With(Vec<(Expr, Option<Expr>)>, Vec<Stmt>),
-    Def(Name, Rc<FuncDef>),
+    /// Function name, definition and decorators (outermost first).
+    Def(Name, Rc<FuncDef>, Vec<Expr>),
+    Class(Name, Rc<ClassDef>),
     /// Dotted module, bound name, and whether the binding is the full dotted module (`as`).
     Import(Vec<(Rc<str>, Name, bool)>),
     /// Module, then (imported attribute, bound name).
@@ -205,6 +208,22 @@ pub enum StmtKind {
     Nonlocal(Vec<Rc<str>>),
     Del(Vec<Expr>),
     Assert(Expr, Option<Expr>),
+}
+
+#[derive(Debug)]
+pub struct ClassDef {
+    pub name: Rc<str>,
+    pub bases: Vec<Expr>,
+    pub keywords: Vec<(Rc<str>, Expr)>,
+    pub body: Vec<Stmt>,
+    pub scope: ScopeInfo,
+    pub decorators: Vec<Expr>,
+    /// Names bound in the class body, indexed by frame slot (filled by the resolver).
+    pub slot_names: RefCell<Vec<Rc<str>>>,
+    /// Annotated class-level names in source order, with the ClassVar/InitVar flag.
+    pub fields: Vec<(Rc<str>, bool)>,
+    /// Defined inside a function (its qualified name is not known natively).
+    pub nested: Cell<bool>,
 }
 
 #[derive(Debug)]

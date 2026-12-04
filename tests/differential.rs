@@ -762,3 +762,19 @@ print(matplotlib.get_backend().lower(), len(ax.lines), len(ax.collections))
     );
     assert_eq!(png, fs::read(through_path).unwrap());
 }
+
+#[test]
+fn classes_decorators_and_dataclasses_run_natively() {
+    let fixture = Fixture::new();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes");
+    let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    assert!(!names.is_empty());
+    for path in names {
+        let args = [path.to_str().unwrap()];
+        let expected = fixture.output(false, false, &args);
+        assert!(expected.status.success(), "{path:?}: {expected:?}");
+        // No CPython on PATH: any fallback would fail with PRY001.
+        assert_same(&path.display().to_string(), &expected, &fixture.output(true, true, &args));
+    }
+}

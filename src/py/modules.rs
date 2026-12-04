@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 pub const MODULES: &[&str] = &[
     "sys", "os", "os.path", "json", "re", "pathlib", "subprocess", "shutil", "glob", "time", "math",
     "statistics", "collections", "itertools", "functools", "operator", "textwrap", "string", "typing",
-    "types", "copy", "base64", "hashlib", "fnmatch", "__future__",
+    "types", "copy", "base64", "hashlib", "fnmatch", "__future__", "dataclasses",
 ];
 
 const FUNCTIONS: &[(&str, &[&str])] = &[
@@ -47,6 +47,7 @@ const FUNCTIONS: &[(&str, &[&str])] = &[
         "compress", "cycle",
     ]),
     ("functools", &["reduce", "partial", "cache", "lru_cache", "wraps"]),
+    ("dataclasses", &["dataclass", "field", "asdict", "astuple", "is_dataclass"]),
     ("operator", &[
         "itemgetter", "attrgetter", "add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "and_", "or_", "xor",
         "eq", "ne", "lt", "le", "gt", "ge", "contains", "getitem", "not_", "truth", "concat",
@@ -222,6 +223,29 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         "statistics" => statistics_function(interp, func, args, kw),
         "itertools" => itertools_function(interp, func, args, kw),
         "functools" => functools_function(interp, func, args, kw),
+        "dataclasses" => match func {
+            "dataclass" => super::classes::dataclass(interp, args, kw),
+            "field" => super::classes::field(interp, args, kw),
+            "asdict" | "astuple" => {
+                no_kw(&kw, func)?;
+                arity(interp, &args, 1, 1, func)?;
+                let is_instance = matches!(&args[0], Value::Instance(i) if i.class.dataclass_info().is_some());
+                if !is_instance {
+                    return Err(interp.exc(ExcKind::TypeError, format!("{func}() should be called on dataclass instances")));
+                }
+                super::classes::asdict(interp, &args[0], func == "astuple")
+            }
+            "is_dataclass" => {
+                no_kw(&kw, func)?;
+                arity(interp, &args, 1, 1, func)?;
+                Ok(Value::Bool(match &args[0] {
+                    Value::Instance(i) => i.class.dataclass_info().is_some(),
+                    Value::Class(c) => c.dataclass_info().is_some(),
+                    _ => false,
+                }))
+            }
+            _ => unsupported(name),
+        },
         "operator" => operator_function(interp, func, args, kw),
         "textwrap" => textwrap_function(interp, func, args, kw),
         "string" => {
@@ -1253,13 +1277,38 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             Ok(Value::Obj(Rc::new(Obj::Partial(func, args, kw))))
         }
         "cache" | "lru_cache" => {
-            take_kw(&mut kw, "maxsize");
-            take_kw(&mut kw, "typed");
+            let mut maxsize = if name == "cache" { None } else { Some(128) };
+            let mut args = args;
+            if let Some(m) = take_kw(&mut kw, "maxsize") {
+                args.insert(0, m);
+            }
+            if take_kw(&mut kw, "typed").is_some_and(|t| t.truthy()) {
+                return unsupported("lru_cache(typed=True)");
+            }
             no_kw(&kw, name)?;
             match args.first() {
-                Some(f @ Value::Func(_)) => Ok(f.clone()),
+                Some(f @ (Value::Func(_) | Value::Bound(_) | Value::Builtin(_))) if !matches!(f, Value::Builtin("functools.lru_cache" | "functools.cache")) => {
+                    Ok(Value::Obj(Rc::new(Obj::Cached(f.clone(), RefCell::new(Default::default()), maxsize))))
+                }
+                Some(Value::None) if name == "lru_cache" => Ok(Value::Builtin("functools.cache")),
+                Some(Value::Int(n)) if name == "lru_cache" => {
+                    maxsize = Some((*n).max(0) as usize);
+                    Ok(Value::Obj(Rc::new(Obj::Partial(Value::Builtin("functools._lru_bounded"), vec![Value::Int(maxsize.unwrap() as i64)], Vec::new()))))
+                }
+                None if name == "lru_cache" => Ok(Value::Obj(Rc::new(Obj::Partial(Value::Builtin("functools._lru_bounded"), vec![Value::Int(128)], Vec::new())))),
                 _ => unsupported("lru_cache configuration"),
             }
+        }
+        "_lru_bounded" => {
+            let [Value::Int(n), f] = <[Value; 2]>::try_from(args).map_err(|_| Ex::Unsupported("lru_cache arguments".into()))? else {
+                return unsupported("lru_cache arguments");
+            };
+            Ok(Value::Obj(Rc::new(Obj::Cached(f, RefCell::new(Default::default()), Some(n as usize)))))
+        }
+        "wraps" => {
+            no_kw(&kw, name)?;
+            arity(interp, &args, 1, 1, name)?;
+            Ok(Value::Obj(Rc::new(Obj::Wraps(args.into_iter().next().unwrap()))))
         }
         _ => unsupported(format!("functools.{name}")),
     }

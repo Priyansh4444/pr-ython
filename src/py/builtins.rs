@@ -13,7 +13,8 @@ const BUILTINS: &[&str] = &[
     "range", "enumerate", "zip", "sorted", "reversed", "sum", "min", "max", "abs", "round", "any",
     "all", "isinstance", "map", "filter", "open", "repr", "ord", "chr", "divmod", "next", "iter",
     "hex", "oct", "bin", "pow", "callable", "type", "exit", "quit", "format", "bytes", "ascii",
-    "issubclass", "object", "NotImplemented", "Ellipsis",
+    "issubclass", "object", "NotImplemented", "Ellipsis", "super", "staticmethod", "classmethod", "property",
+    "getattr", "setattr", "hasattr",
 ];
 
 pub fn is_builtin_name(name: &str) -> bool {
@@ -44,7 +45,7 @@ pub fn builtin_value(name: &str) -> Option<Value> {
         "range" => Value::Type(TypeKind::Range),
         "object" => Value::Type(TypeKind::Object),
         "Ellipsis" => Value::Ellipsis,
-        "NotImplemented" => return None,
+        "NotImplemented" => Value::Builtin("NotImplemented"),
         other => {
             let name = BUILTINS.iter().find(|n| **n == other)?;
             Value::Builtin(name)
@@ -144,9 +145,86 @@ pub fn ascii_of(repr: &str) -> String {
 
 pub fn call_builtin(interp: &mut Interp, name: &'static str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if name.contains('.') {
+        if name.starts_with("BaseException.") || name.starts_with("object.") {
+            return super::classes::call_base_method(interp, name, args, kw);
+        }
         return super::modules::call_module_function(interp, name, args, kw);
     }
     match name {
+        "NotImplemented" => Err(interp.type_error("'NotImplementedType' object is not callable")),
+        "super" => {
+            no_kw(&kw, "super")?;
+            match <[Value; 2]>::try_from(args) {
+                Ok([Value::Class(c), receiver]) => {
+                    let ok = match &receiver {
+                        Value::Class(r) => r.is_subclass(&c),
+                        other => super::classes::isinstance_class(other, &c),
+                    };
+                    if !ok {
+                        return Err(interp.type_error("super(type, obj): obj must be an instance or subtype of type"));
+                    }
+                    Ok(Value::Obj(Rc::new(Obj::Super(c, receiver))))
+                }
+                _ => unsupported("super() with these arguments"),
+            }
+        }
+        "staticmethod" | "classmethod" => {
+            no_kw(&kw, name)?;
+            arity(interp, &args, 1, 1, name)?;
+            let f = args.into_iter().next().unwrap();
+            Ok(Value::Obj(Rc::new(if name == "staticmethod" { Obj::StaticMethod(f) } else { Obj::ClassMethod(f) })))
+        }
+        "property" => {
+            let mut args = args.into_iter();
+            let fget = args.next().or_else(|| take_kw(&mut kw, "fget")).unwrap_or(Value::None);
+            let fset = args.next().or_else(|| take_kw(&mut kw, "fset"));
+            take_kw(&mut kw, "doc");
+            if args.next().is_some() || take_kw(&mut kw, "fdel").is_some() {
+                return unsupported("property deleter");
+            }
+            no_kw(&kw, "property")?;
+            if matches!(fget, Value::None) {
+                return unsupported("property without a getter");
+            }
+            Ok(Value::Obj(Rc::new(Obj::Property(fget, fset.filter(|v| !matches!(v, Value::None))))))
+        }
+        "getattr" | "hasattr" => {
+            no_kw(&kw, name)?;
+            let max = if name == "getattr" { 3 } else { 2 };
+            if args.len() < 2 || args.len() > max {
+                return Err(interp.exc_inexact(ExcKind::TypeError, format!("{name} expected {} arguments, got {}", if name == "getattr" { "2 or 3" } else { "2" }, args.len())));
+            }
+            let attr = match &args[1] {
+                Value::Str(s) => s.clone(),
+                other => return Err(interp.type_error(format!("attribute name must be string, not '{}'", other.type_name()))),
+            };
+            if !matches!(&args[0], Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_)) || attr.starts_with("__") {
+                return unsupported(format!("{name}() on {}", args[0].type_name()));
+            }
+            match interp.get_attr(&args[0], &attr) {
+                Ok(v) if name == "getattr" => Ok(v),
+                Ok(_) => Ok(Value::Bool(true)),
+                Err(Ex::Py(e)) if e.kind == ExcKind::AttributeError && e.class.is_none() => {
+                    if name == "hasattr" {
+                        Ok(Value::Bool(false))
+                    } else if let Some(default) = args.get(2) {
+                        Ok(default.clone())
+                    } else {
+                        Err(Ex::Py(e))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "setattr" => {
+            no_kw(&kw, name)?;
+            arity(interp, &args, 3, 3, name)?;
+            let Value::Str(attr) = &args[1] else {
+                return Err(interp.type_error(format!("attribute name must be string, not '{}'", args[1].type_name())));
+            };
+            set_attr(interp, &args[0], attr, args[2].clone())?;
+            Ok(Value::None)
+        }
         "print" => {
             let sep = take_kw(&mut kw, "sep");
             let end = take_kw(&mut kw, "end");
@@ -309,13 +387,18 @@ pub fn call_builtin(interp: &mut Interp, name: &'static str, args: Vec<Value>, m
             arity(interp, &args, 2, 2, "isinstance")?;
             Ok(Value::Bool(isinstance(interp, &args[0], &args[1])?))
         }
-        "issubclass" => unsupported("issubclass"),
+        "issubclass" => {
+            arity(interp, &args, 2, 2, "issubclass")?;
+            issubclass(interp, &args[0], &args[1]).map(Value::Bool)
+        }
         "callable" => {
             arity(interp, &args, 1, 1, "callable")?;
-            Ok(Value::Bool(matches!(
-                args[0],
-                Value::Func(_) | Value::Builtin(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_)
-            )))
+            Ok(Value::Bool(match &args[0] {
+                Value::Func(_) | Value::Builtin(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => true,
+                Value::Instance(_) => super::classes::has_special(&args[0], "__call__"),
+                Value::Obj(o) => matches!(&**o, Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) | Obj::Cached(..) | Obj::StaticMethod(_) | Obj::ClassMethod(_)),
+                _ => false,
+            }))
         }
         "type" => {
             arity(interp, &args, 1, 1, "type")?;
@@ -429,6 +512,15 @@ pub fn call_builtin(interp: &mut Interp, name: &'static str, args: Vec<Value>, m
         }
         "next" => {
             arity(interp, &args, 1, 2, "next")?;
+            if let Value::Instance(_) = &args[0]
+                && super::classes::has_special(&args[0], "__next__")
+            {
+                return match super::classes::call_special(interp, &args[0], "__next__", Vec::new()) {
+                    Ok(v) => Ok(v.unwrap()),
+                    Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration && args.len() == 2 => Ok(args[1].clone()),
+                    Err(e) => Err(e),
+                };
+            }
             if !matches!(args[0], Value::Iter(_)) {
                 return Err(interp.type_error(format!(
                     "'{}' object is not an iterator",
@@ -470,7 +562,16 @@ fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
     }
 }
 
-pub fn length(interp: &Interp, v: &Value) -> R<usize> {
+pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
+    if let Value::Instance(_) = v {
+        return match super::classes::call_special(interp, v, "__len__", Vec::new())? {
+            Some(Value::Int(n)) if n >= 0 => Ok(n as usize),
+            Some(Value::Int(_)) => Err(interp.exc(ExcKind::ValueError, "__len__() should return >= 0")),
+            Some(Value::Bool(b)) => Ok(b as usize),
+            Some(other) => Err(interp.type_error(format!("'{}' object cannot be interpreted as an integer", other.type_name()))),
+            None => Err(interp.type_error(format!("object of type '{}' has no len()", v.type_name()))),
+        };
+    }
     Ok(match v {
         Value::Str(s) => char_len(s),
         Value::Bytes(b) => b.len(),
@@ -844,7 +945,28 @@ pub fn isinstance(interp: &mut Interp, v: &Value, t: &Value) -> R<bool> {
             }
         }),
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
+        Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
         _ => unsupported("isinstance with a non-builtin class"),
+    }
+}
+
+pub fn issubclass(interp: &mut Interp, a: &Value, t: &Value) -> R<bool> {
+    if let Value::Tuple(types) = t {
+        for t in types.iter() {
+            if issubclass(interp, a, t)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    match (a, t) {
+        (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
+        (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
+        (Value::Class(x), Value::ExcType(k)) => Ok(x.exc_base.is_some_and(|b| b.is_subclass(*k))),
+        (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
+        (Value::ExcType(_), Value::Class(_)) => Ok(false),
+        (Value::Type(_) | Value::ExcType(_) | Value::Class(_), _) => unsupported("issubclass with these types"),
+        _ => Err(interp.type_error("issubclass() arg 1 must be a class")),
     }
 }
 
@@ -867,7 +989,13 @@ pub fn type_of(v: &Value) -> R<Value> {
         Value::Bytes(_) => TypeKind::Bytes,
         Value::None => TypeKind::NoneType,
         Value::Range(_) => TypeKind::Range,
-        Value::Exc(e) => return Ok(Value::ExcType(e.kind)),
+        Value::Exc(e) => {
+            return Ok(match &e.class {
+                Some(c) => Value::Class(c.clone()),
+                None => Value::ExcType(e.kind),
+            });
+        }
+        Value::Instance(i) => return Ok(Value::Class(i.class.clone())),
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::Path,
         _ => return unsupported("type() of this object"),
     }))
@@ -1291,6 +1419,26 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
             }
             Ok(v)
         }
+        Obj::StaticMethod(f) | Obj::ClassMethod(f) if matches!(&**obj, Obj::StaticMethod(_)) => interp.call(f.clone(), args, kw),
+        Obj::Cached(f, cache, maxsize) => super::classes::cached_call(interp, f, cache, *maxsize, args, kw),
+        Obj::DataclassDecorator(init, repr, eq, order) => {
+            no_kw(&kw, "dataclass")?;
+            match args.into_iter().next() {
+                Some(Value::Class(c)) if true => super::classes::apply_dataclass(interp, c, (*init, *repr, *eq, *order)),
+                _ => unsupported("dataclass on a non-class"),
+            }
+        }
+        Obj::Wraps(wrapped) => {
+            no_kw(&kw, "wraps")?;
+            arity(interp, &args, 1, 1, "wraps")?;
+            match &args[0] {
+                Value::Func(f) => {
+                    *f.wrapped.borrow_mut() = Some(wrapped.clone());
+                    Ok(args[0].clone())
+                }
+                _ => unsupported("functools.wraps on a non-function"),
+            }
+        }
         _ => Err(interp.type_error(format!("'{}' object is not callable", obj.type_name()))),
     }
 }
@@ -1306,16 +1454,27 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             ));
         }
         Value::Exc(e) => {
+            if e.class.is_some() && name != "args" {
+                let e = e.clone();
+                if let Some(v) = super::classes::exception_attr(interp, obj, &e, name)? {
+                    return Ok(v);
+                }
+            }
             return match name {
                 "args" => {
                     if !e.exact {
                         return unsupported("args of an approximated exception");
                     }
-                    Ok(Value::tuple(e.args.clone()))
+                    Ok(Value::tuple(e.args.borrow().clone()))
                 }
                 "__class__" => Ok(Value::ExcType(e.kind)),
+                "add_note" | "with_traceback" => Ok(Value::Method(Rc::new((obj.clone(), Rc::from(name))))),
                 "__cause__" => Ok(e.cause.borrow().clone().map(Value::Exc).unwrap_or(Value::None)),
                 "__context__" => Ok(e.context.borrow().clone().map(Value::Exc).unwrap_or(Value::None)),
+                _ if e.class.is_some() => Err(interp.exc(
+                    ExcKind::AttributeError,
+                    format!("'{}' object has no attribute '{name}'", e.short_name()),
+                )),
                 _ => match e.attr(if name == "output" { "stdout" } else { name }) {
                     Some(v) => Ok(v),
                     None => unsupported(format!("exception attribute {name}")),
@@ -1327,7 +1486,37 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             return Ok(Value::str(full.rsplit('.').next().unwrap_or(full)));
         }
         Value::ExcType(kind) if name == "__name__" => return Ok(Value::str(kind.short_name())),
-        Value::Func(f) if name == "__name__" => return Ok(Value::Str(f.def.name.clone())),
+        Value::Func(f) => match name {
+            "__name__" | "__qualname__" | "__doc__" | "__wrapped__" | "__module__" => {
+                if let Some(w) = f.wrapped.borrow().clone() {
+                    return match name {
+                        "__wrapped__" => Ok(w),
+                        _ => interp.get_attr(&w, name),
+                    };
+                }
+                return match name {
+                    "__name__" => Ok(Value::Str(f.def.name.clone())),
+                    "__module__" => Ok(Value::str("__main__")),
+                    "__qualname__" if f.owner.borrow().is_none() => unsupported("function __qualname__"),
+                    "__qualname__" => match f.owner.borrow().as_ref().and_then(|o| o.upgrade()) {
+                        Some(c) if c.qualname.is_some() => Ok(Value::string(format!("{}.{}", c.qualname.as_ref().unwrap(), f.def.name))),
+                        _ => unsupported("function __qualname__"),
+                    },
+                    "__doc__" => unsupported("function __doc__"),
+                    _ => Err(interp.exc(ExcKind::AttributeError, format!("'function' object has no attribute '{name}'"))),
+                };
+            }
+            _ => return unsupported(format!("function attribute {name}")),
+        },
+        Value::Bound(b) => {
+            return match name {
+                "__self__" => Ok(b.0.clone()),
+                "__func__" => Ok(b.1.clone()),
+                "__name__" => interp.get_attr(&b.1, name),
+                _ => unsupported(format!("bound method attribute {name}")),
+            };
+        }
+        Value::Builtin(n) if name == "__name__" && !n.contains('.') => return Ok(Value::str(n)),
         Value::Dict(d) if name == "default_factory" => {
             if let DictKind::Default(factory) = &d.borrow().kind {
                 return Ok(factory.clone());
@@ -1345,13 +1534,38 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             _ => {}
         },
         Value::Obj(o) => {
+            match &**o {
+                Obj::Super(owner, receiver) => {
+                    let (owner, receiver) = (owner.clone(), receiver.clone());
+                    return super::classes::super_attr(interp, &owner, &receiver, name);
+                }
+                Obj::Property(..) => {
+                    return match name {
+                        "setter" | "getter" => Ok(Value::Method(Rc::new((obj.clone(), Rc::from(name))))),
+                        "fget" => match &**o {
+                            Obj::Property(g, _) => Ok(g.clone()),
+                            _ => unreachable!(),
+                        },
+                        _ => unsupported(format!("property attribute {name}")),
+                    };
+                }
+                Obj::Cached(f, ..) => {
+                    return match name {
+                        "cache_clear" | "cache_info" => Ok(Value::Method(Rc::new((obj.clone(), Rc::from(name))))),
+                        "__wrapped__" => Ok(f.clone()),
+                        _ => interp.get_attr(&f.clone(), name),
+                    };
+                }
+                Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
+                _ => {}
+            }
             if let Some(v) = super::modules::object_attr(interp, o, name)? {
                 return Ok(v);
             }
         }
         _ => {}
     }
-    if name.starts_with("__") {
+    if name.starts_with("__") || !super::attr_supported(name) {
         return unsupported(format!("attribute {name}"));
     }
     Ok(Value::Method(Rc::new((obj.clone(), Rc::from(name)))))
@@ -1359,6 +1573,12 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
 
 pub fn set_attr(interp: &mut Interp, obj: &Value, name: &str, value: Value) -> R<()> {
     match obj {
+        Value::Instance(inst) => {
+            let inst = inst.clone();
+            super::classes::set_instance_attr(interp, &inst, obj, name, value)
+        }
+        Value::Class(c) => super::classes::set_class_attr(c, name, value),
+        Value::Exc(e) => super::classes::set_exception_attr(e, name, value),
         Value::Obj(o) => match &**o {
             Obj::Namespace(fields) => {
                 let mut fields = fields.borrow_mut();
@@ -1384,6 +1604,55 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &str, value: Value) -> R
 // ------------------------------------------------------------------ methods
 
 pub fn call_method(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    match &receiver {
+        Value::Instance(_) | Value::Class(_) | Value::Bound(_) | Value::Func(_) => {
+            let callee = interp.get_attr(&receiver, name)?;
+            return interp.call(callee, args, kw);
+        }
+        Value::Exc(e) if e.class.is_some() && e.class.as_ref().unwrap().lookup(name).is_some() => {
+            let callee = interp.get_attr(&receiver, name)?;
+            return interp.call(callee, args, kw);
+        }
+        Value::Obj(o) if matches!(&**o, Obj::Super(..)) => {
+            let callee = interp.get_attr(&receiver, name)?;
+            return interp.call(callee, args, kw);
+        }
+        Value::Obj(o) if matches!(&**o, Obj::Property(..)) => {
+            let Obj::Property(get, set) = &**o else { unreachable!() };
+            no_kw(&kw, name)?;
+            arity(interp, &args, 1, 1, name)?;
+            let f = args.into_iter().next().unwrap();
+            return Ok(Value::Obj(Rc::new(match name {
+                "setter" => Obj::Property(get.clone(), Some(f)),
+                "getter" => Obj::Property(f, set.clone()),
+                _ => return unsupported(format!("property.{name}")),
+            })));
+        }
+        Value::Obj(o) if matches!(&**o, Obj::Cached(..)) => {
+            let Obj::Cached(_, cache, maxsize) = &**o else { unreachable!() };
+            return match name {
+                "cache_clear" => {
+                    cache.borrow_mut().clear();
+                    Ok(Value::None)
+                }
+                "cache_info" => unsupported("cache_info"),
+                _ => {
+                    let _ = maxsize;
+                    let callee = interp.get_attr(&receiver, name)?;
+                    interp.call(callee, args, kw)
+                }
+            };
+        }
+        _ => {}
+    }
+    let result = call_method_builtin(interp, receiver, name, args, kw);
+    if super::interp::take_user_eq() {
+        return unsupported(format!("method {name} comparing user objects with __eq__"));
+    }
+    result
+}
+
+fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     match &receiver {
         Value::Str(s) => {
             let s = s.clone();

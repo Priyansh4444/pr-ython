@@ -3,6 +3,7 @@
 
 mod ast;
 mod builtins;
+mod classes;
 mod format;
 mod fs;
 mod interp;
@@ -125,9 +126,12 @@ const ATTRS: &[&str] = &[
     "hexdigest", "digest",
     // iterators
     "__next__",
+    // classes
+    "__init__", "__str__", "__repr__", "__self__", "__func__", "__wrapped__", "__qualname__", "__module__",
+    "setter", "getter", "fget", "cache_clear", "add_note",
 ];
 
-fn attr_supported(name: &str) -> bool {
+pub fn attr_supported(name: &str) -> bool {
     ATTRS.contains(&name) || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
 
@@ -213,11 +217,11 @@ fn run_inner(request: Request) -> Outcome {
             return Outcome::Fallback(format!("{module}.{member} is not provided natively"));
         }
     }
-    if !sqlite_report {
+    if !sqlite_report && !resolved.has_classes {
         let mut attrs: Vec<&Rc<str>> = resolved.attrs.iter().collect();
         attrs.sort();
         for attr in attrs {
-            if !attr_supported(attr) {
+            if !attr_supported(attr) && !resolved.user_attrs.contains(attr) {
                 return Outcome::Fallback(format!("attribute .{attr} is not provided natively"));
             }
         }
@@ -294,10 +298,10 @@ fn run_inner(request: Request) -> Outcome {
             if exc.kind == ExcKind::SystemExit {
                 system_exit(&mut interp, &exc)
             } else if !interp.out.committed {
-                return Outcome::Fallback(format!("uncaught {}", exc.kind.name()));
+                return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             } else {
                 let mut text = String::new();
-                format_exception(&mut text, &exc, &file, &request.source, &mut Vec::new());
+                format_exception(&mut interp, &mut text, &exc, &file, &request.source, &mut Vec::new());
                 interp.write_stderr(&text);
                 1
             }
@@ -322,7 +326,7 @@ fn run_inner(request: Request) -> Outcome {
 }
 
 fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
-    let code = exc.args.first().cloned().unwrap_or(Value::None);
+    let code = exc.args.borrow().first().cloned().unwrap_or(Value::None);
     match code {
         Value::None => 0,
         Value::Int(i) => i as i32,
@@ -338,17 +342,17 @@ fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
     }
 }
 
-fn format_exception(out: &mut String, exc: &Rc<ExcObj>, file: &str, source: &str, seen: &mut Vec<*const ExcObj>) {
+fn format_exception(interp: &mut Interp, out: &mut String, exc: &Rc<ExcObj>, file: &str, source: &str, seen: &mut Vec<*const ExcObj>) {
     seen.push(Rc::as_ptr(exc));
     if let Some(cause) = exc.cause.borrow().as_ref() {
         if !seen.contains(&Rc::as_ptr(cause)) {
-            format_exception(out, cause, file, source, seen);
+            format_exception(interp, out, cause, file, source, seen);
             out.push_str("\nThe above exception was the direct cause of the following exception:\n\n");
         }
     } else if !exc.suppress_context.get() {
         if let Some(context) = exc.context.borrow().as_ref() {
             if !seen.contains(&Rc::as_ptr(context)) {
-                format_exception(out, context, file, source, seen);
+                format_exception(interp, out, context, file, source, seen);
                 out.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
             }
         }
@@ -368,11 +372,19 @@ fn format_exception(out: &mut String, exc: &Rc<ExcObj>, file: &str, source: &str
             }
         }
     }
-    let message = exc.text();
-    if message.is_empty() {
-        out.push_str(&format!("{}\n", exc.kind.display_name()));
+    let message = if exc.class.is_some() {
+        match interp.to_str(&Value::Exc(exc.clone())) {
+            Ok(text) => text,
+            Err(_) => format!("<exception str() failed>"),
+        }
     } else {
-        out.push_str(&format!("{}: {message}\n", exc.kind.display_name()));
+        exc.text()
+    };
+    let name = exc.display_name();
+    if message.is_empty() {
+        out.push_str(&format!("{name}\n"));
+    } else {
+        out.push_str(&format!("{name}: {message}\n"));
     }
 }
 

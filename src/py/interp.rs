@@ -30,6 +30,8 @@ pub enum Flow {
 pub struct Frame {
     pub slots: Vec<Value>,
     pub closure: Rc<[Rc<RefCell<Value>>]>,
+    /// Class that defined the running method, for zero-argument `super()`.
+    pub owner: Option<Rc<ClassObj>>,
 }
 
 impl Frame {
@@ -37,6 +39,7 @@ impl Frame {
         Frame {
             slots: Vec::new(),
             closure: Rc::from(Vec::new()),
+            owner: None,
         }
     }
 }
@@ -60,6 +63,8 @@ pub enum Iter {
     Islice(Value, i64, i64, i64, i64),
     Lines(Rc<Obj>),
     Walk(Box<super::modules::WalkState>),
+    /// A user object implementing `__next__`.
+    User(Value),
     Running,
     Done,
 }
@@ -395,7 +400,7 @@ impl Interp {
                 }
             }
             StmtKind::AugAssign(target, op, value) => self.aug_assign(target, *op, value, f)?,
-            StmtKind::AnnAssign(target, value) => {
+            StmtKind::AnnAssign(target, value, _) => {
                 if let Some(value) = value {
                     let value = self.eval(value, f)?;
                     self.assign(target, value, f)?;
@@ -471,9 +476,20 @@ impl Interp {
                 finally,
             } => return self.try_stmt(body, handlers, orelse, finally, f),
             StmtKind::With(items, body) => return self.with_stmt(items, body, f),
-            StmtKind::Def(name, def) => {
-                let func = self.make_function(def, f)?;
+            StmtKind::Def(name, def, decorators) => {
+                let mut decos = Vec::with_capacity(decorators.len());
+                for d in decorators {
+                    decos.push(self.eval(d, f)?);
+                }
+                let mut func = self.make_function(def, f)?;
+                for d in decos.into_iter().rev() {
+                    func = self.call(d, vec![func], Vec::new())?;
+                }
                 self.store(name, func, f);
+            }
+            StmtKind::Class(name, def) => {
+                let class = super::classes::define_class(self, def, f)?;
+                self.store(name, class, f);
             }
             StmtKind::Import(names) => {
                 for (module, bound, full) in names {
@@ -545,6 +561,10 @@ impl Interp {
         match value {
             Value::Exc(e) => Ok(e),
             Value::ExcType(kind) => Ok(Rc::new(ExcObj::new(kind, Vec::new(), true))),
+            Value::Class(c) if c.exc_base.is_some() => match super::classes::instantiate(self, &c, Vec::new(), Vec::new())? {
+                Value::Exc(e) => Ok(e),
+                _ => unreachable!(),
+            },
             _ => Err(self.type_error("exceptions must derive from BaseException")),
         }
     }
@@ -615,6 +635,7 @@ impl Interp {
     fn exception_matches(&mut self, exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
         match kind {
             Value::ExcType(k) => Ok(exc.kind.is_subclass(*k)),
+            Value::Class(c) if c.exc_base.is_some() => Ok(super::classes::exception_class_matches(exc, c)),
             Value::Tuple(items) => {
                 for item in items.iter() {
                     if self.exception_matches(exc, item)? {
@@ -635,6 +656,15 @@ impl Interp {
         let entered = match &manager {
             Value::Obj(obj) if matches!(&**obj, Obj::File(_)) => manager.clone(),
             Value::Obj(obj) if matches!(&**obj, Obj::Stream(_)) => manager.clone(),
+            Value::Instance(_) | Value::Exc(_) if super::classes::has_special(&manager, "__enter__") && super::classes::has_special(&manager, "__exit__") => {
+                return self.user_with(manager, target.as_ref(), rest, body, f);
+            }
+            Value::Instance(_) => {
+                return Err(self.type_error(format!(
+                    "'{}' object does not support the context manager protocol",
+                    manager.type_name()
+                )));
+            }
             _ => return unsupported(format!("context manager of type {}", manager.type_name())),
         };
         if let Some(target) = target {
@@ -658,6 +688,39 @@ impl Interp {
         result
     }
 
+    fn user_with(&mut self, manager: Value, target: Option<&Expr>, rest: &[(Expr, Option<Expr>)], body: &[Stmt], f: &mut Frame) -> R<Flow> {
+        let entered = super::classes::call_special(self, &manager, "__enter__", Vec::new())?.unwrap_or(Value::None);
+        let mut result = match target {
+            Some(t) => self.assign(t, entered, f).map(|_| Flow::Normal),
+            None => Ok(Flow::Normal),
+        };
+        if result.is_ok() {
+            result = if rest.is_empty() { self.block(body, f) } else { self.with_stmt(rest, body, f) };
+        }
+        match result {
+            Err(Ex::Py(exc)) => {
+                let kind = match &exc.class {
+                    Some(c) => Value::Class(c.clone()),
+                    None => Value::ExcType(exc.kind),
+                };
+                self.handling.push(exc.clone());
+                let suppress = super::classes::call_special(self, &manager, "__exit__", vec![kind, Value::Exc(exc.clone()), Value::None]);
+                self.handling.pop();
+                let suppress = suppress?.unwrap_or(Value::None);
+                if self.truthy(&suppress)? {
+                    Ok(Flow::Normal)
+                } else {
+                    Err(Ex::Py(exc))
+                }
+            }
+            Err(other) => Err(other),
+            Ok(flow) => {
+                super::classes::call_special(self, &manager, "__exit__", vec![Value::None, Value::None, Value::None])?;
+                Ok(flow)
+            }
+        }
+    }
+
     pub fn make_function(&mut self, def: &Rc<FuncDef>, f: &mut Frame) -> R<Value> {
         let mut defaults = Vec::with_capacity(def.params.len());
         for param in &def.params {
@@ -671,10 +734,12 @@ impl Interp {
             def: def.clone(),
             defaults,
             closure,
+            owner: RefCell::new(None),
+            wrapped: RefCell::new(None),
         })))
     }
 
-    fn capture(&self, scope: &ScopeInfo, f: &Frame) -> Rc<[Rc<RefCell<Value>>]> {
+    pub fn capture(&self, scope: &ScopeInfo, f: &Frame) -> Rc<[Rc<RefCell<Value>>]> {
         let captures = scope.captures.borrow();
         let mut cells = Vec::with_capacity(captures.len());
         for source in captures.iter() {
@@ -690,12 +755,12 @@ impl Interp {
         Rc::from(cells)
     }
 
-    fn new_frame(&self, scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
+    pub fn new_frame(&self, scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
         let mut slots = vec![Value::Undef; scope.slots.get() as usize];
         for &cell in scope.cells.borrow().iter() {
             slots[cell as usize] = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
         }
-        Frame { slots, closure }
+        Frame { slots, closure, owner: None }
     }
 
     pub fn call_function(
@@ -706,6 +771,9 @@ impl Interp {
     ) -> R<Value> {
         let def = &func.def;
         let mut frame = self.new_frame(&def.scope, func.closure.clone());
+        if let Some(owner) = &*func.owner.borrow() {
+            frame.owner = owner.upgrade();
+        }
         let nparams = def.params.len();
         let mut set = vec![false; nparams];
         let mut extra = Vec::new();
@@ -728,7 +796,7 @@ impl Interp {
             match def.params.iter().position(|p| p.name.id == name) {
                 Some(index) => {
                     if set[index] {
-                        return Err(self.exc(
+                        return Err(self.exc_inexact(
                             ExcKind::TypeError,
                             format!("{}() got multiple values for argument '{name}'", def.name),
                         ));
@@ -740,7 +808,7 @@ impl Interp {
                     extra_kw.insert(Key(Value::Str(name)), value);
                 }
                 None => {
-                    return Err(self.exc(
+                    return Err(self.exc_inexact(
                         ExcKind::TypeError,
                         format!("{}() got an unexpected keyword argument '{name}'", def.name),
                     ));
@@ -957,6 +1025,18 @@ impl Interp {
     pub fn truthy(&mut self, value: &Value) -> R<bool> {
         match value {
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
+            Value::Instance(_) => {
+                if let Some(v) = super::classes::call_special(self, value, "__bool__", Vec::new())? {
+                    return match v {
+                        Value::Bool(b) => Ok(b),
+                        other => Err(self.type_error(format!("__bool__ should return bool, returned {}", other.type_name()))),
+                    };
+                }
+                if super::classes::has_special(value, "__len__") {
+                    return Ok(super::builtins::length(self, value)? > 0);
+                }
+                Ok(true)
+            }
             other => Ok(other.truthy()),
         }
     }
@@ -1179,8 +1259,31 @@ impl Interp {
                 let (pos, kw) = self.eval_args(args, f)?;
                 return self.call(callee, pos, kw);
             }
+            if let Value::Instance(inst) = &receiver
+                && !inst.dict.borrow().contains_key(&**name)
+                && let Some(Value::Func(method)) = inst.class.lookup(name)
+            {
+                // Plain method call: skip creating a bound method.
+                let (pos, kw) = self.eval_args(args, f)?;
+                let mut all = Vec::with_capacity(pos.len() + 1);
+                all.push(receiver);
+                all.extend(pos);
+                return self.call_function(&method, all, kw);
+            }
             let (pos, kw) = self.eval_args(args, f)?;
             return super::builtins::call_method(self, receiver, name, pos, kw);
+        }
+        if args.is_empty()
+            && let Expr::Name(n) = func
+            && &*n.id == "super"
+            && matches!(n.var.get(), Var::Global(slot) if matches!(self.globals[slot as usize], Value::Undef))
+        {
+            let first = match f.slots.first() {
+                Some(Value::Cell(c)) => Some(c.borrow().clone()),
+                Some(Value::Undef) | None => None,
+                Some(v) => Some(v.clone()),
+            };
+            return super::classes::make_super(self, f.owner.clone(), first);
         }
         let callee = self.eval(func, f)?;
         let (pos, kw) = self.eval_args(args, f)?;
@@ -1234,11 +1337,36 @@ impl Interp {
                 }
                 let mut obj = ExcObj::new(kind, args, true);
                 if kind == ExcKind::SystemExit {
-                    obj.attrs.push(("code", obj.args.first().cloned().unwrap_or(Value::None)));
+                    let code = obj.args.borrow().first().cloned().unwrap_or(Value::None);
+                    obj.attrs.push(("code", code));
                 }
                 Ok(Value::Exc(Rc::new(obj)))
             }
             Value::Obj(obj) => super::builtins::call_object(self, &obj, args, kwargs),
+            Value::Class(class) => super::classes::instantiate(self, &class, args, kwargs),
+            Value::Bound(bound) => {
+                let (receiver, func) = (bound.0.clone(), bound.1.clone());
+                let mut all = Vec::with_capacity(args.len() + 1);
+                all.push(receiver);
+                all.extend(args);
+                match func {
+                    Value::Builtin(name) if name.starts_with("BaseException.") || name.starts_with("object.") => {
+                        super::classes::call_base_method(self, name, all, kwargs)
+                    }
+                    other => self.call(other, all, kwargs),
+                }
+            }
+            Value::Instance(_) if super::classes::has_special(&callee, "__call__") => {
+                let class = match &callee {
+                    Value::Instance(i) => i.class.clone(),
+                    _ => unreachable!(),
+                };
+                let method = class.lookup("__call__").unwrap();
+                let mut all = Vec::with_capacity(args.len() + 1);
+                all.push(callee.clone());
+                all.extend(args);
+                self.call(method, all, kwargs)
+            }
             other => Err(self.type_error(format!("'{}' object is not callable", other.type_name()))),
         }
     }
@@ -1365,6 +1493,23 @@ impl Interp {
                 }
                 _ => return unsupported(format!("iterating {}", obj.type_name())),
             },
+            Value::Instance(_) => {
+                return match super::classes::call_special(self, value, "__iter__", Vec::new())? {
+                    Some(Value::Instance(i)) if i.class.lookup("__next__").is_some() => {
+                        Ok(self.make_iter(Iter::User(Value::Instance(i))))
+                    }
+                    Some(it @ Value::Iter(_)) => Ok(it),
+                    Some(other) => match self.iter(&other) {
+                        Ok(_) if !matches!(other, Value::Iter(_)) => Err(self.type_error(format!(
+                            "iter() returned non-iterator of type '{}'",
+                            other.type_name()
+                        ))),
+                        r => r,
+                    },
+                    None if super::classes::has_special(value, "__getitem__") => unsupported("iteration through __getitem__"),
+                    None => Err(self.type_error(format!("'{}' object is not iterable", value.type_name()))),
+                };
+            }
             other => {
                 return Err(self.type_error(format!("'{}' object is not iterable", other.type_name())));
             }
@@ -1599,6 +1744,12 @@ impl Interp {
                 }
             }
             Iter::Walk(state) => super::modules::walk_next(self, state),
+            Iter::User(obj) => match super::classes::call_special(self, &obj, "__next__", Vec::new()) {
+                Ok(Some(v)) => (Ok(Some(v)), Iter::User(obj)),
+                Ok(None) => (Err(self.type_error(format!("'{}' object is not an iterator", obj.type_name()))), Iter::Done),
+                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => (Ok(None), Iter::Done),
+                Err(e) => (Err(e), Iter::User(obj)),
+            },
             other => (unsupported("iterator state"), other),
         }
     }
@@ -1669,7 +1820,16 @@ impl Interp {
         match value {
             Value::Str(s) => Ok(s.to_string()),
             Value::Exc(e) if !e.exact => unsupported("message of an approximated exception"),
+            Value::Exc(e) if e.class.is_some() => match super::classes::to_str(self, value)? {
+                Some(s) => Ok(s),
+                None => Ok(e.text()),
+            },
             Value::Exc(e) => Ok(e.text()),
+            Value::Instance(_) | Value::Class(_) | Value::Bound(_) => match super::classes::to_str(self, value)? {
+                Some(s) => Ok(s),
+                None => super::classes::repr(self, value),
+            },
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) if super::classes::contains_user_objects(value, 0) => self.repr(value),
             Value::Bytes(_) => unsupported("str() of bytes emits BytesWarning-sensitive text"),
             Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => {
                 unsupported("str() of an object with an address")
@@ -1684,6 +1844,9 @@ impl Interp {
     pub fn repr(&mut self, value: &Value) -> R<String> {
         match value {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
+            Value::Exc(e) if e.class.is_some() => super::classes::exception_repr(self, value, e),
+            Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
+            Value::Builtin("NotImplemented") => Ok("NotImplemented".into()),
             Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => {
                 unsupported("repr() of an object with an address")
             }
@@ -1695,6 +1858,11 @@ impl Interp {
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) => {
                 if contains_opaque(value, 0) {
                     return unsupported("repr() of a container with opaque objects");
+                }
+                if super::classes::contains_user_objects(value, 0) {
+                    let mut out = String::new();
+                    super::classes::repr_container(self, value, &mut out, 0)?;
+                    return Ok(out);
                 }
                 Ok(value.repr_string())
             }
@@ -1951,6 +2119,7 @@ impl Interp {
                 }
                 Ok(Value::dict(map))
             }
+            _ if super::classes::is_user(&a) || super::classes::is_user(&b) => super::classes::binop(self, op, a, b),
             _ => Err(self.binop_type_error(binop_symbol(op), &a, &b)),
         }
     }
@@ -1968,13 +2137,21 @@ impl Interp {
 
     pub fn compare(&mut self, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
         match op {
-            CmpOp::Eq => Ok(py_eq(a, b)),
-            CmpOp::Ne => Ok(!py_eq(a, b)),
+            CmpOp::Eq | CmpOp::Ne => {
+                let eq = py_eq(a, b);
+                if take_user_eq() {
+                    return super::classes::rich_compare(self, op, a, b);
+                }
+                Ok(eq == (op == CmpOp::Eq))
+            }
             CmpOp::Is => Ok(identity(a, b)?),
             CmpOp::IsNot => Ok(!identity(a, b)?),
             CmpOp::In => self.contains(b, a),
             CmpOp::NotIn => Ok(!self.contains(b, a)?),
             CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+                if super::classes::is_user(a) || super::classes::is_user(b) {
+                    return super::classes::rich_compare(self, op, a, b);
+                }
                 let ordering = self.order(a, b, op)?;
                 Ok(match ordering {
                     None => false,
@@ -1993,6 +2170,15 @@ impl Interp {
     pub fn order(&mut self, a: &Value, b: &Value, op: CmpOp) -> R<Option<std::cmp::Ordering>> {
         use std::cmp::Ordering;
         use Value::*;
+        if super::classes::is_user(a) || super::classes::is_user(b) {
+            return Ok(Some(if super::classes::rich_compare(self, CmpOp::Lt, a, b)? {
+                Ordering::Less
+            } else if super::classes::rich_compare(self, CmpOp::Lt, b, a)? {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }));
+        }
         match (a, b) {
             (Int(x), Int(y)) => Ok(Some(x.cmp(y))),
             (Int(_) | Bool(_) | Float(_), Int(_) | Bool(_) | Float(_)) => {
@@ -2071,6 +2257,37 @@ impl Interp {
     }
 
     pub fn contains(&mut self, container: &Value, item: &Value) -> R<bool> {
+        if let Value::Instance(_) = container {
+            if let Some(r) = super::classes::call_special(self, container, "__contains__", vec![item.clone()])? {
+                return self.truthy(&r);
+            }
+            let it = self.iter(container)?;
+            while let Some(v) = self.next(&it)? {
+                if v.is(item) || super::classes::rich_compare(self, CmpOp::Eq, &v, item)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Value::List(_) | Value::Tuple(_) = container
+            && super::classes::is_user(item)
+        {
+            let items = self.to_vec(container)?;
+            for v in &items {
+                if v.is(item) || super::classes::rich_compare(self, CmpOp::Eq, v, item)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let found = self.contains_builtin(container, item)?;
+        if take_user_eq() {
+            return unsupported("membership test calling a user __eq__");
+        }
+        Ok(found)
+    }
+
+    fn contains_builtin(&mut self, container: &Value, item: &Value) -> R<bool> {
         match container {
             Value::Str(s) => match item {
                 Value::Str(sub) => Ok(s.contains(&**sub)),
@@ -2141,6 +2358,15 @@ impl Interp {
     // -------------------------------------------------------------- subscripts
 
     pub fn get_item(&mut self, obj: &Value, index: &Value) -> R<Value> {
+        if let Value::Instance(_) = obj {
+            return match super::classes::call_special(self, obj, "__getitem__", vec![index.clone()])? {
+                Some(v) => Ok(v),
+                None => Err(self.type_error(format!("'{}' object is not subscriptable", obj.type_name()))),
+            };
+        }
+        if let Value::Class(_) = obj {
+            return unsupported("class subscription");
+        }
         match obj {
             Value::List(l) => {
                 let l = l.borrow();
@@ -2275,6 +2501,12 @@ impl Interp {
     }
 
     pub fn set_item(&mut self, obj: &Value, index: Value, value: Value) -> R<()> {
+        if let Value::Instance(_) = obj {
+            return match super::classes::call_special(self, obj, "__setitem__", vec![index, value])? {
+                Some(_) => Ok(()),
+                None => Err(self.type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
+            };
+        }
         match obj {
             Value::List(l) => {
                 let len = l.borrow().len();
@@ -2374,9 +2606,30 @@ impl Interp {
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {
         match obj {
             Value::Module(m) => super::modules::module_attr(self, m, name),
+            Value::Instance(inst) => {
+                let inst = inst.clone();
+                super::classes::instance_attr(self, obj, &inst, name)
+            }
+            Value::Class(c) => {
+                let c = c.clone();
+                super::classes::class_attr(self, &c, name)
+            }
             _ => super::builtins::get_attr(self, obj, name),
         }
     }
+}
+
+thread_local! {
+    /// Set by `py_eq` when it compared a user object whose class defines equality.
+    static USER_EQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn note_user_eq() {
+    USER_EQ.with(|f| f.set(true));
+}
+
+pub fn take_user_eq() -> bool {
+    USER_EQ.with(|f| f.replace(false))
 }
 
 fn contains_opaque(value: &Value, depth: usize) -> bool {

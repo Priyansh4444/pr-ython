@@ -36,6 +36,12 @@ pub enum Value {
     Exc(Rc<ExcObj>),
     Iter(Rc<RefCell<super::interp::Iter>>),
     Obj(Rc<super::objects::Obj>),
+    /// A user-defined class.
+    Class(Rc<ClassObj>),
+    /// An instance of a user-defined class.
+    Instance(Rc<Instance>),
+    /// A user function bound to a receiver (instance or class).
+    Bound(Rc<(Value, Value)>),
     /// Interior storage for captured variables; never visible to Python code.
     Cell(Rc<RefCell<Value>>),
     /// Unbound slot marker; never visible to Python code.
@@ -93,6 +99,89 @@ pub struct Function {
     /// Defaults aligned with `def.params`.
     pub defaults: Vec<Option<Value>>,
     pub closure: Rc<[Rc<RefCell<Value>>]>,
+    /// The class whose body defined this function (for zero-argument `super()`).
+    pub owner: RefCell<Option<std::rc::Weak<ClassObj>>>,
+    /// Function copied by `functools.wraps`, for `__name__` and `__wrapped__`.
+    pub wrapped: RefCell<Option<Value>>,
+}
+
+pub type AttrMap = IndexMap<Rc<str>, Value, Hasher64>;
+
+#[derive(Debug)]
+pub struct ClassObj {
+    pub name: Rc<str>,
+    /// Interned name for error messages.
+    pub type_name: &'static str,
+    /// Qualified name, unknown for classes defined inside functions.
+    pub qualname: Option<Rc<str>>,
+    pub bases: Vec<Rc<ClassObj>>,
+    /// Method resolution order without the class itself.
+    pub mro: Vec<Rc<ClassObj>>,
+    pub dict: RefCell<AttrMap>,
+    /// Nearest builtin exception base, for exception subclasses.
+    pub exc_base: Option<ExcKind>,
+    pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
+}
+
+impl ClassObj {
+    /// Look up a name in the class and its bases.
+    pub fn lookup(&self, name: &str) -> Option<Value> {
+        if let Some(v) = self.dict.borrow().get(name) {
+            return Some(v.clone());
+        }
+        for base in &self.mro {
+            if let Some(v) = base.dict.borrow().get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    pub fn is_subclass(self: &Rc<Self>, other: &Rc<ClassObj>) -> bool {
+        Rc::ptr_eq(self, other) || self.mro.iter().any(|c| Rc::ptr_eq(c, other))
+    }
+
+    pub fn dataclass_info(&self) -> Option<Rc<DataclassInfo>> {
+        self.dataclass.borrow().clone()
+    }
+}
+
+#[derive(Debug)]
+pub struct DataclassInfo {
+    pub fields: Vec<DataclassField>,
+    pub init: bool,
+    pub repr: bool,
+    pub eq: bool,
+    pub order: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataclassField {
+    pub name: Rc<str>,
+    pub default: Option<Value>,
+    pub factory: Option<Value>,
+    pub init: bool,
+    pub repr: bool,
+    pub compare: bool,
+}
+
+#[derive(Debug)]
+pub struct Instance {
+    pub class: Rc<ClassObj>,
+    pub dict: RefCell<AttrMap>,
+}
+
+thread_local! {
+    static TYPE_NAMES: RefCell<std::collections::HashMap<Rc<str>, &'static str>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn intern_type_name(name: &Rc<str>) -> &'static str {
+    TYPE_NAMES.with(|names| {
+        *names
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| Box::leak(name.to_string().into_boxed_str()))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -200,7 +289,11 @@ impl ExcKind {
 #[derive(Debug)]
 pub struct ExcObj {
     pub kind: ExcKind,
-    pub args: Vec<Value>,
+    pub args: RefCell<Vec<Value>>,
+    /// User-defined exception class, if any.
+    pub class: Option<Rc<ClassObj>>,
+    /// Attributes assigned by user code (e.g. in `__init__`).
+    pub dict: RefCell<Vec<(Rc<str>, Value)>>,
     /// Whether the message text is known to match CPython byte-for-byte.
     pub exact: bool,
     /// Extra attributes, such as `returncode`, `errno` or `filename`.
@@ -214,10 +307,35 @@ pub struct ExcObj {
 }
 
 impl ExcObj {
+    /// `type(e).__name__`.
+    pub fn short_name(&self) -> &'static str {
+        match &self.class {
+            Some(c) => c.type_name,
+            None => self.kind.short_name(),
+        }
+    }
+
+    /// Name on a traceback's final line.
+    pub fn display_name(&self) -> String {
+        match &self.class {
+            Some(c) => match &c.qualname {
+                Some(q) => q.to_string(),
+                None => c.name.to_string(),
+            },
+            None => self.kind.display_name().to_string(),
+        }
+    }
+
+    pub fn user_attr(&self, name: &str) -> Option<Value> {
+        self.dict.borrow().iter().find(|(k, _)| &**k == name).map(|(_, v)| v.clone())
+    }
+
     pub fn new(kind: ExcKind, args: Vec<Value>, exact: bool) -> Self {
         ExcObj {
             kind,
-            args,
+            args: RefCell::new(args),
+            class: None,
+            dict: RefCell::new(Vec::new()),
             exact,
             attrs: Vec::new(),
             traceback: RefCell::new(Vec::new()),
@@ -240,7 +358,7 @@ impl ExcObj {
         if let Some(message) = &self.message {
             return message.to_string();
         }
-        match self.args.as_slice() {
+        match self.args.borrow().as_slice() {
             [] => String::new(),
             [single] if self.kind == ExcKind::KeyError => single.repr_string(),
             [single] => single.str_string(),
@@ -300,12 +418,16 @@ impl Value {
             Value::FrozenSet(_) => "frozenset",
             Value::Range(_) => "range",
             Value::Func(_) => "function",
+            Value::Builtin("NotImplemented") => "NotImplementedType",
             Value::Builtin(_) => "builtin_function_or_method",
             Value::Method(_) => "method",
             Value::Module(_) => "module",
             Value::Type(_) | Value::ExcType(_) => "type",
-            Value::Exc(e) => e.kind.short_name(),
+            Value::Exc(e) => e.short_name(),
             Value::Iter(_) => "iterator",
+            Value::Class(_) => "type",
+            Value::Instance(i) => i.class.type_name,
+            Value::Bound(_) => "method",
             Value::Obj(o) => o.type_name(),
             Value::Cell(_) | Value::Undef => "<internal>",
         }
@@ -349,6 +471,8 @@ impl Value {
             (Value::Exc(a), Value::Exc(b)) => Rc::ptr_eq(a, b),
             (Value::Obj(a), Value::Obj(b)) => Rc::ptr_eq(a, b),
             (Value::Iter(a), Value::Iter(b)) => Rc::ptr_eq(a, b),
+            (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
+            (Value::Instance(a), Value::Instance(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -493,9 +617,9 @@ impl Value {
                 }
             }
             Value::Exc(e) => {
-                out.push_str(e.kind.short_name());
+                out.push_str(e.short_name());
                 out.push('(');
-                for (i, arg) in e.args.iter().enumerate() {
+                for (i, arg) in e.args.borrow().iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -505,6 +629,12 @@ impl Value {
             }
             Value::Iter(_) => out.push_str("<iterator object>"),
             Value::Obj(o) => o.repr_into(out),
+            Value::Class(c) => match &c.qualname {
+                Some(q) => write!(out, "<class '__main__.{q}'>").unwrap(),
+                None => write!(out, "<class '{}'>", c.name).unwrap(),
+            },
+            Value::Instance(i) => write!(out, "<{} object>", i.class.name).unwrap(),
+            Value::Bound(_) => out.push_str("<bound method>"),
             Value::Cell(c) => c.borrow().repr_into(out, depth),
             Value::Undef => out.push_str("<unbound>"),
         }
@@ -766,7 +896,20 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
             lx == ly && (lx == 0 || (x.0 == y.0 && (lx == 1 || x.2 == y.2)))
         }
         (Value::Obj(x), Value::Obj(y)) => super::objects::obj_eq(x, y),
+        (Value::Instance(_), _) | (_, Value::Instance(_)) => {
+            if defines_eq(a) || defines_eq(b) {
+                super::interp::note_user_eq();
+            }
+            a.is(b)
+        }
         _ => a.is(b),
+    }
+}
+
+fn defines_eq(v: &Value) -> bool {
+    match v {
+        Value::Instance(i) => i.class.lookup("__eq__").is_some() || i.class.dataclass_info().is_some_and(|d| d.eq),
+        _ => false,
     }
 }
 
@@ -803,6 +946,7 @@ pub fn is_hashable(value: &Value) -> bool {
         Value::Tuple(items) => items.iter().all(is_hashable),
         Value::Obj(o) => o.hashable(),
         Value::Iter(_) | Value::Cell(_) | Value::Undef => false,
+        Value::Instance(i) => i.class.lookup("__eq__").is_none() && i.class.dataclass_info().is_none_or(|d| !d.eq),
         _ => true,
     }
 }
@@ -823,6 +967,14 @@ impl Hash for Key {
 
 fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
     match value {
+        Value::Instance(i) => {
+            state.write_u8(20);
+            state.write_usize(Rc::as_ptr(i) as usize);
+        }
+        Value::Class(c) => {
+            state.write_u8(21);
+            state.write_usize(Rc::as_ptr(c) as usize);
+        }
         Value::None => state.write_u8(0),
         Value::Bool(b) => state.write_i64(*b as i64),
         Value::Int(i) => state.write_i64(*i),

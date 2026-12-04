@@ -1,0 +1,14 @@
+== small.csv
+job                      pandas     polars  speedup
+import                  477.0ms    230.6ms     2.1x
+read_csv+len            487.4ms    236.4ms     2.1x
+groupby mean            492.7ms    254.2ms     1.9x
+filter+sort+head        563.1ms    296.7ms     1.9x
+lazy scan groupby       497.4ms    341.5ms     1.5x
+== big.csv
+job                      pandas     polars  speedup
+import                  472.7ms    212.8ms     2.2x
+read_csv+len            580.4ms    346.0ms     1.7x
+groupby mean            660.0ms    481.8ms     1.4x
+filter+sort+head        796.0ms    460.2ms     1.7x
+lazy scan groupby       795.5ms    377.7ms     2.1x

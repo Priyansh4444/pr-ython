@@ -1,6 +1,6 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
-use super::value::{bytes_repr, str_repr, Dict, Value};
+use super::value::{bytes_repr, str_repr, DataclassField, Dict, Key, Value};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -22,6 +22,19 @@ pub enum Obj {
     AttrGetter(Rc<str>),
     Namespace(RefCell<Vec<(Rc<str>, Value)>>),
     CsvWriter(Value),
+    StaticMethod(Value),
+    ClassMethod(Value),
+    /// getter, setter
+    Property(Value, Option<Value>),
+    /// owner class, receiver
+    Super(Rc<super::value::ClassObj>, Value),
+    /// functools.cache / lru_cache wrapper
+    Cached(Value, RefCell<indexmap::IndexMap<Key, Value>>, Option<usize>),
+    FieldSpec(DataclassField),
+    /// dataclass(init, repr, eq, order) waiting for its class
+    DataclassDecorator(bool, bool, bool, bool),
+    /// functools.wraps(wrapped) waiting for the wrapper
+    Wraps(Value),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +138,14 @@ impl Obj {
             Obj::AttrGetter(_) => "operator.attrgetter",
             Obj::Namespace(_) => "types.SimpleNamespace",
             Obj::CsvWriter(_) => "_csv.writer",
+            Obj::StaticMethod(_) => "staticmethod",
+            Obj::ClassMethod(_) => "classmethod",
+            Obj::Property(..) => "property",
+            Obj::Super(..) => "super",
+            Obj::Cached(..) => "functools._lru_cache_wrapper",
+            Obj::FieldSpec(_) => "Field",
+            Obj::DataclassDecorator(..) => "function",
+            Obj::Wraps(_) => "functools.partial",
         }
     }
 

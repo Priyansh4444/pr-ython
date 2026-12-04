@@ -4,6 +4,7 @@
 use super::ast::*;
 use super::lexer::{tokenize, unescape, StrTok, Tok, Token};
 use super::value::Value;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub type ParseResult<T> = Result<T, (u32, String)>;
@@ -128,10 +129,36 @@ impl Parser {
 
     fn statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
         let line = self.line();
-        let Tok::Name(word) = self.tok().clone() else {
-            if self.at_op("@") {
-                return self.err("decorators are unsupported");
+        if self.at_op("@") {
+            let mut decorators = Vec::new();
+            while self.eat_op("@") {
+                decorators.push(self.named_test()?);
+                if !self.eat(&Tok::Newline) {
+                    return self.err("expected a newline after a decorator");
+                }
             }
+            let line = self.line();
+            let mut inner = Vec::new();
+            if !(self.at_kw("def") || self.at_kw("class")) {
+                return self.err("decorators must precede def or class");
+            }
+            self.statement(&mut inner)?;
+            let Some(mut stmt) = inner.pop() else {
+                return self.err("expected a definition");
+            };
+            match &mut stmt.kind {
+                StmtKind::Def(_, _, decs) => *decs = decorators,
+                StmtKind::Class(_, def) => match Rc::get_mut(def) {
+                    Some(def) => def.decorators = decorators,
+                    None => return self.err("internal decorator error"),
+                },
+                _ => return self.err("decorators must precede def or class"),
+            }
+            stmt.line = line;
+            out.push(stmt);
+            return Ok(());
+        }
+        let Tok::Name(word) = self.tok().clone() else {
             return self.simple_statements(out);
         };
         let kind = match &*word {
@@ -190,9 +217,45 @@ impl Parser {
                     self.test()?;
                 }
                 def.body = self.block()?;
-                StmtKind::Def(Name::new(name), Rc::new(def))
+                StmtKind::Def(Name::new(name), Rc::new(def), Vec::new())
             }
-            "class" | "async" | "match" if self.class_like() => {
+            "class" => {
+                self.pos += 1;
+                let name = self.ident()?;
+                let mut bases = Vec::new();
+                let mut keywords = Vec::new();
+                if self.eat_op("(") {
+                    for arg in self.call_args()? {
+                        match arg {
+                            Arg::Pos(e) => bases.push(e),
+                            Arg::Kw(k, e) => keywords.push((k, e)),
+                            _ => return self.err("starred class bases are unsupported"),
+                        }
+                    }
+                }
+                let body = self.block()?;
+                let mut fields = Vec::new();
+                for stmt in &body {
+                    if let StmtKind::AnnAssign(Expr::Name(n), _, classvar) = &stmt.kind {
+                        fields.push((n.id.clone(), *classvar));
+                    }
+                }
+                StmtKind::Class(
+                    Name::new(name.clone()),
+                    Rc::new(ClassDef {
+                        name,
+                        bases,
+                        keywords,
+                        body,
+                        scope: ScopeInfo::default(),
+                        decorators: Vec::new(),
+                        slot_names: RefCell::new(Vec::new()),
+                        fields,
+                        nested: Cell::new(false),
+                    }),
+                )
+            }
+            "async" | "match" if self.class_like() => {
                 return self.err(format!("'{word}' statements are unsupported"));
             }
             _ => return self.simple_statements(out),
@@ -481,13 +544,14 @@ impl Parser {
                 if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
                     return self.err("only single target can be annotated");
                 }
-                self.test()?;
+                let annotation = self.test()?;
+                let classvar = special_annotation(&annotation);
                 let value = if self.eat_op("=") {
                     Some(self.star_expressions()?)
                 } else {
                     None
                 };
-                return Ok(StmtKind::AnnAssign(first, value));
+                return Ok(StmtKind::AnnAssign(first, value, classvar));
             }
             if op == "=" {
                 let mut targets = vec![first];
@@ -1178,6 +1242,19 @@ impl Parser {
             parts.push(FPart::Lit(Rc::from(text)));
         }
         Ok(Expr::FStr(parts))
+    }
+}
+
+/// `ClassVar[...]`, `InitVar[...]` and their qualified forms.
+fn special_annotation(expr: &Expr) -> bool {
+    let base = match expr {
+        Expr::Sub(base, _) => base,
+        other => other,
+    };
+    match base {
+        Expr::Name(n) => matches!(&*n.id, "ClassVar" | "InitVar"),
+        Expr::Attr(_, attr) => matches!(&**attr, "ClassVar" | "InitVar"),
+        _ => false,
     }
 }
 

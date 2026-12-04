@@ -9,6 +9,10 @@ pub struct Resolved {
     pub globals: Vec<Rc<str>>,
     pub imports: Vec<Import>,
     pub attrs: HashSet<Rc<str>>,
+    /// Attribute names the program itself defines (assigned attributes, class members).
+    pub user_attrs: HashSet<Rc<str>>,
+    /// Whether the program defines classes (attribute access is then checked at runtime).
+    pub has_classes: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Rc<str>>,
 }
@@ -25,6 +29,7 @@ struct Scope<'a> {
     globals: HashSet<Rc<str>>,
     nonlocals: HashSet<Rc<str>>,
     is_comp: bool,
+    is_class: bool,
 }
 
 struct Resolver<'a> {
@@ -34,6 +39,8 @@ struct Resolver<'a> {
     module_bound: HashSet<Rc<str>>,
     imports: Vec<Import>,
     attrs: HashSet<Rc<str>>,
+    user_attrs: HashSet<Rc<str>>,
+    has_classes: bool,
     loads: Vec<Rc<str>>,
     loop_depth: usize,
 }
@@ -51,6 +58,8 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         module_bound,
         imports: Vec::new(),
         attrs: HashSet::new(),
+        user_attrs: HashSet::new(),
+        has_classes: false,
         loads: Vec::new(),
         loop_depth: 0,
     };
@@ -70,6 +79,8 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         globals: resolver.global_order,
         imports: resolver.imports,
         attrs: resolver.attrs,
+        user_attrs: resolver.user_attrs,
+        has_classes: resolver.has_classes,
         unbound,
     })
 }
@@ -93,7 +104,7 @@ fn collect_bindings(
                 target_bindings(t, out);
                 walrus_bindings(value, out)?;
             }
-            StmtKind::AnnAssign(t, value) => {
+            StmtKind::AnnAssign(t, value, _) => {
                 target_bindings(t, out);
                 if let Some(v) = value {
                     walrus_bindings(v, out)?;
@@ -135,7 +146,13 @@ fn collect_bindings(
                 }
                 collect_bindings(body, out, globals, nonlocals)?;
             }
-            StmtKind::Def(name, _) => {
+            StmtKind::Def(name, _, decorators) => {
+                for d in decorators {
+                    walrus_bindings(d, out)?;
+                }
+                out.insert(name.id.clone());
+            }
+            StmtKind::Class(name, _) => {
                 out.insert(name.id.clone());
             }
             StmtKind::Import(names) => {
@@ -316,6 +333,9 @@ impl<'a> Resolver<'a> {
         let mut found = None;
         for j in (0..current).rev() {
             let outer = &self.scopes[j];
+            if outer.is_class {
+                continue;
+            }
             if outer.globals.contains(name) {
                 break;
             }
@@ -364,6 +384,11 @@ impl<'a> Resolver<'a> {
     }
 
     fn push_scope(&mut self, info: &'a ScopeInfo, names: Vec<Rc<str>>, globals: HashSet<Rc<str>>, nonlocals: HashSet<Rc<str>>, is_comp: bool) -> Result<(), String> {
+        self.push_scope_kind(info, names, globals, nonlocals, is_comp, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_scope_kind(&mut self, info: &'a ScopeInfo, names: Vec<Rc<str>>, globals: HashSet<Rc<str>>, nonlocals: HashSet<Rc<str>>, is_comp: bool, is_class: bool) -> Result<(), String> {
         let mut map = HashMap::new();
         for name in names {
             if globals.contains(&name) || nonlocals.contains(&name) {
@@ -392,7 +417,39 @@ impl<'a> Resolver<'a> {
             globals,
             nonlocals,
             is_comp,
+            is_class,
         });
+        Ok(())
+    }
+
+    fn class(&mut self, def: &'a ClassDef) -> Result<(), String> {
+        self.has_classes = true;
+        for b in &def.bases {
+            self.expr(b)?;
+        }
+        for (_, k) in &def.keywords {
+            self.expr(k)?;
+        }
+        def.nested.set(!self.scopes.is_empty());
+        let mut bound = HashSet::new();
+        let mut globals = HashSet::new();
+        let mut nonlocals = HashSet::new();
+        collect_bindings(&def.body, &mut bound, &mut globals, &mut nonlocals)?;
+        let mut names: Vec<Rc<str>> = bound.into_iter().collect();
+        names.sort();
+        self.user_attrs.extend(names.iter().cloned());
+        self.push_scope_kind(&def.scope, names, globals, nonlocals, false, true)?;
+        let saved = self.loop_depth;
+        self.loop_depth = 0;
+        self.block(&def.body)?;
+        self.loop_depth = saved;
+        let scope = self.scopes.pop().unwrap();
+        let mut slot_names = vec![Rc::<str>::from(""); scope.names.len()];
+        for (name, slot) in &scope.names {
+            slot_names[*slot as usize] = name.clone();
+        }
+        *def.slot_names.borrow_mut() = slot_names;
+        scope.info.slots.set(scope.names.len() as u32);
         Ok(())
     }
 
@@ -444,7 +501,7 @@ impl<'a> Resolver<'a> {
 
     fn stmt(&mut self, stmt: &'a Stmt) -> Result<(), String> {
         let line = stmt.line;
-        let in_function = self.scopes.iter().any(|s| !s.is_comp);
+        let in_function = self.scopes.iter().rev().find(|s| !s.is_comp).is_some_and(|s| !s.is_class);
         match &stmt.kind {
             StmtKind::Expr(e) => self.expr(e)?,
             StmtKind::Assign(targets, value) => {
@@ -462,7 +519,7 @@ impl<'a> Resolver<'a> {
                     other => self.expr(other)?,
                 }
             }
-            StmtKind::AnnAssign(t, value) => {
+            StmtKind::AnnAssign(t, value, _) => {
                 if let Some(v) = value {
                     self.expr(v)?;
                     self.target(t)?;
@@ -545,8 +602,18 @@ impl<'a> Resolver<'a> {
                 }
                 self.block(body)?;
             }
-            StmtKind::Def(name, def) => {
+            StmtKind::Def(name, def, decorators) => {
+                for d in decorators {
+                    self.expr(d)?;
+                }
                 self.function(def)?;
+                self.bind_name(name);
+            }
+            StmtKind::Class(name, def) => {
+                for d in &def.decorators {
+                    self.expr(d)?;
+                }
+                self.class(def)?;
                 self.bind_name(name);
             }
             StmtKind::Import(names) => {
@@ -591,6 +658,7 @@ impl<'a> Resolver<'a> {
             Expr::Starred(inner) => self.target(inner),
             Expr::Attr(obj, attr) => {
                 self.attrs.insert(attr.clone());
+                self.user_attrs.insert(attr.clone());
                 self.expr(obj)
             }
             Expr::Sub(obj, index) => {
