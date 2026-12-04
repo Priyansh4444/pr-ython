@@ -2,23 +2,71 @@
 //! exceptions subclasses, `super()`, and dataclasses.
 
 use super::ast::{BinOp, ClassDef, CmpOp};
-use super::builtins::{no_kw, take_kw, Kw};
-use super::interp::{unsupported, Ex, Flow, Frame, Interp, R};
+use super::builtins::{Kw, no_kw, take_kw};
+use super::interp::{Ex, Flow, Frame, Interp, R, unsupported};
 use super::objects::Obj;
-use super::value::*;
+use super::value::{
+    AttrMap, ClassObj, DataclassField, DataclassInfo, DictKind, ExcKind, ExcObj, Instance, Key, Map, TypeKind, Value,
+    intern_type_name, is_hashable,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Special methods whose semantics the runtime does not model.
 const UNMODELED: &[&str] = &[
-    "__new__", "__slots__", "__getattribute__", "__setattr__", "__delattr__", "__init_subclass__",
-    "__set_name__", "__get__", "__set__", "__delete__", "__class_getitem__", "__format__", "__del__",
-    "__iadd__", "__isub__", "__imul__", "__itruediv__", "__ifloordiv__", "__imod__", "__ipow__",
-    "__iand__", "__ior__", "__ixor__", "__ilshift__", "__irshift__", "__index__", "__int__", "__float__",
-    "__hash__", "__missing__", "__reversed__", "__round__", "__aenter__", "__aexit__", "__await__",
-    "__aiter__", "__anext__", "__instancecheck__", "__subclasscheck__", "__dir__", "__copy__",
-    "__deepcopy__", "__reduce__", "__getstate__", "__setstate__", "__post_init__", "__match_args__",
-    "__abs__", "__neg__", "__pos__", "__invert__", "__delitem__", "__length_hint__",
+    "__new__",
+    "__slots__",
+    "__getattribute__",
+    "__setattr__",
+    "__delattr__",
+    "__init_subclass__",
+    "__set_name__",
+    "__get__",
+    "__set__",
+    "__delete__",
+    "__class_getitem__",
+    "__format__",
+    "__del__",
+    "__iadd__",
+    "__isub__",
+    "__imul__",
+    "__itruediv__",
+    "__ifloordiv__",
+    "__imod__",
+    "__ipow__",
+    "__iand__",
+    "__ior__",
+    "__ixor__",
+    "__ilshift__",
+    "__irshift__",
+    "__index__",
+    "__int__",
+    "__float__",
+    "__hash__",
+    "__missing__",
+    "__reversed__",
+    "__round__",
+    "__aenter__",
+    "__aexit__",
+    "__await__",
+    "__aiter__",
+    "__anext__",
+    "__instancecheck__",
+    "__subclasscheck__",
+    "__dir__",
+    "__copy__",
+    "__deepcopy__",
+    "__reduce__",
+    "__getstate__",
+    "__setstate__",
+    "__post_init__",
+    "__match_args__",
+    "__abs__",
+    "__neg__",
+    "__pos__",
+    "__invert__",
+    "__delitem__",
+    "__length_hint__",
 ];
 
 pub fn not_implemented() -> Value {
@@ -69,7 +117,16 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
             }
             Value::Type(TypeKind::Object) => {}
             Value::ExcType(kind) => {
-                if kind.is_subclass(ExcKind::OSError) || matches!(kind, ExcKind::CalledProcessError | ExcKind::TimeoutExpired | ExcKind::JSONDecodeError | ExcKind::UnicodeDecodeError | ExcKind::SystemExit) {
+                if kind.is_subclass(ExcKind::OSError)
+                    || matches!(
+                        kind,
+                        ExcKind::CalledProcessError
+                            | ExcKind::TimeoutExpired
+                            | ExcKind::JSONDecodeError
+                            | ExcKind::UnicodeDecodeError
+                            | ExcKind::SystemExit
+                    )
+                {
                     return unsupported(format!("subclassing {}", kind.name()));
                 }
                 if exc_base.is_some() {
@@ -179,15 +236,13 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
             call_args.extend(args);
             let result = interp.call(init, call_args, kw)?;
             if !matches!(result, Value::None) {
-                return Err(interp.exc(ExcKind::TypeError, format!("__init__() should return None, not '{}'", result.type_name())));
+                return Err(interp
+                    .exc(ExcKind::TypeError, format!("__init__() should return None, not '{}'", result.type_name())));
             }
         }
         return Ok(Value::Exc(exc));
     }
-    let instance = Rc::new(Instance {
-        class: class.clone(),
-        dict: RefCell::new(AttrMap::default()),
-    });
+    let instance = Rc::new(Instance { class: class.clone(), dict: RefCell::new(AttrMap::default()) });
     let receiver = Value::Instance(instance);
     match user_function(class, "__init__") {
         Some(init) => {
@@ -195,7 +250,8 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
             call_args.extend(args);
             let result = interp.call(init, call_args, kw)?;
             if !matches!(result, Value::None) {
-                return Err(interp.exc(ExcKind::TypeError, format!("__init__() should return None, not '{}'", result.type_name())));
+                return Err(interp
+                    .exc(ExcKind::TypeError, format!("__init__() should return None, not '{}'", result.type_name())));
             }
         }
         None => match class.dataclass_info() {
@@ -256,10 +312,7 @@ pub fn instance_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>,
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("attribute {name}"));
     }
-    Err(interp.exc(
-        ExcKind::AttributeError,
-        format!("'{}' object has no attribute '{name}'", inst.class.name),
-    ))
+    Err(interp.exc(ExcKind::AttributeError, format!("'{}' object has no attribute '{name}'", inst.class.name)))
 }
 
 pub fn class_attr(interp: &mut Interp, class: &Rc<ClassObj>, name: &str) -> R<Value> {
@@ -275,24 +328,20 @@ pub fn class_attr(interp: &mut Interp, class: &Rc<ClassObj>, name: &str) -> R<Va
         "__doc__" if class.dict.borrow().get("__doc__").is_none() => return Ok(Value::None),
         _ => {}
     }
-    match class.lookup(name) {
-        Some(attr) => Ok(match &attr {
+    if let Some(attr) = class.lookup(name) {
+        Ok(match &attr {
             Value::Obj(o) => match &**o {
                 Obj::StaticMethod(f) => f.clone(),
                 Obj::ClassMethod(f) => Value::Bound(Rc::new((Value::Class(class.clone()), f.clone()))),
                 _ => attr,
             },
             _ => attr,
-        }),
-        None => {
-            if name.starts_with("__") && name.ends_with("__") {
-                return unsupported(format!("class attribute {name}"));
-            }
-            Err(interp.exc(
-                ExcKind::AttributeError,
-                format!("type object '{}' has no attribute '{name}'", class.name),
-            ))
+        })
+    } else {
+        if name.starts_with("__") && name.ends_with("__") {
+            return unsupported(format!("class attribute {name}"));
         }
+        Err(interp.exc(ExcKind::AttributeError, format!("type object '{}' has no attribute '{name}'", class.name)))
     }
 }
 
@@ -309,7 +358,13 @@ pub fn exception_attr(interp: &mut Interp, receiver: &Value, exc: &Rc<ExcObj>, n
     }
 }
 
-pub fn set_instance_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &str, value: Value) -> R<()> {
+pub fn set_instance_attr(
+    interp: &mut Interp,
+    inst: &Rc<Instance>,
+    receiver: &Value,
+    name: &str,
+    value: Value,
+) -> R<()> {
     if let Some(attr) = inst.class.lookup(name)
         && let Value::Obj(o) = &attr
         && let Obj::Property(_, setter) = &**o
@@ -359,11 +414,9 @@ pub fn make_super(interp: &mut Interp, owner: Option<Rc<ClassObj>>, first: Optio
     let (Some(owner), Some(first)) = (owner, first) else {
         return unsupported("super() outside a method");
     };
-    Ok(Value::Obj(Rc::new(Obj::Super(owner, first))))
-        .and_then(|v| {
-            let _ = interp;
-            Ok(v)
-        })
+    Ok(Value::Obj(Rc::new(Obj::Super(owner, first)))).inspect(|v| {
+        let _ = interp;
+    })
 }
 
 fn receiver_class(v: &Value) -> Option<Rc<ClassObj>> {
@@ -403,7 +456,10 @@ pub fn super_attr(interp: &mut Interp, owner: &Rc<ClassObj>, receiver: &Value, n
     match (name, receiver) {
         ("__init__", Value::Exc(_)) => Ok(Value::Builtin("BaseException.__init__").bound_to(receiver)),
         ("__init__", _) => Ok(Value::Builtin("object.__init__").bound_to(receiver)),
-        ("__str__" | "__repr__", Value::Exc(_)) => Ok(Value::Builtin(if name == "__str__" { "BaseException.__str__" } else { "BaseException.__repr__" }).bound_to(receiver)),
+        ("__str__" | "__repr__", Value::Exc(_)) => {
+            Ok(Value::Builtin(if name == "__str__" { "BaseException.__str__" } else { "BaseException.__repr__" })
+                .bound_to(receiver))
+        }
         _ => unsupported(format!("super().{name} on a builtin base")),
     }
 }
@@ -414,11 +470,11 @@ trait BoundTo {
 
 impl BoundTo for Value {
     fn bound_to(self, receiver: &Value) -> Value {
-        Value::Bound(Rc::new((receiver.clone(), self)))
+        Self::Bound(Rc::new((receiver.clone(), self)))
     }
 }
 
-/// Builtin base-class methods reachable through super().
+/// Builtin base-class methods reachable through `super()`.
 pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     no_kw(&kw, name)?;
     let mut args = args.into_iter();
@@ -431,7 +487,10 @@ pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
         ("BaseException.__str__", Value::Exc(e)) => Ok(Value::string(e.text())),
         ("object.__init__", _) => {
             if args.next().is_some() {
-                return Err(interp.exc(ExcKind::TypeError, "object.__init__() takes exactly one argument (the instance to initialize)"));
+                return Err(interp.exc(
+                    ExcKind::TypeError,
+                    "object.__init__() takes exactly one argument (the instance to initialize)",
+                ));
             }
             Ok(Value::None)
         }
@@ -468,7 +527,9 @@ pub fn to_str(interp: &mut Interp, v: &Value) -> R<Option<String>> {
     if has_special(v, "__str__") {
         return match call_special(interp, v, "__str__", Vec::new())? {
             Some(Value::Str(s)) => Ok(Some(s.to_string())),
-            Some(other) => Err(interp.exc(ExcKind::TypeError, format!("__str__ returned non-string (type {})", other.type_name()))),
+            Some(other) => {
+                Err(interp.exc(ExcKind::TypeError, format!("__str__ returned non-string (type {})", other.type_name())))
+            }
             None => Ok(None),
         };
     }
@@ -482,7 +543,10 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
     if has_special(v, "__repr__") {
         return match call_special(interp, v, "__repr__", Vec::new())? {
             Some(Value::Str(s)) => Ok(s.to_string()),
-            Some(other) => Err(interp.exc(ExcKind::TypeError, format!("__repr__ returned non-string (type {})", other.type_name()))),
+            Some(other) => {
+                Err(interp
+                    .exc(ExcKind::TypeError, format!("__repr__ returned non-string (type {})", other.type_name())))
+            }
             None => unreachable!(),
         };
     }
@@ -597,7 +661,11 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
         Value::Exc(e) => e.class.is_some(),
         Value::List(l) => l.borrow().iter().any(|x| contains_user_objects(x, depth + 1)),
         Value::Tuple(t) => t.iter().any(|x| contains_user_objects(x, depth + 1)),
-        Value::Dict(d) => d.borrow().map.iter().any(|(k, x)| contains_user_objects(&k.0, depth + 1) || contains_user_objects(x, depth + 1)),
+        Value::Dict(d) => d
+            .borrow()
+            .map
+            .iter()
+            .any(|(k, x)| contains_user_objects(&k.0, depth + 1) || contains_user_objects(x, depth + 1)),
         Value::Set(s) => s.borrow().iter().any(|k| contains_user_objects(&k.0, depth + 1)),
         _ => false,
     }
@@ -749,7 +817,12 @@ pub fn rich_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
         CmpOp::Ne => Ok(!a.is(b)),
         _ => Err(interp.exc(
             ExcKind::TypeError,
-            format!("'{}' not supported between instances of '{}' and '{}'", cmp_symbol(op), a.type_name(), b.type_name()),
+            format!(
+                "'{}' not supported between instances of '{}' and '{}'",
+                cmp_symbol(op),
+                a.type_name(),
+                b.type_name()
+            ),
         )),
     }
 }
@@ -764,7 +837,12 @@ fn sequence_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
                 CmpOp::Ne => Ok(true),
                 _ => Err(interp.exc(
                     ExcKind::TypeError,
-                    format!("'{}' not supported between instances of '{}' and '{}'", cmp_symbol(op), a.type_name(), b.type_name()),
+                    format!(
+                        "'{}' not supported between instances of '{}' and '{}'",
+                        cmp_symbol(op),
+                        a.type_name(),
+                        b.type_name()
+                    ),
                 )),
             };
         }
@@ -847,14 +925,8 @@ pub fn apply_dataclass(interp: &mut Interp, class: Rc<ClassObj>, flags: (bool, b
             return unsupported("ClassVar/InitVar dataclass fields");
         }
         let class_value = class.dict.borrow().get(&name).cloned();
-        let mut field = DataclassField {
-            name: name.clone(),
-            default: None,
-            factory: None,
-            init: true,
-            repr: true,
-            compare: true,
-        };
+        let mut field =
+            DataclassField { name: name.clone(), default: None, factory: None, init: true, repr: true, compare: true };
         match class_value {
             Some(Value::Obj(o)) if matches!(&*o, Obj::FieldSpec(_)) => {
                 let Obj::FieldSpec(spec) = &*o else { unreachable!() };
@@ -874,7 +946,13 @@ pub fn apply_dataclass(interp: &mut Interp, class: Rc<ClassObj>, flags: (bool, b
             }
             Some(v) => {
                 if matches!(v, Value::List(_) | Value::Dict(_) | Value::Set(_)) {
-                    return Err(interp.exc_inexact(ExcKind::ValueError, format!("mutable default {} for field {name} is not allowed: use default_factory", v.type_name())));
+                    return Err(interp.exc_inexact(
+                        ExcKind::ValueError,
+                        format!(
+                            "mutable default {} for field {name} is not allowed: use default_factory",
+                            v.type_name()
+                        ),
+                    ));
                 }
                 field.default = Some(v);
             }
@@ -889,7 +967,10 @@ pub fn apply_dataclass(interp: &mut Interp, class: Rc<ClassObj>, flags: (bool, b
     for f in fields.iter().filter(|f| f.init) {
         let has_default = f.default.is_some() || f.factory.is_some();
         if seen_default && !has_default {
-            return Err(interp.exc_inexact(ExcKind::TypeError, format!("non-default argument '{}' follows default argument", f.name)));
+            return Err(interp.exc_inexact(
+                ExcKind::TypeError,
+                format!("non-default argument '{}' follows default argument", f.name),
+            ));
         }
         seen_default |= has_default;
     }
@@ -915,20 +996,29 @@ pub fn record_fields(class: &Rc<ClassObj>, fields: &[(Rc<str>, bool)]) {
 
 fn class_fields(class: &Rc<ClassObj>) -> Option<Vec<(Rc<str>, bool)>> {
     CLASS_FIELDS.with(|all| {
-        all.borrow()
-            .iter()
-            .find(|(w, _)| w.upgrade().is_some_and(|c| Rc::ptr_eq(&c, class)))
-            .map(|(_, f)| f.clone())
+        all.borrow().iter().find(|(w, _)| w.upgrade().is_some_and(|c| Rc::ptr_eq(&c, class))).map(|(_, f)| f.clone())
     })
 }
 
-fn dataclass_init(interp: &mut Interp, class: &Rc<ClassObj>, info: &DataclassInfo, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
+fn dataclass_init(
+    interp: &mut Interp,
+    class: &Rc<ClassObj>,
+    info: &DataclassInfo,
+    receiver: &Value,
+    args: Vec<Value>,
+    kw: Kw,
+) -> R<()> {
     let Value::Instance(inst) = receiver else { unreachable!() };
     let params: Vec<&DataclassField> = info.fields.iter().filter(|f| f.init).collect();
     if args.len() > params.len() {
         return Err(interp.exc_inexact(
             ExcKind::TypeError,
-            format!("{}.__init__() takes {} positional arguments but {} were given", class.name, params.len() + 1, args.len() + 1),
+            format!(
+                "{}.__init__() takes {} positional arguments but {} were given",
+                class.name,
+                params.len() + 1,
+                args.len() + 1
+            ),
         ));
     }
     let mut values: Vec<Option<Value>> = vec![None; params.len()];
@@ -938,11 +1028,17 @@ fn dataclass_init(interp: &mut Interp, class: &Rc<ClassObj>, info: &DataclassInf
     for (name, v) in kw {
         match params.iter().position(|p| p.name == name) {
             Some(i) if values[i].is_some() => {
-                return Err(interp.exc_inexact(ExcKind::TypeError, format!("{}.__init__() got multiple values for argument '{name}'", class.name)));
+                return Err(interp.exc_inexact(
+                    ExcKind::TypeError,
+                    format!("{}.__init__() got multiple values for argument '{name}'", class.name),
+                ));
             }
             Some(i) => values[i] = Some(v),
             None => {
-                return Err(interp.exc_inexact(ExcKind::TypeError, format!("{}.__init__() got an unexpected keyword argument '{name}'", class.name)));
+                return Err(interp.exc_inexact(
+                    ExcKind::TypeError,
+                    format!("{}.__init__() got an unexpected keyword argument '{name}'", class.name),
+                ));
             }
         }
     }
@@ -958,7 +1054,11 @@ fn dataclass_init(interp: &mut Interp, class: &Rc<ClassObj>, info: &DataclassInf
         } else {
             let quoted: Vec<String> = missing.iter().map(|m| format!("'{m}'")).collect();
             let (last, rest) = quoted.split_last().unwrap();
-            let list = if rest.len() == 1 { format!("{} and {last}", rest[0]) } else { format!("{}, and {last}", rest.join(", ")) };
+            let list = if rest.len() == 1 {
+                format!("{} and {last}", rest[0])
+            } else {
+                format!("{}, and {last}", rest.join(", "))
+            };
             format!("{}.__init__() missing {} required positional arguments: {list}", class.name, missing.len())
         };
         return Err(interp.exc(ExcKind::TypeError, message));
@@ -994,7 +1094,7 @@ pub fn field(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if default.is_some() && factory.is_some() {
         return Err(interp.exc(ExcKind::ValueError, "cannot specify both default and default_factory"));
     }
-    let flag = |kw: &mut Kw, n: &str| take_kw(kw, n).map(|v| v.truthy()).unwrap_or(true);
+    let flag = |kw: &mut Kw, n: &str| take_kw(kw, n).is_none_or(|v| v.truthy());
     let init = flag(&mut kw, "init");
     let repr = flag(&mut kw, "repr");
     let compare = flag(&mut kw, "compare");
@@ -1065,8 +1165,15 @@ pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
     }
 }
 
-/// functools.lru_cache / cache.
-pub fn cached_call(interp: &mut Interp, func: &Value, cache: &RefCell<indexmap::IndexMap<Key, Value>>, maxsize: Option<usize>, args: Vec<Value>, kw: Kw) -> R<Value> {
+/// `functools.lru_cache` / cache.
+pub fn cached_call(
+    interp: &mut Interp,
+    func: &Value,
+    cache: &RefCell<indexmap::IndexMap<Key, Value>>,
+    maxsize: Option<usize>,
+    args: Vec<Value>,
+    kw: Kw,
+) -> R<Value> {
     if !kw.is_empty() {
         return unsupported("keyword arguments to a cached function");
     }

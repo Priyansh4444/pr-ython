@@ -1,9 +1,9 @@
-//! json.loads / json.dumps with CPython's exact output and error messages.
+//! json.loads / json.dumps with `CPython`'s exact output and error messages.
 
-use super::builtins::{no_kw, take_kw, Kw};
-use super::interp::{unsupported, Ex, Interp, R};
+use super::builtins::{Kw, no_kw, take_kw};
+use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
-use super::value::*;
+use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -84,7 +84,7 @@ impl<'a> Decoder<'a> {
 
     fn number(&self, start: usize) -> DR<(Value, usize)> {
         let ch = &self.bytes;
-        let digit = |i: usize| ch.get(i).is_some_and(|c| c.is_ascii_digit());
+        let digit = |i: usize| ch.get(i).is_some_and(u8::is_ascii_digit);
         let mut i = start;
         if ch[i] == b'-' {
             i += 1;
@@ -283,13 +283,13 @@ fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
         }
     }
     let full = format!("{message}: line {lineno} column {colno} (char {pos})");
-    let mut obj = ExcObj::new(ExcKind::JSONDecodeError, vec![Value::string(full.clone())], true);
+    let mut obj = ExcObj::new(ExcKind::JSONDecodeError, vec![Value::string(full)], true);
     obj.attrs = vec![
         ("msg", Value::str(message)),
         ("doc", Value::str(text)),
-        ("pos", Value::Int(pos as i64)),
-        ("lineno", Value::Int(lineno as i64)),
-        ("colno", Value::Int(colno as i64)),
+        ("pos", Value::Int(i64::from(pos))),
+        ("lineno", Value::Int(i64::from(lineno))),
+        ("colno", Value::Int(i64::from(colno))),
     ];
     Ex::Py(Rc::new(obj))
 }
@@ -302,11 +302,7 @@ pub fn loads_str(text: &str) -> R<Value> {
     let start = d.skip_ws(0);
     let result = d.value(start).and_then(|(v, end)| {
         let end = d.skip_ws(end);
-        if end != d.bytes.len() {
-            Err(DErr::At("Extra data", end))
-        } else {
-            Ok(v)
-        }
+        if end == d.bytes.len() { Ok(v) } else { Err(DErr::At("Extra data", end)) }
     });
     match result {
         Ok(v) => Ok(v),
@@ -321,10 +317,11 @@ pub fn loads(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     }
     let s = args.into_iter().next().or_else(|| take_kw(&mut kw, "s"));
     for name in ["strict", "object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook", "cls"] {
-        if let Some(v) = take_kw(&mut kw, name) {
-            if !matches!(v, Value::None) && !(name == "strict" && v.truthy()) {
-                return unsupported(format!("json.loads {name}"));
-            }
+        if let Some(v) = take_kw(&mut kw, name)
+            && !matches!(v, Value::None)
+            && !(name == "strict" && v.truthy())
+        {
+            return unsupported(format!("json.loads {name}"));
         }
     }
     no_kw(&kw, "loads")?;
@@ -365,19 +362,19 @@ pub fn options(interp: &mut Interp, kw: &mut Kw) -> R<Options> {
     let (mut item_sep, mut key_sep) = if indent.is_some() { (",", ": ") } else { (", ", ": ") };
     let separators = take_kw(kw, "separators");
     let seps;
-    if let Some(sep) = &separators {
-        if !matches!(sep, Value::None) {
-            seps = interp.to_vec(sep)?;
-            match seps.as_slice() {
-                [Value::Str(a), Value::Str(b)] => {
-                    item_sep = a;
-                    key_sep = b;
-                }
-                _ => return unsupported("json separators"),
+    if let Some(sep) = &separators
+        && !matches!(sep, Value::None)
+    {
+        seps = interp.to_vec(sep)?;
+        match seps.as_slice() {
+            [Value::Str(a), Value::Str(b)] => {
+                item_sep = a;
+                key_sep = b;
             }
+            _ => return unsupported("json separators"),
         }
     }
-    let flag = |kw: &mut Kw, name: &str, default: bool| take_kw(kw, name).map(|v| v.truthy()).unwrap_or(default);
+    let flag = |kw: &mut Kw, name: &str, default: bool| take_kw(kw, name).map_or(default, |v| v.truthy());
     let sort_keys = flag(kw, "sort_keys", false);
     let ensure_ascii = flag(kw, "ensure_ascii", true);
     let allow_nan = flag(kw, "allow_nan", true);
@@ -479,14 +476,14 @@ impl Encoder<'_> {
             Value::Str(s) => encode_string(s, self.opts.ensure_ascii, out),
             Value::List(l) => {
                 let items = l.borrow().clone();
-                self.sequence(interp, Rc::as_ptr(l) as *const u8 as usize, &items, out, level)?;
+                self.sequence(interp, Rc::as_ptr(l).cast::<u8>() as usize, &items, out, level)?;
             }
             Value::Tuple(t) => {
                 let items = t.to_vec();
-                self.sequence(interp, Rc::as_ptr(t) as *const u8 as usize, &items, out, level)?;
+                self.sequence(interp, Rc::as_ptr(t).cast::<u8>() as usize, &items, out, level)?;
             }
             Value::Dict(d) => {
-                let id = Rc::as_ptr(d) as *const u8 as usize;
+                let id = Rc::as_ptr(d).cast::<u8>() as usize;
                 let items: Vec<(Value, Value)> = d.borrow().map.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect();
                 if items.is_empty() {
                     out.push_str("{}");
@@ -549,7 +546,7 @@ impl Encoder<'_> {
             other => {
                 if let Some(default) = self.opts.default.clone() {
                     let id = match other {
-                        Value::Obj(o) => Rc::as_ptr(o) as *const u8 as usize,
+                        Value::Obj(o) => Rc::as_ptr(o).cast::<u8>() as usize,
                         _ => 0,
                     };
                     if id != 0 {
@@ -570,7 +567,9 @@ impl Encoder<'_> {
                     Value::Obj(o) if matches!(&**o, Obj::Path(_)) => "PosixPath".to_string(),
                     _ => other.type_name().rsplit('.').next().unwrap_or("object").to_string(),
                 };
-                return Err(interp.exc(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable")));
+                return Err(
+                    interp.exc(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable"))
+                );
             }
         }
         Ok(())

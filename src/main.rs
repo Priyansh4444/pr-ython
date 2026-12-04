@@ -43,10 +43,7 @@ fn main() -> ExitCode {
     if alias.is_some() {
         args.drain(..2);
     }
-    let interpreter = Interpreter {
-        launcher: &launcher,
-        alias,
-    };
+    let interpreter = Interpreter { launcher: &launcher, alias };
     if args == ["--cpython-path"] {
         return print_cpython_path(&interpreter);
     }
@@ -82,20 +79,13 @@ fn main() -> ExitCode {
     let error = exec_python(&interpreter, &args);
     eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
     eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
-    ExitCode::from(if error.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    })
+    ExitCode::from(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
 }
 
-/// Parse the CPython command line forms the native runtime handles.
+/// Parse the `CPython` command line forms the native runtime handles.
 fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
-    let (optimize, args) = if strict && args.first().is_some_and(|arg| arg == "-O") {
-        (true, &args[1..])
-    } else {
-        (false, args)
-    };
+    let (optimize, args) =
+        if strict && args.first().is_some_and(|arg| arg == "-O") { (true, &args[1..]) } else { (false, args) };
     let mut strings = args.iter().map(|arg| arg.to_str().map(str::to_owned));
     let first = match strings.next() {
         Some(arg) => Some(arg?),
@@ -103,22 +93,14 @@ fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
     };
     let (source, first) = match first.as_deref() {
         Some("-c") => (Source::Command(strings.next()??), "-c".into()),
-        Some("-") if strict && !io::IsTerminal::is_terminal(&io::stdin()) => {
-            (Source::Stdin, "-".into())
-        }
-        None if strict && !io::IsTerminal::is_terminal(&io::stdin()) => {
-            (Source::Stdin, String::new())
-        }
+        Some("-") if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "-".into()),
+        None if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, String::new()),
         Some(path) if !path.starts_with('-') => (Source::File(PathBuf::from(path)), first?),
         _ => return None,
     };
     let mut argv = vec![first];
     argv.extend(strings.collect::<Option<Vec<_>>>()?);
-    Some(Invocation {
-        source,
-        argv,
-        optimize,
-    })
+    Some(Invocation { source, argv, optimize })
 }
 
 impl Invocation {
@@ -131,30 +113,14 @@ impl Invocation {
             }
             Source::Stdin => {
                 let mut source = String::new();
-                io::stdin()
-                    .lock()
-                    .take(SOURCE_LIMIT + 1)
-                    .read_to_string(&mut source)?;
+                io::stdin().lock().take(SOURCE_LIMIT + 1).read_to_string(&mut source)?;
                 (py::Mode::Stdin, source)
             }
         };
-        if source.len() as u64 > SOURCE_LIMIT
-            || source.contains('\0')
-            || declares_other_encoding(&source)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected bounded UTF-8 Python source",
-            ));
+        if source.len() as u64 > SOURCE_LIMIT || source.contains('\0') || declares_other_encoding(&source) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected bounded UTF-8 Python source"));
         }
-        Ok(py::Request {
-            mode,
-            source,
-            argv: self.argv,
-            optimize: self.optimize,
-            check_only: false,
-            strict,
-        })
+        Ok(py::Request { mode, source, argv: self.argv, optimize: self.optimize, check_only: false, strict })
     }
 }
 
@@ -170,9 +136,7 @@ fn declares_other_encoding(source: &str) -> bool {
 
 fn run_native_strict(args: &[OsString]) -> ExitCode {
     let Some(invocation) = parse_invocation(args, true) else {
-        eprintln!(
-            "error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -"
-        );
+        eprintln!("error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -");
         return ExitCode::from(2);
     };
     let request = match invocation.load(true) {
@@ -228,28 +192,16 @@ fn native_environment() -> bool {
         name.as_encoded_bytes().starts_with(b"PYTHON")
             || matches!(
                 name.to_str(),
-                Some(
-                    "PR_YTHON_DISABLE"
-                        | "PR_YTHON_CPYTHON"
-                        | "FASTPYTHON_DISABLE"
-                        | "VIRTUAL_ENV"
-                        | "CONDA_PREFIX"
-                )
+                Some("PR_YTHON_DISABLE" | "PR_YTHON_CPYTHON" | "FASTPYTHON_DISABLE" | "VIRTUAL_ENV" | "CONDA_PREFIX")
             )
     })
 }
 
 fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
     if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular script",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular script"));
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(io::Error::new(
@@ -260,10 +212,7 @@ fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
     let mut source = String::new();
     file.take(limit + 1).read_to_string(&mut source)?;
     if source.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("file exceeds {limit} bytes"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("file exceeds {limit} bytes")));
     }
     Ok(source)
 }
@@ -271,10 +220,7 @@ fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
 fn cpython_paths(interpreter: &Interpreter<'_>, own_file: &Metadata) -> io::Result<Vec<PathBuf>> {
     if let Some(configured) = env::var_os("PR_YTHON_CPYTHON").map(PathBuf::from) {
         if !configured.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PR_YTHON_CPYTHON must be an absolute path",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "PR_YTHON_CPYTHON must be an absolute path"));
         }
         let file = fs::metadata(&configured)?;
         if !file.is_file() || same_file(own_file, &file) {
@@ -289,11 +235,7 @@ fn cpython_paths(interpreter: &Interpreter<'_>, own_file: &Metadata) -> io::Resu
     let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let cwd = env::current_dir().ok();
     let absolute = |path: &Path| {
-        if path.is_absolute() {
-            Some(path.to_path_buf())
-        } else {
-            Some(cwd.as_ref()?.join(path))
-        }
+        if path.is_absolute() { Some(path.to_path_buf()) } else { Some(cwd.as_ref()?.join(path)) }
     };
     let mut paths = Vec::new();
     for name in interpreter.names() {
@@ -327,10 +269,7 @@ struct Interpreter<'a> {
 
 impl Interpreter<'_> {
     fn names(&self) -> &'static [&'static str] {
-        match self
-            .alias
-            .or_else(|| self.launcher.file_name().and_then(OsStr::to_str))
-        {
+        match self.alias.or_else(|| self.launcher.file_name().and_then(OsStr::to_str)) {
             Some("python") => &["python"],
             Some("python3") => &["python3"],
             _ => &["python", "python3"],
@@ -349,8 +288,7 @@ fn path_selects_venv(interpreter: &Interpreter<'_>) -> bool {
         let Ok(file) = fs::metadata(&path) else {
             continue;
         };
-        if !file.is_file() || file.permissions().mode() & 0o111 == 0 || same_file(&own_file, &file)
-        {
+        if !file.is_file() || file.permissions().mode() & 0o111 == 0 || same_file(&own_file, &file) {
             continue;
         }
         return path.parent().is_some_and(|directory| {
@@ -371,26 +309,18 @@ fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
                 let Ok(file) = fs::metadata(path) else {
                     return false;
                 };
-                if !file.is_file()
-                    || same_file(&own_file, &file)
-                    || file.permissions().mode() & 0o111 == 0
-                {
+                if !file.is_file() || same_file(&own_file, &file) || file.permissions().mode() & 0o111 == 0 {
                     return false;
                 }
                 if file.len() == own_file.len() {
                     let contents = own_contents.get_or_insert_with(|| fs::read(&own_path).ok());
-                    if contents
-                        .as_ref()
-                        .is_some_and(|own| fs::read(path).is_ok_and(|other| other == *own))
-                    {
+                    if contents.as_ref().is_some_and(|own| fs::read(path).is_ok_and(|other| other == *own)) {
                         return false;
                     }
                 }
                 true
             })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no executable python on PATH")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no executable python on PATH"))?;
         let mut stdout = io::stdout().lock();
         stdout.write_all(interpreter.as_os_str().as_bytes())?;
         stdout.write_all(b"\n")
@@ -441,7 +371,5 @@ fn exec_python(selection: &Interpreter<'_>, args: &[OsString]) -> io::Error {
 
 fn describe_handoff(interpreter: &Path) {
     eprintln!("  note: pr-ython is handing off to {interpreter:?}");
-    eprintln!(
-        "  help: to bypass pr-ython, invoke that executable with the original arguments and input"
-    );
+    eprintln!("  help: to bypass pr-ython, invoke that executable with the original arguments and input");
 }

@@ -1,8 +1,10 @@
 //! Methods of `str` and `bytes`.
 
-use super::builtins::{arity, byte_offset, char_index, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw, Kw};
-use super::interp::{unsupported, Ex, Interp, R};
-use super::value::*;
+use super::builtins::{
+    Kw, arity, byte_offset, char_index, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw,
+};
+use super::interp::{Ex, Interp, R, unsupported};
+use super::value::{ExcKind, ExcObj, Key, Map, Value};
 use std::rc::Rc;
 
 fn search_bounds(interp: &Interp, s: &str, args: &[Value]) -> R<Option<(usize, usize)>> {
@@ -10,10 +12,7 @@ fn search_bounds(interp: &Interp, s: &str, args: &[Value]) -> R<Option<(usize, u
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
         Some(Value::Bool(value)) => Ok(Some(i64::from(*value))),
-        _ => Err(interp.exc(
-            ExcKind::TypeError,
-            "slice indices must be integers or have an __index__ method",
-        )),
+        _ => Err(interp.exc(ExcKind::TypeError, "slice indices must be integers or have an __index__ method")),
     };
     let start = index(args.first())?;
     let end = index(args.get(1))?;
@@ -42,7 +41,9 @@ fn line_break_len(bytes: &[u8], index: usize) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn line_break_candidates(chunk: &[u8; 16]) -> u32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
 
     // SSE2 is baseline on x86-64. The array provides all 16 readable bytes.
     unsafe {
@@ -123,7 +124,7 @@ fn rsplit_whitespace(s: &str, maxsplit: i64) -> Vec<Value> {
             out.push(Value::str(rest));
             break;
         }
-        let start = rest.rfind(py_isspace).map(|i| i + rest[i..].chars().next().unwrap().len_utf8()).unwrap_or(0);
+        let start = rest.rfind(py_isspace).map_or(0, |i| i + rest[i..].chars().next().unwrap().len_utf8());
         out.push(Value::str(&rest[start..]));
         rest = rest[..start].trim_end_matches(py_isspace);
     }
@@ -152,10 +153,9 @@ fn strip_chars<'a>(interp: &Interp, s: &'a str, chars: Option<&Value>, left: boo
             }
         }
         Some(other) => {
-            return Err(interp.exc(
-                ExcKind::TypeError,
-                format!("strip arg must be None or str, not {}", other.type_name()),
-            ));
+            return Err(
+                interp.exc(ExcKind::TypeError, format!("strip arg must be None or str, not {}", other.type_name()))
+            );
         }
     }
     Ok(out)
@@ -282,10 +282,9 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
                     }
                 }
                 other => {
-                    return Err(interp.exc(
-                        ExcKind::TypeError,
-                        format!("must be str or None, not {}", other.type_name()),
-                    ));
+                    return Err(
+                        interp.exc(ExcKind::TypeError, format!("must be str or None, not {}", other.type_name()))
+                    );
                 }
             };
             Ok(Value::list(parts))
@@ -295,10 +294,9 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             no_kw(&kw, name)?;
             let given = args.len() + usize::from(keep_kw.is_some());
             if given > 1 {
-                return Err(interp.exc(
-                    ExcKind::TypeError,
-                    format!("splitlines() takes at most 1 argument ({given} given)"),
-                ));
+                return Err(
+                    interp.exc(ExcKind::TypeError, format!("splitlines() takes at most 1 argument ({given} given)"))
+                );
             }
             let keepends = match args.first().or(keep_kw.as_ref()) {
                 Some(value) => interp.truthy(value)?,
@@ -342,11 +340,7 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
                     ));
                 };
                 let matches = slice.is_some_and(|slice| {
-                    if name == "startswith" {
-                        slice.starts_with(&**text)
-                    } else {
-                        slice.ends_with(&**text)
-                    }
+                    if name == "startswith" { slice.starts_with(&**text) } else { slice.ends_with(&**text) }
                 });
                 if matches {
                     return Ok(Value::Bool(true));
@@ -428,8 +422,8 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             };
             Ok(Value::string(out))
         }
-        "isdigit" | "isdecimal" | "isnumeric" | "isalpha" | "isalnum" | "isspace" | "isupper"
-        | "islower" | "isascii" | "isidentifier" | "istitle" | "isprintable" => {
+        "isdigit" | "isdecimal" | "isnumeric" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower"
+        | "isascii" | "isidentifier" | "istitle" | "isprintable" => {
             no_kw(&kw, name)?;
             if !s.is_ascii() && !matches!(name, "isspace" | "isascii") {
                 return unsupported(format!("{name}() of non-ASCII text"));
@@ -496,10 +490,7 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             let fill = match args.get(1) {
                 Some(Value::Str(f)) if char_len(f) == 1 => f.chars().next().unwrap(),
                 Some(_) => {
-                    return Err(interp.exc(
-                        ExcKind::TypeError,
-                        "The fill character must be exactly one character long",
-                    ));
+                    return Err(interp.exc(ExcKind::TypeError, "The fill character must be exactly one character long"));
                 }
                 None => ' ',
             };
@@ -531,18 +522,14 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             let found = if name == "partition" { s.find(&**sep) } else { s.rfind(&**sep) };
             Ok(Value::tuple(match found {
                 Some(i) => vec![Value::str(&s[..i]), Value::Str(sep.clone()), Value::str(&s[i + sep.len()..])],
-                None if name == "partition" => vec![receiver.clone(), Value::str(""), Value::str("")],
-                None => vec![Value::str(""), Value::str(""), receiver.clone()],
+                None if name == "partition" => vec![receiver, Value::str(""), Value::str("")],
+                None => vec![Value::str(""), Value::str(""), receiver],
             }))
         }
         "removeprefix" | "removesuffix" => {
             arity(interp, &args, 1, 1, name)?;
             let affix = expect_str(interp, &args[0], "must be str")?;
-            let out = if name == "removeprefix" {
-                s.strip_prefix(&**affix)
-            } else {
-                s.strip_suffix(&**affix)
-            };
+            let out = if name == "removeprefix" { s.strip_prefix(&**affix) } else { s.strip_suffix(&**affix) };
             Ok(out.map(Value::str).unwrap_or(receiver))
         }
         "encode" => {
@@ -633,7 +620,7 @@ pub fn maketrans(interp: &mut Interp, args: Vec<Value>) -> R<Value> {
     let mut map = Map::default();
     match args.as_slice() {
         [Value::Dict(d)] => {
-            for (k, v) in d.borrow().map.iter() {
+            for (k, v) in &d.borrow().map {
                 let key = match &k.0 {
                     Value::Str(s) if char_len(s) == 1 => Value::Int(s.chars().next().unwrap() as i64),
                     Value::Int(i) => Value::Int(*i),
@@ -644,10 +631,7 @@ pub fn maketrans(interp: &mut Interp, args: Vec<Value>) -> R<Value> {
         }
         [Value::Str(a), Value::Str(b), rest @ ..] => {
             if char_len(a) != char_len(b) {
-                return Err(interp.exc(
-                    ExcKind::ValueError,
-                    "the first two maketrans arguments must have equal length",
-                ));
+                return Err(interp.exc(ExcKind::ValueError, "the first two maketrans arguments must have equal length"));
             }
             for (x, y) in a.chars().zip(b.chars()) {
                 map.insert(Key(Value::Int(x as i64)), Value::Int(y as i64));
@@ -735,11 +719,7 @@ pub fn format_method(interp: &mut Interp, fmt: &str, args: &[Value], kw: &Kw) ->
                 match kw.iter().find(|(k, _)| &**k == arg_name) {
                     Some((_, v)) => v.clone(),
                     None => {
-                        return Err(Ex::Py(Rc::new(ExcObj::new(
-                            ExcKind::KeyError,
-                            vec![Value::str(arg_name)],
-                            true,
-                        ))));
+                        return Err(Ex::Py(Rc::new(ExcObj::new(ExcKind::KeyError, vec![Value::str(arg_name)], true))));
                     }
                 }
             };
@@ -749,7 +729,8 @@ pub fn format_method(interp: &mut Interp, fmt: &str, args: &[Value], kw: &Kw) ->
                     value = interp.get_attr(&value, &r[..end])?;
                     rest = &r[end..];
                 } else if let Some(r) = rest.strip_prefix('[') {
-                    let end = r.find(']').ok_or_else(|| interp.exc(ExcKind::ValueError, "Missing ']' in format string"))?;
+                    let end =
+                        r.find(']').ok_or_else(|| interp.exc(ExcKind::ValueError, "Missing ']' in format string"))?;
                     let key = &r[..end];
                     let key = match key.parse::<i64>() {
                         Ok(n) => Value::Int(n),
@@ -770,11 +751,8 @@ pub fn format_method(interp: &mut Interp, fmt: &str, args: &[Value], kw: &Kw) ->
             };
             match spec {
                 Some(spec) if !spec.is_empty() => {
-                    let spec = if spec.contains('{') {
-                        format_method(interp, spec, args, kw)?
-                    } else {
-                        spec.to_string()
-                    };
+                    let spec =
+                        if spec.contains('{') { format_method(interp, spec, args, kw)? } else { spec.to_string() };
                     out.push_str(&super::format::format_value(interp, &value, &spec)?);
                 }
                 _ => out.push_str(&interp.to_str(&value)?),
@@ -797,15 +775,14 @@ pub fn format_method(interp: &mut Interp, fmt: &str, args: &[Value], kw: &Kw) ->
 
 pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let receiver = Value::Bytes(b.clone());
-    let bytes_arg = |interp: &Interp, v: &Value| -> R<Rc<[u8]>> {
-        match v {
-            Value::Bytes(x) => Ok(x.clone()),
-            other => Err(interp.exc(
-                ExcKind::TypeError,
-                format!("a bytes-like object is required, not '{}'", other.type_name()),
-            )),
-        }
-    };
+    let bytes_arg =
+        |interp: &Interp, v: &Value| -> R<Rc<[u8]>> {
+            match v {
+                Value::Bytes(x) => Ok(x.clone()),
+                other => Err(interp
+                    .exc(ExcKind::TypeError, format!("a bytes-like object is required, not '{}'", other.type_name()))),
+            }
+        };
     match name {
         "decode" => {
             let encoding = args.first().cloned().or_else(|| take_kw(&mut kw, "encoding"));
@@ -842,7 +819,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
         "find" => {
             arity(interp, &args, 1, 1, name)?;
             let p = bytes_arg(interp, &args[0])?;
-            Ok(Value::Int(memchr::memmem::find(b, &p).map(|i| i as i64).unwrap_or(-1)))
+            Ok(Value::Int(memchr::memmem::find(b, &p).map_or(-1, |i| i as i64)))
         }
         "replace" => {
             arity(interp, &args, 2, 2, name)?;

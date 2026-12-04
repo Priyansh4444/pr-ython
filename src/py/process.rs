@@ -1,9 +1,9 @@
-//! subprocess.run / check_output / call / check_call / getoutput.
+//! subprocess.run / `check_output` / call / `check_call` / getoutput.
 
-use super::builtins::{decode_bytes, no_kw, take_kw, Kw};
-use super::interp::{unsupported, Ex, Interp, R};
+use super::builtins::{Kw, decode_bytes, no_kw, take_kw};
+use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{Completed, Obj};
-use super::value::*;
+use super::value::{ExcKind, ExcObj, Value, float_repr};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
@@ -84,7 +84,7 @@ fn signal_name(sig: i32) -> Option<&'static str> {
     })
 }
 
-pub fn called_process_error(interp: &Interp, returncode: i64, cmd: Value, stdout: Value, stderr: Value) -> R<Ex> {
+pub fn called_process_error(_interp: &Interp, returncode: i64, cmd: Value, stdout: Value, stderr: Value) -> R<Ex> {
     let cmd_repr = interp_repr(&cmd);
     let message = if returncode < 0 {
         match signal_name((-returncode) as i32) {
@@ -94,17 +94,8 @@ pub fn called_process_error(interp: &Interp, returncode: i64, cmd: Value, stdout
     } else {
         format!("Command '{cmd_repr}' returned non-zero exit status {returncode}.")
     };
-    let mut obj = ExcObj::new(
-        ExcKind::CalledProcessError,
-        vec![Value::Int(returncode), cmd.clone()],
-        true,
-    );
-    obj.attrs = vec![
-        ("returncode", Value::Int(returncode)),
-        ("cmd", cmd),
-        ("stdout", stdout),
-        ("stderr", stderr),
-    ];
+    let mut obj = ExcObj::new(ExcKind::CalledProcessError, vec![Value::Int(returncode), cmd.clone()], true);
+    obj.attrs = vec![("returncode", Value::Int(returncode)), ("cmd", cmd), ("stdout", stdout), ("stderr", stderr)];
     obj.message = Some(Rc::from(message));
     Ok(Ex::Py(Rc::new(obj)))
 }
@@ -143,22 +134,25 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     let mut stderr = take_kw(kw, "stderr");
     if capture {
         if stdout.is_some() || stderr.is_some() {
-            return Err(interp.exc(ExcKind::ValueError, "stdout and stderr arguments may not be used with capture_output."));
+            return Err(
+                interp.exc(ExcKind::ValueError, "stdout and stderr arguments may not be used with capture_output.")
+            );
         }
         stdout = Some(Value::Int(PIPE));
         stderr = Some(Value::Int(PIPE));
     }
-    if stdout.is_none() {
-        if let Some(d) = default_out {
-            stdout = Some(Value::Int(d));
-        }
+    if stdout.is_none()
+        && let Some(d) = default_out
+    {
+        stdout = Some(Value::Int(d));
     }
     let input = take_kw(kw, "input").filter(|v| !matches!(v, Value::None));
     let stdin = take_kw(kw, "stdin");
     if input.is_some() && stdin.as_ref().is_some_and(|v| !matches!(v, Value::None)) {
         return Err(interp.exc(ExcKind::ValueError, "stdin and input arguments may not both be used."));
     }
-    let text = take_kw(kw, "text").is_some_and(|v| v.truthy()) | take_kw(kw, "universal_newlines").is_some_and(|v| v.truthy());
+    let text =
+        take_kw(kw, "text").is_some_and(|v| v.truthy()) | take_kw(kw, "universal_newlines").is_some_and(|v| v.truthy());
     let encoding = take_kw(kw, "encoding").filter(|v| !matches!(v, Value::None));
     let errors = take_kw(kw, "errors").filter(|v| !matches!(v, Value::None));
     if let Some(e) = &encoding {
@@ -278,12 +272,11 @@ fn stdio(t: &Target, interp: &Interp) -> R<Stdio> {
 
 fn execute(interp: &mut Interp, spec: &Spec) -> R<Option<Outcome>> {
     let argv = argv_of(interp, spec)?;
-    if let Some(cwd) = &spec.cwd {
-        if let Err(e) = std::fs::metadata(cwd).and_then(|m| {
-            if m.is_dir() { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)) }
-        }) {
-            return Err(interp.os_error(&e, cwd));
-        }
+    if let Some(cwd) = &spec.cwd
+        && let Err(e) = std::fs::metadata(cwd)
+            .and_then(|m| if m.is_dir() { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)) })
+    {
+        return Err(interp.os_error(&e, cwd));
     }
     interp.commit()?;
     let mut command = Command::new(&argv[0]);
@@ -309,9 +302,9 @@ fn execute(interp: &mut Interp, spec: &Spec) -> R<Option<Outcome>> {
         (out, Target::Merge) => {
             command.stdout(stdio(out, interp)?);
             let err = match out {
-                Target::Inherit => {
-                    Stdio::from(std::io::stdout().as_fd().try_clone_to_owned().map_err(|e| interp.os_error(&e, "<stdout>"))?)
-                }
+                Target::Inherit => Stdio::from(
+                    std::io::stdout().as_fd().try_clone_to_owned().map_err(|e| interp.os_error(&e, "<stdout>"))?,
+                ),
                 other => stdio(other, interp)?,
             };
             command.stderr(err);
@@ -384,8 +377,8 @@ fn execute(interp: &mut Interp, spec: &Spec) -> R<Option<Outcome>> {
     let stdout = out_thread.map(|t| t.join().unwrap_or_default());
     let stderr = err_thread.map(|t| t.join().unwrap_or_default());
     let returncode = match status.code() {
-        Some(c) => c as i64,
-        None => -(status.signal().unwrap_or(0) as i64),
+        Some(c) => i64::from(c),
+        None => -i64::from(status.signal().unwrap_or(0)),
     };
     Ok(Some(Outcome { returncode, stdout, stderr }))
 }
@@ -503,7 +496,13 @@ pub fn completed_method(interp: &mut Interp, c: &Completed, name: &str) -> R<Val
     match name {
         "check_returncode" => {
             if c.returncode != 0 {
-                return Err(called_process_error(interp, c.returncode, c.args.clone(), c.stdout.clone(), c.stderr.clone())?);
+                return Err(called_process_error(
+                    interp,
+                    c.returncode,
+                    c.args.clone(),
+                    c.stdout.clone(),
+                    c.stderr.clone(),
+                )?);
             }
             Ok(Value::None)
         }

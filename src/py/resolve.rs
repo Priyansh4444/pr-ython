@@ -1,7 +1,7 @@
 //! Resolve every name to a frame slot, closure cell or module global, following
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
-use super::ast::*;
+use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -70,9 +70,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
     let unbound = resolver
         .loads
         .iter()
-        .filter(|name| {
-            !resolver.module_bound.contains(*name) && !super::builtins::is_builtin_name(name)
-        })
+        .filter(|name| !resolver.module_bound.contains(*name) && !super::builtins::is_builtin_name(name))
         .cloned()
         .collect();
     Ok(Resolved {
@@ -121,12 +119,7 @@ fn collect_bindings(
                 collect_bindings(a, out, globals, nonlocals)?;
                 collect_bindings(b, out, globals, nonlocals)?;
             }
-            StmtKind::Try {
-                body,
-                handlers,
-                orelse,
-                finally,
-            } => {
+            StmtKind::Try { body, handlers, orelse, finally } => {
                 collect_bindings(body, out, globals, nonlocals)?;
                 for h in handlers {
                     if let Some(n) = &h.name {
@@ -383,12 +376,27 @@ impl<'a> Resolver<'a> {
         name.var.set(var);
     }
 
-    fn push_scope(&mut self, info: &'a ScopeInfo, names: Vec<Rc<str>>, globals: HashSet<Rc<str>>, nonlocals: HashSet<Rc<str>>, is_comp: bool) -> Result<(), String> {
+    fn push_scope(
+        &mut self,
+        info: &'a ScopeInfo,
+        names: Vec<Rc<str>>,
+        globals: HashSet<Rc<str>>,
+        nonlocals: HashSet<Rc<str>>,
+        is_comp: bool,
+    ) -> Result<(), String> {
         self.push_scope_kind(info, names, globals, nonlocals, is_comp, false)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_scope_kind(&mut self, info: &'a ScopeInfo, names: Vec<Rc<str>>, globals: HashSet<Rc<str>>, nonlocals: HashSet<Rc<str>>, is_comp: bool, is_class: bool) -> Result<(), String> {
+    fn push_scope_kind(
+        &mut self,
+        info: &'a ScopeInfo,
+        names: Vec<Rc<str>>,
+        globals: HashSet<Rc<str>>,
+        nonlocals: HashSet<Rc<str>>,
+        is_comp: bool,
+        is_class: bool,
+    ) -> Result<(), String> {
         let mut map = HashMap::new();
         for name in names {
             if globals.contains(&name) || nonlocals.contains(&name) {
@@ -410,15 +418,7 @@ impl<'a> Resolver<'a> {
             self.module_bound.insert(name.clone());
         }
         info.slots.set(map.len() as u32);
-        self.scopes.push(Scope {
-            names: map,
-            info,
-            free: HashMap::new(),
-            globals,
-            nonlocals,
-            is_comp,
-            is_class,
-        });
+        self.scopes.push(Scope { names: map, info, free: HashMap::new(), globals, nonlocals, is_comp, is_class });
         Ok(())
     }
 
@@ -574,12 +574,7 @@ impl<'a> Resolver<'a> {
                     self.expr(c)?;
                 }
             }
-            StmtKind::Try {
-                body,
-                handlers,
-                orelse,
-                finally,
-            } => {
+            StmtKind::Try { body, handlers, orelse, finally } => {
                 self.block(body)?;
                 for h in handlers {
                     if let Some(k) = &h.kind {

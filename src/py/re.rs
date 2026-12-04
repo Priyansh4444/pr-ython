@@ -1,9 +1,9 @@
 //! The `re` module on top of fancy-regex, translating Python syntax and iteration rules.
 
-use super::builtins::{arity, char_len, expect_int, no_kw, take_kw, Kw};
-use super::interp::{unsupported, Ex, Interp, R};
+use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
+use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
-use super::value::*;
+use super::value::{ExcKind, Key, Map, Value};
 use std::rc::Rc;
 
 pub const IGNORECASE: i64 = 2;
@@ -182,7 +182,7 @@ pub fn translate(src: &str, flags: i64) -> Result<String, String> {
                     'S' => out.push_str("[^\\s\\x1c-\\x1f]"),
                     'n' | 't' | 'r' | 'f' | 'v' | 'a' => out.push_str(&escape_char(n)),
                     '1'..='9' => {
-                        if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                        if chars.get(i + 1).is_some_and(char::is_ascii_digit) {
                             return Err("multi-digit backreference".into());
                         }
                         out.push('\\');
@@ -219,22 +219,19 @@ fn class_literal(c: char) -> String {
 }
 
 pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64) -> R<Rc<Pattern>> {
-    if let Value::Obj(o) = pattern {
-        if let Obj::Pattern(p) = &**o {
-            if flags != 0 {
-                return Err(interp.exc(ExcKind::ValueError, "cannot process flags argument with a compiled pattern"));
-            }
-            return Ok(p.clone());
+    if let Value::Obj(o) = pattern
+        && let Obj::Pattern(p) = &**o
+    {
+        if flags != 0 {
+            return Err(interp.exc(ExcKind::ValueError, "cannot process flags argument with a compiled pattern"));
         }
+        return Ok(p.clone());
     }
     let Value::Str(source) = pattern else {
         if let Value::Bytes(_) = pattern {
             return unsupported("bytes regular expressions");
         }
-        return Err(interp.exc(
-            ExcKind::TypeError,
-            "first argument must be string or compiled pattern".to_string(),
-        ));
+        return Err(interp.exc(ExcKind::TypeError, "first argument must be string or compiled pattern".to_string()));
     };
     let key = (source.clone(), flags);
     if let Some(p) = interp.regex_cache.get(&key) {
@@ -252,12 +249,7 @@ pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64) -> R<Rc<Pattern
         .build()
         .map_err(|e| Ex::Unsupported(format!("regex compile: {e}")))?;
     let group_names = regex.capture_names().map(|n| n.map(Rc::from)).collect();
-    let p = Rc::new(Pattern {
-        source: pattern.clone(),
-        flags: flags | UNICODE,
-        regex,
-        group_names,
-    });
+    let p = Rc::new(Pattern { source: pattern.clone(), flags: flags | UNICODE, regex, group_names });
     interp.regex_cache.insert(key, p.clone());
     Ok(p)
 }
@@ -267,17 +259,15 @@ fn lazy_or_alternation(p: &Pattern) -> bool {
     s.contains('|') || s.contains("*?") || s.contains("+?") || s.contains("??") || s.contains("}?")
 }
 
-/// Search from byte `pos`; `must_advance` rejects an empty match exactly at `pos` (CPython 3.7+).
+/// Search from byte `pos`; `must_advance` rejects an empty match exactly at `pos` (`CPython` 3.7+).
 fn search_at(p: &Rc<Pattern>, text: &Rc<str>, pos: usize, must_advance: bool) -> R<Option<MatchObj>> {
     let mut start = pos;
     loop {
         if start > text.len() {
             return Ok(None);
         }
-        let caps = p
-            .regex
-            .captures_from_pos(text, start)
-            .map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
+        let caps =
+            p.regex.captures_from_pos(text, start).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
         let Some(caps) = caps else { return Ok(None) };
         let whole = caps.get(0).unwrap();
         if must_advance && whole.start() == pos && whole.end() == pos {
@@ -293,20 +283,12 @@ fn search_at(p: &Rc<Pattern>, text: &Rc<str>, pos: usize, must_advance: bool) ->
             }
         }
         let groups = (0..caps.len()).map(|i| caps.get(i).map(|m| (m.start(), m.end()))).collect();
-        return Ok(Some(MatchObj {
-            text: text.clone(),
-            groups,
-            pattern: p.clone(),
-        }));
+        return Ok(Some(MatchObj { text: text.clone(), groups, pattern: p.clone() }));
     }
 }
 
 fn make_match(m: MatchObj, pattern: &Rc<Pattern>) -> Value {
-    Value::Obj(Rc::new(Obj::Match(MatchObj {
-        text: m.text,
-        groups: m.groups,
-        pattern: pattern.clone(),
-    })))
+    Value::Obj(Rc::new(Obj::Match(MatchObj { text: m.text, groups: m.groups, pattern: pattern.clone() })))
 }
 
 fn all_matches(p: &Rc<Pattern>, text: &Rc<str>, limit: usize) -> R<Vec<MatchObj>> {
@@ -327,7 +309,8 @@ fn text_arg(interp: &Interp, v: &Value) -> R<Rc<str>> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         Value::Bytes(_) => unsupported("bytes regex subject"),
-        other => Err(interp.exc(ExcKind::TypeError, format!("expected string or bytes-like object, got '{}'", other.type_name()))),
+        other => Err(interp
+            .exc(ExcKind::TypeError, format!("expected string or bytes-like object, got '{}'", other.type_name()))),
     }
 }
 
@@ -402,7 +385,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
                 "search" => search_at(p, &text, 0, false)?,
                 _ => anchored(interp, p, &text, name == "fullmatch")?,
             };
-            Ok(m.map(|m| make_match(m, p)).unwrap_or(Value::None))
+            Ok(m.map_or(Value::None, |m| make_match(m, p)))
         }
         "findall" => {
             let string = args.first().cloned().or_else(|| take_kw(&mut kw, "string"));
@@ -458,18 +441,17 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             for m in matches {
                 let (s, e) = m.groups[0].unwrap();
                 out.push_str(&text[last..s]);
-                match &template {
-                    Some(parts) => expand(parts, &m, &mut out),
-                    None => {
-                        let value = interp.call(repl.clone(), vec![make_match(m, p)], Vec::new())?;
-                        match value {
-                            Value::Str(s) => out.push_str(&s),
-                            other => {
-                                return Err(interp.exc_inexact(
-                                    ExcKind::TypeError,
-                                    format!("expected str instance, {} found", other.type_name()),
-                                ));
-                            }
+                if let Some(parts) = &template {
+                    expand(parts, &m, &mut out);
+                } else {
+                    let value = interp.call(repl.clone(), vec![make_match(m, p)], Vec::new())?;
+                    match value {
+                        Value::Str(s) => out.push_str(&s),
+                        other => {
+                            return Err(interp.exc_inexact(
+                                ExcKind::TypeError,
+                                format!("expected str instance, {} found", other.type_name()),
+                            ));
                         }
                     }
                 }
@@ -519,26 +501,20 @@ fn group_or_empty(m: &MatchObj, g: usize) -> Value {
 fn anchored(interp: &mut Interp, p: &Rc<Pattern>, text: &Rc<str>, full: bool) -> R<Option<MatchObj>> {
     let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
     let key = (source.clone(), p.flags | if full { 1 << 41 } else { 1 << 40 });
-    let anchored = match interp.regex_cache.get(&key) {
-        Some(a) => a.clone(),
-        None => {
-            let translated =
-                translate(source, p.flags & !UNICODE).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
-            let (flag_prefix, body) = split_flag_prefix(&translated);
-            let text = if full { format!("{flag_prefix}\\A(?:{body})\\z") } else { format!("{flag_prefix}\\A(?:{body})") };
-            let regex = fancy_regex::RegexBuilder::new(&text)
-                .backtrack_limit(10_000_000)
-                .build()
-                .map_err(|e| Ex::Unsupported(format!("regex compile: {e}")))?;
-            let a = Rc::new(Pattern {
-                source: p.source.clone(),
-                flags: p.flags,
-                regex,
-                group_names: p.group_names.clone(),
-            });
-            interp.regex_cache.insert(key, a.clone());
-            a
-        }
+    let anchored = if let Some(a) = interp.regex_cache.get(&key) {
+        a.clone()
+    } else {
+        let translated = translate(source, p.flags & !UNICODE).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
+        let (flag_prefix, body) = split_flag_prefix(&translated);
+        let text = if full { format!("{flag_prefix}\\A(?:{body})\\z") } else { format!("{flag_prefix}\\A(?:{body})") };
+        let regex = fancy_regex::RegexBuilder::new(&text)
+            .backtrack_limit(10_000_000)
+            .build()
+            .map_err(|e| Ex::Unsupported(format!("regex compile: {e}")))?;
+        let a =
+            Rc::new(Pattern { source: p.source.clone(), flags: p.flags, regex, group_names: p.group_names.clone() });
+        interp.regex_cache.insert(key, a.clone());
+        a
     };
     let caps = anchored.regex.captures_from_pos(text, 0).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
     Ok(caps.map(|caps| MatchObj {
@@ -549,12 +525,12 @@ fn anchored(interp: &mut Interp, p: &Rc<Pattern>, text: &Rc<str>, full: bool) ->
 }
 
 fn split_flag_prefix(t: &str) -> (&str, &str) {
-    if t.starts_with("(?") {
-        if let Some(end) = t.find(')') {
-            let inner = &t[2..end];
-            if !inner.is_empty() && inner.chars().all(|c| matches!(c, 'i' | 'm' | 's')) {
-                return (&t[..=end], &t[end + 1..]);
-            }
+    if t.starts_with("(?")
+        && let Some(end) = t.find(')')
+    {
+        let inner = &t[2..end];
+        if !inner.is_empty() && inner.chars().all(|c| matches!(c, 'i' | 'm' | 's')) {
+            return (&t[..=end], &t[end + 1..]);
         }
     }
     ("", t)
@@ -571,7 +547,7 @@ fn parse_template(interp: &Interp, p: &Pattern, repl: &str) -> R<Vec<TPart>> {
     let chars: Vec<char> = repl.chars().collect();
     let ngroups = p.group_names.len();
     let mut i = 0;
-    let mut group = |parts: &mut Vec<TPart>, lit: &mut String, g: usize| -> R<()> {
+    let group = |parts: &mut Vec<TPart>, lit: &mut String, g: usize| -> R<()> {
         if g >= ngroups {
             return Err(interp.exc_inexact(ExcKind::ReError, "invalid group reference"));
         }
@@ -605,7 +581,7 @@ fn parse_template(interp: &Interp, p: &Pattern, repl: &str) -> R<Vec<TPart>> {
             '1'..='9' => {
                 let mut g = n.to_digit(10).unwrap() as usize;
                 if let Some(d) = chars.get(i).and_then(|c| c.to_digit(10)) {
-                    if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    if chars.get(i + 1).is_some_and(char::is_ascii_digit) {
                         return unsupported("octal template escape");
                     }
                     g = g * 10 + d as usize;
@@ -668,7 +644,9 @@ fn expand(parts: &[TPart], m: &MatchObj, out: &mut String) {
 fn group_index(interp: &Interp, m: &MatchObj, g: &Value) -> R<usize> {
     match g {
         Value::Int(i) if *i >= 0 && (*i as usize) < m.groups.len() => Ok(*i as usize),
-        Value::Bool(b) => Ok(*b as usize).and_then(|i| if i < m.groups.len() { Ok(i) } else { Err(interp.exc(ExcKind::IndexError, "no such group")) }),
+        Value::Bool(b) => Ok(usize::from(*b)).and_then(|i| {
+            if i < m.groups.len() { Ok(i) } else { Err(interp.exc(ExcKind::IndexError, "no such group")) }
+        }),
         Value::Str(name) => m
             .pattern
             .group_names

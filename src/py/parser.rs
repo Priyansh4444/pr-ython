@@ -1,8 +1,11 @@
 //! Recursive-descent parser for the supported Python grammar.
-//! Anything outside the subset is a parse error, which routes the program to CPython.
+//! Anything outside the subset is a parse error, which routes the program to `CPython`.
 
-use super::ast::*;
-use super::lexer::{tokenize, unescape, StrTok, Tok, Token};
+use super::ast::{
+    Arg, BinOp, ClassDef, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, Param,
+    ScopeInfo, Stmt, StmtKind, UnaryOp,
+};
+use super::lexer::{StrTok, Tok, Token, tokenize, unescape};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -10,49 +13,71 @@ use std::rc::Rc;
 pub type ParseResult<T> = Result<T, (u32, String)>;
 
 const KEYWORDS: [&str; 35] = [
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+    "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
+    "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
+
+const AUG_OPS: [(&str, BinOp); 12] = [
+    ("+=", BinOp::Add),
+    ("-=", BinOp::Sub),
+    ("*=", BinOp::Mul),
+    ("/=", BinOp::Div),
+    ("//=", BinOp::FloorDiv),
+    ("%=", BinOp::Mod),
+    ("**=", BinOp::Pow),
+    ("<<=", BinOp::LShift),
+    (">>=", BinOp::RShift),
+    ("&=", BinOp::BitAnd),
+    ("|=", BinOp::BitOr),
+    ("^=", BinOp::BitXor),
 ];
 
 pub fn parse_module(source: &str) -> ParseResult<Module> {
-    let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser::new(tokenize(source)?);
     let mut body = Vec::new();
     while !parser.at(&Tok::Eof) {
-        if parser.eat(&Tok::Newline) {
-            continue;
+        if !parser.eat(&Tok::Newline) {
+            parser.statement(&mut body)?;
         }
-        parser.statement(&mut body)?;
     }
-    Ok(Module {
-        body,
-        scope: ScopeInfo::default(),
-    })
+    Ok(Module { body })
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    end: Token,
 }
 
 fn is_keyword(name: &str) -> bool {
     KEYWORDS.contains(&name)
 }
 
+fn boxed(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
 impl Parser {
-    fn tok(&self) -> &Tok {
-        &self.tokens[self.pos].tok
+    fn new(tokens: Vec<Token>) -> Self {
+        let line = tokens.last().map_or(1, |t| t.line);
+        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line } }
     }
 
-    fn tok_at(&self, offset: usize) -> &Tok {
-        let index = (self.pos + offset).min(self.tokens.len() - 1);
-        &self.tokens[index].tok
+    fn token_at(&self, offset: usize) -> &Token {
+        self.tokens.get(self.pos.saturating_add(offset)).unwrap_or(&self.end)
+    }
+
+    fn tok(&self) -> &Tok {
+        &self.token_at(0).tok
     }
 
     fn line(&self) -> u32 {
-        self.tokens[self.pos].line
+        self.token_at(0).line
+    }
+
+    const fn advance(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n);
     }
 
     fn err<T>(&self, message: impl Into<String>) -> ParseResult<T> {
@@ -64,12 +89,11 @@ impl Parser {
     }
 
     fn eat(&mut self, tok: &Tok) -> bool {
-        if self.at(tok) {
-            self.pos += 1;
-            true
-        } else {
-            false
+        let found = self.at(tok);
+        if found {
+            self.advance(1);
         }
+        found
     }
 
     fn at_op(&self, op: &str) -> bool {
@@ -77,20 +101,15 @@ impl Parser {
     }
 
     fn eat_op(&mut self, op: &str) -> bool {
-        if self.at_op(op) {
-            self.pos += 1;
-            true
-        } else {
-            false
+        let found = self.at_op(op);
+        if found {
+            self.advance(1);
         }
+        found
     }
 
     fn expect_op(&mut self, op: &str) -> ParseResult<()> {
-        if self.eat_op(op) {
-            Ok(())
-        } else {
-            self.err(format!("expected '{op}'"))
-        }
+        if self.eat_op(op) { Ok(()) } else { self.err(format!("expected '{op}'")) }
     }
 
     fn at_kw(&self, kw: &str) -> bool {
@@ -98,164 +117,96 @@ impl Parser {
     }
 
     fn eat_kw(&mut self, kw: &str) -> bool {
-        if self.at_kw(kw) {
-            self.pos += 1;
-            true
-        } else {
-            false
+        let found = self.at_kw(kw);
+        if found {
+            self.advance(1);
         }
+        found
     }
 
     fn expect_kw(&mut self, kw: &str) -> ParseResult<()> {
-        if self.eat_kw(kw) {
-            Ok(())
-        } else {
-            self.err(format!("expected '{kw}'"))
-        }
+        if self.eat_kw(kw) { Ok(()) } else { self.err(format!("expected '{kw}'")) }
     }
 
     fn ident(&mut self) -> ParseResult<Rc<str>> {
         match self.tok() {
             Tok::Name(n) if !is_keyword(n) => {
                 let n = n.clone();
-                self.pos += 1;
+                self.advance(1);
                 Ok(n)
             }
             _ => self.err("expected a name"),
         }
     }
 
+    /// A name followed by `op`, as in `x := ...` or `key=value`.
+    fn name_before(&self, op: &str) -> Option<Rc<str>> {
+        match (self.tok(), &self.token_at(1).tok) {
+            (Tok::Name(n), Tok::Op(o)) if !is_keyword(n) && *o == op => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn opt<T>(&mut self, present: bool, parse: impl FnOnce(&mut Self) -> ParseResult<T>) -> ParseResult<Option<T>> {
+        if present { parse(self).map(Some) } else { Ok(None) }
+    }
+
+    /// Items separated by commas until `close` (consumed), allowing a trailing comma.
+    fn items_until(
+        &mut self,
+        close: &str,
+        mut item: impl FnMut(&mut Self) -> ParseResult<Expr>,
+    ) -> ParseResult<Vec<Expr>> {
+        let mut items = Vec::new();
+        while !self.eat_op(close) {
+            items.push(item(self)?);
+            if !self.eat_op(",") {
+                self.expect_op(close)?;
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn check(&self, expr: &Expr, starred: bool) -> ParseResult<()> {
+        check_target(expr, starred).map_err(|m| (self.line(), m))
+    }
+
     // ---------------------------------------------------------------- statements
 
     fn statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
         let line = self.line();
-        if self.at_op("@") {
-            let mut decorators = Vec::new();
-            while self.eat_op("@") {
-                decorators.push(self.named_test()?);
-                if !self.eat(&Tok::Newline) {
-                    return self.err("expected a newline after a decorator");
-                }
-            }
-            let line = self.line();
-            let mut inner = Vec::new();
-            if !(self.at_kw("def") || self.at_kw("class")) {
-                return self.err("decorators must precede def or class");
-            }
-            self.statement(&mut inner)?;
-            let Some(mut stmt) = inner.pop() else {
-                return self.err("expected a definition");
-            };
-            match &mut stmt.kind {
-                StmtKind::Def(_, _, decs) => *decs = decorators,
-                StmtKind::Class(_, def) => match Rc::get_mut(def) {
-                    Some(def) => def.decorators = decorators,
-                    None => return self.err("internal decorator error"),
-                },
-                _ => return self.err("decorators must precede def or class"),
-            }
-            stmt.line = line;
-            out.push(stmt);
-            return Ok(());
-        }
         let Tok::Name(word) = self.tok().clone() else {
+            if self.at_op("@") {
+                return self.decorated(out);
+            }
             return self.simple_statements(out);
         };
         let kind = match &*word {
             "if" => {
-                self.pos += 1;
+                self.advance(1);
                 self.if_rest()?
             }
             "while" => {
-                self.pos += 1;
+                self.advance(1);
                 let cond = self.named_test()?;
-                let body = self.block()?;
-                let orelse = self.else_block()?;
-                StmtKind::While(cond, body, orelse)
+                StmtKind::While(cond, self.block()?, self.else_block()?)
             }
             "for" => {
-                self.pos += 1;
+                self.advance(1);
                 let target = self.target_list()?;
                 self.expect_kw("in")?;
                 let iter = self.star_expressions()?;
-                let body = self.block()?;
-                let orelse = self.else_block()?;
-                StmtKind::For(target, iter, body, orelse)
+                StmtKind::For(target, iter, self.block()?, self.else_block()?)
             }
             "try" => {
-                self.pos += 1;
+                self.advance(1);
                 self.try_rest()?
             }
-            "with" => {
-                self.pos += 1;
-                if self.at_op("(") {
-                    return self.err("parenthesized with-items are unsupported");
-                }
-                let mut items = Vec::new();
-                loop {
-                    let context = self.test()?;
-                    let target = if self.eat_kw("as") {
-                        Some(self.target()?)
-                    } else {
-                        None
-                    };
-                    items.push((context, target));
-                    if !self.eat_op(",") {
-                        break;
-                    }
-                }
-                let body = self.block()?;
-                StmtKind::With(items, body)
-            }
-            "def" => {
-                self.pos += 1;
-                let name = self.ident()?;
-                self.expect_op("(")?;
-                let mut def = self.params(")", name.clone(), false)?;
-                self.expect_op(")")?;
-                if self.eat_op("->") {
-                    self.test()?;
-                }
-                def.body = self.block()?;
-                StmtKind::Def(Name::new(name), Rc::new(def), Vec::new())
-            }
-            "class" => {
-                self.pos += 1;
-                let name = self.ident()?;
-                let mut bases = Vec::new();
-                let mut keywords = Vec::new();
-                if self.eat_op("(") {
-                    for arg in self.call_args()? {
-                        match arg {
-                            Arg::Pos(e) => bases.push(e),
-                            Arg::Kw(k, e) => keywords.push((k, e)),
-                            _ => return self.err("starred class bases are unsupported"),
-                        }
-                    }
-                }
-                let body = self.block()?;
-                let mut fields = Vec::new();
-                for stmt in &body {
-                    if let StmtKind::AnnAssign(Expr::Name(n), _, classvar) = &stmt.kind {
-                        fields.push((n.id.clone(), *classvar));
-                    }
-                }
-                StmtKind::Class(
-                    Name::new(name.clone()),
-                    Rc::new(ClassDef {
-                        name,
-                        bases,
-                        keywords,
-                        body,
-                        scope: ScopeInfo::default(),
-                        decorators: Vec::new(),
-                        slot_names: RefCell::new(Vec::new()),
-                        fields,
-                        nested: Cell::new(false),
-                    }),
-                )
-            }
-            "async" | "match" if self.class_like() => {
+            "with" => self.with_stmt()?,
+            "def" => self.def_stmt()?,
+            "class" => self.class_stmt()?,
+            "async" | "match" if self.statement_keyword() => {
                 return self.err(format!("'{word}' statements are unsupported"));
             }
             _ => return self.simple_statements(out),
@@ -264,14 +215,107 @@ impl Parser {
         Ok(())
     }
 
-    fn class_like(&self) -> bool {
-        match self.tok() {
-            Tok::Name(n) if &**n == "match" => {
-                // `match` is a soft keyword: a statement only if the line ends in ':'.
-                !matches!(self.tok_at(1), Tok::Op("=" | "." | "(" | "[" | ",") | Tok::Newline)
+    fn decorated(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
+        let mut decorators = Vec::new();
+        while self.eat_op("@") {
+            decorators.push(self.named_test()?);
+            if !self.eat(&Tok::Newline) {
+                return self.err("expected a newline after a decorator");
             }
-            _ => true,
         }
+        let line = self.line();
+        let kind = if self.at_kw("def") {
+            self.def_stmt()?
+        } else if self.at_kw("class") {
+            self.class_stmt()?
+        } else {
+            return self.err("decorators must precede def or class");
+        };
+        let kind = match kind {
+            StmtKind::Def(name, def, _) => StmtKind::Def(name, def, decorators),
+            StmtKind::Class(name, mut def) => {
+                let Some(inner) = Rc::get_mut(&mut def) else { return self.err("internal decorator error") };
+                inner.decorators = decorators;
+                StmtKind::Class(name, def)
+            }
+            _ => return self.err("decorators must precede def or class"),
+        };
+        out.push(Stmt { line, kind });
+        Ok(())
+    }
+
+    fn with_stmt(&mut self) -> ParseResult<StmtKind> {
+        self.advance(1);
+        if self.at_op("(") {
+            return self.err("parenthesized with-items are unsupported");
+        }
+        let mut items = Vec::new();
+        loop {
+            let context = self.test()?;
+            let target = self.opt(self.at_kw("as"), |p| {
+                p.advance(1);
+                p.target()
+            })?;
+            items.push((context, target));
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        Ok(StmtKind::With(items, self.block()?))
+    }
+
+    fn def_stmt(&mut self) -> ParseResult<StmtKind> {
+        self.advance(1);
+        let name = self.ident()?;
+        self.expect_op("(")?;
+        let mut def = self.params(")", name.clone(), false)?;
+        self.expect_op(")")?;
+        if self.eat_op("->") {
+            self.test()?;
+        }
+        def.body = self.block()?;
+        Ok(StmtKind::Def(Name::new(name), Rc::new(def), Vec::new()))
+    }
+
+    fn class_stmt(&mut self) -> ParseResult<StmtKind> {
+        self.advance(1);
+        let name = self.ident()?;
+        let mut bases = Vec::new();
+        let mut keywords = Vec::new();
+        if self.eat_op("(") {
+            for arg in self.call_args()? {
+                match arg {
+                    Arg::Pos(e) => bases.push(e),
+                    Arg::Kw(k, e) => keywords.push((k, e)),
+                    _ => return self.err("starred class bases are unsupported"),
+                }
+            }
+        }
+        let body = self.block()?;
+        let fields = body
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::AnnAssign(Expr::Name(n), _, classvar) => Some((n.id.clone(), *classvar)),
+                _ => None,
+            })
+            .collect();
+        let def = ClassDef {
+            name: name.clone(),
+            bases,
+            keywords,
+            body,
+            scope: ScopeInfo::default(),
+            decorators: Vec::new(),
+            slot_names: RefCell::new(Vec::new()),
+            fields,
+            nested: Cell::new(false),
+        };
+        Ok(StmtKind::Class(Name::new(name), Rc::new(def)))
+    }
+
+    /// `match` is a soft keyword: a statement only when not used as a name.
+    fn statement_keyword(&self) -> bool {
+        !self.at_kw("match") || !matches!(self.token_at(1).tok, Tok::Op("=" | "." | "(" | "[" | ",") | Tok::Newline)
     }
 
     fn if_rest(&mut self) -> ParseResult<StmtKind> {
@@ -279,11 +323,8 @@ impl Parser {
         let body = self.block()?;
         let orelse = if self.at_kw("elif") {
             let line = self.line();
-            self.pos += 1;
-            vec![Stmt {
-                line,
-                kind: self.if_rest()?,
-            }]
+            self.advance(1);
+            vec![Stmt { line, kind: self.if_rest()? }]
         } else {
             self.else_block()?
         };
@@ -291,11 +332,7 @@ impl Parser {
     }
 
     fn else_block(&mut self) -> ParseResult<Vec<Stmt>> {
-        if self.eat_kw("else") {
-            self.block()
-        } else {
-            Ok(Vec::new())
-        }
+        if self.eat_kw("else") { self.block() } else { Ok(Vec::new()) }
     }
 
     fn try_rest(&mut self) -> ParseResult<StmtKind> {
@@ -322,49 +359,31 @@ impl Parser {
                     }
                 }
             }
-            let handler_body = self.block()?;
-            handlers.push(ExceptClause {
-                kind,
-                name,
-                body: handler_body,
-            });
+            handlers.push(ExceptClause { kind, name, body: self.block()? });
         }
-        let orelse = if !handlers.is_empty() {
-            self.else_block()?
-        } else {
-            Vec::new()
-        };
-        let finally = if self.eat_kw("finally") {
-            self.block()?
-        } else {
-            Vec::new()
-        };
+        let orelse = if handlers.is_empty() { Vec::new() } else { self.else_block()? };
+        let finally = if self.eat_kw("finally") { self.block()? } else { Vec::new() };
         if handlers.is_empty() && finally.is_empty() {
             return self.err("expected 'except' or 'finally' block");
         }
-        Ok(StmtKind::Try {
-            body,
-            handlers,
-            orelse,
-            finally,
-        })
+        Ok(StmtKind::Try { body, handlers, orelse, finally })
     }
 
     fn block(&mut self) -> ParseResult<Vec<Stmt>> {
         self.expect_op(":")?;
         let mut body = Vec::new();
-        if self.eat(&Tok::Newline) {
-            if !self.eat(&Tok::Indent) {
-                return self.err("expected an indented block");
-            }
-            while !self.eat(&Tok::Dedent) {
-                if self.at(&Tok::Eof) {
-                    return self.err("unexpected end of file");
-                }
-                self.statement(&mut body)?;
-            }
-        } else {
+        if !self.eat(&Tok::Newline) {
             self.simple_statements(&mut body)?;
+            return Ok(body);
+        }
+        if !self.eat(&Tok::Indent) {
+            return self.err("expected an indented block");
+        }
+        while !self.eat(&Tok::Dedent) {
+            if self.at(&Tok::Eof) {
+                return self.err("unexpected end of file");
+            }
+            self.statement(&mut body)?;
         }
         Ok(body)
     }
@@ -374,206 +393,168 @@ impl Parser {
             let line = self.line();
             let kind = self.small_statement()?;
             out.push(Stmt { line, kind });
-            if !self.eat_op(";") {
-                break;
-            }
-            if self.at(&Tok::Newline) {
+            if !self.eat_op(";") || self.at(&Tok::Newline) {
                 break;
             }
         }
-        if !self.eat(&Tok::Newline) {
-            return self.err("invalid syntax");
-        }
-        Ok(())
+        if self.eat(&Tok::Newline) { Ok(()) } else { self.err("invalid syntax") }
     }
 
     fn small_statement(&mut self) -> ParseResult<StmtKind> {
-        if let Tok::Name(word) = self.tok().clone() {
-            match &*word {
-                "pass" => {
-                    self.pos += 1;
-                    return Ok(StmtKind::Pass);
-                }
-                "break" => {
-                    self.pos += 1;
-                    return Ok(StmtKind::Break);
-                }
-                "continue" => {
-                    self.pos += 1;
-                    return Ok(StmtKind::Continue);
-                }
-                "return" => {
-                    self.pos += 1;
-                    let value = if self.at_simple_end() {
-                        None
-                    } else {
-                        Some(self.star_expressions()?)
-                    };
-                    return Ok(StmtKind::Return(value));
-                }
-                "raise" => {
-                    self.pos += 1;
-                    if self.at_simple_end() {
-                        return Ok(StmtKind::Raise(None, None));
-                    }
-                    let exc = self.test()?;
-                    let cause = if self.eat_kw("from") {
-                        Some(self.test()?)
-                    } else {
-                        None
-                    };
-                    return Ok(StmtKind::Raise(Some(exc), cause));
-                }
-                "global" | "nonlocal" => {
-                    self.pos += 1;
-                    let mut names = vec![self.ident()?];
-                    while self.eat_op(",") {
-                        names.push(self.ident()?);
-                    }
-                    return Ok(if &*word == "global" {
-                        StmtKind::Global(names)
-                    } else {
-                        StmtKind::Nonlocal(names)
-                    });
-                }
-                "del" => {
-                    self.pos += 1;
-                    let mut targets = vec![self.target()?];
-                    while self.eat_op(",") {
-                        if self.at_simple_end() {
-                            break;
-                        }
-                        targets.push(self.target()?);
-                    }
-                    return Ok(StmtKind::Del(targets));
-                }
-                "assert" => {
-                    self.pos += 1;
-                    let test = self.test()?;
-                    if matches!(&test, Expr::Tuple(items) if !items.is_empty()) {
-                        return self.err("assertion on a tuple emits a SyntaxWarning");
-                    }
-                    let msg = if self.eat_op(",") {
-                        Some(self.test()?)
-                    } else {
-                        None
-                    };
-                    return Ok(StmtKind::Assert(test, msg));
-                }
-                "import" => {
-                    self.pos += 1;
-                    let mut names = Vec::new();
-                    loop {
-                        let module = self.dotted()?;
-                        if self.eat_kw("as") {
-                            names.push((module, Name::new(self.ident()?), true));
-                        } else {
-                            let top: Rc<str> = Rc::from(module.split('.').next().unwrap());
-                            names.push((module, Name::new(top), false));
-                        }
-                        if !self.eat_op(",") {
-                            break;
-                        }
-                    }
-                    return Ok(StmtKind::Import(names));
-                }
-                "from" => {
-                    self.pos += 1;
-                    if self.at_op(".") || self.at_op("...") {
-                        return self.err("relative imports are unsupported");
-                    }
-                    let module = self.dotted()?;
-                    self.expect_kw("import")?;
-                    if self.at_op("*") {
-                        return self.err("star imports are unsupported");
-                    }
-                    let paren = self.eat_op("(");
-                    let mut names = Vec::new();
-                    loop {
-                        if paren && self.at_op(")") {
-                            break;
-                        }
-                        let name = self.ident()?;
-                        let bound = if self.eat_kw("as") {
-                            self.ident()?
-                        } else {
-                            name.clone()
-                        };
-                        names.push((name, Name::new(bound)));
-                        if !self.eat_op(",") {
-                            break;
-                        }
-                    }
-                    if paren {
-                        self.expect_op(")")?;
-                    }
-                    return Ok(StmtKind::ImportFrom(module, names));
-                }
-                _ => {}
-            }
+        if let Tok::Name(word) = self.tok().clone()
+            && let Some(kind) = self.keyword_statement(&word)?
+        {
+            return Ok(kind);
         }
         let first = self.star_expressions()?;
-        if let Tok::Op(op) = self.tok().clone() {
-            let aug = match op {
-                "+=" => Some(BinOp::Add),
-                "-=" => Some(BinOp::Sub),
-                "*=" => Some(BinOp::Mul),
-                "/=" => Some(BinOp::Div),
-                "//=" => Some(BinOp::FloorDiv),
-                "%=" => Some(BinOp::Mod),
-                "**=" => Some(BinOp::Pow),
-                "<<=" => Some(BinOp::LShift),
-                ">>=" => Some(BinOp::RShift),
-                "&=" => Some(BinOp::BitAnd),
-                "|=" => Some(BinOp::BitOr),
-                "^=" => Some(BinOp::BitXor),
-                _ => None,
-            };
-            if let Some(aug) = aug {
-                self.pos += 1;
-                check_target(&first, false).map_err(|m| (self.line(), m))?;
-                if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
-                    return self.err("illegal expression for augmented assignment");
-                }
-                let value = self.star_expressions()?;
-                return Ok(StmtKind::AugAssign(first, aug, value));
+        let op = match self.tok() {
+            Tok::Op(op) => *op,
+            _ => "",
+        };
+        if let Some((_, aug)) = AUG_OPS.iter().find(|(text, _)| *text == op) {
+            self.advance(1);
+            self.check(&first, false)?;
+            if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
+                return self.err("illegal expression for augmented assignment");
             }
-            if op == ":" {
-                self.pos += 1;
-                check_target(&first, false).map_err(|m| (self.line(), m))?;
+            return Ok(StmtKind::AugAssign(first, *aug, self.star_expressions()?));
+        }
+        match op {
+            ":" => {
+                self.advance(1);
+                self.check(&first, false)?;
                 if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
                     return self.err("only single target can be annotated");
                 }
-                let annotation = self.test()?;
-                let classvar = special_annotation(&annotation);
-                let value = if self.eat_op("=") {
-                    Some(self.star_expressions()?)
-                } else {
-                    None
-                };
-                return Ok(StmtKind::AnnAssign(first, value, classvar));
+                let classvar = special_annotation(&self.test()?);
+                let value = self.opt(self.at_op("="), |p| {
+                    p.advance(1);
+                    p.star_expressions()
+                })?;
+                Ok(StmtKind::AnnAssign(first, value, classvar))
             }
-            if op == "=" {
+            "=" => {
                 let mut targets = vec![first];
-                let mut value;
-                loop {
-                    self.expect_op("=")?;
-                    value = self.star_expressions()?;
-                    if !self.at_op("=") {
-                        break;
-                    }
+                let mut value = self.assigned_value()?;
+                while self.at_op("=") {
                     targets.push(value);
+                    value = self.assigned_value()?;
                 }
                 for target in &targets {
-                    check_target(target, true).map_err(|m| (self.line(), m))?;
+                    self.check(target, true)?;
                 }
-                return Ok(StmtKind::Assign(targets, value));
+                Ok(StmtKind::Assign(targets, value))
+            }
+            _ if matches!(first, Expr::Starred(_)) => self.err("can't use starred expression here"),
+            _ => Ok(StmtKind::Expr(first)),
+        }
+    }
+
+    fn assigned_value(&mut self) -> ParseResult<Expr> {
+        self.expect_op("=")?;
+        self.star_expressions()
+    }
+
+    fn keyword_statement(&mut self, word: &str) -> ParseResult<Option<StmtKind>> {
+        let simple = match word {
+            "pass" => Some(StmtKind::Pass),
+            "break" => Some(StmtKind::Break),
+            "continue" => Some(StmtKind::Continue),
+            _ => None,
+        };
+        if simple.is_some() {
+            self.advance(1);
+            return Ok(simple);
+        }
+        if !matches!(word, "return" | "raise" | "global" | "nonlocal" | "del" | "assert" | "import" | "from") {
+            return Ok(None);
+        }
+        self.advance(1);
+        let kind = match word {
+            "return" => StmtKind::Return(self.opt(!self.at_simple_end(), Self::star_expressions)?),
+            "raise" if self.at_simple_end() => StmtKind::Raise(None, None),
+            "raise" => {
+                let exc = self.test()?;
+                StmtKind::Raise(
+                    Some(exc),
+                    self.opt(self.at_kw("from"), |p| {
+                        p.advance(1);
+                        p.test()
+                    })?,
+                )
+            }
+            "global" | "nonlocal" => {
+                let mut names = vec![self.ident()?];
+                while self.eat_op(",") {
+                    names.push(self.ident()?);
+                }
+                if word == "global" { StmtKind::Global(names) } else { StmtKind::Nonlocal(names) }
+            }
+            "del" => {
+                let mut targets = vec![self.target()?];
+                while self.eat_op(",") && !self.at_simple_end() {
+                    targets.push(self.target()?);
+                }
+                StmtKind::Del(targets)
+            }
+            "assert" => {
+                let test = self.test()?;
+                if matches!(&test, Expr::Tuple(items) if !items.is_empty()) {
+                    return self.err("assertion on a tuple emits a SyntaxWarning");
+                }
+                StmtKind::Assert(
+                    test,
+                    self.opt(self.at_op(","), |p| {
+                        p.advance(1);
+                        p.test()
+                    })?,
+                )
+            }
+            "import" => self.import()?,
+            _ => self.import_from()?,
+        };
+        Ok(Some(kind))
+    }
+
+    fn import(&mut self) -> ParseResult<StmtKind> {
+        let mut names = Vec::new();
+        loop {
+            let module = self.dotted()?;
+            if self.eat_kw("as") {
+                names.push((module, Name::new(self.ident()?), true));
+            } else {
+                let top: Rc<str> = Rc::from(module.split('.').next().unwrap_or_default());
+                names.push((module, Name::new(top), false));
+            }
+            if !self.eat_op(",") {
+                return Ok(StmtKind::Import(names));
             }
         }
-        if matches!(first, Expr::Starred(_)) {
-            return self.err("can't use starred expression here");
+    }
+
+    fn import_from(&mut self) -> ParseResult<StmtKind> {
+        if self.at_op(".") || self.at_op("...") {
+            return self.err("relative imports are unsupported");
         }
-        Ok(StmtKind::Expr(first))
+        let module = self.dotted()?;
+        self.expect_kw("import")?;
+        if self.at_op("*") {
+            return self.err("star imports are unsupported");
+        }
+        let paren = self.eat_op("(");
+        let mut names = Vec::new();
+        while !(paren && self.at_op(")")) {
+            let name = self.ident()?;
+            let bound = if self.eat_kw("as") { self.ident()? } else { name.clone() };
+            names.push((name, Name::new(bound)));
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        if paren {
+            self.expect_op(")")?;
+        }
+        Ok(StmtKind::ImportFrom(module, names))
     }
 
     fn at_simple_end(&self) -> bool {
@@ -589,6 +570,13 @@ impl Parser {
         Ok(Rc::from(name))
     }
 
+    fn annotation(&mut self, lambda: bool) -> ParseResult<()> {
+        if !lambda && self.eat_op(":") {
+            self.test()?;
+        }
+        Ok(())
+    }
+
     /// Parameters for `def` (closed by ')') or `lambda` (closed by ':').
     fn params(&mut self, close: &str, name: Rc<str>, lambda: bool) -> ParseResult<FuncDef> {
         let mut def = FuncDef {
@@ -599,55 +587,43 @@ impl Parser {
             kwarg: None,
             body: Vec::new(),
             scope: ScopeInfo::default(),
-            is_lambda: lambda,
         };
         let mut keyword_only = false;
         let mut seen_default = false;
         while !self.at_op(close) {
             if self.eat_op("**") {
                 def.kwarg = Some(Name::new(self.ident()?));
-                if !lambda && self.eat_op(":") {
-                    self.test()?;
-                }
+                self.annotation(lambda)?;
                 self.eat_op(",");
                 break;
             }
-            if self.eat_op("/") {
-                // Positional-only marker; accepted and treated as ordinary parameters.
-            } else if self.eat_op("*") {
+            if self.eat_op("*") {
                 if keyword_only {
                     return self.err("duplicate '*' in parameters");
                 }
                 keyword_only = true;
                 if !self.at_op(",") {
                     def.vararg = Some(Name::new(self.ident()?));
-                    if !lambda && self.eat_op(":") {
-                        self.test()?;
-                    }
+                    self.annotation(lambda)?;
                 }
-            } else {
+            } else if !self.eat_op("/") {
                 let param = self.ident()?;
                 if def.params.iter().any(|p| p.name.id == param) {
                     return self.err("duplicate argument in function definition");
                 }
-                if !lambda && self.eat_op(":") {
-                    self.test()?;
-                }
-                let default = if self.eat_op("=") {
+                self.annotation(lambda)?;
+                let default = self.opt(self.at_op("="), |p| {
+                    p.advance(1);
+                    p.test()
+                })?;
+                if default.is_some() {
                     seen_default = true;
-                    Some(self.test()?)
-                } else {
-                    if seen_default && !keyword_only {
-                        return self.err("parameter without a default follows parameter with a default");
-                    }
-                    None
-                };
-                def.params.push(Param {
-                    name: Name::new(param),
-                    default,
-                });
+                } else if seen_default && !keyword_only {
+                    return self.err("parameter without a default follows parameter with a default");
+                }
+                def.params.push(Param { name: Name::new(param), default });
                 if !keyword_only {
-                    def.positional += 1;
+                    def.positional = def.positional.saturating_add(1);
                 }
             }
             if !self.eat_op(",") {
@@ -659,18 +635,14 @@ impl Parser {
 
     // ---------------------------------------------------------------- expressions
 
-    /// A comma-separated expression list that may contain starred items; a bare
-    /// trailing comma creates a tuple.
+    /// A comma-separated list that may contain starred items; a trailing comma makes a tuple.
     fn star_expressions(&mut self) -> ParseResult<Expr> {
         let first = self.star_expr_or_test()?;
         if !self.at_op(",") {
             return Ok(first);
         }
         let mut items = vec![first];
-        while self.eat_op(",") {
-            if self.expr_end() {
-                break;
-            }
+        while self.eat_op(",") && !self.expr_end() {
             items.push(self.star_expr_or_test()?);
         }
         Ok(Expr::Tuple(items))
@@ -679,21 +651,16 @@ impl Parser {
     fn expr_end(&self) -> bool {
         match self.tok() {
             Tok::Newline | Tok::Eof => true,
-            Tok::Op(op) => matches!(
-                *op,
-                ")" | "]" | "}" | "=" | ":" | ";" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "**="
-                    | "<<=" | ">>=" | "&=" | "|=" | "^=" | "@="
-            ),
+            Tok::Op(op) => {
+                matches!(*op, ")" | "]" | "}" | "=" | ":" | ";" | "@=") || AUG_OPS.iter().any(|(o, _)| o == op)
+            }
             Tok::Name(n) => &**n == "in",
             _ => false,
         }
     }
 
     fn star_expr_or_test(&mut self) -> ParseResult<Expr> {
-        if self.eat_op("*") {
-            return Ok(Expr::Starred(Box::new(self.bitor()?)));
-        }
-        self.named_test()
+        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.bitor()?))) } else { self.named_test() }
     }
 
     /// Assignment and loop target lists, parsed at bitwise-or precedence.
@@ -701,74 +668,56 @@ impl Parser {
         let first = self.target_item()?;
         let expr = if self.at_op(",") {
             let mut items = vec![first];
-            while self.eat_op(",") {
-                if self.at_kw("in") || self.at_op("=") {
-                    break;
-                }
+            while self.eat_op(",") && !self.at_kw("in") && !self.at_op("=") {
                 items.push(self.target_item()?);
             }
             Expr::Tuple(items)
         } else {
             first
         };
-        check_target(&expr, true).map_err(|m| (self.line(), m))?;
+        self.check(&expr, true)?;
         Ok(expr)
     }
 
     fn target_item(&mut self) -> ParseResult<Expr> {
-        if self.eat_op("*") {
-            return Ok(Expr::Starred(Box::new(self.bitor()?)));
-        }
-        self.bitor()
+        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.bitor()?))) } else { self.bitor() }
     }
 
     fn target(&mut self) -> ParseResult<Expr> {
         let expr = self.bitor()?;
-        check_target(&expr, true).map_err(|m| (self.line(), m))?;
+        self.check(&expr, true)?;
         Ok(expr)
     }
 
     fn named_test(&mut self) -> ParseResult<Expr> {
-        if let Tok::Name(n) = self.tok().clone()
-            && !is_keyword(&n)
-            && matches!(self.tok_at(1), Tok::Op(":="))
-        {
-            self.pos += 2;
-            let value = self.test()?;
-            return Ok(Expr::Walrus(Name::new(n), Box::new(value)));
+        if let Some(name) = self.name_before(":=") {
+            self.advance(2);
+            return Ok(Expr::Walrus(Name::new(name), boxed(self.test()?)));
         }
         self.test()
     }
 
     fn test(&mut self) -> ParseResult<Expr> {
-        if self.at_kw("lambda") {
-            self.pos += 1;
+        if self.eat_kw("lambda") {
             let mut def = self.params(":", Rc::from("<lambda>"), true)?;
             self.expect_op(":")?;
             let line = self.line();
-            let body = self.test()?;
-            def.body = vec![Stmt {
-                line,
-                kind: StmtKind::Return(Some(body)),
-            }];
+            def.body = vec![Stmt { line, kind: StmtKind::Return(Some(self.test()?)) }];
             return Ok(Expr::Lambda(Rc::new(def)));
         }
         let expr = self.or_test()?;
-        if self.at_kw("if") {
-            self.pos += 1;
-            let cond = self.or_test()?;
-            self.expect_kw("else")?;
-            let other = self.test()?;
-            return Ok(Expr::IfExp(Box::new(cond), Box::new(expr), Box::new(other)));
+        if !self.eat_kw("if") {
+            return Ok(expr);
         }
-        Ok(expr)
+        let cond = self.or_test()?;
+        self.expect_kw("else")?;
+        Ok(Expr::IfExp(boxed(cond), boxed(expr), boxed(self.test()?)))
     }
 
     fn or_test(&mut self) -> ParseResult<Expr> {
         let mut left = self.and_test()?;
         while self.eat_kw("or") {
-            let right = self.and_test()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+            left = Expr::Or(boxed(left), boxed(self.and_test()?));
         }
         Ok(left)
     }
@@ -776,49 +725,38 @@ impl Parser {
     fn and_test(&mut self) -> ParseResult<Expr> {
         let mut left = self.not_test()?;
         while self.eat_kw("and") {
-            let right = self.not_test()?;
-            left = Expr::And(Box::new(left), Box::new(right));
+            left = Expr::And(boxed(left), boxed(self.not_test()?));
         }
         Ok(left)
     }
 
     fn not_test(&mut self) -> ParseResult<Expr> {
-        if self.eat_kw("not") {
-            let operand = self.not_test()?;
-            return Ok(Expr::Unary(UnaryOp::Not, Box::new(operand)));
-        }
-        self.comparison()
+        if self.eat_kw("not") { Ok(Expr::Unary(UnaryOp::Not, boxed(self.not_test()?))) } else { self.comparison() }
+    }
+
+    fn comparison_op(&mut self) -> Option<CmpOp> {
+        let next_is = |p: &Self, word: &str| matches!(&p.token_at(1).tok, Tok::Name(m) if &**m == word);
+        let (op, width) = match self.tok() {
+            Tok::Op("==") => (CmpOp::Eq, 1),
+            Tok::Op("!=") => (CmpOp::Ne, 1),
+            Tok::Op("<") => (CmpOp::Lt, 1),
+            Tok::Op("<=") => (CmpOp::Le, 1),
+            Tok::Op(">") => (CmpOp::Gt, 1),
+            Tok::Op(">=") => (CmpOp::Ge, 1),
+            Tok::Name(n) if &**n == "in" => (CmpOp::In, 1),
+            Tok::Name(n) if &**n == "is" && next_is(self, "not") => (CmpOp::IsNot, 2),
+            Tok::Name(n) if &**n == "is" => (CmpOp::Is, 1),
+            Tok::Name(n) if &**n == "not" && next_is(self, "in") => (CmpOp::NotIn, 2),
+            _ => return None,
+        };
+        self.advance(width);
+        Some(op)
     }
 
     fn comparison(&mut self) -> ParseResult<Expr> {
         let left = self.bitor()?;
         let mut ops = Vec::new();
-        loop {
-            let op = match self.tok() {
-                Tok::Op("==") => CmpOp::Eq,
-                Tok::Op("!=") => CmpOp::Ne,
-                Tok::Op("<") => CmpOp::Lt,
-                Tok::Op("<=") => CmpOp::Le,
-                Tok::Op(">") => CmpOp::Gt,
-                Tok::Op(">=") => CmpOp::Ge,
-                Tok::Name(n) if &**n == "in" => CmpOp::In,
-                Tok::Name(n) if &**n == "is" => {
-                    if matches!(self.tok_at(1), Tok::Name(m) if &**m == "not") {
-                        self.pos += 1;
-                        CmpOp::IsNot
-                    } else {
-                        CmpOp::Is
-                    }
-                }
-                Tok::Name(n)
-                    if &**n == "not" && matches!(self.tok_at(1), Tok::Name(m) if &**m == "in") =>
-                {
-                    self.pos += 1;
-                    CmpOp::NotIn
-                }
-                _ => break,
-            };
-            self.pos += 1;
+        while let Some(op) = self.comparison_op() {
             ops.push((op, self.bitor()?));
         }
         if ops.is_empty() {
@@ -843,26 +781,16 @@ impl Parser {
             }
             previous = right;
         }
-        Ok(Expr::Compare(Box::new(left), ops))
+        Ok(Expr::Compare(boxed(left), ops))
     }
 
-    fn binary_level(
-        &mut self,
-        ops: &[(&str, BinOp)],
-        next: fn(&mut Self) -> ParseResult<Expr>,
-    ) -> ParseResult<Expr> {
+    fn binary_level(&mut self, ops: &[(&str, BinOp)], next: fn(&mut Self) -> ParseResult<Expr>) -> ParseResult<Expr> {
         let mut left = next(self)?;
-        'outer: loop {
-            for (text, op) in ops {
-                if self.at_op(text) {
-                    self.pos += 1;
-                    let right = next(self)?;
-                    left = Expr::Bin(*op, Box::new(left), Box::new(right));
-                    continue 'outer;
-                }
-            }
-            return Ok(left);
+        while let Some((_, op)) = ops.iter().find(|(text, _)| self.at_op(text)) {
+            self.advance(1);
+            left = Expr::Bin(*op, boxed(left), boxed(next(self)?));
         }
+        Ok(left)
     }
 
     fn bitor(&mut self) -> ParseResult<Expr> {
@@ -887,13 +815,7 @@ impl Parser {
 
     fn term(&mut self) -> ParseResult<Expr> {
         self.binary_level(
-            &[
-                ("*", BinOp::Mul),
-                ("//", BinOp::FloorDiv),
-                ("/", BinOp::Div),
-                ("%", BinOp::Mod),
-                ("@", BinOp::MatMul),
-            ],
+            &[("*", BinOp::Mul), ("//", BinOp::FloorDiv), ("/", BinOp::Div), ("%", BinOp::Mod), ("@", BinOp::MatMul)],
             Self::factor,
         )
     }
@@ -905,18 +827,14 @@ impl Parser {
             Tok::Op("~") => UnaryOp::Invert,
             _ => return self.power(),
         };
-        self.pos += 1;
+        self.advance(1);
         let operand = self.factor()?;
-        // Fold negative literals so `-9223372036854775808`-style constants stay simple.
-        if op == UnaryOp::Neg {
-            if let Expr::Const(Value::Int(v)) = &operand {
-                return Ok(Expr::Const(Value::Int(-v)));
-            }
-            if let Expr::Const(Value::Float(v)) = &operand {
-                return Ok(Expr::Const(Value::Float(-v)));
-            }
-        }
-        Ok(Expr::Unary(op, Box::new(operand)))
+        // Fold negative literals so the most negative integer stays a constant.
+        Ok(match (op, operand) {
+            (UnaryOp::Neg, Expr::Const(Value::Int(v))) if v != i64::MIN => Expr::Const(Value::Int(v.saturating_neg())),
+            (UnaryOp::Neg, Expr::Const(Value::Float(v))) => Expr::Const(Value::Float(-v)),
+            (op, operand) => Expr::Unary(op, boxed(operand)),
+        })
     }
 
     fn power(&mut self) -> ParseResult<Expr> {
@@ -924,36 +842,34 @@ impl Parser {
             return self.err("await is unsupported");
         }
         let base = self.primary()?;
-        if self.eat_op("**") {
-            let exponent = self.factor()?;
-            return Ok(Expr::Bin(BinOp::Pow, Box::new(base), Box::new(exponent)));
-        }
-        Ok(base)
+        if self.eat_op("**") { Ok(Expr::Bin(BinOp::Pow, boxed(base), boxed(self.factor()?))) } else { Ok(base) }
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
         let mut expr = self.atom()?;
         loop {
             if self.eat_op(".") {
-                let name = match self.tok() {
-                    Tok::Name(n) => n.clone(),
-                    _ => return self.err("expected attribute name"),
-                };
-                self.pos += 1;
-                expr = Expr::Attr(Box::new(expr), name);
+                let Tok::Name(name) = self.tok().clone() else { return self.err("expected attribute name") };
+                self.advance(1);
+                expr = Expr::Attr(boxed(expr), name);
             } else if self.eat_op("(") {
                 if matches!(
                     expr,
-                    Expr::Const(_) | Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::FStr(_) | Expr::Comp(_)
+                    Expr::Const(_)
+                        | Expr::Tuple(_)
+                        | Expr::List(_)
+                        | Expr::Dict(_)
+                        | Expr::Set(_)
+                        | Expr::FStr(_)
+                        | Expr::Comp(_)
                 ) {
                     return self.err("calling a literal emits a SyntaxWarning");
                 }
-                let args = self.call_args()?;
-                expr = Expr::Call(Box::new(expr), args);
+                expr = Expr::Call(boxed(expr), self.call_args()?);
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;
-                expr = Expr::Sub(Box::new(expr), Box::new(index));
+                expr = Expr::Sub(boxed(expr), boxed(index));
             } else {
                 return Ok(expr);
             }
@@ -967,20 +883,13 @@ impl Parser {
                 args.push(Arg::StarStar(self.test()?));
             } else if self.eat_op("*") {
                 args.push(Arg::Star(self.test()?));
-            } else if let Tok::Name(n) = self.tok().clone()
-                && !is_keyword(&n)
-                && matches!(self.tok_at(1), Tok::Op("="))
-            {
-                self.pos += 2;
-                args.push(Arg::Kw(n, self.test()?));
+            } else if let Some(name) = self.name_before("=") {
+                self.advance(2);
+                args.push(Arg::Kw(name, self.test()?));
             } else {
                 let value = self.named_test()?;
-                if self.at_kw("for") {
-                    let comp = self.comprehension(CompKind::Gen, value, None)?;
-                    args.push(Arg::Pos(comp));
-                } else {
-                    args.push(Arg::Pos(value));
-                }
+                let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None)? } else { value };
+                args.push(Arg::Pos(value));
             }
             if !self.eat_op(",") {
                 self.expect_op(")")?;
@@ -996,13 +905,14 @@ impl Parser {
             return Ok(first);
         }
         let mut items = vec![first];
-        while self.eat_op(",") {
-            if self.at_op("]") {
-                break;
-            }
+        while self.eat_op(",") && !self.at_op("]") {
             items.push(self.subscript()?);
         }
         Ok(Expr::Tuple(items))
+    }
+
+    fn slice_part(&mut self, ends: &[&str]) -> ParseResult<Option<Box<Expr>>> {
+        if ends.iter().any(|e| self.at_op(e)) { Ok(None) } else { Ok(Some(boxed(self.test()?))) }
     }
 
     fn subscript(&mut self) -> ParseResult<Expr> {
@@ -1013,150 +923,117 @@ impl Parser {
             if !self.at_op(":") {
                 return Ok(value);
             }
-            Some(Box::new(value))
+            Some(boxed(value))
         };
         self.expect_op(":")?;
-        let upper = if self.at_op(":") || self.at_op("]") || self.at_op(",") {
-            None
-        } else {
-            Some(Box::new(self.test()?))
-        };
-        let step = if self.eat_op(":") {
-            if self.at_op("]") || self.at_op(",") {
-                None
-            } else {
-                Some(Box::new(self.test()?))
-            }
-        } else {
-            None
-        };
+        let upper = self.slice_part(&[":", "]", ","])?;
+        let step = if self.eat_op(":") { self.slice_part(&["]", ","])? } else { None };
         Ok(Expr::Slice(lower, upper, step))
     }
 
     fn atom(&mut self) -> ParseResult<Expr> {
-        let token = self.tok().clone();
-        match token {
-            Tok::Int(v) => {
-                self.pos += 1;
-                Ok(Expr::Const(Value::Int(v)))
-            }
-            Tok::Float(v) => {
-                self.pos += 1;
-                Ok(Expr::Const(Value::Float(v)))
-            }
-            Tok::Str(_) => self.strings(),
-            Tok::Name(n) => {
-                self.pos += 1;
-                match &*n {
-                    "None" => Ok(Expr::Const(Value::None)),
-                    "True" => Ok(Expr::Const(Value::Bool(true))),
-                    "False" => Ok(Expr::Const(Value::Bool(false))),
-                    _ if is_keyword(&n) => {
-                        self.pos -= 1;
-                        self.err(format!("unexpected keyword '{n}'"))
-                    }
-                    _ => Ok(Expr::Name(Name::new(n))),
-                }
-            }
-            Tok::Op("...") => {
-                self.pos += 1;
-                Ok(Expr::Const(Value::Ellipsis))
-            }
+        let expr = match self.tok().clone() {
+            Tok::Int(v) => Expr::Const(Value::Int(v)),
+            Tok::Float(v) => Expr::Const(Value::Float(v)),
+            Tok::Str(_) => return self.strings(),
+            Tok::Name(n) => match &*n {
+                "None" => Expr::Const(Value::None),
+                "True" => Expr::Const(Value::Bool(true)),
+                "False" => Expr::Const(Value::Bool(false)),
+                _ if is_keyword(&n) => return self.err(format!("unexpected keyword '{n}'")),
+                _ => Expr::Name(Name::new(n)),
+            },
+            Tok::Op("...") => Expr::Const(Value::Ellipsis),
             Tok::Op("(") => {
-                self.pos += 1;
-                if self.eat_op(")") {
-                    return Ok(Expr::Tuple(Vec::new()));
-                }
-                if self.at_kw("yield") {
-                    return self.err("yield is unsupported");
-                }
-                let first = self.star_expr_or_test()?;
-                if self.at_kw("for") {
-                    let comp = self.comprehension(CompKind::Gen, first, None)?;
-                    self.expect_op(")")?;
-                    return Ok(comp);
-                }
-                if self.eat_op(")") {
-                    if matches!(first, Expr::Starred(_)) {
-                        return self.err("cannot use starred expression here");
-                    }
-                    return Ok(first);
-                }
-                let mut items = vec![first];
-                while self.eat_op(",") {
-                    if self.at_op(")") {
-                        break;
-                    }
-                    items.push(self.star_expr_or_test()?);
-                }
-                self.expect_op(")")?;
-                Ok(Expr::Tuple(items))
+                self.advance(1);
+                return self.paren();
             }
             Tok::Op("[") => {
-                self.pos += 1;
-                if self.eat_op("]") {
-                    return Ok(Expr::List(Vec::new()));
-                }
-                let first = self.star_expr_or_test()?;
-                if self.at_kw("for") {
-                    let comp = self.comprehension(CompKind::List, first, None)?;
-                    self.expect_op("]")?;
-                    return Ok(comp);
-                }
-                let mut items = vec![first];
-                while self.eat_op(",") {
-                    if self.at_op("]") {
-                        break;
-                    }
-                    items.push(self.star_expr_or_test()?);
-                }
-                self.expect_op("]")?;
-                Ok(Expr::List(items))
+                self.advance(1);
+                return self.display("]", CompKind::List, Expr::List);
             }
             Tok::Op("{") => {
-                self.pos += 1;
-                if self.eat_op("}") {
-                    return Ok(Expr::Dict(Vec::new()));
-                }
-                if self.eat_op("**") {
-                    let first = self.bitor()?;
-                    return self.dict_rest(None, first);
-                }
-                let first = self.star_expr_or_test()?;
-                if self.eat_op(":") {
-                    let value = self.test()?;
-                    if self.at_kw("for") {
-                        let comp = self.comprehension(CompKind::Dict, first, Some(value))?;
-                        self.expect_op("}")?;
-                        return Ok(comp);
-                    }
-                    return self.dict_rest(Some(first), value);
-                }
-                if self.at_kw("for") {
-                    let comp = self.comprehension(CompKind::Set, first, None)?;
-                    self.expect_op("}")?;
-                    return Ok(comp);
-                }
-                let mut items = vec![first];
-                while self.eat_op(",") {
-                    if self.at_op("}") {
-                        break;
-                    }
-                    items.push(self.star_expr_or_test()?);
-                }
-                self.expect_op("}")?;
-                Ok(Expr::Set(items))
+                self.advance(1);
+                return self.brace();
             }
-            _ => self.err("invalid syntax"),
+            _ => return self.err("invalid syntax"),
+        };
+        self.advance(1);
+        Ok(expr)
+    }
+
+    fn paren(&mut self) -> ParseResult<Expr> {
+        if self.eat_op(")") {
+            return Ok(Expr::Tuple(Vec::new()));
         }
+        if self.at_kw("yield") {
+            return self.err("yield is unsupported");
+        }
+        let first = self.star_expr_or_test()?;
+        if self.at_kw("for") {
+            let comp = self.comprehension(CompKind::Gen, first, None)?;
+            self.expect_op(")")?;
+            return Ok(comp);
+        }
+        if self.eat_op(")") {
+            return if matches!(first, Expr::Starred(_)) {
+                self.err("cannot use starred expression here")
+            } else {
+                Ok(first)
+            };
+        }
+        self.expect_op(",")?;
+        let mut items = vec![first];
+        items.extend(self.items_until(")", Self::star_expr_or_test)?);
+        Ok(Expr::Tuple(items))
+    }
+
+    /// A list or set display after its opening bracket.
+    fn display(&mut self, close: &str, kind: CompKind, build: fn(Vec<Expr>) -> Expr) -> ParseResult<Expr> {
+        if self.eat_op(close) {
+            return Ok(build(Vec::new()));
+        }
+        let first = self.star_expr_or_test()?;
+        if self.at_kw("for") {
+            let comp = self.comprehension(kind, first, None)?;
+            self.expect_op(close)?;
+            return Ok(comp);
+        }
+        let mut items = vec![first];
+        if self.eat_op(",") {
+            items.extend(self.items_until(close, Self::star_expr_or_test)?);
+        } else {
+            self.expect_op(close)?;
+        }
+        Ok(build(items))
+    }
+
+    fn brace(&mut self) -> ParseResult<Expr> {
+        if self.eat_op("}") {
+            return Ok(Expr::Dict(Vec::new()));
+        }
+        if self.eat_op("**") {
+            let first = self.bitor()?;
+            return self.dict_rest(None, first);
+        }
+        let start = self.pos;
+        let first = self.star_expr_or_test()?;
+        if !self.eat_op(":") {
+            self.pos = start;
+            return self.display("}", CompKind::Set, Expr::Set);
+        }
+        let value = self.test()?;
+        if self.at_kw("for") {
+            let comp = self.comprehension(CompKind::Dict, first, Some(value))?;
+            self.expect_op("}")?;
+            return Ok(comp);
+        }
+        self.dict_rest(Some(first), value)
     }
 
     fn dict_rest(&mut self, key: Option<Expr>, value: Expr) -> ParseResult<Expr> {
         let mut items = vec![(key, value)];
-        while self.eat_op(",") {
-            if self.at_op("}") {
-                break;
-            }
+        while self.eat_op(",") && !self.at_op("}") {
             if self.eat_op("**") {
                 items.push((None, self.bitor()?));
             } else {
@@ -1180,30 +1057,14 @@ impl Parser {
             let iter = self.or_test()?;
             let mut ifs = Vec::new();
             while self.eat_kw("if") {
-                ifs.push(self.or_test_named()?);
+                ifs.push(if self.name_before(":=").is_some() { self.named_test()? } else { self.or_test()? });
             }
             fors.push(CompFor { target, iter, ifs });
         }
         if self.at_kw("async") {
             return self.err("async comprehensions are unsupported");
         }
-        Ok(Expr::Comp(Rc::new(Comp {
-            kind,
-            elt,
-            value,
-            fors,
-            scope: ScopeInfo::default(),
-        })))
-    }
-
-    fn or_test_named(&mut self) -> ParseResult<Expr> {
-        if let Tok::Name(n) = self.tok().clone()
-            && !is_keyword(&n)
-            && matches!(self.tok_at(1), Tok::Op(":="))
-        {
-            return self.named_test();
-        }
-        self.or_test()
+        Ok(Expr::Comp(Rc::new(Comp { kind, elt, value, fors, scope: ScopeInfo::default() })))
     }
 
     fn strings(&mut self) -> ParseResult<Expr> {
@@ -1213,7 +1074,7 @@ impl Parser {
         let mut any_text = false;
         let mut any_format = false;
         while let Tok::Str(token) = self.tok().clone() {
-            self.pos += 1;
+            self.advance(1);
             match token {
                 StrTok::Text(value) => {
                     any_text = true;
@@ -1230,10 +1091,11 @@ impl Parser {
             }
         }
         if let Some(bytes) = bytes {
-            if any_text || any_format {
-                return self.err("cannot mix bytes and nonbytes literals");
-            }
-            return Ok(Expr::Const(Value::Bytes(Rc::from(bytes))));
+            return if any_text || any_format {
+                self.err("cannot mix bytes and nonbytes literals")
+            } else {
+                Ok(Expr::Const(Value::Bytes(Rc::from(bytes))))
+            };
         }
         if !any_format {
             return Ok(Expr::Const(Value::str(&text)));
@@ -1247,10 +1109,7 @@ impl Parser {
 
 /// `ClassVar[...]`, `InitVar[...]` and their qualified forms.
 fn special_annotation(expr: &Expr) -> bool {
-    let base = match expr {
-        Expr::Sub(base, _) => base,
-        other => other,
-    };
+    let base = if let Expr::Sub(base, _) = expr { base } else { expr };
     match base {
         Expr::Name(n) => matches!(&*n.id, "ClassVar" | "InitVar"),
         Expr::Attr(_, attr) => matches!(&**attr, "ClassVar" | "InitVar"),
@@ -1262,10 +1121,10 @@ fn check_target(expr: &Expr, allow_starred: bool) -> Result<(), String> {
     match expr {
         Expr::Name(_) | Expr::Attr(..) | Expr::Sub(..) => Ok(()),
         Expr::Tuple(items) | Expr::List(items) => {
-            let mut stars = 0;
+            let mut stars = 0usize;
             for item in items {
                 if let Expr::Starred(inner) = item {
-                    stars += 1;
+                    stars = stars.saturating_add(1);
                     if !allow_starred {
                         return Err("starred assignment target is not allowed here".into());
                     }
@@ -1274,193 +1133,177 @@ fn check_target(expr: &Expr, allow_starred: bool) -> Result<(), String> {
                     check_target(item, true)?;
                 }
             }
-            if stars > 1 {
-                return Err("multiple starred expressions in assignment".into());
-            }
-            Ok(())
+            if stars > 1 { Err("multiple starred expressions in assignment".into()) } else { Ok(()) }
         }
         _ => Err("cannot assign to expression".into()),
     }
 }
 
 pub fn parse_expression(source: &str) -> Result<Expr, String> {
-    let wrapped = format!("({source}\n)");
-    let tokens = tokenize(&wrapped).map_err(|(_, m)| m)?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.expect_op("(").map_err(|(_, m)| m)?;
-    let expr = parser.star_expressions().map_err(|(_, m)| m)?;
-    parser.expect_op(")").map_err(|(_, m)| m)?;
-    if !matches!(parser.tok(), Tok::Newline | Tok::Eof) {
-        return Err("invalid f-string expression".into());
+    let tokens = tokenize(&format!("({source}\n)")).map_err(|(_, m)| m)?;
+    let mut parser = Parser::new(tokens);
+    let parse = |p: &mut Parser| -> ParseResult<Expr> {
+        p.expect_op("(")?;
+        let expr = p.star_expressions()?;
+        p.expect_op(")")?;
+        Ok(expr)
+    };
+    let expr = parse(&mut parser).map_err(|(_, m)| m)?;
+    if matches!(parser.tok(), Tok::Newline | Tok::Eof) { Ok(expr) } else { Err("invalid f-string expression".into()) }
+}
+
+/// Character cursor over an f-string body.
+struct Cursor {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl Cursor {
+    fn peek(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos.saturating_add(offset)).copied()
     }
-    Ok(expr)
+
+    const fn bump(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n);
+    }
+
+    fn text(&self, start: usize, end: usize) -> String {
+        self.chars.get(start..end).unwrap_or_default().iter().collect()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek(0).is_some_and(char::is_whitespace) {
+            self.bump(1);
+        }
+    }
+}
+
+fn flush_literal(literal: &mut String, parts: &mut Vec<FPart>, raw: bool, line: u32) -> Result<(), String> {
+    let text = if raw { std::mem::take(literal) } else { unescape(&std::mem::take(literal), false, line)? };
+    if !text.is_empty() {
+        parts.push(FPart::Lit(Rc::from(text)));
+    }
+    Ok(())
 }
 
 pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, String> {
-    let chars: Vec<char> = body.chars().collect();
+    let mut cur = Cursor { chars: body.chars().collect(), pos: 0 };
     let mut parts = Vec::new();
     let mut literal = String::new();
-    let mut i = 0;
-    let flush = |literal: &mut String, parts: &mut Vec<FPart>| -> Result<(), String> {
-        if literal.is_empty() {
-            return Ok(());
-        }
-        let text = if raw {
-            std::mem::take(literal)
-        } else {
-            let value = unescape(literal, false, line)?;
-            literal.clear();
-            value
-        };
-        if !text.is_empty() {
-            parts.push(FPart::Lit(Rc::from(text)));
-        }
-        Ok(())
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && !raw && i + 1 < chars.len() {
-            if chars[i + 1] == 'N' {
-                return Err("named unicode escapes are unsupported".into());
+    while let Some(c) = cur.peek(0) {
+        match (c, cur.peek(1)) {
+            ('\\', Some('N')) if !raw => return Err("named unicode escapes are unsupported".into()),
+            ('\\', Some(next)) if !raw => {
+                literal.push(c);
+                literal.push(next);
+                cur.bump(2);
             }
-            literal.push(c);
-            literal.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if c == '{' {
-            if chars.get(i + 1) == Some(&'{') {
-                literal.push('{');
-                i += 2;
-                continue;
+            ('{', Some('{')) | ('}', Some('}')) => {
+                literal.push(c);
+                cur.bump(2);
             }
-            flush(&mut literal, &mut parts)?;
-            let (part, next) = parse_field(&chars, i + 1, raw, line)?;
-            parts.push(part);
-            i = next;
-            continue;
-        }
-        if c == '}' {
-            if chars.get(i + 1) == Some(&'}') {
-                literal.push('}');
-                i += 2;
-                continue;
+            ('{', _) => {
+                flush_literal(&mut literal, &mut parts, raw, line)?;
+                cur.bump(1);
+                parts.push(parse_field(&mut cur, raw, line)?);
             }
-            return Err("f-string: single '}' is not allowed".into());
+            ('}', _) => return Err("f-string: single '}' is not allowed".into()),
+            _ => {
+                literal.push(c);
+                cur.bump(1);
+            }
         }
-        literal.push(c);
-        i += 1;
     }
-    flush(&mut literal, &mut parts)?;
+    flush_literal(&mut literal, &mut parts, raw, line)?;
     Ok(parts)
 }
 
-fn parse_field(chars: &[char], start: usize, raw: bool, line: u32) -> Result<(FPart, usize), String> {
+/// Whether the `=` at the cursor is the `{expr=}` debugging specifier.
+fn is_debug_equals(cur: &Cursor, start: usize) -> bool {
+    let prev = if cur.pos > start { cur.chars.get(cur.pos.saturating_sub(1)).copied() } else { None };
+    if cur.peek(1) == Some('=') || matches!(prev, Some('=' | '!' | '<' | '>' | ':')) {
+        return false;
+    }
+    let mut ahead = Cursor { chars: cur.chars.clone(), pos: cur.pos.saturating_add(1) };
+    ahead.skip_whitespace();
+    matches!(ahead.peek(0), Some('}' | '!' | ':'))
+}
+
+/// Advance to the end of a replacement field's expression.
+fn scan_expression(cur: &mut Cursor, start: usize) {
     let mut depth = 0usize;
-    let mut i = start;
     let mut quote: Option<char> = None;
-    // Find the end of the expression.
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(c) = cur.peek(0) {
         if let Some(q) = quote {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
+            cur.bump(if c == '\\' { 2 } else { 1 });
             if c == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
         match c {
             '\'' | '"' => quote = Some(c),
-            '(' | '[' | '{' => depth += 1,
+            '(' | '[' | '{' => depth = depth.saturating_add(1),
             ')' | ']' => depth = depth.saturating_sub(1),
-            '}' if depth > 0 => depth -= 1,
-            '}' if depth == 0 => break,
-            '!' if depth == 0 && chars.get(i + 1) != Some(&'=') => break,
-            ':' if depth == 0 => break,
-            '=' if depth == 0 => {
-                let prev = if i > start { chars[i - 1] } else { ' ' };
-                let next = chars.get(i + 1).copied().unwrap_or(' ');
-                if next != '=' && !matches!(prev, '=' | '!' | '<' | '>' | ':') {
-                    // Debug specifier: `=` followed by optional whitespace then a terminator.
-                    let mut j = i + 1;
-                    while chars.get(j).is_some_and(|c| c.is_whitespace()) {
-                        j += 1;
-                    }
-                    if matches!(chars.get(j), Some('}' | '!' | ':')) {
-                        break;
-                    }
-                }
-                if next == '=' {
-                    i += 1;
-                }
-            }
+            '}' if depth > 0 => depth = depth.saturating_sub(1),
+            '}' | ':' if depth == 0 => return,
+            '!' if depth == 0 && cur.peek(1) != Some('=') => return,
+            '=' if depth == 0 && is_debug_equals(cur, start) => return,
+            '=' if cur.peek(1) == Some('=') => cur.bump(1),
             _ => {}
         }
-        i += 1;
+        cur.bump(1);
     }
-    if i >= chars.len() {
+}
+
+fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> {
+    let start = cur.pos;
+    scan_expression(cur, start);
+    if cur.peek(0).is_none() {
         return Err("f-string: expecting '}'".into());
     }
-    let expr_text: String = chars[start..i].iter().collect();
+    let expr_text = cur.text(start, cur.pos);
     if expr_text.trim().is_empty() {
         return Err("f-string: valid expression required".into());
     }
     let expr = parse_expression(&expr_text)?;
     let mut debug = None;
-    if chars[i] == '=' {
-        let mut j = i + 1;
-        while chars.get(j).is_some_and(|c| c.is_whitespace()) {
-            j += 1;
-        }
-        let text: String = chars[start..j].iter().collect();
-        debug = Some(Rc::from(text));
-        i = j;
+    if cur.peek(0) == Some('=') {
+        cur.bump(1);
+        cur.skip_whitespace();
+        debug = Some(Rc::from(cur.text(start, cur.pos)));
     }
     let mut conversion = None;
-    if chars[i] == '!' {
-        let kind = *chars.get(i + 1).ok_or("f-string: missing conversion")?;
+    if cur.peek(0) == Some('!') {
+        let kind = cur.peek(1).ok_or("f-string: missing conversion")?;
         if !matches!(kind, 's' | 'r' | 'a') {
             return Err("f-string: invalid conversion character".into());
         }
         conversion = Some(kind);
-        i += 2;
+        cur.bump(2);
     }
     let mut spec = None;
-    if chars.get(i) == Some(&':') {
-        // The spec runs to the matching '}' and may contain nested fields.
-        let spec_start = i + 1;
-        let mut j = spec_start;
+    if cur.peek(0) == Some(':') {
+        cur.bump(1);
+        let spec_start = cur.pos;
         let mut nested = 0usize;
-        while j < chars.len() {
-            match chars[j] {
-                '{' => nested += 1,
-                '}' if nested > 0 => nested -= 1,
+        while let Some(c) = cur.peek(0) {
+            match c {
+                '{' => nested = nested.saturating_add(1),
+                '}' if nested > 0 => nested = nested.saturating_sub(1),
                 '}' => break,
                 _ => {}
             }
-            j += 1;
+            cur.bump(1);
         }
-        let spec_text: String = chars[spec_start..j].iter().collect();
-        spec = Some(parse_fstring(&spec_text, raw, line)?);
-        i = j;
+        spec = Some(parse_fstring(&cur.text(spec_start, cur.pos), raw, line)?);
     }
-    if chars.get(i) != Some(&'}') {
+    if cur.peek(0) != Some('}') {
         return Err("f-string: expecting '}'".into());
     }
+    cur.bump(1);
     if debug.is_some() && conversion.is_none() && spec.is_none() {
         conversion = Some('r');
     }
-    Ok((
-        FPart::Field {
-            expr,
-            conversion,
-            spec,
-            debug,
-        },
-        i + 1,
-    ))
+    Ok(FPart::Field { expr, conversion, spec, debug })
 }

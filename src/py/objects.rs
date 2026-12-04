@@ -1,6 +1,6 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
-use super::value::{bytes_repr, str_repr, DataclassField, Dict, Key, Value};
+use super::value::{DataclassField, Dict, Key, Value, bytes_repr, str_repr};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -28,7 +28,7 @@ pub enum Obj {
     Property(Value, Option<Value>),
     /// owner class, receiver
     Super(Rc<super::value::ClassObj>, Value),
-    /// functools.cache / lru_cache wrapper
+    /// functools.cache / `lru_cache` wrapper
     Cached(Value, RefCell<indexmap::IndexMap<Key, Value>>, Option<usize>),
     FieldSpec(DataclassField),
     /// dataclass(init, repr, eq, order) waiting for its class
@@ -75,11 +75,7 @@ pub struct MatchObj {
 
 impl MatchObj {
     pub fn char_pos(&self, byte: usize) -> usize {
-        if self.text.is_ascii() {
-            byte
-        } else {
-            self.text[..byte].chars().count()
-        }
+        if self.text.is_ascii() { byte } else { self.text[..byte].chars().count() }
     }
 
     pub fn group(&self, index: usize) -> Value {
@@ -116,76 +112,76 @@ pub enum HashState {
 impl Obj {
     pub fn type_name(&self) -> &'static str {
         match self {
-            Obj::Path(_) => "PosixPath",
-            Obj::File(f) => {
+            Self::Path(_) => "PosixPath",
+            Self::File(f) => {
                 if f.borrow().binary {
                     "_io.BufferedReader"
                 } else {
                     "_io.TextIOWrapper"
                 }
             }
-            Obj::Pattern(_) => "re.Pattern",
-            Obj::Match(_) => "re.Match",
-            Obj::Completed(_) => "CompletedProcess",
-            Obj::Stat(_) => "os.stat_result",
-            Obj::DictView(ViewKind::Keys, _) => "dict_keys",
-            Obj::DictView(ViewKind::Values, _) => "dict_values",
-            Obj::DictView(ViewKind::Items, _) => "dict_items",
-            Obj::Stream(_) => "_io.TextIOWrapper",
-            Obj::Hash(_) => "_hashlib.HASH",
-            Obj::Partial(..) => "functools.partial",
-            Obj::ItemGetter(_) => "operator.itemgetter",
-            Obj::AttrGetter(_) => "operator.attrgetter",
-            Obj::Namespace(_) => "types.SimpleNamespace",
-            Obj::CsvWriter(_) => "_csv.writer",
-            Obj::StaticMethod(_) => "staticmethod",
-            Obj::ClassMethod(_) => "classmethod",
-            Obj::Property(..) => "property",
-            Obj::Super(..) => "super",
-            Obj::Cached(..) => "functools._lru_cache_wrapper",
-            Obj::FieldSpec(_) => "Field",
-            Obj::DataclassDecorator(..) => "function",
-            Obj::Wraps(_) => "functools.partial",
+            Self::Pattern(_) => "re.Pattern",
+            Self::Match(_) => "re.Match",
+            Self::Completed(_) => "CompletedProcess",
+            Self::Stat(_) => "os.stat_result",
+            Self::DictView(ViewKind::Keys, _) => "dict_keys",
+            Self::DictView(ViewKind::Values, _) => "dict_values",
+            Self::DictView(ViewKind::Items, _) => "dict_items",
+            Self::Stream(_) => "_io.TextIOWrapper",
+            Self::Hash(_) => "_hashlib.HASH",
+            Self::Partial(..) => "functools.partial",
+            Self::ItemGetter(_) => "operator.itemgetter",
+            Self::AttrGetter(_) => "operator.attrgetter",
+            Self::Namespace(_) => "types.SimpleNamespace",
+            Self::CsvWriter(_) => "_csv.writer",
+            Self::StaticMethod(_) => "staticmethod",
+            Self::ClassMethod(_) => "classmethod",
+            Self::Property(..) => "property",
+            Self::Super(..) => "super",
+            Self::Cached(..) => "functools._lru_cache_wrapper",
+            Self::FieldSpec(_) => "Field",
+            Self::DataclassDecorator(..) => "function",
+            Self::Wraps(_) => "functools.partial",
         }
     }
 
     pub fn truthy(&self) -> bool {
         match self {
-            Obj::DictView(_, d) => !d.borrow().map.is_empty(),
+            Self::DictView(_, d) => !d.borrow().map.is_empty(),
             _ => true,
         }
     }
 
     pub fn hashable(&self) -> bool {
-        matches!(self, Obj::Path(_) | Obj::Pattern(_))
+        matches!(self, Self::Path(_) | Self::Pattern(_))
     }
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
         match self {
-            Obj::Path(p) => {
+            Self::Path(p) => {
                 state.write_u8(11);
                 p.hash(state);
             }
-            other => state.write_usize(other as *const Obj as usize),
+            other => state.write_usize(std::ptr::from_ref::<Self>(other) as usize),
         }
     }
 
     pub fn str_string(&self) -> Option<String> {
         match self {
-            Obj::Path(p) => Some(p.to_string()),
-            Obj::Completed(_) => None,
+            Self::Path(p) => Some(p.to_string()),
+            Self::Completed(_) => None,
             _ => None,
         }
     }
 
     pub fn repr_into(&self, out: &mut String) {
         match self {
-            Obj::Path(p) => {
+            Self::Path(p) => {
                 out.push_str("PosixPath(");
                 str_repr(p, out);
                 out.push(')');
             }
-            Obj::File(f) => {
+            Self::File(f) => {
                 let f = f.borrow();
                 out.push_str("<_io.TextIOWrapper name=");
                 str_repr(&f.path, out);
@@ -193,7 +189,7 @@ impl Obj {
                 str_repr(&f.mode, out);
                 out.push_str(" encoding='UTF-8'>");
             }
-            Obj::Pattern(p) => {
+            Self::Pattern(p) => {
                 out.push_str("re.compile(");
                 p.source.repr_into(out, 0);
                 if p.flags & !32 != 0 {
@@ -201,18 +197,13 @@ impl Obj {
                 }
                 out.push(')');
             }
-            Obj::Match(m) => {
+            Self::Match(m) => {
                 let (start, end) = m.groups[0].unwrap_or((0, 0));
-                let _ = write!(
-                    out,
-                    "<re.Match object; span=({}, {}), match=",
-                    m.char_pos(start),
-                    m.char_pos(end)
-                );
+                let _ = write!(out, "<re.Match object; span=({}, {}), match=", m.char_pos(start), m.char_pos(end));
                 str_repr(&m.text[start..end], out);
                 out.push('>');
             }
-            Obj::Completed(c) => {
+            Self::Completed(c) => {
                 out.push_str("CompletedProcess(args=");
                 c.args.repr_into(out, 0);
                 let _ = write!(out, ", returncode={}", c.returncode);
@@ -226,7 +217,7 @@ impl Obj {
                 }
                 out.push(')');
             }
-            Obj::DictView(kind, d) => {
+            Self::DictView(kind, d) => {
                 let name = match kind {
                     ViewKind::Keys => "dict_keys",
                     ViewKind::Values => "dict_values",
@@ -252,15 +243,19 @@ impl Obj {
                 }
                 out.push_str("])");
             }
-            Obj::Stream(fd) => {
+            Self::Stream(fd) => {
                 let name = match fd {
                     0 => "<stdin>",
                     1 => "<stdout>",
                     _ => "<stderr>",
                 };
-                let _ = write!(out, "<_io.TextIOWrapper name='{name}' mode='{}' encoding='utf-8'>", if *fd == 0 { "r" } else { "w" });
+                let _ = write!(
+                    out,
+                    "<_io.TextIOWrapper name='{name}' mode='{}' encoding='utf-8'>",
+                    if *fd == 0 { "r" } else { "w" }
+                );
             }
-            Obj::Namespace(fields) => {
+            Self::Namespace(fields) => {
                 out.push_str("namespace(");
                 for (i, (k, v)) in fields.borrow().iter().enumerate() {
                     if i > 0 {
@@ -272,7 +267,7 @@ impl Obj {
                 }
                 out.push(')');
             }
-            Obj::Stat(s) => {
+            Self::Stat(s) => {
                 let _ = write!(out, "os.stat_result(st_mode={}, st_size={})", s.mode, s.size);
             }
             other => {

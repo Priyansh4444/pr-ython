@@ -1,68 +1,262 @@
 //! Import machinery and the smaller standard-library modules.
 
-pub use super::fs::{close_file, file_readline, file_write, open, path_cwd, path_home, path_join, path_new, path_parts, read_stdin, walk_next, WalkState};
+pub use super::fs::{
+    WalkState, close_file, file_readline, file_write, open, path_cwd, path_home, path_join, path_new, path_parts,
+    read_stdin, walk_next,
+};
 pub use super::re::match_group;
 
 use super::ast::BinOp;
-use super::builtins::{arity, call_builtin, char_len, expect_int, no_kw, take_kw, Kw};
-use super::interp::{as_float, unsupported, Ex, Interp, Iter, R};
+use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
+use super::interp::{Ex, Interp, Iter, R, as_float, unsupported};
 use super::objects::{HashState, Obj};
-use super::value::*;
+use super::value::{Dict, DictKind, ExcKind, Key, KeySet, Map, TypeKind, Value, float_repr};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub const MODULES: &[&str] = &[
-    "sys", "os", "os.path", "json", "re", "pathlib", "subprocess", "shutil", "glob", "time", "math",
-    "statistics", "collections", "itertools", "functools", "operator", "textwrap", "string", "typing",
-    "types", "copy", "base64", "hashlib", "fnmatch", "__future__", "dataclasses",
+    "sys",
+    "os",
+    "os.path",
+    "json",
+    "re",
+    "pathlib",
+    "subprocess",
+    "shutil",
+    "glob",
+    "time",
+    "math",
+    "statistics",
+    "collections",
+    "itertools",
+    "functools",
+    "operator",
+    "textwrap",
+    "string",
+    "typing",
+    "types",
+    "copy",
+    "base64",
+    "hashlib",
+    "fnmatch",
+    "__future__",
+    "dataclasses",
 ];
 
 const FUNCTIONS: &[(&str, &[&str])] = &[
     ("sys", &["exit", "getrecursionlimit"]),
-    ("os", &[
-        "getcwd", "listdir", "walk", "makedirs", "mkdir", "remove", "unlink", "rmdir", "rename", "replace",
-        "getenv", "getpid", "cpu_count", "stat", "lstat", "fspath", "system", "chdir",
-    ]),
-    ("os.path", &[
-        "join", "exists", "isfile", "isdir", "islink", "lexists", "basename", "dirname", "split", "splitext",
-        "abspath", "normpath", "realpath", "expanduser", "isabs", "getsize", "getmtime", "relpath", "commonprefix",
-    ]),
+    (
+        "os",
+        &[
+            "getcwd",
+            "listdir",
+            "walk",
+            "makedirs",
+            "mkdir",
+            "remove",
+            "unlink",
+            "rmdir",
+            "rename",
+            "replace",
+            "getenv",
+            "getpid",
+            "cpu_count",
+            "stat",
+            "lstat",
+            "fspath",
+            "system",
+            "chdir",
+        ],
+    ),
+    (
+        "os.path",
+        &[
+            "join",
+            "exists",
+            "isfile",
+            "isdir",
+            "islink",
+            "lexists",
+            "basename",
+            "dirname",
+            "split",
+            "splitext",
+            "abspath",
+            "normpath",
+            "realpath",
+            "expanduser",
+            "isabs",
+            "getsize",
+            "getmtime",
+            "relpath",
+            "commonprefix",
+        ],
+    ),
     ("json", &["loads", "dumps", "load", "dump"]),
-    ("re", &["compile", "match", "search", "fullmatch", "findall", "finditer", "sub", "subn", "split", "escape", "purge"]),
+    (
+        "re",
+        &["compile", "match", "search", "fullmatch", "findall", "finditer", "sub", "subn", "split", "escape", "purge"],
+    ),
     ("subprocess", &["run", "check_output", "call", "check_call", "getoutput", "getstatusoutput"]),
     ("shutil", &["which", "copy", "copy2", "copyfile", "move", "rmtree", "copytree"]),
     ("glob", &["glob", "iglob", "escape", "has_magic"]),
     ("time", &["time", "time_ns", "perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "sleep"]),
-    ("math", &[
-        "sqrt", "isqrt", "floor", "ceil", "trunc", "log", "log2", "log10", "log1p", "exp", "expm1", "pow", "fabs",
-        "isnan", "isinf", "isfinite", "gcd", "lcm", "factorial", "sin", "cos", "tan", "asin", "acos", "atan",
-        "atan2", "sinh", "cosh", "tanh", "isclose", "comb", "perm", "prod", "copysign", "degrees", "radians", "fsum",
-    ]),
+    (
+        "math",
+        &[
+            "sqrt",
+            "isqrt",
+            "floor",
+            "ceil",
+            "trunc",
+            "log",
+            "log2",
+            "log10",
+            "log1p",
+            "exp",
+            "expm1",
+            "pow",
+            "fabs",
+            "isnan",
+            "isinf",
+            "isfinite",
+            "gcd",
+            "lcm",
+            "factorial",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "atan2",
+            "sinh",
+            "cosh",
+            "tanh",
+            "isclose",
+            "comb",
+            "perm",
+            "prod",
+            "copysign",
+            "degrees",
+            "radians",
+            "fsum",
+        ],
+    ),
     ("statistics", &["mean", "fmean", "median", "median_low", "median_high", "mode", "multimode"]),
-    ("itertools", &[
-        "count", "islice", "chain", "product", "permutations", "combinations", "combinations_with_replacement",
-        "groupby", "accumulate", "zip_longest", "repeat", "starmap", "takewhile", "dropwhile", "pairwise", "batched",
-        "compress", "cycle",
-    ]),
+    (
+        "itertools",
+        &[
+            "count",
+            "islice",
+            "chain",
+            "product",
+            "permutations",
+            "combinations",
+            "combinations_with_replacement",
+            "groupby",
+            "accumulate",
+            "zip_longest",
+            "repeat",
+            "starmap",
+            "takewhile",
+            "dropwhile",
+            "pairwise",
+            "batched",
+            "compress",
+            "cycle",
+        ],
+    ),
     ("functools", &["reduce", "partial", "cache", "lru_cache", "wraps"]),
     ("dataclasses", &["dataclass", "field", "asdict", "astuple", "is_dataclass"]),
-    ("operator", &[
-        "itemgetter", "attrgetter", "add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "and_", "or_", "xor",
-        "eq", "ne", "lt", "le", "gt", "ge", "contains", "getitem", "not_", "truth", "concat",
-    ]),
+    (
+        "operator",
+        &[
+            "itemgetter",
+            "attrgetter",
+            "add",
+            "sub",
+            "mul",
+            "truediv",
+            "floordiv",
+            "mod",
+            "pow",
+            "and_",
+            "or_",
+            "xor",
+            "eq",
+            "ne",
+            "lt",
+            "le",
+            "gt",
+            "ge",
+            "contains",
+            "getitem",
+            "not_",
+            "truth",
+            "concat",
+        ],
+    ),
     ("textwrap", &["dedent", "indent"]),
     ("string", &["capwords"]),
-    ("typing", &[
-        "cast", "Any", "List", "Dict", "Tuple", "Set", "FrozenSet", "Optional", "Union", "Callable", "Iterable",
-        "Iterator", "Sequence", "Mapping", "MutableMapping", "Generator", "Literal", "Type", "IO", "TextIO",
-        "NoReturn", "Final", "ClassVar", "Hashable", "Sized", "Collection", "Container", "AbstractSet",
-        "DefaultDict", "Counter", "OrderedDict", "Deque", "Pattern", "Match", "Never", "Self", "TypeAlias",
-    ]),
+    (
+        "typing",
+        &[
+            "cast",
+            "Any",
+            "List",
+            "Dict",
+            "Tuple",
+            "Set",
+            "FrozenSet",
+            "Optional",
+            "Union",
+            "Callable",
+            "Iterable",
+            "Iterator",
+            "Sequence",
+            "Mapping",
+            "MutableMapping",
+            "Generator",
+            "Literal",
+            "Type",
+            "IO",
+            "TextIO",
+            "NoReturn",
+            "Final",
+            "ClassVar",
+            "Hashable",
+            "Sized",
+            "Collection",
+            "Container",
+            "AbstractSet",
+            "DefaultDict",
+            "Counter",
+            "OrderedDict",
+            "Deque",
+            "Pattern",
+            "Match",
+            "Never",
+            "Self",
+            "TypeAlias",
+        ],
+    ),
     ("types", &["SimpleNamespace"]),
     ("copy", &["copy", "deepcopy"]),
-    ("base64", &["b64encode", "b64decode", "urlsafe_b64encode", "urlsafe_b64decode", "standard_b64encode", "standard_b64decode", "b16encode"]),
+    (
+        "base64",
+        &[
+            "b64encode",
+            "b64decode",
+            "urlsafe_b64encode",
+            "urlsafe_b64decode",
+            "standard_b64encode",
+            "standard_b64decode",
+            "b16encode",
+        ],
+    ),
     ("hashlib", &["md5", "sha1", "sha256", "sha512", "new"]),
     ("fnmatch", &["fnmatch", "fnmatchcase", "filter"]),
 ];
@@ -99,14 +293,40 @@ fn constant_names(module: &str) -> &'static [&'static str] {
         "os" => &["environ", "sep", "linesep", "pathsep", "name", "curdir", "pardir", "devnull", "path", "extsep"],
         "os.path" => &["sep"],
         "json" => &["JSONDecodeError"],
-        "re" => &["IGNORECASE", "I", "MULTILINE", "M", "DOTALL", "S", "UNICODE", "U", "VERBOSE", "X", "ASCII", "A", "error", "PatternError", "NOFLAG"],
+        "re" => &[
+            "IGNORECASE",
+            "I",
+            "MULTILINE",
+            "M",
+            "DOTALL",
+            "S",
+            "UNICODE",
+            "U",
+            "VERBOSE",
+            "X",
+            "ASCII",
+            "A",
+            "error",
+            "PatternError",
+            "NOFLAG",
+        ],
         "pathlib" => &["Path", "PurePath", "PosixPath", "PurePosixPath"],
         "subprocess" => &["PIPE", "STDOUT", "DEVNULL", "CalledProcessError", "TimeoutExpired", "SubprocessError"],
         "shutil" => &["Error"],
         "math" => &["pi", "e", "tau", "inf", "nan"],
         "statistics" => &["StatisticsError"],
         "collections" => &["defaultdict", "Counter", "OrderedDict"],
-        "string" => &["ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits", "octdigits", "punctuation", "whitespace", "printable"],
+        "string" => &[
+            "ascii_letters",
+            "ascii_lowercase",
+            "ascii_uppercase",
+            "digits",
+            "hexdigits",
+            "octdigits",
+            "punctuation",
+            "whitespace",
+            "printable",
+        ],
         "typing" => &["TYPE_CHECKING"],
         "__future__" => &["annotations"],
         _ => &[],
@@ -142,7 +362,7 @@ pub fn module_attr(interp: &mut Interp, m: &'static str, name: &str) -> R<Value>
         ("sys", "byteorder") => s("little"),
         ("sys", "maxsize") => Value::Int(i64::MAX),
         ("os", "environ") => interp.environ.clone(),
-        ("os", "sep") | ("os.path", "sep") => s("/"),
+        ("os" | "os.path", "sep") => s("/"),
         ("os", "linesep") => s("\n"),
         ("os", "pathsep") => s(":"),
         ("os", "name") => s("posix"),
@@ -185,7 +405,9 @@ pub fn module_attr(interp: &mut Interp, m: &'static str, name: &str) -> R<Value>
         ("string", "octdigits") => s("01234567"),
         ("string", "punctuation") => s("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
         ("string", "whitespace") => s(" \t\n\r\x0b\x0c"),
-        ("string", "printable") => s("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c"),
+        ("string", "printable") => s(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
+        ),
         ("typing", "TYPE_CHECKING") => Value::Bool(false),
         ("__future__", _) => Value::Builtin("__future__.feature"),
         _ => return unsupported(format!("{m}.{name}")),
@@ -231,7 +453,9 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
                 arity(interp, &args, 1, 1, func)?;
                 let is_instance = matches!(&args[0], Value::Instance(i) if i.class.dataclass_info().is_some());
                 if !is_instance {
-                    return Err(interp.exc(ExcKind::TypeError, format!("{func}() should be called on dataclass instances")));
+                    return Err(
+                        interp.exc(ExcKind::TypeError, format!("{func}() should be called on dataclass instances"))
+                    );
                 }
                 super::classes::asdict(interp, &args[0], func == "astuple")
             }
@@ -297,7 +521,8 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
             arity(interp, &args, 2, 2, func)?;
             let pattern = super::fs::fspath(interp, &args[1])?;
             if func == "filter" {
-                let re = regex::Regex::new(&super::fs::fnmatch_regex(&pattern)).map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
+                let re = regex::Regex::new(&super::fs::fnmatch_regex(&pattern))
+                    .map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
                 let mut out = Vec::new();
                 for name in interp.to_vec(&args[0])? {
                     let text = super::fs::fspath(interp, &name)?;
@@ -335,10 +560,8 @@ pub fn object_attr(interp: &mut Interp, o: &Rc<Obj>, name: &str) -> R<Option<Val
             if name.starts_with("__") {
                 return unsupported(format!("namespace attribute {name}"));
             }
-            Err(interp.exc(
-                ExcKind::AttributeError,
-                format!("'types.SimpleNamespace' object has no attribute '{name}'"),
-            ))
+            Err(interp
+                .exc(ExcKind::AttributeError, format!("'types.SimpleNamespace' object has no attribute '{name}'")))
         }
         Obj::File(f) => Ok(match name {
             "name" => Some(Value::Str(f.borrow().path.clone())),
@@ -387,10 +610,8 @@ fn stream_method(interp: &mut Interp, fd: u8, name: &str, args: Vec<Value>, kw: 
         (1 | 2, "write") => {
             arity(interp, &args, 1, 1, "write")?;
             let Value::Str(s) = &args[0] else {
-                return Err(interp.exc(
-                    ExcKind::TypeError,
-                    format!("write() argument must be str, not {}", args[0].type_name()),
-                ));
+                return Err(interp
+                    .exc(ExcKind::TypeError, format!("write() argument must be str, not {}", args[0].type_name())));
             };
             if fd == 1 {
                 interp.write_stdout(s);
@@ -415,8 +636,8 @@ fn stream_method(interp: &mut Interp, fd: u8, name: &str, args: Vec<Value>, kw: 
             interp.commit()?;
             Ok(Value::None)
         }
-        (_, "isatty") => Ok(Value::Bool(unsafe { libc::isatty(fd as i32) } == 1)),
-        (_, "fileno") => Ok(Value::Int(fd as i64)),
+        (_, "isatty") => Ok(Value::Bool(unsafe { libc::isatty(i32::from(fd)) } == 1)),
+        (_, "fileno") => Ok(Value::Int(i64::from(fd))),
         (0, "read") => {
             if !args.is_empty() {
                 return unsupported("sys.stdin.read(n)");
@@ -469,16 +690,12 @@ fn glob_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
 
 fn clock_ns(clock: libc::clockid_t) -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(clock, &mut ts) };
-    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    unsafe { libc::clock_gettime(clock, &raw mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 fn ns_to_seconds(ns: i64) -> f64 {
-    if ns % 1_000_000_000 == 0 {
-        (ns / 1_000_000_000) as f64
-    } else {
-        ns as f64 / 1e9
-    }
+    if ns % 1_000_000_000 == 0 { (ns / 1_000_000_000) as f64 } else { ns as f64 / 1e9 }
 }
 
 fn time_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -519,23 +736,18 @@ fn time_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
 fn num(interp: &Interp, v: &Value) -> R<f64> {
     match v {
         Value::Int(i) => Ok(*i as f64),
-        Value::Bool(b) => Ok(*b as i64 as f64),
+        Value::Bool(b) => Ok(i64::from(*b) as f64),
         Value::Float(f) => Ok(*f),
-        other => Err(interp.exc(
-            ExcKind::TypeError,
-            format!("must be real number, not {}", other.type_name()),
-        )),
+        other => Err(interp.exc(ExcKind::TypeError, format!("must be real number, not {}", other.type_name()))),
     }
 }
 
 fn int_arg(interp: &Interp, v: &Value) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
-        Value::Bool(b) => Ok(*b as i64),
-        other => Err(interp.exc(
-            ExcKind::TypeError,
-            format!("'{}' object cannot be interpreted as an integer", other.type_name()),
-        )),
+        Value::Bool(b) => Ok(i64::from(*b)),
+        other => Err(interp
+            .exc(ExcKind::TypeError, format!("'{}' object cannot be interpreted as an integer", other.type_name()))),
     }
 }
 
@@ -608,7 +820,7 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
             arity(interp, &args, 1, 1, name)?;
             match &args[0] {
                 Value::Int(i) => Ok(Value::Int(*i)),
-                Value::Bool(b) => Ok(Value::Int(*b as i64)),
+                Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
                 Value::Float(f) => float_to_int(
                     interp,
                     match name {
@@ -617,10 +829,10 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
                         _ => f.trunc(),
                     },
                 ),
-                other => Err(interp.exc_inexact(
-                    ExcKind::TypeError,
-                    format!("must be real number, not {}", other.type_name()),
-                )),
+                other => {
+                    Err(interp
+                        .exc_inexact(ExcKind::TypeError, format!("must be real number, not {}", other.type_name())))
+                }
             }
         }
         "log" | "log2" | "log10" => {
@@ -632,10 +844,10 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
                 }
                 Ok(x)
             };
-            if let Value::Int(i) = &args[0] {
-                if i.unsigned_abs() > (1u64 << 53) {
-                    return unsupported("log of a large integer");
-                }
+            if let Value::Int(i) = &args[0]
+                && i.unsigned_abs() > (1u64 << 53)
+            {
+                return unsupported("log of a large integer");
             }
             let x = positive(interp, &args[0])?;
             let r = match name {
@@ -652,7 +864,8 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
             }
             Ok(Value::Float(r))
         }
-        "exp" | "expm1" | "log1p" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "fabs" => {
+        "exp" | "expm1" | "log1p" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
+        | "fabs" => {
             let x = one(interp)?;
             let r = match name {
                 "exp" => x.exp(),
@@ -693,7 +906,7 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
         "isinf" => Ok(Value::Bool(one(interp)?.is_infinite())),
         "isfinite" => Ok(Value::Bool(one(interp)?.is_finite())),
         "gcd" | "lcm" => {
-            let mut acc: i64 = if name == "gcd" { 0 } else { 1 };
+            let mut acc: i64 = i64::from(name != "gcd");
             for a in &args {
                 let v = int_arg(interp, a)?;
                 if name == "gcd" {
@@ -741,11 +954,11 @@ fn math_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
             let mut acc: i128 = 1;
             let k2 = if name == "comb" { k.min(n - k) } else { k };
             for i in 0..k2 {
-                acc = acc.checked_mul((n - i) as i128).ok_or_else(|| Ex::Unsupported("overflow".into()))?;
+                acc = acc.checked_mul(i128::from(n - i)).ok_or_else(|| Ex::Unsupported("overflow".into()))?;
                 if name == "comb" {
-                    acc /= (i + 1) as i128;
+                    acc /= i128::from(i + 1);
                 }
-                if acc > i64::MAX as i128 {
+                if acc > i128::from(i64::MAX) {
                     return unsupported("overflow");
                 }
             }
@@ -809,7 +1022,7 @@ fn exact_ratio_to_f64(values: &[f64], n: u64) -> R<f64> {
         let bits = v.to_bits();
         let sign = if bits >> 63 == 1 { -1i128 } else { 1 };
         let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-        let frac = (bits & ((1u64 << 52) - 1)) as i128;
+        let frac = i128::from(bits & ((1u64 << 52) - 1));
         let (mant, exp) = if exp_bits == 0 { (frac, -1074) } else { (frac | (1 << 52), exp_bits - 1075) };
         terms.push((sign * mant, exp));
     }
@@ -832,13 +1045,13 @@ fn exact_ratio_to_f64(values: &[f64], n: u64) -> R<f64> {
     let negative = total < 0;
     let mut a = total.unsigned_abs();
     let mut exp = min_exp;
-    let n = n as u128;
+    let n = u128::from(n);
     while a < (n << 56) && a.leading_zeros() > 1 {
         a <<= 1;
         exp -= 1;
     }
     let q = a / n;
-    let sticky = a % n != 0;
+    let sticky = !a.is_multiple_of(n);
     let bits = 128 - q.leading_zeros() as i32;
     let shift = bits - 53;
     let (mut mant, rem_bits) = if shift > 0 { (q >> shift, q & ((1u128 << shift) - 1)) } else { (q << (-shift), 0) };
@@ -878,19 +1091,23 @@ fn statistics_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw
             if data.is_empty() {
                 return Err(statistics_error(
                     interp,
-                    if name == "mean" { "mean requires at least one data point" } else { "fmean requires at least one data point" },
+                    if name == "mean" {
+                        "mean requires at least one data point"
+                    } else {
+                        "fmean requires at least one data point"
+                    },
                 ));
             }
             let all_int = data.iter().all(|v| matches!(v, Value::Int(_)));
             if name == "mean" && all_int {
                 let mut total: i128 = 0;
                 for v in &data {
-                    total += as_int_value(v) as i128;
+                    total += i128::from(as_int_value(v));
                 }
                 let n = data.len() as i128;
                 if total % n == 0 {
                     let q = total / n;
-                    if q.abs() > i64::MAX as i128 {
+                    if q.abs() > i128::from(i64::MAX) {
                         return unsupported("overflow");
                     }
                     return Ok(Value::Int(q as i64));
@@ -948,12 +1165,9 @@ fn statistics_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw
                 return Err(statistics_error(interp, "no mode for empty data"));
             }
             let best = counts.values().map(as_int_value).max().unwrap();
-            let winners: Vec<Value> = counts.iter().filter(|(_, c)| as_int_value(c) == best).map(|(k, _)| k.0.clone()).collect();
-            if name == "mode" {
-                Ok(winners[0].clone())
-            } else {
-                Ok(Value::list(winners))
-            }
+            let winners: Vec<Value> =
+                counts.iter().filter(|(_, c)| as_int_value(c) == best).map(|(k, _)| k.0.clone()).collect();
+            if name == "mode" { Ok(winners[0].clone()) } else { Ok(Value::list(winners)) }
         }
         _ => unsupported(format!("statistics.{name}")),
     }
@@ -962,7 +1176,7 @@ fn statistics_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw
 fn as_int_value(v: &Value) -> i64 {
     match v {
         Value::Int(i) => *i,
-        Value::Bool(b) => *b as i64,
+        Value::Bool(b) => i64::from(*b),
         _ => 0,
     }
 }
@@ -993,7 +1207,10 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
                     Some(v) => {
                         let i = expect_int(interp, v, "islice index")?;
                         if i < 0 {
-                            return Err(interp.exc_inexact(ExcKind::ValueError, "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize."));
+                            return Err(interp.exc_inexact(
+                                ExcKind::ValueError,
+                                "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                            ));
                         }
                         Ok(Some(i))
                     }
@@ -1009,7 +1226,9 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
                 )
             };
             if step == 0 {
-                return Err(interp.exc_inexact(ExcKind::ValueError, "Step for islice() must be a positive integer or None."));
+                return Err(
+                    interp.exc_inexact(ExcKind::ValueError, "Step for islice() must be a positive integer or None.")
+                );
             }
             Ok(interp.make_iter(Iter::Islice(it, 0, start, stop.unwrap_or(-1), step)))
         }
@@ -1136,9 +1355,11 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             for a in &args {
                 lists.push(interp.to_vec(a)?);
             }
-            let longest = lists.iter().map(|l| l.len()).max().unwrap_or(0);
+            let longest = lists.iter().map(std::vec::Vec::len).max().unwrap_or(0);
             let out = (0..longest)
-                .map(|i| Value::tuple(lists.iter().map(|l| l.get(i).cloned().unwrap_or_else(|| fill.clone())).collect()))
+                .map(|i| {
+                    Value::tuple(lists.iter().map(|l| l.get(i).cloned().unwrap_or_else(|| fill.clone())).collect())
+                })
                 .collect();
             values(interp, out)
         }
@@ -1216,14 +1437,21 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
     }
 }
 
-/// Generate index tuples in CPython's lexicographic order.
-fn combos(kind: &str, n: usize, r: usize, current: &mut Vec<usize>, used: &mut Vec<bool>, emit: &mut dyn FnMut(&[usize]) -> bool) -> bool {
+/// Generate index tuples in `CPython`'s lexicographic order.
+fn combos(
+    kind: &str,
+    n: usize,
+    r: usize,
+    current: &mut Vec<usize>,
+    used: &mut Vec<bool>,
+    emit: &mut dyn FnMut(&[usize]) -> bool,
+) -> bool {
     if current.len() == r {
         return emit(current);
     }
     let start = match kind {
         "permutations" => 0,
-        "combinations" => current.last().map(|i| i + 1).unwrap_or(0),
+        "combinations" => current.last().map_or(0, |i| i + 1),
         _ => current.last().copied().unwrap_or(0),
     };
     for i in start..n {
@@ -1287,20 +1515,32 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             }
             no_kw(&kw, name)?;
             match args.first() {
-                Some(f @ (Value::Func(_) | Value::Bound(_) | Value::Builtin(_))) if !matches!(f, Value::Builtin("functools.lru_cache" | "functools.cache")) => {
+                Some(f @ (Value::Func(_) | Value::Bound(_) | Value::Builtin(_)))
+                    if !matches!(f, Value::Builtin("functools.lru_cache" | "functools.cache")) =>
+                {
                     Ok(Value::Obj(Rc::new(Obj::Cached(f.clone(), RefCell::new(Default::default()), maxsize))))
                 }
                 Some(Value::None) if name == "lru_cache" => Ok(Value::Builtin("functools.cache")),
                 Some(Value::Int(n)) if name == "lru_cache" => {
                     maxsize = Some((*n).max(0) as usize);
-                    Ok(Value::Obj(Rc::new(Obj::Partial(Value::Builtin("functools._lru_bounded"), vec![Value::Int(maxsize.unwrap() as i64)], Vec::new()))))
+                    Ok(Value::Obj(Rc::new(Obj::Partial(
+                        Value::Builtin("functools._lru_bounded"),
+                        vec![Value::Int(maxsize.unwrap() as i64)],
+                        Vec::new(),
+                    ))))
                 }
-                None if name == "lru_cache" => Ok(Value::Obj(Rc::new(Obj::Partial(Value::Builtin("functools._lru_bounded"), vec![Value::Int(128)], Vec::new())))),
+                None if name == "lru_cache" => Ok(Value::Obj(Rc::new(Obj::Partial(
+                    Value::Builtin("functools._lru_bounded"),
+                    vec![Value::Int(128)],
+                    Vec::new(),
+                )))),
                 _ => unsupported("lru_cache configuration"),
             }
         }
         "_lru_bounded" => {
-            let [Value::Int(n), f] = <[Value; 2]>::try_from(args).map_err(|_| Ex::Unsupported("lru_cache arguments".into()))? else {
+            let [Value::Int(n), f] =
+                <[Value; 2]>::try_from(args).map_err(|_| Ex::Unsupported("lru_cache arguments".into()))?
+            else {
                 return unsupported("lru_cache arguments");
             };
             Ok(Value::Obj(Rc::new(Obj::Cached(f, RefCell::new(Default::default()), Some(n as usize)))))
@@ -1375,10 +1615,9 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: 
             no_kw(&kw, name)?;
             arity(interp, &args, 1, 1, name)?;
             let Value::Str(text) = &args[0] else {
-                return Err(interp.exc(
-                    ExcKind::TypeError,
-                    format!("expected str object, not '{}'", args[0].type_name()),
-                ));
+                return Err(
+                    interp.exc(ExcKind::TypeError, format!("expected str object, not '{}'", args[0].type_name()))
+                );
             };
             let isspace = |l: &str| !l.is_empty() && l.chars().all(super::builtins::py_isspace);
             let lines: Vec<&str> = text.split('\n').collect();
@@ -1400,7 +1639,8 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: 
             Ok(Value::string(out.join("\n")))
         }
         "indent" => {
-            let predicate = args.get(2).cloned().or_else(|| take_kw(&mut kw, "predicate")).filter(|v| !matches!(v, Value::None));
+            let predicate =
+                args.get(2).cloned().or_else(|| take_kw(&mut kw, "predicate")).filter(|v| !matches!(v, Value::None));
             no_kw(&kw, name)?;
             arity(interp, &args, 2, 3, name)?;
             let (Value::Str(text), Value::Str(prefix)) = (&args[0], &args[1]) else {
@@ -1434,13 +1674,12 @@ fn shallow_copy(v: &Value) -> R<Value> {
         Value::List(l) => Value::list(l.borrow().clone()),
         Value::Dict(d) => {
             let d = d.borrow();
-            Value::Dict(Rc::new(RefCell::new(Dict {
-                map: d.map.clone(),
-                kind: d.kind.clone(),
-            })))
+            Value::Dict(Rc::new(RefCell::new(Dict { map: d.map.clone(), kind: d.kind.clone() })))
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
-        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => return unsupported("copying library objects"),
+        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
+            return unsupported("copying library objects");
+        }
         other => other.clone(),
     })
 }
@@ -1450,16 +1689,16 @@ fn deep_copy(v: &Value, memo: &mut HashMap<usize, Value>, depth: usize) -> R<Val
         return unsupported("deep copy depth");
     }
     let id = match v {
-        Value::List(l) => Rc::as_ptr(l) as *const u8 as usize,
-        Value::Dict(d) => Rc::as_ptr(d) as *const u8 as usize,
-        Value::Set(s) => Rc::as_ptr(s) as *const u8 as usize,
-        Value::Tuple(t) => Rc::as_ptr(t) as *const u8 as usize,
+        Value::List(l) => Rc::as_ptr(l).cast::<u8>() as usize,
+        Value::Dict(d) => Rc::as_ptr(d).cast::<u8>() as usize,
+        Value::Set(s) => Rc::as_ptr(s).cast::<u8>() as usize,
+        Value::Tuple(t) => Rc::as_ptr(t).cast::<u8>() as usize,
         _ => 0,
     };
-    if id != 0 {
-        if let Some(done) = memo.get(&id) {
-            return Ok(done.clone());
-        }
+    if id != 0
+        && let Some(done) = memo.get(&id)
+    {
+        return Ok(done.clone());
     }
     let result = match v {
         Value::List(l) => {
@@ -1511,7 +1750,9 @@ fn deep_copy(v: &Value, memo: &mut HashMap<usize, Value>, depth: usize) -> R<Val
             }
             if changed { Value::tuple(items) } else { v.clone() }
         }
-        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => return unsupported("deep-copying library objects"),
+        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
+            return unsupported("deep-copying library objects");
+        }
         other => other.clone(),
     };
     if id != 0 {
@@ -1533,10 +1774,9 @@ fn bytes_arg(interp: &Interp, v: &Value, ascii_str: bool) -> R<Vec<u8>> {
             }
             Ok(s.as_bytes().to_vec())
         }
-        other => Err(interp.exc(
-            ExcKind::TypeError,
-            format!("a bytes-like object is required, not '{}'", other.type_name()),
-        )),
+        other => {
+            Err(interp.exc(ExcKind::TypeError, format!("a bytes-like object is required, not '{}'", other.type_name())))
+        }
     }
 }
 
@@ -1550,7 +1790,7 @@ fn base64_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) ->
             let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
             for chunk in data.chunks(3) {
                 let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-                let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+                let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
                 for i in 0..4 {
                     if i <= chunk.len() {
                         let mut c = B64[(n >> (18 - 6 * i) & 63) as usize];

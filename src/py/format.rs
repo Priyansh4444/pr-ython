@@ -1,8 +1,8 @@
 //! The format-spec mini-language and printf-style `%` formatting.
 
 use super::builtins::char_len;
-use super::interp::{as_float, unsupported, Interp, R};
-use super::value::*;
+use super::interp::{Interp, R, as_float, unsupported};
+use super::value::{ExcKind, Value, float_repr};
 
 struct Spec {
     fill: char,
@@ -57,7 +57,7 @@ fn parse_spec(interp: &Interp, spec: &str) -> R<Spec> {
         i += 1;
     }
     let start = i;
-    while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+    while chars.get(i).is_some_and(char::is_ascii_digit) {
         i += 1;
     }
     if i > start {
@@ -72,7 +72,7 @@ fn parse_spec(interp: &Interp, spec: &str) -> R<Spec> {
     if chars.get(i) == Some(&'.') {
         i += 1;
         let start = i;
-        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        while chars.get(i).is_some_and(char::is_ascii_digit) {
             i += 1;
         }
         if i == start {
@@ -113,14 +113,11 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
             }
         }
         Value::Float(f) => format_float(interp, *f, &s),
-        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => Err(interp.exc(
-            ExcKind::TypeError,
-            format!("unsupported format string passed to {}.__format__", value.type_name()),
-        )),
-        Value::Obj(o) if matches!(&**o, super::objects::Obj::Path(_)) => Err(interp.exc(
-            ExcKind::TypeError,
-            "unsupported format string passed to PosixPath.__format__",
-        )),
+        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => Err(interp
+            .exc(ExcKind::TypeError, format!("unsupported format string passed to {}.__format__", value.type_name()))),
+        Value::Obj(o) if matches!(&**o, super::objects::Obj::Path(_)) => {
+            Err(interp.exc(ExcKind::TypeError, "unsupported format string passed to PosixPath.__format__"))
+        }
         _ => unsupported(format!("format spec for {}", value.type_name())),
     }
 }
@@ -143,10 +140,8 @@ fn pad(body: &str, sign: &str, s: &Spec, default_align: char) -> String {
 
 fn format_str(interp: &Interp, text: &str, s: &Spec) -> R<String> {
     if !matches!(s.ty, None | Some('s')) {
-        return Err(interp.exc(
-            ExcKind::ValueError,
-            format!("Unknown format code '{}' for object of type 'str'", s.ty.unwrap()),
-        ));
+        return Err(interp
+            .exc(ExcKind::ValueError, format!("Unknown format code '{}' for object of type 'str'", s.ty.unwrap())));
     }
     if s.sign != '-' {
         return Err(interp.exc(ExcKind::ValueError, "Sign not allowed in string format specifier"));
@@ -171,7 +166,7 @@ fn group(digits: &str, sep: char, every: usize) -> String {
     let mut out = String::new();
     let n = digits.len();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (n - i) % every == 0 {
+        if i > 0 && (n - i).is_multiple_of(every) {
             out.push(sep);
         }
         out.push(c);
@@ -200,22 +195,20 @@ fn format_int(interp: &Interp, i: i64, s: &Spec) -> R<String> {
     }
     let magnitude = i.unsigned_abs();
     let (digits, prefix) = match s.ty {
-        None | Some('d') | Some('n') => (magnitude.to_string(), ""),
+        None | Some('d' | 'n') => (magnitude.to_string(), ""),
         Some('b') => (format!("{magnitude:b}"), "0b"),
         Some('o') => (format!("{magnitude:o}"), "0o"),
         Some('x') => (format!("{magnitude:x}"), "0x"),
         Some('X') => (format!("{magnitude:X}"), "0X"),
         Some('c') => {
-            let c = u32::try_from(i).ok().and_then(char::from_u32).ok_or_else(|| {
-                interp.exc(ExcKind::OverflowError, "%c arg not in range(0x110000)")
-            })?;
+            let c = u32::try_from(i)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| interp.exc(ExcKind::OverflowError, "%c arg not in range(0x110000)"))?;
             return Ok(pad(&c.to_string(), "", s, '<'));
         }
         Some(t) => {
-            return Err(interp.exc(
-                ExcKind::ValueError,
-                format!("Unknown format code '{t}' for object of type 'int'"),
-            ));
+            return Err(interp.exc(ExcKind::ValueError, format!("Unknown format code '{t}' for object of type 'int'")));
         }
     };
     let digits = match s.grouping {
@@ -253,18 +246,10 @@ fn scientific(x: f64, precision: usize, upper: bool, alt: bool) -> String {
 fn strip_zeros(text: &str) -> String {
     if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
         let marker = if text.contains('E') { 'E' } else { 'e' };
-        let m = if mantissa.contains('.') {
-            mantissa.trim_end_matches('0').trim_end_matches('.')
-        } else {
-            mantissa
-        };
+        let m = if mantissa.contains('.') { mantissa.trim_end_matches('0').trim_end_matches('.') } else { mantissa };
         return format!("{m}{marker}{exponent}");
     }
-    if text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        text.to_string()
-    }
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() }
 }
 
 fn general(x: f64, precision: usize, upper: bool, alt: bool, repr_like: bool) -> String {
@@ -291,12 +276,8 @@ fn general(x: f64, precision: usize, upper: bool, alt: bool, repr_like: bool) ->
 fn format_float(interp: &Interp, x: f64, s: &Spec) -> R<String> {
     let negative = x.is_sign_negative() && !x.is_nan();
     let a = x.abs();
-    let upper = matches!(s.ty, Some('E' | 'F' | 'G'));
-    let mut body = if !a.is_finite() {
-        let t = if a.is_nan() { "nan" } else { "inf" };
-        let t = if upper { t.to_uppercase() } else { t.to_string() };
-        if s.ty == Some('%') { format!("{t}%") } else { t }
-    } else {
+    let upper = matches!(s.ty, Some('E'..='G'));
+    let mut body = if a.is_finite() {
         match s.ty {
             Some('f' | 'F') => {
                 let mut t = fixed(a, s.precision.unwrap_or(6));
@@ -315,21 +296,25 @@ fn format_float(interp: &Interp, x: f64, s: &Spec) -> R<String> {
                 t.push('%');
                 t
             }
-            None => match s.precision {
-                Some(p) => general(a, p, false, s.alt, true),
-                None => {
+            None => {
+                if let Some(p) = s.precision {
+                    general(a, p, false, s.alt, true)
+                } else {
                     let mut t = String::new();
                     float_repr(a, &mut t);
                     t
                 }
-            },
+            }
             Some(t) => {
-                return Err(interp.exc(
-                    ExcKind::ValueError,
-                    format!("Unknown format code '{t}' for object of type 'float'"),
-                ));
+                return Err(
+                    interp.exc(ExcKind::ValueError, format!("Unknown format code '{t}' for object of type 'float'"))
+                );
             }
         }
+    } else {
+        let t = if a.is_nan() { "nan" } else { "inf" };
+        let t = if upper { t.to_uppercase() } else { t.to_string() };
+        if s.ty == Some('%') { format!("{t}%") } else { t }
     };
     if let Some(sep) = s.grouping {
         if s.zero {
@@ -390,7 +375,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
                 '+' => sign = '+',
                 ' ' => {
                     if sign != '+' {
-                        sign = ' '
+                        sign = ' ';
                     }
                 }
                 '#' => alt = true,
@@ -399,9 +384,10 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
             i += 1;
         }
         let mut next_arg = |interp: &Interp| -> R<Value> {
-            let v = items.get(index).cloned().ok_or_else(|| {
-                interp.exc(ExcKind::TypeError, "not enough arguments for format string")
-            })?;
+            let v = items
+                .get(index)
+                .cloned()
+                .ok_or_else(|| interp.exc(ExcKind::TypeError, "not enough arguments for format string"))?;
             index += 1;
             Ok(v)
         };
@@ -526,17 +512,12 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
                     Value::Float(f) => *f,
                     Value::Int(_) | Value::Bool(_) => as_float(&value)?,
                     other => {
-                        return Err(interp.exc(
-                            ExcKind::TypeError,
-                            format!("must be real number, not {}", other.type_name()),
-                        ));
+                        return Err(
+                            interp.exc(ExcKind::TypeError, format!("must be real number, not {}", other.type_name()))
+                        );
                     }
                 };
-                let s2 = Spec {
-                    ty: Some(ty),
-                    precision: Some(precision.unwrap_or(6)),
-                    ..spec
-                };
+                let s2 = Spec { ty: Some(ty), precision: Some(precision.unwrap_or(6)), ..spec };
                 format_float(interp, x, &s2)?
             }
             'c' => match &value {
@@ -545,16 +526,17 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
                     Some(c) => pad(&c.to_string(), "", &spec, '>'),
                     None => return Err(interp.exc(ExcKind::OverflowError, "%c arg not in range(0x110000)")),
                 },
-                _ => return Err(interp.exc(ExcKind::TypeError, "%c requires an int or a unicode character, not a string of length 2")),
+                _ => {
+                    return Err(interp.exc(
+                        ExcKind::TypeError,
+                        "%c requires an int or a unicode character, not a string of length 2",
+                    ));
+                }
             },
             other => {
                 return Err(interp.exc(
                     ExcKind::ValueError,
-                    format!(
-                        "unsupported format character '{other}' (0x{:x}) at index {}",
-                        other as u32,
-                        i - 1
-                    ),
+                    format!("unsupported format character '{other}' (0x{:x}) at index {}", other as u32, i - 1),
                 ));
             }
         };

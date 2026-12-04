@@ -21,11 +21,8 @@ pub struct Name {
 }
 
 impl Name {
-    pub fn new(id: Rc<str>) -> Self {
-        Self {
-            id,
-            var: Cell::new(Var::Unresolved),
-        }
+    pub const fn new(id: Rc<str>) -> Self {
+        Self { id, var: Cell::new(Var::Unresolved) }
     }
 }
 
@@ -82,7 +79,7 @@ pub enum FPart {
     Field {
         expr: Expr,
         conversion: Option<char>,
-        spec: Option<Vec<FPart>>,
+        spec: Option<Vec<Self>>,
         /// Text emitted for the `=` debugging form.
         debug: Option<Rc<str>>,
     },
@@ -117,9 +114,9 @@ pub struct Comp {
 pub struct ScopeInfo {
     pub slots: Cell<u32>,
     /// Slots that hold cells because an inner scope captures them.
-    pub cells: std::cell::RefCell<Vec<u32>>,
+    pub cells: RefCell<Vec<u32>>,
     /// Where each closure cell comes from in the defining scope.
-    pub captures: std::cell::RefCell<Vec<Var>>,
+    pub captures: RefCell<Vec<Var>>,
 }
 
 #[derive(Debug)]
@@ -138,33 +135,32 @@ pub struct FuncDef {
     pub kwarg: Option<Name>,
     pub body: Vec<Stmt>,
     pub scope: ScopeInfo,
-    pub is_lambda: bool,
 }
 
 #[derive(Debug)]
 pub enum Expr {
     Const(Value),
     Name(Name),
-    Attr(Box<Expr>, Rc<str>),
-    Sub(Box<Expr>, Box<Expr>),
-    Slice(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),
-    Call(Box<Expr>, Vec<Arg>),
-    Bin(BinOp, Box<Expr>, Box<Expr>),
-    Unary(UnaryOp, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Compare(Box<Expr>, Vec<(CmpOp, Expr)>),
-    IfExp(Box<Expr>, Box<Expr>, Box<Expr>),
+    Attr(Box<Self>, Rc<str>),
+    Sub(Box<Self>, Box<Self>),
+    Slice(Option<Box<Self>>, Option<Box<Self>>, Option<Box<Self>>),
+    Call(Box<Self>, Vec<Arg>),
+    Bin(BinOp, Box<Self>, Box<Self>),
+    Unary(UnaryOp, Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Compare(Box<Self>, Vec<(CmpOp, Self)>),
+    IfExp(Box<Self>, Box<Self>, Box<Self>),
     Lambda(Rc<FuncDef>),
-    Tuple(Vec<Expr>),
-    List(Vec<Expr>),
-    Set(Vec<Expr>),
+    Tuple(Vec<Self>),
+    List(Vec<Self>),
+    Set(Vec<Self>),
     /// `None` keys denote `**mapping` unpacking.
-    Dict(Vec<(Option<Expr>, Expr)>),
-    Starred(Box<Expr>),
+    Dict(Vec<(Option<Self>, Self)>),
+    Starred(Box<Self>),
     Comp(Rc<Comp>),
     FStr(Vec<FPart>),
-    Walrus(Name, Box<Expr>),
+    Walrus(Name, Box<Self>),
 }
 
 #[derive(Debug)]
@@ -235,5 +231,4 @@ pub struct Stmt {
 #[derive(Debug)]
 pub struct Module {
     pub body: Vec<Stmt>,
-    pub scope: ScopeInfo,
 }
