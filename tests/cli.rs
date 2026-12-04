@@ -331,85 +331,6 @@ fn bash_alias_routes_both_native_and_file_modes() {
 }
 
 #[test]
-fn native_files_match_python_bytes_and_batch_order() {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("blob");
-    fs::write(&path, b"\0aaa\xff\r\nz").unwrap();
-    let expected = clean_command("python")
-        .args(["-c", "import sys; from pathlib import Path; p=Path(sys.argv[1]); b=p.read_bytes(); sys.stdout.buffer.write(f'{p.stat().st_size}\\n{b.count(b\"a\")}\\n'.encode()+b.replace(b'aa', b'x')+b)"])
-        .arg(&path).output().unwrap();
-    let actual = clean_command(BIN)
-        .args(["--files", "size"])
-        .arg(&path)
-        .arg("count")
-        .arg(&path)
-        .arg("a")
-        .arg("replace")
-        .arg(&path)
-        .args(["aa", "x"])
-        .arg("cat")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(expected.status.success(), "{expected:?}");
-    assert_same(expected, actual);
-}
-
-#[test]
-fn malformed_file_plan_is_rejected_before_io() {
-    let help = clean_command(BIN)
-        .args(["--files", "--help"])
-        .output()
-        .unwrap();
-    assert!(help.status.success());
-    assert!(help.stdout.starts_with(b"Usage: pr-ython --files "));
-    let fixture = Fixture::new();
-    let missing = fixture.0.join("missing");
-    let invalid = clean_command(BIN)
-        .args(["--files", "cat"])
-        .arg(&missing)
-        .arg("trailing")
-        .output()
-        .unwrap();
-    assert_eq!(invalid.status.code(), Some(2));
-    assert!(invalid.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("error[PRY004]"));
-    let io_error = clean_command(BIN)
-        .args(["--files", "cat"])
-        .arg(&missing)
-        .output()
-        .unwrap();
-    assert_eq!(io_error.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&io_error.stderr).contains("error[PRY005]"));
-}
-
-#[test]
-fn single_byte_replacement_handles_non_utf8_and_identity() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    let fixture = Fixture::new();
-    let path = fixture.0.join("bytes");
-    for data in [b"".as_slice(), b"none\0", b"\xff\xff\0x\xff"] {
-        fs::write(&path, data).unwrap();
-        for to in [0x80, 0xff] {
-            let result = clean_command(BIN)
-                .args(["--files", "replace"])
-                .arg(&path)
-                .args([OsString::from_vec(vec![0xff]), OsString::from_vec(vec![to])])
-                .output()
-                .unwrap();
-            let expected: Vec<_> = data
-                .iter()
-                .map(|&byte| if byte == 0xff { to } else { byte })
-                .collect();
-            assert!(result.status.success(), "{result:?}");
-            assert_eq!(result.stdout, expected);
-        }
-    }
-}
-
-#[test]
 fn checked_integer_programs_match_cpython() {
     let fixture = Fixture::new();
     let mut code =
@@ -477,26 +398,6 @@ fn range_reduction_matches_cpython_without_an_interpreter() {
         clean_command("python").args(["-c", bad]).output().unwrap(),
         clean_command(BIN).args(["-c", bad]).output().unwrap(),
     );
-}
-
-#[test]
-fn histogram_matches_cpython_for_binary_and_empty_files() {
-    let fixture = Fixture::new();
-    let file = fixture.0.join("bytes");
-    let data = (0..70_001).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-    for bytes in [data.as_slice(), &[]] {
-        fs::write(&file, bytes).unwrap();
-        let expected = clean_command("python")
-            .args(["-c", "import sys; from collections import Counter; h = Counter(open(sys.argv[1], 'rb').read()); print(','.join(str(h[i]) for i in range(256)))"])
-            .arg(&file).output().unwrap();
-        let native = clean_command(BIN)
-            .args(["--files", "histogram"])
-            .arg(&file)
-            .output()
-            .unwrap();
-        assert!(expected.status.success());
-        assert_same(expected, native);
-    }
 }
 
 #[test]
@@ -819,95 +720,6 @@ with open(path, encoding='utf-8', errors='replace', newline='') as stream:
         .unwrap();
     assert!(expected.status.success(), "{expected:?}");
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
-}
-
-#[test]
-fn json_projection_uses_newest_key_and_checks_the_entire_document() {
-    let fixture = Fixture::new();
-    let input = fixture.0.join("projection.json");
-    let code = r#"from json import load, dumps
-import sys
-document = load(open(sys.argv[1], encoding='utf-8'))
-print(document['info']['label'])
-print(len(document['rows']))
-print(dumps(document['rows'][0]))
-"#;
-    // The unobserved lone surrogate is accepted by CPython, while the general
-    // native JSON decoder must decline it. This checks actual projection routing.
-    fs::write(
-        &input,
-        r#"{"info":{"label":"old"},"info":{"label":"new"},"rows":[{"a":1},{"a":2}],"unused":"\ud800"}"#,
-    ).unwrap();
-    let expected = clean_command("python3")
-        .args(["-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    let native = clean_command(BIN)
-        .env("PATH", &fixture.0)
-        .args(["-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(expected.status.success(), "{expected:?}");
-    assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
-
-    fs::write(
-        &input,
-        r#"{"info":{"label":"new"},"rows":[{"a":1}],"unused":[1,]}"#,
-    )
-    .unwrap();
-    let expected = clean_command("python3")
-        .args(["-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    let fallback = clean_command(BIN)
-        .args(["--as", "python3", "-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(!expected.status.success());
-    assert!(fallback.stdout.is_empty());
-    assert_same(expected, fallback);
-}
-
-#[test]
-fn json_reductions_combine_array_and_record_requests() {
-    let fixture = Fixture::new();
-    let input = fixture.0.join("reductions.json");
-    fs::write(
-        &input,
-        r#"{"values":[-3,6,2],"rows":[{"ms":"replaced","\u006ds":7},{"ms":-4,"id":2}],"checks":[false,true,3],"ignored":"\ud800"}"#,
-    )
-    .unwrap();
-    let code = r#"import json
-import sys
-data = json.load(open(sys.argv[1], encoding='utf-8'))
-print(len(data['rows']))
-print(sum(data['values']))
-print(max(value for value in data['values']))
-print(min(data['values']))
-print(sum(data['checks']))
-print(data['rows'][0]['ms'])
-print(sum(row['ms'] for row in data['rows']))
-print(min(row['ms'] for row in data['rows']))
-print(max(row['ms'] for row in data['rows']))
-"#;
-    let expected = clean_command("python3")
-        .args(["-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    let native = clean_command(BIN)
-        .env("PATH", &fixture.0)
-        .args(["-c", code])
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(expected.status.success(), "{expected:?}");
     assert_same(expected, native);
 }
 

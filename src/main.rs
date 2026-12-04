@@ -1,4 +1,3 @@
-mod files;
 mod py;
 
 use std::env;
@@ -48,11 +47,6 @@ fn main() -> ExitCode {
         launcher: &launcher,
         alias,
     };
-    if let [flag, operations @ ..] = args.as_slice()
-        && flag == "--files"
-    {
-        return files::run(operations);
-    }
     if args == ["--cpython-path"] {
         return print_cpython_path(&interpreter);
     }

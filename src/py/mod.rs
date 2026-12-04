@@ -8,8 +8,6 @@ mod format;
 mod fs;
 mod interp;
 mod json;
-mod json_projection;
-mod json_select;
 mod lexer;
 mod modules;
 mod objects;
@@ -17,7 +15,6 @@ mod parser;
 mod process;
 mod re;
 mod resolve;
-mod sqlite_report;
 mod strings;
 mod value;
 
@@ -192,21 +189,10 @@ fn run_inner(request: Request) -> Outcome {
             _ => std::env::current_dir().ok(),
         }
     };
-    let sqlite_report = resolved.imports.iter().any(|import| &*import.module == "sqlite3");
     for import in &resolved.imports {
         let module = &*import.module;
         if module != "__future__" && search_dir.as_deref().is_some_and(|d| shadowed(d, module)) {
             return Outcome::Fallback(format!("module {module} is shadowed by a local file"));
-        }
-        if module == "sqlite3" {
-            if let Some(directory) = &search_dir
-                && let Some(shadow) = ["_sqlite3", "datetime", "_datetime", "collections"]
-                    .into_iter()
-                    .find(|module| shadowed(directory, module))
-            {
-                return Outcome::Fallback(format!("module {shadow} is shadowed by a local file"));
-            }
-            continue;
         }
         if modules::module_static(module).is_none() {
             return Outcome::Fallback(format!("module {module} is not provided natively"));
@@ -217,7 +203,7 @@ fn run_inner(request: Request) -> Outcome {
             return Outcome::Fallback(format!("{module}.{member} is not provided natively"));
         }
     }
-    if !sqlite_report && !resolved.has_classes {
+    if !resolved.has_classes {
         let mut attrs: Vec<&Rc<str>> = resolved.attrs.iter().collect();
         attrs.sort();
         for attr in attrs {
@@ -227,9 +213,6 @@ fn run_inner(request: Request) -> Outcome {
         }
     }
     if request.check_only {
-        if sqlite_report {
-            return Outcome::Fallback("SQLite report requires runtime checks".into());
-        }
         return Outcome::Exit(0);
     }
 
@@ -264,20 +247,7 @@ fn run_inner(request: Request) -> Outcome {
     };
     interp.set_global("__doc__", doc);
 
-    let result = if sqlite_report {
-        let Some(output) = sqlite_report::run(&module, &request.argv, &mut interp) else {
-            return Outcome::Fallback("SQLite operation requires CPython".into());
-        };
-        interp.write_stdout(&output);
-        Ok(())
-    } else if !request.strict
-        && let Some(output) = json_projection::run(&module, &request.argv, &mut interp)
-    {
-        interp.write_stdout(&output);
-        Ok(())
-    } else {
-        interp.run_module(&module)
-    };
+    let result = interp.run_module(&module);
     if interp.out.overflowed {
         return Outcome::Fallback("native output buffer limit exceeded".into());
     }
