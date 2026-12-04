@@ -1,0 +1,61 @@
+# Roadmap: Bun-level speed, CPython-level coverage
+
+## Where Bun's speed comes from
+
+1. **Fast startup.** It ships one native binary, does no import-time work, and
+   loads modules lazily.
+2. **Hot APIs in native code.** `Bun.file`, `Bun.spawn`, `Bun.Glob`,
+   `bun:sqlite` and its JSON and HTTP stacks are written in Zig or C++ rather
+   than in JavaScript.
+3. **The best C libraries.** It uses SQLite, mimalloc, libdeflate and zlib-ng,
+   BoringSSL, simdutf, c-ares and picohttpparser.
+4. **A JIT.** JavaScriptCore makes long-running loops fast.
+
+pr-ython already has the first two for the subset it covers. Startup is
+about 1.4 ms, against 5.3 ms for Bun and 17 ms for CPython.
+
+## Can we take Bun's modules and bind them from Rust?
+
+Partly, and the useful part is the C libraries underneath them.
+
+- Bun's own modules are Zig and C++ written against JavaScriptCore's object
+  model and event loop. `Bun.Glob`, for example, returns JS values and expects
+  to run inside Bun's VM. Exporting them through a C ABI would mean forking
+  and maintaining large parts of Bun, and they still would not produce Python
+  objects or Python's exact error messages. That is a poor trade.
+- The libraries Bun builds on are plain C or C++ and already have Rust
+  bindings. Using them directly gives the same speed at much lower cost.
+
+| Bun component | What pr-ython uses or should use |
+|---|---|
+| `bun:sqlite` (SQLite + statement cache) | `rusqlite` with bundled SQLite and `prepare_cached` (done) |
+| mimalloc | `mimalloc` crate as the global allocator |
+| simdutf / highway | `simdutf8` and `memchr` for UTF-8 checks and line scanning |
+| libdeflate / zlib-ng | `libdeflater` / `zlib-rs` for `gzip` and `zlib` |
+| BoringSSL, HTTP client | `rustls` + `ureq` for `urllib.request` reports |
+| `Bun.spawn` (posix_spawn / vfork) | `posix_spawn` path for `subprocess` |
+| `Bun.file` (zero-copy) | `copy_file_range` / `sendfile` for `shutil.copy*`, `mmap` for large reads |
+| `Bun.Glob` | already ported: exact CPython 3.15 `glob` and `pathlib` traversal order |
+
+The license is fine: Bun is MIT, and borrowing its ideas and algorithms is
+straightforward.
+
+## "Do everything"
+
+Full compatibility comes from the CPython fallback, which already handles
+any program correctly. Native coverage grows where agents actually spend
+time, measured with `audit.py` and `pr-ython --check` over recorded scripts.
+
+Next steps, in order of measured impact:
+
+1. **Classes and decorators.** These are the biggest remaining reason
+   scripts fall back.
+2. **`argparse`, `datetime`, `csv`, `collections.deque`/`namedtuple`,
+   `dataclasses`.**
+3. **Arbitrary-precision integers** instead of falling back on i64 overflow.
+4. **A bytecode/register VM** to replace the tree-walker for loop-heavy
+   scripts. Bun's JIT wins on long loops. A compact VM with inline caches
+   narrows that gap without adding compile time.
+5. **The allocator and SIMD items** from the table above.
+6. **Carets in post-commit tracebacks**, so stderr matches CPython after a
+   side effect too.

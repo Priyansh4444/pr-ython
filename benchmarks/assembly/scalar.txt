@@ -1,0 +1,17 @@
+   1f17e:	3a 0b                	cmp    (%rbx),%cl
+   1f180:	75 0a                	jne    1f18c <_RNvNtCs71WlmXnsSJG_8pr_ython5files3run+0x7bc>
+   1f182:	48 8b 4c 24 18       	mov    0x18(%rsp),%rcx
+/home/pronsh/.t3/scratch/2026-12-03-could-you-look-into-making-729739c9/src/files.rs:91
+                        *byte = *to;
+   1f187:	0f b6 09             	movzbl (%rcx),%ecx
+   1f18a:	88 0a                	mov    %cl,(%rdx)
+/home/pronsh/.t3/scratch/2026-12-03-could-you-look-into-making-729739c9/src/files.rs:90
+                    if *byte == *from {
+   1f18c:	49 83 ff 01          	cmp    $0x1,%r15
+   1f190:	0f 85 f2 05 00 00    	jne    1f788 <_RNvNtCs71WlmXnsSJG_8pr_ython5files3run+0xdb8>
+   1f196:	48 89 74 24 18       	mov    %rsi,0x18(%rsp)
+_RNvMs5_NtCs5r0f6Wv8FmR_5alloc7raw_vecNtB5_11RawVecInner8capacityCs71WlmXnsSJG_8pr_ython():
+/home/pronsh/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/alloc/src/raw_vec/mod.rs:640
+        if elem_size == 0 { usize::MAX } else { self.cap.as_inner() }
+   1f19b:	48 8b 44 24 48       	mov    0x48(%rsp),%rax
+_RNvMs_NtCs5r0f6Wv8FmR_5alloc3vecINtB4_3VechE3lenCs71WlmXnsSJG_8pr_ython():

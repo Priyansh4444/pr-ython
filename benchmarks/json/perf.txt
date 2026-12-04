@@ -1,0 +1,25 @@
+     typed    730663 bytes     1428.6 us     511.4 MB/s sum 2807730
+297668024,,cpu_core/cycles/u,177621240,99.00,,
+1631560576,,cpu_core/instructions/u,177621240,99.00,,
+358423000,,cpu_core/branches/u,177621240,99.00,,
+669150,,cpu_core/branch-misses/u,177621240,99.00,,
+      simd    730663 bytes     1800.3 us     405.9 MB/s sum 2807730
+395227081,,cpu_core/cycles/u,224405870,98.00,,
+1468102073,,cpu_core/instructions/u,224405870,98.00,,
+179370953,,cpu_core/branches/u,224405870,98.00,,
+433956,,cpu_core/branch-misses/u,224405870,98.00,,
+       dom    730663 bytes    15405.6 us      47.4 MB/s sum 2807730
+1601842709,,cpu_core/cycles/u,1433914057,99.00,,
+5615364676,,cpu_core/instructions/u,1433914057,99.00,,
+1235336444,,cpu_core/branches/u,1433914057,99.00,,
+2972689,,cpu_core/branch-misses/u,1433914057,99.00,,
+    memchr    730663 bytes       40.6 us   18003.7 MB/s sum 8192
+7633082,,cpu_core/cycles/u,8039417,100.00,,
+21609683,,cpu_core/instructions/u,8039417,100.00,,
+878387,,cpu_core/branches/u,8039417,100.00,,
+9884,,cpu_core/branch-misses/u,8039417,100.00,,
+    scalar    730663 bytes      424.4 us    1721.5 MB/s sum 8192
+92417600,,cpu_core/cycles/u,54927523,100.00,,
+420818436,,cpu_core/instructions/u,54927523,100.00,,
+22288869,,cpu_core/branches/u,54927523,100.00,,
+10039,,cpu_core/branch-misses/u,54927523,100.00,,

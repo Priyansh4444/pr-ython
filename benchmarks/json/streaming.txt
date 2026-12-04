@@ -1,0 +1,6 @@
+ streaming      2826 bytes        2.9 us     959.9 MB/s sum 97
+     typed      2826 bytes        3.5 us     807.0 MB/s sum 97
+ streaming    730663 bytes      931.9 us     784.1 MB/s sum 2807730
+     typed    730663 bytes      591.3 us    1235.8 MB/s sum 2807730
+ streaming  11769259 bytes    19733.8 us     596.4 MB/s sum 716012210
+     typed  11769259 bytes    20123.0 us     584.9 MB/s sum 716012210

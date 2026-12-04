@@ -1,0 +1,28 @@
+
+ Performance counter stats for '/tmp/pr-ython-json-hill/current /tmp/pr-ython-json-hill/inspect_fixture.py /tmp/pr-ython-json-hill/payload.json' (8 runs):
+
+             68.53 msec task-clock:u                                                            ( +-  1.35% )
+     <not counted>      cpu_atom/cycles/u                                                       (0.00%)
+         191526680      cpu_core/cycles/u                                                       ( +-  0.23% )
+     <not counted>      cpu_lowpower/cycles/u                                                   (0.00%)
+     <not counted>      cpu_atom/instructions/u                                                 (0.00%)
+         517240459      cpu_core/instructions/u                                                 ( +-  0.00% )
+     <not counted>      cpu_lowpower/instructions/u                                             (0.00%)
+             17307      page-faults:u                                                           ( +-  0.00% )
+
+       0.070894548 +- 0.001041675 seconds time elapsed  ( +-  1.47% )
+
+
+ Performance counter stats for '/home/pronsh/.t3/scratch/2026-12-03-could-you-look-into-making-729739c9/target/static/release/pr-ython /tmp/pr-ython-json-hill/inspect_fixture.py /tmp/pr-ython-json-hill/payload.json' (8 runs):
+
+             54.25 msec task-clock:u                                                            ( +-  0.54% )
+     <not counted>      cpu_atom/cycles/u                                                       (0.00%)
+         136151246      cpu_core/cycles/u                                                       ( +-  0.28% )
+     <not counted>      cpu_lowpower/cycles/u                                                   (0.00%)
+     <not counted>      cpu_atom/instructions/u                                                 (0.00%)
+         405532531      cpu_core/instructions/u                                                 ( +-  0.00% )
+     <not counted>      cpu_lowpower/instructions/u                                             (0.00%)
+             16216      page-faults:u                                                         
+
+       0.056379080 +- 0.000371009 seconds time elapsed  ( +-  0.66% )
+

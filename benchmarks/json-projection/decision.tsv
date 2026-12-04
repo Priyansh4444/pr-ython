@@ -1,0 +1,4 @@
+attempt	hypothesis	large fixture paired ratio	verdict
+1	Validate input while constructing only selected values	0.114	kept
+2	SSE2 string marker scanning	1.229	reverted
+3	Reduce cursor dispatch and unwrap EOF to an invalid token	0.962	reverted: workload medians did not improve consistently

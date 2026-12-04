@@ -1,0 +1,469 @@
+# How fast can pr-ython get?
+
+The answer depends on what must stay compatible. On an Intel Core Ultra 7
+255H running Linux x86-64, a minimal Rust ELF parsed a literal, wrote it and
+exited in **140 µs median**. A bare ELF writing the same bytes took **129 µs**
+in the same test. With normal Rust runtime behavior and automatic CPython
+fallback, the static launcher took **418 µs** in that experiment. These are
+warm-page-cache process launches, with startup and reaping included.
+
+The final executable, including interpreter recovery and venv detection,
+measured **0.684 ms static**, **0.886 ms dynamic**, and **8.066 ms CPython**
+for the same literal in the separate 100-launch harness. The static
+launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
+For the stdin JSON fixture, direct CPython took 14.724 ms and static
+fallback took 15.531 ms. These are workload-specific process latencies.
+
+## What the traces say
+
+| Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local provider and T3 logs | 206,552 | 27,743 | 16,731 | 8,101 | 1,942 | 921 | 48 |
+| Public Terminal-Bench export | 238,538 | 26,815 | 3,020 | 17,584 | 4,214 | 1,645 | 352 |
+
+The local scan walks discovered Codex sessions and archives, Claude projects,
+Cursor transcripts, Pi sessions, Gemini CLI chat logs, Antigravity full
+transcripts, OpenCode databases and both generations of the T3 tool store.
+It includes subagent records when the providers write them into these stores.
+The same execution can appear in both T3 and a provider's history. A missing,
+encrypted, unlogged or unsupported store has no coverage here. The tool
+extractor recognizes common literal shell syntax and statically visible
+heredocs. It does not resolve shell expansion, read historical script paths,
+or replay commands. CSVs contain inferred feature names and tool metadata,
+with command bodies and outputs excluded.
+
+The local scan recovered 18,647 source bodies. `pathlib` and `json` appeared
+in 8,380 and 6,272 of them. The public scan recovered 7,185 source bodies,
+with `sys`, `json`, `numpy` and `pandas` common. The pinned public export
+contains 52,104 trials. See the [Terminal-Bench 2.0 trajectory dataset](https://huggingface.co/datasets/yoonholee/terminalbench-trajectories/tree/04e8940f5b6736a7ce8d22224fe2f2af74163ed2)
+and the [original leaderboard submission dataset](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard).
+
+Astra ran the exact Rust literal recognizer over source as inert input. In
+the review snapshot it matched **3 of 27,735** detected local invocations and
+**13 of 26,820** public invocations. Actual runtime eligibility can be lower
+due to interpreter spelling, flags and environment. At 20 ms saved per hit,
+that is roughly **2 µs per local invocation** or **10 µs per public
+invocation**, before any overhead on misses. That is why the Bash integration
+routes ordinary scripts to CPython directly.
+
+For further outside validation, [SWE-bench's experiment archives](https://github.com/SWE-bench/experiments)
+provide other agent trajectories. [TraceLab](https://github.com/uw-syfi/TraceLab)
+provides real-world Codex and Claude timing and tool metadata, with sensitive
+tool inputs removed. [OpenAI's HumanEval](https://github.com/openai/human-eval)
+is useful for language correctness. Commands and startup distributions
+require a trace corpus in addition to function tests.
+
+## Where the time goes
+
+| Experiment | Measured result | What it includes |
+| --- | ---: | --- |
+| Bare ELF write and exit | 129 µs | Spawn, exec, fixed write, exit and wait |
+| Minimal Rust ELF | 140 µs | Same, plus validation and rendering of the literal |
+| Dynamic Rust launcher | 560 µs | Same literal through the original compatible launcher |
+| Static Rust launcher | 418 µs | Compatible launcher with static glibc and fat LTO |
+| CPython literal | 7.69 ms | Fresh interpreter, same literal |
+| CPython literal with `-S` | 6.07 ms | Python with site initialization disabled |
+| CPython JSON and static shim fallback | 13.04 ms and 13.73 ms | Same fresh script, with and without one extra exec |
+| Unix socket round trip | 2.5–4.6 µs | Resident request and reply only |
+| Warm CPython, file plus JSON | 0.33 ms vs 32.24 ms fresh | IPC plus script, reusing initialized interpreter state |
+| Ready disposable Python worker | 0.74 ms vs 14.37 ms fresh | Another JSON fixture, including worker exit and wait. Worker preparation took 0.78 ms separately |
+| Typed Rust file plus JSON, 731 KB | 1.88 ms vs 20.27 ms in CPython | Launch, read, parse, aggregate and exit, with matching results |
+| Byte scan, 11.77 MB | 0.36 ms with memchr vs 3.72 ms scalar | Warm scan on the same input, separate from parsing |
+
+Use comparisons within each experiment. CPU frequency and system load varied
+across runs. The minimal ELF omits CPython fallback, environment compatibility
+and full I/O error handling. The ready worker times exclude a fresh router
+process. The typed Rust experiment specializes the schema and operation.
+
+For short Python scripts, import and interpreter startup dominate. The warm
+literal benchmark measured about 7 µs to compile and 0.39 µs to evaluate
+an assignment. The warm JSON fixture took 46 µs to compile and 60 µs to
+evaluate. At 100,000 integer iterations, locals in a function took about
+5.04 ms compared with 9.51 ms at module scope. Enabling the installed
+experimental JIT made the tested short jobs and 10M-iteration loop slower.
+Running with `-S` changes site initialization, so the launcher does not
+silently add it. [CPython command-line reference](https://docs.python.org/3/using/cmdline.html)
+
+The 731 KB JSON experiment saw 57,357 allocation requests with a generic
+DOM, 141 with a typed borrowed vector, and 130 with a streaming typed visitor.
+The streaming visitor requested about 1.9 KB cumulatively beyond the input
+buffer, compared with 6.4 MB for the DOM. The tested SIMD JSON parser was
+slower than typed Serde on this workload even though hardware counters
+showed fewer branches. Keep data typed, avoid materializing unused fields,
+and profile the remaining scan before choosing a SIMD implementation.
+[simdjson research](https://simdjson.org/publications/)
+
+The machine's direct `bash -lc` experiment spent about 81 ms even on an
+empty command under the tested startup environment. In a separate eight-run
+sample through the actual Codex exec tool, median end-to-end time was
+43.5 ms for CPython with login enabled and 36.5 ms with it disabled. The
+static Rust literal was 26 ms and 17 ms. Shell/tool setup is a measurable
+part of the critical path. The standalone and tool measurements used
+different shell environments.
+
+## Architecture decision
+
+Keep venv, arbitrary scripts, subprocess behavior and third-party packages
+on the real interpreter by default. A replacement bytecode VM or JIT would
+need broad compatibility work while leaving shell and launch overhead in
+place. Use static Rust for bounded native operations. For a broad gain on
+one-off Python scripts, the next experiment is an explicitly enabled warm
+runner with an initialized, single-threaded parent and disposable children.
+Measure full client-to-reap time and compare cold and warm paths. Start with
+the same working directory, descriptors and environment contract, then
+test changes to import paths, startup hooks, local modules, signals and
+concurrent jobs. Each forked child still inherits interpreter startup and
+preloaded module state. [CPython multiprocessing forkserver documentation](https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods)
+
+## Reproduce
+
+Run `cargo test` for lexical tests and differential comparisons of stdout,
+stderr, input, files, module execution, signals, PATH selection and the
+fallback error interface. The tests need Python and Bash on PATH.
+
+For the launcher benchmark, build normally and then again with the static
+flags in the README and `CARGO_TARGET_DIR=target/static`. Run
+`python benchmarks/launch.py --cpu 2 --samples 100`. The harness verifies
+output before measuring, interleaves configurations and writes raw samples.
+The [launch driver](benchmarks/launch.py), [process experiment](benchmarks/kernel/NOTES.md),
+[warm worker experiment](benchmarks/interpreter/ready.py), and
+[JSON benchmark](benchmarks/json/compare.py) record methods and fixtures.
+
+Run `python audit.py` to refresh the local CSVs. For the public scan, fetch
+both Parquet files from the pinned revision above, verify the hashes below,
+and pass both paths to `python audit.py --terminalbench <shard0> <shard1>`
+in an environment with PyArrow. The public export goes to separate CSVs.
+
+| Shard | SHA-256 |
+| --- | --- |
+| `train-00000-of-00002.parquet` | `e95bc8dc9f3e1b2f3c6c383d0a060064205d87e93e9ac9541847d1c511effdfa` |
+| `train-00001-of-00002.parquet` | `00d61614054bedcbadda9974cef30fe1e07d1701e7126edfa210f99840ae99b2` |
+
+## Native file plans
+
+The file-mode benchmark ran the static launcher and an equivalent CPython
+program using built-in binary `open()`, `bytes.count()` and `bytes.replace()`.
+It verified exact stdout equality before each timed configuration. On CPU 2,
+50 randomized launches per configuration included startup, OS page-cache
+reads, output drained into the parent over a pipe, and process cleanup.
+
+| Operation | CPython | pr-ython |
+| --- | ---: | ---: |
+| Copy 4 KiB | 8.07 ms | 0.51 ms |
+| Count across 16 files in one process | 8.41 ms | 0.54 ms |
+| Copy 8 MiB | 16.51 ms | 5.43 ms |
+| Count a byte in 8 MiB | 16.18 ms | 2.34 ms |
+| Replace a byte string in 8 MiB | 26.38 ms | 8.77 ms |
+
+The [piped results](benchmarks/files-pipe.csv) include all samples. The
+[redirected-output run](benchmarks/files.csv) used 80 launches and has
+lower transfer cost, especially for copying. To reproduce:
+
+```sh
+python benchmarks/files.py --cpu 2 --samples 50 --pipe --output benchmarks/files-pipe.csv
+```
+
+[Cloudflare Code Mode](https://developers.cloudflare.com/agents/tools/codemode/how-it-works/)
+suggested grouping several operations behind one discoverable interface.
+[Static Hermes](https://github.com/meta/hermes/blob/static_h/README.md)
+suggested checking a restricted representation before execution. Here the
+launcher turns the whole argument list into a Rust enum plan, validates
+operand shapes, then dispatches to already-compiled file operations.
+There is no source compiler or sandbox in file mode. The fixed-size counting
+buffer also avoids a file-sized allocation. The 8 MiB copy and replace
+measurements include actual delivery of the output to another process.
+
+### Optimization passes and lower bounds
+
+The [paired harness](benchmarks/hill.py) ran baseline and candidate next to
+each other on the same pinned core, randomized case and binary order, and
+drained stdout. It checked exact output against Python byte operations before
+timing. Fixtures include tiny, sparse, dense, expanding, deleting and
+no-match inputs. The original file benchmark was kept intact. A same-binary
+control showed that differences on sub-millisecond cases can be noisy.
+
+| Selected large cases | Before | After | Median paired ratio |
+| --- | ---: | ---: | ---: |
+| Dense one-byte replacement | 36.73 ms | 10.68 ms | 0.284 |
+| Sparse multi-byte replacement | 8.74 ms | 7.76 ms | 0.864 |
+| Growing multi-byte replacement | 17.34 ms | 15.64 ms | 0.900 |
+| Sparse file copy | 4.47 ms | 3.84 ms | 0.857 |
+| No-match replacement | 8.60 ms | 8.43 ms | 0.999 |
+
+The final comparison used 40 paired launches per case. The paired ratio is
+the median of per-pair ratios. It can differ from dividing the two displayed
+medians. The accepted changes are in-place one-byte substitution and a
+64 KiB stdout buffer. In-place compaction and an unconditional byte select
+were tested and reverted. [Decision log](benchmarks/hill/decision.tsv) ·
+[Final raw samples](benchmarks/hill/final.csv)
+
+**Exact counting is optimal in the byte-observation model.** If any position
+is unobserved, change only that position from a different byte to the target
+byte or vice versa. All observations stay the same and the correct count
+changes, so a correct algorithm must observe all n byte positions when no
+trusted index is available. With at most W bytes per observation, at least
+ceil(n/W) observations are required. The streaming counter reads every byte
+once and uses constant auxiliary space.
+
+**Single-byte replacement also has a tight linear work bound** for a
+materialized output. An adversary can change an unread byte between two
+different non-target values, changing the correct output. Thus it requires
+n input-byte observations in the worst case and n output bytes. The
+specialized path transforms one existing byte buffer in a single pass and
+emits it once. This proves asymptotic optimality in that model. Absolute
+elapsed time remains hardware- and workload-dependent, including cache
+state, transfer destination, kernel work, and scheduling.
+
+### Assembly-guided pass
+
+On a further 40-pair run, dense 8 MiB replacement went from 16.30 ms to
+11.96 ms (median paired ratio 0.740, 40/40 wins). Dense copy went from
+6.59 ms to 5.96 ms (39/40 wins), and 8 MiB no-match replacement from 12.90 ms
+to 12.11 ms (38/40 wins). These are within-run comparisons against the
+previous optimized build. Absolute timings varied since the earlier
+experiment. Sparse copy was effectively flat.
+
+[Original assembly](benchmarks/assembly/scalar.txt) shows a byte comparison,
+conditional jump and reload of replacement bytes through references.
+Loading both operands into local values and expressing the update as a
+select produced SSE2 compares and mask selects on 32 bytes per loop
+iteration, with a scalar tail. It requires no target-specific code in the
+Rust source. [Updated assembly](benchmarks/assembly/vector.txt)
+
+After vectorizing, profiling the dense replacement fixture with stdout
+redirected to /dev/null found that the Rust stdout line-buffer scan
+(`memrchr_aligned`) represented 42% of sampled user cycles. File payloads
+now go through a byte-buffered duplicate of the stdout descriptor, bypassing
+the redundant newline scan. The symbol fell below the 3% reporting threshold
+on the follow-up profile. The profile measured user cycles, while the paired
+benchmark captured wall time with a draining pipe. [Before profile](benchmarks/assembly/profile.txt) ·
+[After profile](benchmarks/assembly/profile-final.txt) ·
+[Raw paired timings](benchmarks/assembly/paired.csv)
+
+### Python integer expressions
+
+A paired file experiment added a staging buffer to group replacement output.
+It was 5.6% slower on the expanding case by median paired ratio and won
+only 1 of 25 runs. It was reverted. [Raw staging trial](benchmarks/assembly/staging-rejected.csv)
+
+Inline Python now has a checked integer expression path for sizing, offsets,
+signed bucket arithmetic, and batches of small calculations. The benchmark
+was pinned to CPU 2, compared exact stdout first, and randomized 80 launches
+per variant. Times include process startup and piped output.
+
+| Inline workload | CPython | pr-ython |
+| --- | ---: | ---: |
+| Capacity calculation | 13.532 ms | 0.861 ms |
+| Signed quotient and remainder | 13.455 ms | 0.880 ms |
+| 100 printed expressions | 14.802 ms | 0.914 ms |
+| Arbitrary-precision exponentiation via fallback | 13.521 ms | 13.897 ms |
+
+[Driver](benchmarks/math_startup.py) · [Raw arithmetic samples](benchmarks/math-startup.csv)
+
+### Complex reductions and resource metrics
+
+[Theo's Lust Lang](https://github.com/t3dotgg/lust-lang) uses rustc as a
+behavioral oracle for a constrained language subset. Here CPython is the
+oracle for accepted Python snippets and the reference file operation.
+The benchmark checks exact stdout before timing, then randomizes 18
+launches per case on CPU 2. The small C launcher uses `wait4` so peak RSS
+is measured without inheriting the Python driver's large resident heap.
+Its `/usr/bin/true` control reported 1,548 KiB, also the floor shown for
+pr-ython. Wall time includes launching and reaping the measured process.
+CPU time is user plus system time in that child. Peak RSS is per child.
+
+| Workload | CPython wall / CPU / peak RSS | pr-ython wall / CPU / peak RSS |
+| --- | --- | --- |
+| Range endpoints -2,500,000 to 10,000,000, step 3 | 46.69 ms / 46.28 ms / 11,854 KiB | 0.53 ms / 0.47 ms / ≤1,548 KiB at meter floor |
+| 16 MiB uniform byte histogram | 468.23 ms / 465.30 ms / 12,704 KiB | 13.02 ms / 12.74 ms / ≤1,548 KiB at meter floor |
+| 16 MiB skewed byte histogram | 577.39 ms / 575.14 ms / 12,706 KiB | 13.71 ms / 13.48 ms / ≤1,548 KiB at meter floor |
+
+The range path uses the arithmetic progression formula and takes a fixed
+number of checked integer operations after parsing. CPython iterates the
+range. The histogram is compared against a streaming `collections.Counter`
+loop with the same chunk size. Native throughput was about 1.17–1.23 GiB/s
+on these warm-cache 16 MiB fixtures. The histogram observes every byte and
+keeps 256 counters plus its fixed-size input buffer. The measured speedups
+apply to these reductions with these reference implementations.
+
+[Benchmark driver](benchmarks/complex.py) · [Process meter](benchmarks/measure-process.c) ·
+[All samples](benchmarks/complex.csv)
+
+### Native source-file pipeline
+
+The launcher opens a bounded source file, lowers supported statements
+directly to stack instructions with indexed locals, and evaluates those
+instructions in the same process. It requires no ahead-of-time build,
+external compiler, or persistent bytecode cache. Native eligibility is
+checked before stdout is committed.
+
+| Source file | CPython launch + execution | pr-ython launch + execution | Native parse + lower |
+| --- | ---: | ---: | ---: |
+| Capacity calculation | 14.412 ms | 1.098 ms | 0.506 µs |
+| 200 assignments | 15.846 ms | 1.099 ms | 30.636 µs |
+| JSON import, via fallback | 24.169 ms | 24.567 ms | — |
+
+Process timings are medians over 80 launches on CPU 2, randomized across
+configurations with piped stdout. The harness validates byte-for-byte
+output and runs each supported fixture with CPython off PATH. Phase timing
+is a separate release-mode measurement on the same pinned core, with
+4,900 iterations retained per workload. The phase calculation excludes
+file I/O, process startup and writing the final stdout bytes.
+
+[Harness](benchmarks/scripts.py) · [Raw samples](benchmarks/scripts.csv)
+
+```sh
+taskset -c 2 cargo test --release --locked measure_compile_and_execute -- --ignored --nocapture
+python benchmarks/scripts.py 2
+```
+
+### General native JSON scripts and python3
+
+The 0.2 launcher uses the native lexer, name resolver and tree interpreter for
+supported scripts. The benchmark exercises unmodified Python source with
+`json.loads`, `Path.read_text`, nested field access, `len` and `json.dumps`.
+It first verifies identical output from the same source with CPython absent
+from PATH. The recorded run interleaves 40 launches of each configuration
+on CPU 2 and drains stdout into the parent.
+
+| Dataset | CPython | Before UTF-8 and key changes | Current pr-ython |
+| --- | ---: | ---: | ---: |
+| 285 bytes | 14.457 ms | 1.313 ms | 1.330 ms |
+| 270,207 bytes | 17.244 ms | 6.686 ms | 5.275 ms |
+| 4,467,039 bytes | 69.998 ms | 97.332 ms | 71.279 ms |
+
+The parser scans UTF-8 source directly and borrows unescaped strings while
+tokenizing, avoiding a whole-document character array and temporary strings
+for ordinary keys and numbers. It converts byte offsets to Python character
+positions on errors. The decoder also shares repeated object keys within each
+document. The large dataset deliberately has recurring field names across
+records. The final result is about 27% faster than the inherited runtime
+on that dataset and roughly level with CPython in this test. The earlier
+source-file bytecode timings describe the previous launcher, not this
+tree interpreter.
+
+[Benchmark driver](benchmarks/json_scripts.py) ·
+[Final paired timings](benchmarks/json-scripts.csv) ·
+[UTF-8-only trial](benchmarks/json-utf8-paired.csv) ·
+[Key reuse trial](benchmarks/json-key-cache-paired.csv)
+
+### Allocation and teardown follow-up
+
+The initial large-file profile put roughly 28% of user-cycle samples in
+glibc's two leading allocation and free routines. Hash-table growth was
+visible too. Automatic native runs now let the OS reclaim the interpreter
+heap after flushing stdout and stderr. Automatic mode cannot open writable
+resources or launch subprocesses, and strict native runs still execute
+destructors. UTF-8 file decoding also reuses the input buffer. Its
+`errors='ignore'` path keeps genuine replacement characters in the source.
+
+The paired trials checked exact output with CPython off PATH, used a
+same-binary control, and varied object width, key reuse, Unicode, nested
+arrays, and input size. An experiment that staged object fields to
+pre-size the dictionary slowed the narrow and large-record workloads and
+was reverted. The final comparison used 40 interleaved launches per
+configuration, including startup and output delivery.
+
+| Workload | Prior pr-ython | Current pr-ython | CPython |
+| --- | ---: | ---: | ---: |
+| 285 bytes | 1.467 ms | 1.361 ms | 14.879 ms |
+| 270,207 bytes | 5.501 ms | 4.533 ms | 18.069 ms |
+| 4,467,039 bytes | 71.789 ms | 58.901 ms | 71.509 ms |
+
+Hardware counters on a separate large-file fixture, averaged over eight
+runs per build, showed about 29% fewer user cycles, 22% fewer retired user
+instructions, and 6% fewer page faults.
+
+[Before profile](benchmarks/json-hill/profile-before.txt) ·
+[Hardware counters](benchmarks/json-hill/perf-paired.txt) ·
+[Paired benchmark driver](benchmarks/json_hill.py) ·
+[Final CPython comparison](benchmarks/json-hill/cpython.csv)
+
+### Selective JSON validation
+
+The runtime now recognizes read-only Python reports with literal key and index
+lookups, array lengths, and simple prints. It validates the entire JSON
+document, tracks requested byte spans and counts, then constructs Python
+objects only for selected values. Malformed data, incompatible syntax,
+unresolved selections, and unsupported formats go through ordinary execution
+before any output. Repeated keys use the last value, including when a later
+object replaces the whole selected branch.
+
+| JSON workload | CPython | Prior pr-ython | Current pr-ython |
+| --- | ---: | ---: | ---: |
+| 285 bytes | 14.220 ms | 1.253 ms | 1.322 ms |
+| 270,207 bytes | 16.627 ms | 4.236 ms | 1.473 ms |
+| 4,467,039 bytes | 68.011 ms | 57.856 ms | 6.704 ms |
+
+The same script and fixtures were used with all three binaries. Median times
+include starting and reaping the process, reading the file, validating the
+input, and draining stdout. There were 40 randomized runs per configuration.
+On a separate large fixture, median peak RSS dropped from 67,692 KiB to
+7,872 KiB in 15 runs per runtime. A 65,536-row workload that iterated over
+every row retained the ordinary interpreter and ran in 52.73 ms versus
+52.89 ms before, in a separate 14-run comparison.
+
+The 4.47 MB end-to-end run is about 1,500 ps per input byte. The isolated
+in-memory validation and selection pass took 2.703 ms, or 605 ps per input
+byte, in 30 warm trials. Picoseconds normalize the metric for bulk
+processing. Even a sequential scan at an
+idealized 32 GB/s would take about 140 µs to traverse that input, before
+process launch, validation, or output. SIMD string-marker scanning and
+cursor dispatch changes were tested and reverted after they did not
+provide consistent gains.
+
+[Raw runtime comparison](benchmarks/json-projection/final-cpython.csv) ·
+[Peak RSS samples](benchmarks/json-projection/resources.tsv) ·
+[Paired shape tests](benchmarks/json-projection/first.csv) ·
+[Optimization decisions](benchmarks/json-projection/decision.tsv)
+
+### Range and JSON reductions
+
+For a nonempty `range(a, b, d)`, the element count is
+`1 + (abs(b - a) - 1) // abs(d)`. The endpoints determine `min`, `max`,
+and the arithmetic-series sum. `any` checks whether the first possible
+nonzero value is in bounds, and `all` checks whether zero is in bounds and
+on the stride. These paths do constant work for native integers, including
+ranges with more elements than Python's `len()` can return. Endpoint and
+sum arithmetic use widened integers. Assembly inspection showed indirect
+calls to `__divti3` and `__modti3` for length and membership. The final
+build uses hardware division on unsigned magnitudes and inlines length
+into the reducers. The magnitude of the distance between two signed 64-bit
+integers fits in an unsigned 64-bit integer.
+
+Recognized JSON scripts combine integer `sum`, `min`, and `max` over the
+same array, including aggregates over a field of each record. The scanner
+keeps an accumulator per request and respects last-key-wins semantics.
+Parsing common signed integers in one pass improved the paired median by
+26% on the numeric array and 8% on the large record report compared with
+the first streaming build. Unsupported inputs go through ordinary execution
+before output. Exact validation of fresh JSON has a worst-case lower bound
+of Ω(bytes). Any unexamined byte in a long string could be an invalid
+unescaped control character.
+
+Median wall times from 30 randomized, interleaved launches per interpreter
+on CPU 2 of an Intel Core Ultra 7 255H, with CPython 3.15.2. Each workload
+uses the same source and input across all three executables. The benchmark
+checks exact stdout and runs both pr-ython builds with CPython off `PATH`
+before sampling.
+
+| Workload | CPython | Prior pr-ython | Current pr-ython |
+| --- | ---: | ---: | ---: |
+| `max(range(8_000_000))` | 74.236 ms | 236.204 ms | 1.396 ms |
+| `all(range(1, 20_000_001))` | 100.841 ms | 370.644 ms | 1.383 ms |
+| `sum(range(8_000_000))` | 42.645 ms | 1.337 ms | 1.235 ms |
+| JSON, 262,144 integers | 36.634 ms | 26.646 ms | 4.554 ms |
+| JSON, 4,096 records | 18.906 ms | 7.027 ms | 1.961 ms |
+| JSON, 65,536 records | 88.924 ms | 99.145 ms | 11.181 ms |
+| JSON, 4,096 floats | 15.146 ms | 1.811 ms | 1.773 ms |
+
+Peak RSS in a separate 15-run comparison fell from 186.3 MiB to 3.1 MiB
+for range extrema and from 66.8 MiB to 8.2 MiB for the large JSON record
+report. Seven existing JSON projection cases had paired median time ratios
+between 0.980 and 1.026 versus the prior executable.
+
+[Benchmark driver](benchmarks/reductions.py) ·
+[Raw timings](benchmarks/reductions/final.csv) ·
+[Single-pass trial](benchmarks/reductions/single-pass.csv) ·
+[Peak RSS and CPU times](benchmarks/reductions/resources.tsv) ·
+[Projection regression check](benchmarks/reductions/projections.csv)

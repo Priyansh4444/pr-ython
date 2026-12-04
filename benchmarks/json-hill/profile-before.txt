@@ -1,0 +1,44 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 3  of event 'cpu_atom/cycles/u'
+# Event count (approx.): 374997
+#
+# Overhead  Command  Shared Object         Symbol                
+# ........  .......  ....................  ......................
+#
+    33.33%  taskset  ld-linux-x86-64.so.2  [.] 0x0000000000008ffb
+    33.33%  taskset  ld-linux-x86-64.so.2  [.] 0x000000000000aebd
+    33.33%  taskset  libc.so.6             [.] 0x00000000000a7750
+
+
+# Samples: 5K of event 'cpu_core/cycles/u'
+# Event count (approx.): 3815494744
+#
+# Overhead  Command   Shared Object         Symbol                                                                                                                                               
+# ........  ........  ....................  .....................................................................................................................................................
+#
+    16.34%  pr-ython  pr-ython              [.] <pr_ython::py::json::Decoder>::value
+    13.92%  pr-ython  pr-ython              [.] _int_free_chunk
+    13.80%  pr-ython  pr-ython              [.] __libc_malloc2
+    10.16%  pr-ython  [unknown]             [k] 0000000000000000
+     5.43%  pr-ython  pr-ython              [.] <indexmap::map::IndexMap<pr_ython::py::value::Key, pr_ython::py::value::Value, foldhash::fast::FixedState>>::insert_full
+     5.00%  pr-ython  pr-ython              [.] <hashbrown::raw::RawTable<usize>>::reserve_rehash::<indexmap::inner::get_hash<pr_ython::py::value::Key, pr_ython::py::value::Value>::{closure#0}>
+     4.68%  pr-ython  pr-ython              [.] <indexmap::inner::Core<pr_ython::py::value::Key, pr_ython::py::value::Value>>::push_entry
+     3.48%  pr-ython  pr-ython              [.] _int_free_create_chunk
+     3.06%  pr-ython  pr-ython              [.] _int_malloc
+     2.84%  pr-ython  pr-ython              [.] core::ptr::drop_glue::<pr_ython::py::value::Value>
+     2.55%  pr-ython  pr-ython              [.] _int_free_merge_chunk
+     2.50%  pr-ython  pr-ython              [.] sysmalloc
+     2.39%  pr-ython  pr-ython              [.] <pr_ython::py::json::Decoder>::string
+     2.04%  pr-ython  pr-ython              [.] realloc
+     1.32%  pr-ython  pr-ython              [.] free
+     1.17%  pr-ython  pr-ython              [.] pr_ython::py::value::hash_value::<foldhash::fast::FoldHasher>
+     1.06%  pr-ython  pr-ython              [.] malloc
+
+
+#
+# (Tip: If you have debuginfo enabled, try: perf report -s sym,srcline)
+#

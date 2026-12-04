@@ -1,0 +1,12 @@
+file_json fresh 14.3749 0.0 50
+file_json fresh_jit 14.5926 0.0 50
+file_json ready 0.7374 0.7841 50
+file_json ready_jit 1.3971 20.1833 50
+loop_100k fresh 12.6476 0.0 50
+loop_100k fresh_jit 12.8899 0.0 50
+loop_100k ready 4.3014 0.7312 50
+loop_100k ready_jit 5.3575 20.5412 50
+loop_10m fresh 639.8967 0.0 16
+loop_10m fresh_jit 771.7664 0.0 16
+loop_10m ready 876.4344 1.1103 16
+loop_10m ready_jit 770.9677 38.026 16

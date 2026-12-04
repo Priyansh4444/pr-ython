@@ -1,0 +1,29 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 3  of event 'cpu_atom/cycles/u'
+# Event count (approx.): 366199
+#
+# Overhead  Command  Shared Object         Symbol                
+# ........  .......  ....................  ......................
+#
+    34.13%  taskset  ld-linux-x86-64.so.2  [.] 0x000000000000ad77
+    34.13%  taskset  ld-linux-x86-64.so.2  [.] 0x0000000000017bf1
+    31.73%  taskset  libc.so.6             [.] 0x000000000017a609
+
+
+# Samples: 475  of event 'cpu_core/cycles/u'
+# Event count (approx.): 141747618
+#
+# Overhead  Command   Shared Object         Symbol                                                                                
+# ........  ........  ....................  ......................................................................................
+#
+    42.40%  pr-ython  pr-ython              [.] core::slice::memchr::memrchr_aligned
+    38.50%  pr-ython  pr-ython              [.] pr_ython::files::run
+
+
+#
+# (Tip: To see call chains by final symbol taking CPU time (bottom up) use perf report -G)
+#

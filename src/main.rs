@@ -1,0 +1,453 @@
+mod files;
+mod py;
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, Metadata};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+/// Largest script or stdin program the native runtime accepts.
+const SOURCE_LIMIT: u64 = 8 << 20;
+
+struct Invocation {
+    source: Source,
+    argv: Vec<String>,
+    optimize: bool,
+}
+
+enum Source {
+    Command(String),
+    File(PathBuf),
+    Stdin,
+}
+
+fn main() -> ExitCode {
+    let mut invocation = env::args_os();
+    let launcher = PathBuf::from(invocation.next().unwrap_or_default());
+    let mut args: Vec<_> = invocation.collect();
+    let alias = match args.as_slice() {
+        [flag, name, ..] if flag == "--as" => match name.to_str() {
+            Some("python") => Some("python"),
+            Some("python3") => Some("python3"),
+            _ => {
+                eprintln!("error[PRY007]: expected --as python or --as python3");
+                return ExitCode::from(2);
+            }
+        },
+        _ => None,
+    };
+    if alias.is_some() {
+        args.drain(..2);
+    }
+    let interpreter = Interpreter {
+        launcher: &launcher,
+        alias,
+    };
+    if let [flag, operations @ ..] = args.as_slice()
+        && flag == "--files"
+    {
+        return files::run(operations);
+    }
+    if args == ["--cpython-path"] {
+        return print_cpython_path(&interpreter);
+    }
+    if let [flag, paths @ ..] = args.as_slice()
+        && flag == "--check"
+    {
+        return check_files(paths);
+    }
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--native"
+    {
+        return run_native_strict(rest);
+    }
+    if let Some(invocation) = parse_invocation(&args, false)
+        && native_environment()
+        && let Ok(request) = invocation.load(false)
+    {
+        if let Some(module) = py::leading_external_import(&request.source) {
+            if env::var_os("PR_YTHON_EXPLAIN").is_some() {
+                eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");
+            }
+        } else if !path_selects_venv(&interpreter) {
+            match py::run(request) {
+                py::Outcome::Exit(code) => std::process::exit(code),
+                py::Outcome::Fallback(reason) => {
+                    if env::var_os("PR_YTHON_EXPLAIN").is_some() {
+                        eprintln!("  note: pr-ython native runtime declined: {reason}");
+                    }
+                }
+            }
+        }
+    }
+    let error = exec_python(&interpreter, &args);
+    eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
+    eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
+    ExitCode::from(if error.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    })
+}
+
+/// Parse the CPython command line forms the native runtime handles.
+fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
+    let (optimize, args) = if strict && args.first().is_some_and(|arg| arg == "-O") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    let mut strings = args.iter().map(|arg| arg.to_str().map(str::to_owned));
+    let first = match strings.next() {
+        Some(arg) => Some(arg?),
+        None => None,
+    };
+    let (source, first) = match first.as_deref() {
+        Some("-c") => (Source::Command(strings.next()??), "-c".into()),
+        Some("-") if strict && !io::IsTerminal::is_terminal(&io::stdin()) => {
+            (Source::Stdin, "-".into())
+        }
+        None if strict && !io::IsTerminal::is_terminal(&io::stdin()) => {
+            (Source::Stdin, String::new())
+        }
+        Some(path) if !path.starts_with('-') => (Source::File(PathBuf::from(path)), first?),
+        _ => return None,
+    };
+    let mut argv = vec![first];
+    argv.extend(strings.collect::<Option<Vec<_>>>()?);
+    Some(Invocation {
+        source,
+        argv,
+        optimize,
+    })
+}
+
+impl Invocation {
+    fn load(self, strict: bool) -> io::Result<py::Request> {
+        let (mode, source) = match self.source {
+            Source::Command(code) => (py::Mode::Command, code),
+            Source::File(path) => {
+                let source = read_regular_text(&path, SOURCE_LIMIT)?;
+                (py::Mode::File(path), source)
+            }
+            Source::Stdin => {
+                let mut source = String::new();
+                io::stdin()
+                    .lock()
+                    .take(SOURCE_LIMIT + 1)
+                    .read_to_string(&mut source)?;
+                (py::Mode::Stdin, source)
+            }
+        };
+        if source.len() as u64 > SOURCE_LIMIT
+            || source.contains('\0')
+            || declares_other_encoding(&source)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected bounded UTF-8 Python source",
+            ));
+        }
+        Ok(py::Request {
+            mode,
+            source,
+            argv: self.argv,
+            optimize: self.optimize,
+            check_only: false,
+            strict,
+        })
+    }
+}
+
+fn declares_other_encoding(source: &str) -> bool {
+    source.lines().take(2).any(|line| {
+        let line = line.trim_start();
+        line.starts_with('#') && line.contains("coding") && {
+            let lower = line.to_ascii_lowercase();
+            !(lower.contains("utf-8") || lower.contains("utf8"))
+        }
+    })
+}
+
+fn run_native_strict(args: &[OsString]) -> ExitCode {
+    let Some(invocation) = parse_invocation(args, true) else {
+        eprintln!(
+            "error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -"
+        );
+        return ExitCode::from(2);
+    };
+    let request = match invocation.load(true) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("error[PRY006]: could not load the program: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match py::run(request) {
+        py::Outcome::Exit(code) => std::process::exit(code),
+        py::Outcome::Fallback(reason) => {
+            eprintln!("error[PRY006]: not runnable natively: {reason}");
+            eprintln!("  help: run pr-ython --cpython-path to locate the reference interpreter");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parse and statically check scripts without executing them.
+fn check_files(paths: &[OsString]) -> ExitCode {
+    let mut native = 0;
+    for path in paths {
+        let path = Path::new(path);
+        let verdict = match read_regular_text(path, SOURCE_LIMIT) {
+            Err(error) => format!("fallback\tunreadable: {error}"),
+            Ok(source) => {
+                let request = py::Request {
+                    mode: py::Mode::File(path.to_path_buf()),
+                    source,
+                    argv: vec![path.to_string_lossy().into_owned()],
+                    optimize: false,
+                    check_only: true,
+                    strict: false,
+                };
+                match py::run(request) {
+                    py::Outcome::Exit(_) => {
+                        native += 1;
+                        "candidate".to_string()
+                    }
+                    py::Outcome::Fallback(reason) => format!("fallback\t{reason}"),
+                }
+            }
+        };
+        println!("{}\t{verdict}", path.display());
+    }
+    eprintln!("{native}/{} passed static checks", paths.len());
+    ExitCode::SUCCESS
+}
+
+fn native_environment() -> bool {
+    !env::vars_os().any(|(name, _)| {
+        name.as_encoded_bytes().starts_with(b"PYTHON")
+            || matches!(
+                name.to_str(),
+                Some(
+                    "PR_YTHON_DISABLE"
+                        | "PR_YTHON_CPYTHON"
+                        | "FASTPYTHON_DISABLE"
+                        | "VIRTUAL_ENV"
+                        | "CONDA_PREFIX"
+                )
+            )
+    })
+}
+
+fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular script",
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a regular file of at most {limit} bytes"),
+        ));
+    }
+    let mut source = String::new();
+    file.take(limit + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("file exceeds {limit} bytes"),
+        ));
+    }
+    Ok(source)
+}
+
+fn cpython_paths(interpreter: &Interpreter<'_>, own_file: &Metadata) -> io::Result<Vec<PathBuf>> {
+    if let Some(configured) = env::var_os("PR_YTHON_CPYTHON").map(PathBuf::from) {
+        if !configured.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PR_YTHON_CPYTHON must be an absolute path",
+            ));
+        }
+        let file = fs::metadata(&configured)?;
+        if !file.is_file() || same_file(own_file, &file) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PR_YTHON_CPYTHON must point to a separate interpreter executable",
+            ));
+        }
+        return Ok(vec![configured]);
+    }
+
+    let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let cwd = env::current_dir().ok();
+    let absolute = |path: &Path| {
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            Some(cwd.as_ref()?.join(path))
+        }
+    };
+    let mut paths = Vec::new();
+    for name in interpreter.names() {
+        for directory in env::split_paths(&path) {
+            if let Some(directory) = absolute(&directory) {
+                let candidate = directory.join(name);
+                if !paths.contains(&candidate) {
+                    paths.push(candidate);
+                }
+            }
+        }
+    }
+    // exec supplies the selected path as argv[0]. A copied shim must continue
+    // down PATH from there so it cannot re-enter an earlier shim.
+    if let Some(launcher) = absolute(interpreter.launcher)
+        && let Some(index) = paths.iter().position(|candidate| *candidate == launcher)
+    {
+        paths.drain(..=index);
+    }
+    Ok(paths)
+}
+
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+struct Interpreter<'a> {
+    launcher: &'a Path,
+    alias: Option<&'static str>,
+}
+
+impl Interpreter<'_> {
+    fn names(&self) -> &'static [&'static str] {
+        match self
+            .alias
+            .or_else(|| self.launcher.file_name().and_then(OsStr::to_str))
+        {
+            Some("python") => &["python"],
+            Some("python3") => &["python3"],
+            _ => &["python", "python3"],
+        }
+    }
+}
+
+fn path_selects_venv(interpreter: &Interpreter<'_>) -> bool {
+    let Ok(own_file) = env::current_exe().and_then(fs::metadata) else {
+        return true;
+    };
+    let Ok(paths) = cpython_paths(interpreter, &own_file) else {
+        return true;
+    };
+    for path in paths {
+        let Ok(file) = fs::metadata(&path) else {
+            continue;
+        };
+        if !file.is_file() || file.permissions().mode() & 0o111 == 0 || same_file(&own_file, &file)
+        {
+            continue;
+        }
+        return path.parent().is_some_and(|directory| {
+            directory.join("pyvenv.cfg").is_file() || directory.join("../pyvenv.cfg").is_file()
+        });
+    }
+    false
+}
+
+fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
+    let result = (|| {
+        let own_path = env::current_exe()?;
+        let own_file = fs::metadata(&own_path)?;
+        let mut own_contents = None;
+        let interpreter = cpython_paths(selection, &own_file)?
+            .into_iter()
+            .find(|path| {
+                let Ok(file) = fs::metadata(path) else {
+                    return false;
+                };
+                if !file.is_file()
+                    || same_file(&own_file, &file)
+                    || file.permissions().mode() & 0o111 == 0
+                {
+                    return false;
+                }
+                if file.len() == own_file.len() {
+                    let contents = own_contents.get_or_insert_with(|| fs::read(&own_path).ok());
+                    if contents
+                        .as_ref()
+                        .is_some_and(|own| fs::read(path).is_ok_and(|other| other == *own))
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no executable python on PATH")
+            })?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(interpreter.as_os_str().as_bytes())?;
+        stdout.write_all(b"\n")
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error[PRY002]: pr-ython could not report a CPython path: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn exec_python(selection: &Interpreter<'_>, args: &[OsString]) -> io::Error {
+    let lookup = env::current_exe()
+        .and_then(fs::metadata)
+        .and_then(|own_file| cpython_paths(selection, &own_file).map(|paths| (own_file, paths)));
+    let (own_file, candidates) = match lookup {
+        Ok(search) => search,
+        Err(error) => return error,
+    };
+    let explain = env::var_os("PR_YTHON_EXPLAIN").is_some();
+    let mut failure = io::Error::new(io::ErrorKind::NotFound, "no Python executable on PATH");
+    for interpreter in candidates {
+        let file = match fs::metadata(&interpreter) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                failure = error;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if !file.is_file() || same_file(&own_file, &file) {
+            continue;
+        }
+        if explain {
+            describe_handoff(&interpreter);
+        }
+        let error = Command::new(interpreter).args(args).exec();
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {}
+            io::ErrorKind::PermissionDenied => failure = error,
+            _ => return error,
+        }
+    }
+    failure
+}
+
+fn describe_handoff(interpreter: &Path) {
+    eprintln!("  note: pr-ython is handing off to {interpreter:?}");
+    eprintln!(
+        "  help: to bypass pr-ython, invoke that executable with the original arguments and input"
+    );
+}

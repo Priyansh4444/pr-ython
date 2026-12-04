@@ -1,0 +1,31 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 3  of event 'cpu_atom/cycles/u'
+# Event count (approx.): 374997
+#
+# Overhead  Command  Shared Object         Symbol                
+# ........  .......  ....................  ......................
+#
+    33.33%  taskset  ld-linux-x86-64.so.2  [.] 0x000000000001c34e
+    33.33%  taskset  libc.so.6             [.] strncasecmp
+    33.33%  taskset  libc.so.6             [.] 0x000000000017898a
+
+
+# Samples: 1K of event 'cpu_core/cycles/u'
+# Event count (approx.): 1004987890
+#
+# Overhead  Command   Shared Object         Symbol                                                                                                                                                                                                                                                                                                                                                                                                                      
+# ........  ........  ....................  ............................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    53.56%  pr-ython  pr-ython              [.] <pr_ython::py::json_select::Cursor>::skip
+    26.33%  pr-ython  pr-ython              [.] <pr_ython::py::json_select::Cursor>::string
+     5.39%  pr-ython  pr-ython              [.] <pr_ython::py::json_select::Cursor>::visit
+     5.30%  pr-ython  pr-ython              [.] core::str::converts::from_utf8
+
+
+#
+# (Tip: For a higher level overview, try: perf report --sort comm,dso)
+#

@@ -1,0 +1,16 @@
+snippet,phase,median_us,p95_us
+print,parse_ast,4.848,5.451
+print,compile,7.085,9.244
+print,eval_code,0.388,0.570
+path+json,parse_ast,27.794,33.296
+path+json,compile,45.688,58.081
+path+json,eval_code,59.575,70.814
+loop_top,parse_ast,22.986,45.128
+loop_top,compile,37.514,68.086
+loop_top,eval_code,9513.624,9903.984
+loop_local,parse_ast,33.379,45.628
+loop_local,compile,42.915,69.806
+loop_local,eval_code,5044.271,5225.252
+loop_global,parse_ast,19.148,37.166
+loop_global,compile,23.841,47.880
+loop_global,eval_code,4371.170,6550.389

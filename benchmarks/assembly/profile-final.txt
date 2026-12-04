@@ -1,0 +1,29 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 4  of event 'cpu_atom/cycles/u'
+# Event count (approx.): 475000
+#
+# Overhead  Command  Shared Object         Symbol                
+# ........  .......  ....................  ......................
+#
+    50.34%  taskset  [unknown]             [k] 0000000000000000
+    26.32%  taskset  ld-linux-x86-64.so.2  [.] 0x0000000000010384
+    23.34%  taskset  libc.so.6             [.] 0x0000000000031620
+
+
+# Samples: 371  of event 'cpu_core/cycles/u'
+# Event count (approx.): 90547292
+#
+# Overhead  Command   Shared Object         Symbol                                                                                                                                                             
+# ........  ........  ....................  ...................................................................................................................................................................
+#
+    70.01%  pr-ython  pr-ython              [.] pr_ython::files::run
+     3.09%  pr-ython  [unknown]             [k] 0000000000000000
+
+
+#
+# (Tip: To add Node.js USDT(User-Level Statically Defined Tracing): perf buildid-cache --add `which node`)
+#

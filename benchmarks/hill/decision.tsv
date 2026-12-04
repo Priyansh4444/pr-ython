@@ -1,0 +1,7 @@
+attempt	hypothesis	primary paired result	verdict
+control	same binary measurement noise	dense replace 1.000×; tiny workloads 0.868–1.257×	control
+1	in-place single-byte substitution	dense replace 0.298×; 30/30 wins	kept
+2	in-place compaction for non-growing multi-byte replacements	sparse 0.927×, deletion 0.977×, misses 1.032×	reverted
+3	64 KiB output buffer	large copy 0.845–0.905×; 27–29/30 wins each	kept
+4	unconditional byte select to encourage vectorization	dense replace 0.993×; 20/36 wins	reverted
+confirmation	combined accepted changes against original	dense 0.284×; 40/40 wins; large copies 0.853–0.870×	confirmed

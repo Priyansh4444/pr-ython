@@ -1,0 +1,27 @@
+Rows 16; file bytes 2826
+scalar      2826 bytes        0.7 us    3887.2 MB/s sum 32
+memchr      2826 bytes        0.1 us   33247.1 MB/s sum 32
+dom      2826 bytes        9.5 us     296.9 MB/s sum 97
+typed      2826 bytes        2.3 us    1247.1 MB/s sum 97
+simd      2826 bytes        2.9 us     962.9 MB/s sum 97
+simd_fresh      2826 bytes        3.0 us     946.1 MB/s sum 97
+   CPython       16.4 us warm
+launch + read + parse + aggregate + exit median ms {'CPython': 20.529, 'dom': 0.968, 'typed': 0.785, 'simd_fresh': 0.626}
+Rows 4096; file bytes 730663
+scalar    730663 bytes      467.1 us    1564.4 MB/s sum 8192
+memchr    730663 bytes       33.7 us   21682.0 MB/s sum 8192
+dom    730663 bytes     7378.7 us      99.0 MB/s sum 2807730
+typed    730663 bytes      910.3 us     802.7 MB/s sum 2807730
+simd    730663 bytes     1202.6 us     607.6 MB/s sum 2807730
+simd_fresh    730663 bytes     1181.2 us     618.6 MB/s sum 2807730
+   CPython     5798.8 us warm
+launch + read + parse + aggregate + exit median ms {'CPython': 20.271, 'dom': 7.578, 'typed': 1.881, 'simd_fresh': 3.312}
+Rows 65536; file bytes 11769259
+scalar  11769259 bytes     3716.7 us    3166.6 MB/s sum 131072
+memchr  11769259 bytes      363.1 us   32409.4 MB/s sum 131072
+dom  11769259 bytes   121621.5 us      96.8 MB/s sum 716012210
+typed  11769259 bytes    10115.2 us    1163.5 MB/s sum 716012210
+simd  11769259 bytes    26647.3 us     441.7 MB/s sum 716012210
+simd_fresh  11769259 bytes    36004.4 us     326.9 MB/s sum 716012210
+   CPython    86757.3 us warm
+launch + read + parse + aggregate + exit median ms {'CPython': 160.379, 'dom': 120.599, 'typed': 19.35, 'simd_fresh': 60.091}

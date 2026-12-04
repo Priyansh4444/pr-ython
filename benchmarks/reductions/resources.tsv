@@ -1,0 +1,10 @@
+workload	implementation	wall_ns	cpu_ns	peak_rss_kib
+range_extrema_8m	cpython	84472035	83284000	11964
+range_extrema_8m	prior	311893616	308844000	190776
+range_extrema_8m	current	1254323	1167000	3136
+json_integers_256k	cpython	61034296	60333000	26364
+json_integers_256k	prior	46866260	46279000	17404
+json_integers_256k	current	7023443	6843000	4800
+json_records_64k	cpython	143757505	142431000	45888
+json_records_64k	prior	173793781	172715000	68360
+json_records_64k	current	18153135	17810000	8384

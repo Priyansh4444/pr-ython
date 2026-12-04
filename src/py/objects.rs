@@ -1,0 +1,292 @@
+//! Library objects: paths, files, regular expressions, subprocess results and similar.
+
+use super::value::{bytes_repr, str_repr, Dict, Value};
+use std::cell::RefCell;
+use std::fmt::Write;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+#[derive(Debug)]
+pub enum Obj {
+    Path(Rc<str>),
+    File(RefCell<FileObj>),
+    Pattern(Rc<Pattern>),
+    Match(MatchObj),
+    Completed(Completed),
+    Stat(Stat),
+    DictView(ViewKind, Rc<RefCell<Dict>>),
+    Stream(u8),
+    Hash(RefCell<HashState>),
+    Partial(Value, Vec<Value>, Vec<(Rc<str>, Value)>),
+    ItemGetter(Vec<Value>),
+    AttrGetter(Rc<str>),
+    Namespace(RefCell<Vec<(Rc<str>, Value)>>),
+    CsvWriter(Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    Keys,
+    Values,
+    Items,
+}
+
+#[derive(Debug)]
+pub struct FileObj {
+    pub path: Rc<str>,
+    pub mode: Rc<str>,
+    pub binary: bool,
+    pub reading: bool,
+    /// Entire contents for read mode, consumed from `pos`.
+    pub data: Vec<u8>,
+    pub pos: usize,
+    pub writer: Option<std::io::BufWriter<std::fs::File>>,
+    pub closed: bool,
+}
+
+#[derive(Debug)]
+pub struct Pattern {
+    pub source: Value,
+    pub flags: i64,
+    pub regex: fancy_regex::Regex,
+    pub group_names: Vec<Option<Rc<str>>>,
+}
+
+#[derive(Debug)]
+pub struct MatchObj {
+    pub text: Rc<str>,
+    /// Byte spans for each group.
+    pub groups: Vec<Option<(usize, usize)>>,
+    pub pattern: Rc<Pattern>,
+}
+
+impl MatchObj {
+    pub fn char_pos(&self, byte: usize) -> usize {
+        if self.text.is_ascii() {
+            byte
+        } else {
+            self.text[..byte].chars().count()
+        }
+    }
+
+    pub fn group(&self, index: usize) -> Value {
+        match self.groups.get(index).copied().flatten() {
+            Some((start, end)) => Value::str(&self.text[start..end]),
+            None => Value::None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Completed {
+    pub args: Value,
+    pub returncode: i64,
+    pub stdout: Value,
+    pub stderr: Value,
+}
+
+#[derive(Debug)]
+pub struct Stat {
+    pub size: i64,
+    pub mtime: f64,
+    pub mode: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum HashState {
+    Md5(md5::Md5),
+    Sha1(sha1::Sha1),
+    Sha256(sha2::Sha256),
+    Sha512(sha2::Sha512),
+}
+
+impl Obj {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Obj::Path(_) => "PosixPath",
+            Obj::File(f) => {
+                if f.borrow().binary {
+                    "_io.BufferedReader"
+                } else {
+                    "_io.TextIOWrapper"
+                }
+            }
+            Obj::Pattern(_) => "re.Pattern",
+            Obj::Match(_) => "re.Match",
+            Obj::Completed(_) => "CompletedProcess",
+            Obj::Stat(_) => "os.stat_result",
+            Obj::DictView(ViewKind::Keys, _) => "dict_keys",
+            Obj::DictView(ViewKind::Values, _) => "dict_values",
+            Obj::DictView(ViewKind::Items, _) => "dict_items",
+            Obj::Stream(_) => "_io.TextIOWrapper",
+            Obj::Hash(_) => "_hashlib.HASH",
+            Obj::Partial(..) => "functools.partial",
+            Obj::ItemGetter(_) => "operator.itemgetter",
+            Obj::AttrGetter(_) => "operator.attrgetter",
+            Obj::Namespace(_) => "types.SimpleNamespace",
+            Obj::CsvWriter(_) => "_csv.writer",
+        }
+    }
+
+    pub fn truthy(&self) -> bool {
+        match self {
+            Obj::DictView(_, d) => !d.borrow().map.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn hashable(&self) -> bool {
+        matches!(self, Obj::Path(_) | Obj::Pattern(_))
+    }
+
+    pub fn hash_into<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Obj::Path(p) => {
+                state.write_u8(11);
+                p.hash(state);
+            }
+            other => state.write_usize(other as *const Obj as usize),
+        }
+    }
+
+    pub fn str_string(&self) -> Option<String> {
+        match self {
+            Obj::Path(p) => Some(p.to_string()),
+            Obj::Completed(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn repr_into(&self, out: &mut String) {
+        match self {
+            Obj::Path(p) => {
+                out.push_str("PosixPath(");
+                str_repr(p, out);
+                out.push(')');
+            }
+            Obj::File(f) => {
+                let f = f.borrow();
+                out.push_str("<_io.TextIOWrapper name=");
+                str_repr(&f.path, out);
+                out.push_str(" mode=");
+                str_repr(&f.mode, out);
+                out.push_str(" encoding='UTF-8'>");
+            }
+            Obj::Pattern(p) => {
+                out.push_str("re.compile(");
+                p.source.repr_into(out, 0);
+                if p.flags & !32 != 0 {
+                    let _ = write!(out, ", re.{}", flag_names(p.flags));
+                }
+                out.push(')');
+            }
+            Obj::Match(m) => {
+                let (start, end) = m.groups[0].unwrap_or((0, 0));
+                let _ = write!(
+                    out,
+                    "<re.Match object; span=({}, {}), match=",
+                    m.char_pos(start),
+                    m.char_pos(end)
+                );
+                str_repr(&m.text[start..end], out);
+                out.push('>');
+            }
+            Obj::Completed(c) => {
+                out.push_str("CompletedProcess(args=");
+                c.args.repr_into(out, 0);
+                let _ = write!(out, ", returncode={}", c.returncode);
+                if !matches!(c.stdout, Value::None) {
+                    out.push_str(", stdout=");
+                    c.stdout.repr_into(out, 0);
+                }
+                if !matches!(c.stderr, Value::None) {
+                    out.push_str(", stderr=");
+                    c.stderr.repr_into(out, 0);
+                }
+                out.push(')');
+            }
+            Obj::DictView(kind, d) => {
+                let name = match kind {
+                    ViewKind::Keys => "dict_keys",
+                    ViewKind::Values => "dict_values",
+                    ViewKind::Items => "dict_items",
+                };
+                out.push_str(name);
+                out.push_str("([");
+                for (i, (k, v)) in d.borrow().map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    match kind {
+                        ViewKind::Keys => k.0.repr_into(out, 1),
+                        ViewKind::Values => v.repr_into(out, 1),
+                        ViewKind::Items => {
+                            out.push('(');
+                            k.0.repr_into(out, 1);
+                            out.push_str(", ");
+                            v.repr_into(out, 1);
+                            out.push(')');
+                        }
+                    }
+                }
+                out.push_str("])");
+            }
+            Obj::Stream(fd) => {
+                let name = match fd {
+                    0 => "<stdin>",
+                    1 => "<stdout>",
+                    _ => "<stderr>",
+                };
+                let _ = write!(out, "<_io.TextIOWrapper name='{name}' mode='{}' encoding='utf-8'>", if *fd == 0 { "r" } else { "w" });
+            }
+            Obj::Namespace(fields) => {
+                out.push_str("namespace(");
+                for (i, (k, v)) in fields.borrow().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
+                    out.push('=');
+                    v.repr_into(out, 1);
+                }
+                out.push(')');
+            }
+            Obj::Stat(s) => {
+                let _ = write!(out, "os.stat_result(st_mode={}, st_size={})", s.mode, s.size);
+            }
+            other => {
+                let _ = write!(out, "<{} object>", other.type_name());
+            }
+        }
+    }
+}
+
+fn flag_names(flags: i64) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [(2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE")] {
+        if flags & bit != 0 {
+            names.push(name);
+        }
+    }
+    names.join("|re.")
+}
+
+pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
+    if Rc::ptr_eq(a, b) {
+        return true;
+    }
+    match (&**a, &**b) {
+        (Obj::Path(x), Obj::Path(y)) => x == y,
+        (Obj::DictView(ViewKind::Keys, x), Obj::DictView(ViewKind::Keys, y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.map.len() == y.map.len() && x.map.keys().all(|k| y.map.contains_key(k))
+        }
+        _ => false,
+    }
+}
+
+pub fn bytes_to_repr(b: &[u8]) -> String {
+    let mut out = String::new();
+    bytes_repr(b, &mut out);
+    out
+}

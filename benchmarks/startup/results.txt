@@ -1,0 +1,6 @@
+pr-ython print   median   1.43 ms
+bun print        median   5.31 ms
+python3 print    median  16.98 ms
+pr-ython json    median   1.64 ms
+bun json         median   5.99 ms
+python3 json     median  28.23 ms

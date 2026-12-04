@@ -1,0 +1,7 @@
+/target
+__pycache__/
+*.pyc
+*.perf
+# Raw audit of this machine's agent sessions (private); public-*.csv are shareable.
+/tool-calls.csv
+/python-features.csv

@@ -1,0 +1,18 @@
+; /home/pronsh/.t3/scratch/2026-12-03-could-you-look-into-making-729739c9/src/files.rs:91
+   1f6ef:      	movdqu	(%r13,%rdi), %xmm2
+   1f6f6:      	movdqu	0x10(%r13,%rdi), %xmm3
+   1f6fd:      	movdqa	%xmm0, %xmm4
+   1f701:      	pcmpeqb	%xmm2, %xmm4
+   1f705:      	movdqa	%xmm0, %xmm5
+   1f709:      	pcmpeqb	%xmm3, %xmm5
+   1f70d:      	movdqa	%xmm1, %xmm6
+   1f711:      	pand	%xmm4, %xmm6
+   1f715:      	pandn	%xmm2, %xmm4
+   1f719:      	por	%xmm6, %xmm4
+   1f71d:      	movdqa	%xmm1, %xmm2
+   1f721:      	pand	%xmm5, %xmm2
+   1f725:      	pandn	%xmm3, %xmm5
+   1f729:      	por	%xmm2, %xmm5
+   1f72d:      	movdqu	%xmm4, (%r13,%rdi)
+   1f734:      	movdqu	%xmm5, 0x10(%r13,%rdi)
+   1f73b:      	addq	$0x20, %rdi
