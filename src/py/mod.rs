@@ -15,6 +15,7 @@ mod native;
 mod objects;
 mod parser;
 mod process;
+mod random;
 mod re;
 mod resolve;
 mod strindex;

@@ -131,6 +131,10 @@ stdlib! { interp;
         "QUOTE_NOTNULL" => Value::Int(super::csv::QUOTE_NOTNULL),
         "Error" => Value::ExcType(ExcKind::CsvError),
     },
+    "random" => [
+        seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
+        expovariate, Random,
+    ],
     "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep],
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
@@ -242,6 +246,7 @@ fn implemented_in_c(module: &str, func: &str) -> bool {
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
         "hashlib" => func != "new",
         "csv" => matches!(func, "reader" | "writer"),
+        "random" => matches!(func, "random" | "getrandbits"),
         _ => false,
     }
 }
@@ -289,6 +294,7 @@ fn module_function(
         "shutil" => super::fs::shutil_function(interp, func, args, kw),
         "glob" => glob_function(func, args, kw),
         "csv" => super::csv::function(interp, func, args, kw),
+        "random" => super::random::function(interp, func, &args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
@@ -468,6 +474,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::CsvReader(_) | Obj::CsvWriter(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
             super::csv::method(interp, o, name, &args, &kw)
         }
+        Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }

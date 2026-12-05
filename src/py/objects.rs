@@ -38,6 +38,7 @@ pub enum Obj {
     CsvWriter(super::csv::Writer),
     DictReader(RefCell<super::csv::DictReader>),
     DictWriter(super::csv::DictWriter),
+    Random(RefCell<Box<super::random::Mt>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +158,7 @@ impl Obj {
             Self::CsvWriter(_) => "_csv.writer",
             Self::DictReader(_) => "csv.DictReader",
             Self::DictWriter(_) => "csv.DictWriter",
+            Self::Random(_) => "random.Random",
         }
     }
 

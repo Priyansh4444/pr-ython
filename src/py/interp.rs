@@ -380,6 +380,8 @@ pub struct Interp {
     effects: Effects,
     /// Machine-code tier for hot numeric loops and functions.
     pub native: Option<Box<super::native::Jit>>,
+    /// The generator behind the `random` module's functions, seeded on first use.
+    pub rng: Option<Box<super::random::Mt>>,
 }
 
 enum Effects {
@@ -413,6 +415,7 @@ impl Interp {
             stdin_consumed: false,
             stdin_buffer: None,
             native: None,
+            rng: None,
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -3136,6 +3139,7 @@ fn address_repr(value: &Value) -> bool {
                     | Obj::CsvWriter(_)
                     | Obj::DictReader(_)
                     | Obj::DictWriter(_)
+                    | Obj::Random(_)
             )
         }
         _ => false,

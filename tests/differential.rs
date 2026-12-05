@@ -350,7 +350,7 @@ fn python3_errors_match_cpython() {
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
     let cases = [
-        ("random", "import random; print(random.Random(3).randint(1, 100))"),
+        ("struct", "import struct; print(struct.pack('<I', 7))"),
         ("datetime", "from datetime import date; print((date(2024, 3, 1) - date(2024, 2, 28)).days)"),
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
