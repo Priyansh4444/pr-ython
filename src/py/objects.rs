@@ -34,6 +34,10 @@ pub enum Obj {
     DataclassDecorator(bool, bool, bool, bool),
     /// functools.wraps(wrapped) waiting for the wrapper
     Wraps(Value),
+    CsvReader(RefCell<super::csv::Reader>),
+    CsvWriter(super::csv::Writer),
+    DictReader(RefCell<super::csv::DictReader>),
+    DictWriter(super::csv::DictWriter),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +47,21 @@ pub enum ViewKind {
     Items,
 }
 
+/// Where lines of a file end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnd {
+    /// At `\n` only: binary files, translated text and `newline='\n'`.
+    Newline,
+    /// Also at `\r\n` and a lone `\r`: text opened with `newline=''`.
+    Any,
+}
+
 #[derive(Debug)]
 pub struct FileObj {
     pub path: Rc<str>,
     pub mode: Rc<str>,
     pub binary: bool,
+    pub line_end: LineEnd,
     pub reading: bool,
     /// Entire contents for read mode, consumed from `pos`.
     pub data: Vec<u8>,
@@ -139,6 +153,10 @@ impl Obj {
             Self::Cached(..) => "functools._lru_cache_wrapper",
             Self::FieldSpec(_) => "Field",
             Self::DataclassDecorator(..) => "function",
+            Self::CsvReader(_) => "_csv.reader",
+            Self::CsvWriter(_) => "_csv.writer",
+            Self::DictReader(_) => "csv.DictReader",
+            Self::DictWriter(_) => "csv.DictWriter",
         }
     }
 

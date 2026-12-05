@@ -1,9 +1,6 @@
 //! Methods of `str` and `bytes`.
 
-use super::builtins::{
-    Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace,
-    take_kw,
-};
+use super::builtins::{Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw};
 use super::format::{format_value, pad_sections, take_balanced};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::value::{ExcKind, ExcObj, Key, Map, Value};

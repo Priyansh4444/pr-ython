@@ -421,6 +421,26 @@ fn python3_alias_and_path_shim_choose_python3_for_fallback() {
 }
 
 #[test]
+fn a_failed_write_before_any_effect_still_hands_off() {
+    // Opening for writing, writing a whole file, or removing one either happens or changes
+    // nothing, so a failure before any other effect leaves the run free to go to CPython,
+    // whose traceback includes its library frames and caret lines.
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("missing").join("file.txt");
+    for code in [
+        "import sys\nprint('before')\nopen(sys.argv[1], 'w')\n",
+        "import sys, pathlib\nprint('before')\npathlib.Path(sys.argv[1]).write_text('x')\n",
+        "import sys, os\nprint('before')\nos.remove(sys.argv[1])\n",
+    ] {
+        let expected = clean_command("python3").args(["-c", code]).arg(&missing).output().unwrap();
+        let actual = clean_command(BIN).args(["-c", code]).arg(&missing).output().unwrap();
+        assert_eq!(actual.status, expected.status, "{code}");
+        assert_eq!(actual.stdout, expected.stdout, "{code}");
+        assert_eq!(String::from_utf8_lossy(&actual.stderr), String::from_utf8_lossy(&expected.stderr), "{code}");
+    }
+}
+
+#[test]
 fn side_effects_run_natively_by_default_and_delegate_on_request() {
     let fixture = Fixture::new();
     let destination = fixture.0.join("output");

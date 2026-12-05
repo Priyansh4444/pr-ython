@@ -316,16 +316,24 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             Ok(Value::None)
         }
         _ => {
-            // The pattern-taking functions: positional count/maxsplit/flags raise DeprecationWarning.
-            let max_positional = match name {
-                "sub" | "subn" => 3,
-                "split" | "match" | "search" | "fullmatch" | "findall" | "finditer" => 2,
+            // The pattern-taking functions. Positional count, maxsplit and the flags after them
+            // raise DeprecationWarning; the matching functions take flags positionally.
+            let (max_positional, flags_position) = match name {
+                "sub" | "subn" => (3, None),
+                "split" => (2, None),
+                "match" | "search" | "fullmatch" | "findall" | "finditer" => (3, Some(2)),
                 _ => return unsupported(format!("re.{name}")),
             };
             if args.len() > max_positional {
-                return unsupported("re function with positional flags");
+                return unsupported("re function with positional count or maxsplit");
             }
-            let flags = int_arg(take_kw(&mut kw, "flags"), "flags")?;
+            let mut args = args;
+            let positional_flags = if flags_position == Some(args.len().saturating_sub(1)) { args.pop() } else { None };
+            let keyword_flags = take_kw(&mut kw, "flags");
+            if positional_flags.is_some() && keyword_flags.is_some() {
+                return unsupported("re flags given twice");
+            }
+            let flags = int_arg(positional_flags.or(keyword_flags), "flags")?;
             let mut args = args.into_iter();
             let Some(pattern) = args.next() else {
                 return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() missing required argument")));

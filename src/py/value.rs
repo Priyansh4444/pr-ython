@@ -265,6 +265,7 @@ exc_kinds! {
     StatisticsError => "statistics.StatisticsError", Some(ExcKind::ValueError);
     ShutilError => "shutil.Error", Some(ExcKind::OSError);
     SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
+    CsvError => "_csv.Error", Some(ExcKind::Exception);
 }
 
 impl ExcKind {

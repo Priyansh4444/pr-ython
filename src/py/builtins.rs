@@ -548,7 +548,7 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
             Err(error) => Err(error),
         };
     }
-    if !matches!(source, Value::Iter(_)) {
+    if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) {
         return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
     interp.next(source)?.or_else(|| default.cloned()).ok_or_else(stop_iteration)
@@ -1520,6 +1520,11 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                     };
                 }
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
+                Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
+                    if let Some(value) = super::csv::attr(interp, o, name)? {
+                        return Ok(value);
+                    }
+                }
                 _ => {}
             }
             if let Some(v) = super::modules::object_attr(interp, o, name)? {

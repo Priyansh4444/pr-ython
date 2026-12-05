@@ -97,6 +97,8 @@ pub enum Iter {
     Count(i64, i64),
     Islice(Value, i64, i64, i64, i64),
     Lines(Rc<Obj>),
+    /// A `csv.reader` or `csv.DictReader`, which keeps its own position.
+    Csv(Rc<Obj>),
     StdinLines(String, usize),
     Walk(Box<super::modules::WalkState>),
     /// A user object implementing `__next__`.
@@ -417,15 +419,31 @@ impl Interp {
     }
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
-    pub fn commit(&mut self) -> R<()> {
+    /// Fails, handing the program to `CPython`, when a side effect may not happen natively now.
+    fn may_commit(&self) -> R<()> {
         if let Some(reason) = super::value::unreproducible() {
             return unsupported(reason);
         }
         if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
+        Ok(())
+    }
+
+    pub fn commit(&mut self) -> R<()> {
+        self.may_commit()?;
         self.out.commit();
         Ok(())
+    }
+
+    /// Runs `operation`, which takes full effect or none, and commits only once it succeeds: a
+    /// failure leaves nothing to undo, so the program can still go to `CPython`, whose traceback
+    /// shows the library frames pr-ython does not.
+    pub fn commit_after<T>(&mut self, operation: impl FnOnce() -> R<T>) -> R<T> {
+        self.may_commit()?;
+        let value = operation()?;
+        self.out.commit();
+        Ok(value)
     }
 
     // -------------------------------------------------------------- errors
@@ -2162,6 +2180,7 @@ impl Interp {
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
                 Obj::File(_) => Iter::Lines(obj.clone()),
+                Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
                 Obj::Match(_) | Obj::Completed(_) | Obj::Stat(_) => {
                     return Err(Self::type_error(format!("'{}' object is not iterable", obj.type_name())));
@@ -2191,6 +2210,11 @@ impl Interp {
 
     pub fn next(&mut self, it: &Value) -> R<Option<Value>> {
         let Value::Iter(cell) = it else {
+            if let Value::Obj(obj) = it
+                && super::csv::is_reader(it)
+            {
+                return super::csv::next(self, obj);
+            }
             return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
         };
         let mut state = {
@@ -2293,6 +2317,7 @@ impl Interp {
                 Ok(None)
             }
             Iter::Lines(obj) => super::modules::file_readline(obj),
+            Iter::Csv(obj) => super::csv::next(self, obj),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
@@ -3046,7 +3071,18 @@ fn address_repr(value: &Value) -> bool {
     match value {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
         Value::Obj(obj) => {
-            matches!(&**obj, Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_))
+            matches!(
+                &**obj,
+                Obj::File(_)
+                    | Obj::Hash(_)
+                    | Obj::Partial(..)
+                    | Obj::ItemGetter(_)
+                    | Obj::AttrGetter(_)
+                    | Obj::CsvReader(_)
+                    | Obj::CsvWriter(_)
+                    | Obj::DictReader(_)
+                    | Obj::DictWriter(_)
+            )
         }
         _ => false,
     }

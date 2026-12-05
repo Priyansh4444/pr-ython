@@ -122,6 +122,15 @@ stdlib! { interp;
         "SameFileError" => Value::ExcType(ExcKind::SameFileError),
     },
     "glob" => [glob, iglob, escape, has_magic],
+    "csv" => [reader, writer, DictReader, DictWriter] {
+        "QUOTE_MINIMAL" => Value::Int(super::csv::QUOTE_MINIMAL),
+        "QUOTE_ALL" => Value::Int(super::csv::QUOTE_ALL),
+        "QUOTE_NONNUMERIC" => Value::Int(super::csv::QUOTE_NONNUMERIC),
+        "QUOTE_NONE" => Value::Int(super::csv::QUOTE_NONE),
+        "QUOTE_STRINGS" => Value::Int(super::csv::QUOTE_STRINGS),
+        "QUOTE_NOTNULL" => Value::Int(super::csv::QUOTE_NOTNULL),
+        "Error" => Value::ExcType(ExcKind::CsvError),
+    },
     "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep],
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
@@ -245,6 +254,7 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         "subprocess" => super::process::function(interp, func, args, kw),
         "shutil" => super::fs::shutil_function(interp, func, args, kw),
         "glob" => glob_function(func, args, kw),
+        "csv" => super::csv::function(interp, func, args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
@@ -400,6 +410,9 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
         }
         Obj::Stream(fd) => stream_method(interp, *fd, name, &args, &kw),
         Obj::Hash(h) => hash_method(h, name, &args, &kw),
+        Obj::CsvReader(_) | Obj::CsvWriter(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
+            super::csv::method(interp, o, name, &args, &kw)
+        }
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }

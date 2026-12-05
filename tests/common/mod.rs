@@ -11,7 +11,8 @@ pub fn reference_path() -> OsString {
     let kept: Vec<_> = env::split_paths(&path)
         .filter(|dir| {
             !["python3", "python"].iter().any(|name| {
-                fs::canonicalize(dir.join(name)).is_ok_and(|target| target.file_name().is_some_and(|file| file == "pr-ython"))
+                fs::canonicalize(dir.join(name))
+                    .is_ok_and(|target| target.file_name().is_some_and(|file| file == "pr-ython"))
             })
         })
         .collect();

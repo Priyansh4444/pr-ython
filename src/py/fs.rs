@@ -2,7 +2,7 @@
 
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
-use super::objects::{FileObj, Obj, Stat};
+use super::objects::{FileObj, LineEnd, Obj, Stat};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
 use std::borrow::Cow;
@@ -372,15 +372,18 @@ pub fn open_path(
     }
     check_encoding(encoding)?;
     let errors = errors_arg(errors)?;
-    let translate = match newline {
-        None | Some(Value::None) => true,
-        Some(Value::Str(s)) if matches!(&*s, "" | "\n") => false,
+    let (translate, line_end) = match newline {
+        None | Some(Value::None) => (true, LineEnd::Newline),
+        Some(Value::Str(s)) if matches!(&*s, "" | "\n") => {
+            (false, if s.is_empty() { LineEnd::Any } else { LineEnd::Newline })
+        }
         Some(_) => return unsupported("newline translation mode"),
     };
     let mut obj = FileObj {
         path: Rc::from(path),
         mode: Rc::from(mode),
         binary,
+        line_end,
         reading: kind == b'r',
         data: Vec::new(),
         pos: 0,
@@ -391,14 +394,13 @@ pub fn open_path(
         let data = read_file(interp, path)?;
         obj.data = if binary { data } else { decode_text(data, errors.as_deref(), translate)?.into_bytes() };
     } else {
-        interp.commit()?;
         let mut options = fs::OpenOptions::new();
         match kind {
             b'w' => options.write(true).create(true).truncate(true),
             b'a' => options.append(true).create(true),
             _ => options.write(true).create_new(true),
         };
-        let handle = options.open(path).map_err(|e| Interp::os_error(&e, path))?;
+        let handle = interp.commit_after(|| options.open(path).map_err(|e| Interp::os_error(&e, path)))?;
         obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
     }
     Ok(Value::Obj(Rc::new(Obj::File(RefCell::new(obj)))))
@@ -458,6 +460,18 @@ fn line_len(data: &[u8]) -> usize {
     memchr::memchr(b'\n', data).map_or(data.len(), |i| i.saturating_add(1))
 }
 
+/// The length of the next line of a file.
+fn file_line_len(line_end: LineEnd, data: &[u8]) -> usize {
+    if line_end == LineEnd::Newline {
+        return line_len(data);
+    }
+    match memchr::memchr2(b'\r', b'\n', data) {
+        None => data.len(),
+        Some(i) if data.get(i) == Some(&b'\r') && data.get(i.saturating_add(1)) == Some(&b'\n') => i.saturating_add(2),
+        Some(i) => i.saturating_add(1),
+    }
+}
+
 fn remaining_file(file: &FileObj) -> R<&[u8]> {
     file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))
 }
@@ -474,7 +488,8 @@ pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
     let mut file = readable_file(file)?;
     let binary = file.binary;
-    let line = read_file_slice(&mut file, line_len)?;
+    let line_end = file.line_end;
+    let line = read_file_slice(&mut file, |rest| file_line_len(line_end, rest))?;
     Ok((!line.is_empty()).then(|| bytes_or_text(binary, line)))
 }
 
@@ -501,11 +516,15 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
         "read" | "readline" | "readlines" => {
             let mut file = readable_file(file)?;
             let binary = file.binary;
+            let line_end = file.line_end;
             if name == "readlines" {
-                let lines = remaining_file(&file)?
-                    .split_inclusive(|b| *b == b'\n')
-                    .map(|line| bytes_or_text(binary, line))
-                    .collect();
+                let mut rest = remaining_file(&file)?;
+                let mut lines = Vec::new();
+                while !rest.is_empty() {
+                    let (line, tail) = rest.split_at(file_line_len(line_end, rest));
+                    lines.push(bytes_or_text(binary, line));
+                    rest = tail;
+                }
                 file.pos = file.data.len();
                 return Ok(Value::list(lines));
             }
@@ -519,7 +538,7 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
                 None
             };
             let data = read_file_slice(&mut file, |rest| match size {
-                _ if name == "readline" => line_len(rest),
+                _ if name == "readline" => file_line_len(line_end, rest),
                 Some(n) if n >= 0 => {
                     let n = usize::try_from(n).unwrap_or(usize::MAX);
                     if binary { n.min(rest.len()) } else { super::builtins::byte_offset(text_file_slice(rest), n) }
@@ -600,9 +619,9 @@ fn stat_at(path: &str, follow: bool) -> R<Value> {
     metadata(path, follow).map(|m| stat_value(&m)).map_err(|e| Interp::os_error(&e, path))
 }
 
+/// A file system change made by one call that either succeeds or changes nothing.
 fn fs_change(interp: &mut Interp, path: &str, operation: impl FnOnce() -> std::io::Result<()>) -> R<Value> {
-    interp.commit()?;
-    operation().map(|()| Value::None).map_err(|e| Interp::os_error(&e, path))
+    interp.commit_after(|| operation().map(|()| Value::None).map_err(|e| Interp::os_error(&e, path)))
 }
 
 /// Where a file system operation failed: the error and the path it names.
@@ -650,8 +669,7 @@ fn path_mkdir(path: &str, parents: bool, exist_ok: bool) -> FsResult {
 }
 
 fn rename(interp: &mut Interp, from: &str, to: &str) -> R<()> {
-    interp.commit()?;
-    fs::rename(from, to).map_err(|e| Interp::os_error2(&e, from, Some(to)))
+    interp.commit_after(|| fs::rename(from, to).map_err(|e| Interp::os_error2(&e, from, Some(to))))
 }
 
 pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -764,7 +782,8 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
                 _ => return Err(Interp::exc_inexact(ExcKind::TypeError, "missing data argument")),
             };
             let count = int_size(count)?;
-            fs_change(interp, path, || fs::write(path, bytes))?;
+            let mut file = interp.commit_after(|| fs::File::create(path).map_err(|e| Interp::os_error(&e, path)))?;
+            file.write_all(&bytes).map_err(|e| Interp::os_error(&e, path))?;
             Ok(count)
         }
         _ => unsupported("Path I/O method"),
@@ -810,9 +829,10 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
         }
         "symlink_to" | "hardlink_to" => {
             let target = one_path(args, name)?;
-            interp.commit()?;
-            let result = if name == "symlink_to" { symlink(&target, path) } else { fs::hard_link(&target, path) };
-            result.map(|()| Value::None).map_err(|e| Interp::os_error2(&e, &target, Some(path)))
+            interp.commit_after(|| {
+                let result = if name == "symlink_to" { symlink(&target, path) } else { fs::hard_link(&target, path) };
+                result.map(|()| Value::None).map_err(|e| Interp::os_error2(&e, &target, Some(path)))
+            })
         }
         "chmod" => {
             let [mode] = exact_args(args, name)?;

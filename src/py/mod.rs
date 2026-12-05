@@ -4,6 +4,7 @@
 mod ast;
 mod builtins;
 mod classes;
+mod csv;
 mod format;
 mod fs;
 mod interp;
@@ -95,22 +96,23 @@ const ATTRS: &[&str] = &[
     "center", "check_returncode", "chmod", "clear", "close", "closed", "cmd", "code", "colno", "conjugate", "copy",
     "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard",
     "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs",
-    "expanduser", "extend", "fget", "filename", "filename2", "fileno", "find", "findall", "finditer", "flags", "flush",
-    "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group", "groupdict", "groups",
-    "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection", "intersection_update",
-    "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii",
-    "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isprintable", "isspace",
-    "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "lineno", "ljust",
-    "lower", "lstat", "lstrip", "maketrans", "match", "mkdir", "mode", "most_common", "move_to_end", "msg", "name",
-    "numerator", "open", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "pos", "re",
-    "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove",
-    "removeprefix", "removesuffix", "rename", "replace", "resolve", "returncode", "reverse", "rfind", "rglob", "rindex",
-    "rjust", "rmdir", "root", "rpartition", "rsplit", "rstrip", "samefile", "search", "setdefault", "setter", "sort",
-    "span", "split", "splitlines", "st_mode", "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout",
-    "stem", "strerror", "string", "strip", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to",
-    "symmetric_difference", "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch",
-    "translate", "union", "unlink", "update", "upper", "values", "with_name", "with_stem", "with_suffix",
-    "with_traceback", "writable", "write", "write_bytes", "write_text", "writelines", "zfill",
+    "expanduser", "extend", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall", "finditer",
+    "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group", "groupdict",
+    "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
+    "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum",
+    "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric",
+    "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath",
+    "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "mkdir", "mode",
+    "most_common", "move_to_end", "msg", "name", "numerator", "open", "output", "parent", "parents", "partition",
+    "parts", "pattern", "pop", "popitem", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline",
+    "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve",
+    "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rpartition",
+    "rsplit", "rstrip", "samefile", "search", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_mode",
+    "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "string", "strip",
+    "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference",
+    "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch", "translate", "union", "unlink",
+    "update", "upper", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
+    "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {
