@@ -182,13 +182,13 @@ const fn sign_text(negative: bool, sign: char) -> &'static str {
     }
 }
 
-fn integer_digits(n: u64, ty: char) -> (String, &'static str) {
+fn integer_digits(n: u64, ty: char, buffer: &mut itoa::Buffer) -> (std::borrow::Cow<'_, str>, &'static str) {
     match ty {
-        'b' => (format!("{n:b}"), "0b"),
-        'o' => (format!("{n:o}"), "0o"),
-        'x' => (format!("{n:x}"), "0x"),
-        'X' => (format!("{n:X}"), "0X"),
-        _ => (n.to_string(), ""),
+        'b' => (format!("{n:b}").into(), "0b"),
+        'o' => (format!("{n:o}").into(), "0o"),
+        'x' => (format!("{n:x}").into(), "0x"),
+        'X' => (format!("{n:X}").into(), "0X"),
+        _ => (std::borrow::Cow::Borrowed(buffer.format(n)), ""),
     }
 }
 
@@ -222,14 +222,15 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
         Some('c') => return format_char(i, s, '<'),
         Some(t) => return Err(format_code(t, "int")),
     };
-    let (mut digits, prefix) = integer_digits(i.unsigned_abs(), ty);
+    let mut buffer = itoa::Buffer::new();
+    let (mut digits, prefix) = integer_digits(i.unsigned_abs(), ty, &mut buffer);
     if let Some(sep) = s.grouping {
         let every = match (sep, ty) {
             (_, 'd') => 3,
             ('_', _) => 4,
             _ => return Err(Interp::exc(ExcKind::ValueError, "Cannot specify ',' with this format code.")),
         };
-        digits = group(&digits, sep, every);
+        digits = group(&digits, sep, every).into();
     }
     pad_int(&digits, i, prefix, s)
 }

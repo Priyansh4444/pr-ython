@@ -76,7 +76,11 @@ fn search(s: &str, name: &str, args: &[Value]) -> R<Value> {
     let (start, hay) = search_bounds(s, bounds)?;
     if name == "count" {
         return index_value(hay.map_or(0, |hay| {
-            if needle.is_empty() { char_len(hay).saturating_add(1) } else { hay.matches(&**needle).count() }
+            if needle.is_empty() {
+                char_len(hay).saturating_add(1)
+            } else {
+                memmem::find_iter(hay.as_bytes(), needle.as_bytes()).count()
+            }
         }));
     }
     let found = hay.and_then(|hay| if name.starts_with('r') { hay.rfind(&**needle) } else { hay.find(&**needle) });
@@ -163,6 +167,20 @@ pub fn splitlines(s: &str, keepends: bool) -> Vec<Value> {
 }
 
 fn split_whitespace(mut rest: &str, max: usize, reverse: bool) -> Vec<Value> {
+    if max == usize::MAX {
+        return if rest.is_ascii() {
+            rest.as_bytes()
+                .split(|b| matches!(*b, b'\t'..=b'\r' | 0x1c..=b' '))
+                .filter(|word| !word.is_empty())
+                .map(|word| {
+                    // The ASCII check covered the entire input.
+                    Value::str(unsafe { std::str::from_utf8_unchecked(word) })
+                })
+                .collect()
+        } else {
+            rest.split(py_isspace).filter(|word| !word.is_empty()).map(Value::str).collect()
+        };
+    }
     let mut out = Vec::new();
     for _ in 0..max {
         let next = if reverse {
@@ -195,6 +213,10 @@ fn split(s: &str, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     let parts = match args.first().or(sep_kw.as_ref()) {
         None | Some(Value::None) => split_whitespace(s, limit, reverse),
         Some(Value::Str(sep)) if sep.is_empty() => return Err(Interp::exc(ExcKind::ValueError, "empty separator")),
+        Some(Value::Str(sep)) if limit == 1 => {
+            let split = if reverse { s.rsplit_once(&**sep) } else { s.split_once(&**sep) };
+            split.map_or_else(|| vec![Value::str(s)], |(left, right)| vec![Value::str(left), Value::str(right)])
+        }
         Some(Value::Str(sep)) if reverse => {
             let mut parts: Vec<_> = s.rsplitn(limit.saturating_add(1), &**sep).map(Value::str).collect();
             parts.reverse();
@@ -221,7 +243,7 @@ fn replace(s: &Rc<str>, args: &[Value], mut kw: Kw) -> R<Value> {
     Ok(Value::string(s.replacen(&**old, new, usize::try_from(count).unwrap_or(usize::MAX))))
 }
 
-fn trim<'a>(s: &'a str, name: &str, matches: impl FnMut(char) -> bool + Copy) -> &'a str {
+pub(super) fn trim<'a>(s: &'a str, name: &str, matches: impl FnMut(char) -> bool + Copy) -> &'a str {
     let left = if name == "rstrip" { s } else { s.trim_start_matches(matches) };
     if name == "lstrip" { left } else { left.trim_end_matches(matches) }
 }
@@ -267,9 +289,22 @@ fn join_strings(separator: &str, items: &[Value]) -> R<Value> {
     Ok(Value::string(out))
 }
 
-fn case_convert(s: &str, name: &str) -> R<Value> {
+pub(super) fn case_convert(s: &str, name: &str) -> R<Value> {
     if matches!(name, "casefold" | "title" | "capitalize") && !s.is_ascii() {
         return unsupported(format!("{name} of non-ASCII text"));
+    }
+    if matches!(name, "lower" | "casefold" | "upper")
+        && s.is_ascii()
+        && let Some(out) = [0u8; 128].get_mut(..s.len())
+    {
+        out.copy_from_slice(s.as_bytes());
+        if name == "upper" {
+            out.make_ascii_uppercase();
+        } else {
+            out.make_ascii_lowercase();
+        }
+        // The conversion only changes ASCII letters.
+        return Ok(Value::str(unsafe { std::str::from_utf8_unchecked(out) }));
     }
     let out = match name {
         "lower" | "casefold" => s.to_lowercase(),
@@ -385,8 +420,8 @@ fn partition(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
     }))
 }
 
-fn encoding_args(args: Vec<Value>, mut kw: Kw, name: &str) -> R<(Option<Value>, Option<Value>)> {
-    let mut args = args.into_iter();
+fn encoding_args(args: &[Value], mut kw: Kw, name: &str) -> R<(Option<Value>, Option<Value>)> {
+    let mut args = args.iter().cloned();
     let encoding = args.next().or_else(|| take_kw(&mut kw, "encoding"));
     let errors = args.next().or_else(|| take_kw(&mut kw, "errors"));
     no_kw(&kw, name)?;
@@ -462,10 +497,10 @@ fn translate(s: &str, args: &[Value]) -> R<Value> {
     Ok(Value::string(out))
 }
 
-pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     match name {
-        "replace" => replace(s, &args, kw),
-        "split" | "rsplit" => split(s, name, &args, kw),
+        "replace" => replace(s, args, kw),
+        "split" | "rsplit" => split(s, name, args, kw),
         "splitlines" => {
             let keep_kw = take_kw(&mut kw, "keepends");
             no_kw(&kw, name)?;
@@ -481,7 +516,7 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
         }
         "join" => {
             no_kw(&kw, name)?;
-            let ([items], _) = positional(&args, 1, name)?;
+            let ([items], _) = positional(args, 1, name)?;
             match items {
                 Value::List(items) => join_strings(s, &items.borrow()),
                 Value::Tuple(items) => join_strings(s, items),
@@ -492,13 +527,25 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
                 }
             }
         }
+        "startswith"
+            if kw.is_empty()
+                && let [Value::Str(prefix)] = args =>
+        {
+            Ok(Value::Bool(s.starts_with(&**prefix)))
+        }
+        "endswith"
+            if kw.is_empty()
+                && let [Value::Str(suffix)] = args =>
+        {
+            Ok(Value::Bool(s.ends_with(&**suffix)))
+        }
         "startswith" | "endswith" | "find" | "rfind" | "index" | "rindex" | "count" => {
             no_kw(&kw, name)?;
-            search(s, name, &args)
+            search(s, name, args)
         }
         "strip" | "lstrip" | "rstrip" => {
             no_kw(&kw, name)?;
-            arity(&args, 0, 1, name)?;
+            arity(args, 0, 1, name)?;
             strip(s, args.first(), name)
         }
         "lower" | "upper" | "casefold" | "swapcase" | "title" | "capitalize" => {
@@ -514,11 +561,11 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             if name != "zfill" {
                 no_kw(&kw, name)?;
             }
-            justify(s, name, &args)
+            justify(s, name, args)
         }
-        "partition" | "rpartition" => partition(s, name, &args),
+        "partition" | "rpartition" => partition(s, name, args),
         "removeprefix" | "removesuffix" => {
-            let ([affix], _) = positional(&args, 1, name)?;
+            let ([affix], _) = positional(args, 1, name)?;
             let affix = expect_str(affix, "must be str")?;
             let out = if name == "removeprefix" { s.strip_prefix(&**affix) } else { s.strip_suffix(&**affix) };
             Ok(out.map_or_else(|| Value::Str(s.clone()), Value::str))
@@ -528,11 +575,11 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             encode(s, encoding)
         }
         "expandtabs" => {
-            let size = args.into_iter().next().or_else(|| take_kw(&mut kw, "tabsize"));
+            let size = args.first().cloned().or_else(|| take_kw(&mut kw, "tabsize"));
             expandtabs(s, size.as_ref())
         }
-        "format" => format_method(interp, s, &args, &kw).map(Value::string),
-        "translate" => translate(s, &args),
+        "format" => format_method(interp, s, args, &kw).map(Value::string),
+        "translate" => translate(s, args),
         _ => no_method(interp, &Value::Str(s.clone()), name),
     }
 }
@@ -738,7 +785,7 @@ fn byte_segments<'a>(b: &'a [u8], sep: &'a [u8]) -> impl Iterator<Item = &'a [u8
     })
 }
 
-pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value], kw: Kw) -> R<Value> {
     match name {
         "decode" => {
             let (encoding, errors) = encoding_args(args, kw, name)?;
@@ -756,9 +803,9 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
             }
             Ok(Value::string(out))
         }
-        "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, &args),
-        "replace" => bytes_segment(b, name, &args),
-        "split" if !args.is_empty() => bytes_segment(b, name, &args),
+        "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
+        "replace" => bytes_segment(b, name, args),
+        "split" if !args.is_empty() => bytes_segment(b, name, args),
         "strip" | "lstrip" | "rstrip" if args.is_empty() => {
             let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
             let mut bytes: &[u8] = b;
@@ -774,7 +821,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
         }
         "splitlines" => bytes_splitlines(b),
         "join" => {
-            let ([arg], _) = positional(&args, 1, name)?;
+            let ([arg], _) = positional(args, 1, name)?;
             let mut out = Vec::new();
             for (i, item) in interp.collect_values(arg)?.iter().enumerate() {
                 if i > 0 {

@@ -302,13 +302,13 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     no_kw(&kw, "capwords")?;
     arity(args, 1, 2, "capwords")?;
     let Value::Str(text) = arg(args, 0)? else { return unsupported("capwords argument") };
-    let words = str_method(interp, text, "split", vec![sep.clone()], Vec::new())?;
+    let words = str_method(interp, text, "split", std::slice::from_ref(&sep), Vec::new())?;
     let out = interp
         .collect_values(&words)?
         .into_iter()
         .map(|word| {
             let Value::Str(word) = word else { return unsupported("capwords split result") };
-            str_method(interp, &word, "capitalize", Vec::new(), Vec::new())
+            str_method(interp, &word, "capitalize", &[], Vec::new())
         })
         .collect::<R<Vec<_>>>()?;
     let sep = match sep {
@@ -316,7 +316,7 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         Value::Str(sep) => sep,
         _ => return unsupported("capwords sep"),
     };
-    str_method(interp, &sep, "join", vec![Value::list(out)], Vec::new())
+    str_method(interp, &sep, "join", &[Value::list(out)], Vec::new())
 }
 
 fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
