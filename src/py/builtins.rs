@@ -593,7 +593,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         };
     }
     Ok(match v {
-        Value::Str(s) => char_len(s),
+        Value::Str(s) => super::strindex::shape(s).1,
         Value::Bytes(b) => b.len(),
         Value::List(l) => l.borrow().len(),
         Value::Tuple(t) => t.len(),

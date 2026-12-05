@@ -1,7 +1,7 @@
 //! Methods of `str` and `bytes`.
 
 use super::builtins::{
-    Kw, arity, ascii_of, byte_offset, char_index, char_len, expect_int, expect_str, no_kw, no_method, py_isspace,
+    Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace,
     take_kw,
 };
 use super::format::{format_value, pad_sections, take_balanced};
@@ -20,7 +20,7 @@ fn index_value(n: usize) -> R<Value> {
     i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-fn search_bounds<'a>(s: &'a str, args: &[Value]) -> R<(usize, Option<&'a str>)> {
+fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str>)> {
     let index = |value: Option<&Value>| match value {
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
@@ -31,19 +31,19 @@ fn search_bounds<'a>(s: &'a str, args: &[Value]) -> R<(usize, Option<&'a str>)> 
     if start.is_none() && end.is_none() {
         return Ok((0, Some(s)));
     }
-    let len = i64::try_from(char_len(s)).map_err(|_| Ex::Unsupported("integer overflow".into()))?;
+    let len = i64::try_from(super::strindex::shape(s).1).map_err(|_| Ex::Unsupported("integer overflow".into()))?;
     let adjust = |v: i64| if v < 0 { v.saturating_add(len).max(0) } else { v };
     let (start, end) = (adjust(start.unwrap_or(0)), adjust(end.unwrap_or(len)).min(len));
     // An oversized start is out of range even for an empty needle.
     if start > end {
         return Ok((0, None));
     }
-    let offset = |n| byte_offset(s, usize::try_from(n).unwrap_or(s.len()));
+    let offset = |n| super::strindex::byte_offset(s, usize::try_from(n).unwrap_or(s.len()));
     let start = offset(start);
     Ok((start, s.get(start..offset(end))))
 }
 
-fn search(s: &str, name: &str, args: &[Value]) -> R<Value> {
+fn search(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
     let ([needle], bounds) = positional(args, 3, name)?;
     if matches!(name, "startswith" | "endswith") {
         let (_, hay) = search_bounds(s, bounds)?;
@@ -85,11 +85,7 @@ fn search(s: &str, name: &str, args: &[Value]) -> R<Value> {
     }
     let found = hay.and_then(|hay| if name.starts_with('r') { hay.rfind(&**needle) } else { hay.find(&**needle) });
     match found {
-        Some(pos) => {
-            let prefix =
-                s.get(..start.wrapping_add(pos)).ok_or_else(|| Ex::Unsupported("invalid search index".into()))?;
-            index_value(char_index(prefix, prefix.len()))
-        }
+        Some(pos) => index_value(super::strindex::char_index(s, start.saturating_add(pos))),
         None if matches!(name, "index" | "rindex") => Err(Interp::exc(ExcKind::ValueError, "substring not found")),
         None => Ok(Value::Int(-1)),
     }

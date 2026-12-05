@@ -16,6 +16,7 @@ mod parser;
 mod process;
 mod re;
 mod resolve;
+mod strindex;
 mod strings;
 mod value;
 

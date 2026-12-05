@@ -2816,13 +2816,11 @@ impl Interp {
         match obj {
             Value::List(list) => Self::sequence_item(&list.borrow(), index, "list").cloned(),
             Value::Tuple(tuple) => Self::sequence_item(tuple, index, "tuple").cloned(),
-            Value::Str(text) if text.is_ascii() => {
-                let pos = Self::seq_index(index, text.len(), "string")?;
-                text.get(pos..=pos).map(Value::str).ok_or_else(|| Ex::Unsupported("invalid string index".into()))
-            }
             Value::Str(text) => {
-                let chars: Vec<_> = text.chars().collect();
-                Self::sequence_item(&chars, index, "string").map(|character| Value::string(character.to_string()))
+                let (ascii, chars) = super::strindex::shape(text);
+                let pos = Self::seq_index(index, chars, "string")?;
+                let character = if ascii { text.get(pos..=pos) } else { super::strindex::char_at(text, pos) };
+                character.map(Value::str).ok_or_else(|| Ex::Unsupported("invalid string index".into()))
             }
             Value::Bytes(bytes) => Self::sequence_item(bytes, index, "index").map(|&byte| Value::Int(i64::from(byte))),
             Value::Range(range) => {
@@ -2883,11 +2881,14 @@ impl Interp {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
             Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
             Value::Bytes(bytes) => Ok(Value::Bytes(Rc::from(slice_items(bytes, lo, hi, step)))),
-            Value::Str(text) if text.is_ascii() && step == 1 => {
-                let (start, end, _) = slice_indices(text.len(), lo, hi, step);
-                text.get(contiguous_slice(start, end)?)
-                    .map(Value::str)
-                    .ok_or_else(|| Ex::Unsupported("invalid string slice".into()))
+            Value::Str(text) if step == 1 => {
+                let (ascii, chars) = super::strindex::shape(text);
+                let (start, end, _) = slice_indices(chars, lo, hi, step);
+                let mut span = contiguous_slice(start, end)?;
+                if !ascii {
+                    span = super::strindex::byte_offset(text, span.start)..super::strindex::byte_offset(text, span.end);
+                }
+                text.get(span).map(Value::str).ok_or_else(|| Ex::Unsupported("invalid string slice".into()))
             }
             Value::Str(text) if text.is_ascii() => {
                 let bytes = slice_items(text.as_bytes(), lo, hi, step);
