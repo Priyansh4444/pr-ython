@@ -71,6 +71,11 @@ uninstall() {
     for file in $(startup_files | sort -u); do
         if [ -f "$file" ] && grep -qF "$BEGIN" "$file"; then
             remove_block "$file"
+            if grep -qxF "$file" "$HOME_DIR/no-final-newline" 2> /dev/null; then
+                # The file had no final newline before the installer added one; $(...) drops it.
+                content=$(cat "$file")
+                printf '%s' "$content" > "$file"
+            fi
             say "removed the PATH lines from $file"
         fi
     done
@@ -205,27 +210,82 @@ write_uninstaller() {
     chmod 755 "$BIN/pr-ython-uninstall"
 }
 
-add_to_startup_files() {
-    block="$BEGIN
-# python and python3 run through pr-ython. Undo everywhere with: pr-ython-uninstall
-case \":\${PATH}:\" in
-    \":$SHIMS:\"*) ;;
-    *) PATH=\"$SHIMS:\${PATH}\"; export PATH ;;
+# The PATH lines for one startup file. Version managers such as mise rewrite PATH at each prompt
+# (and zsh on cd), which can put their python back in front, so bash and zsh also get a hook
+# that runs after theirs and moves the shims first again. The hook forks nothing and returns at
+# once while the shims are already first.
+path_lines() {
+    echo "# python and python3 run through pr-ython. Undo everywhere with: pr-ython-uninstall"
+    case "$1" in
+        */.bashrc | */.bash_profile | */.bash_login) cat <<HOOK_EOF
+__pr_ython_first() {
+    case ":\$PATH:" in ":$SHIMS:"*) return ;; esac
+    local rest=":\$PATH:"
+    rest=\${rest//":$SHIMS:"/:}; rest=\${rest#:}; rest=\${rest%:}
+    PATH="$SHIMS\${rest:+:\$rest}"; export PATH
+}
+__pr_ython_first
+if [[ "\$(declare -p PROMPT_COMMAND 2> /dev/null)" == "declare -a"* ]]; then
+    [[ " \${PROMPT_COMMAND[*]} " == *" __pr_ython_first "* ]] || PROMPT_COMMAND+=(__pr_ython_first)
+else
+    case "\${PROMPT_COMMAND-}" in *__pr_ython_first*) ;; *) PROMPT_COMMAND="\${PROMPT_COMMAND:+\$PROMPT_COMMAND
+}__pr_ython_first" ;; esac
+fi
+HOOK_EOF
+        ;;
+        */.zshenv | */.zprofile | */.zshrc) cat <<HOOK_EOF
+__pr_ython_first() {
+    [[ \$path[1] == "$SHIMS" ]] && return
+    path=("$SHIMS" \${path:#"$SHIMS"})
+}
+__pr_ython_first
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __pr_ython_first
+add-zsh-hook chpwd __pr_ython_first
+HOOK_EOF
+        ;;
+        *) cat <<HOOK_EOF
+case ":\${PATH}:" in
+    ":$SHIMS:"*) ;;
+    *) PATH="$SHIMS:\${PATH}"; export PATH ;;
 esac
-$END"
+HOOK_EOF
+        ;;
+    esac
+}
+
+add_to_startup_files() {
     for file in $(startup_files | sort -u); do
         mkdir -p "$(dirname "$file")"
         if [ ! -e "$file" ]; then echo "$file" >> "$HOME_DIR/created-files"; fi
         remove_block "$file"
         # Keep the file ending in exactly one newline before the block, so reruns add nothing.
-        if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file"; fi
-        printf '%s\n' "$block" >> "$file"
+        if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
+            # Remembered so uninstalling takes the newline away again.
+            echo "$file" >> "$HOME_DIR/no-final-newline"
+            echo >> "$file"
+        fi
+        { echo "$BEGIN"; path_lines "$file"; echo "$END"; } >> "$file"
         say "added the shims to PATH in $file"
     done
     if command -v fish > /dev/null 2>&1; then
         fish_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
         mkdir -p "$fish_dir"
-        printf '%s\n%s\n%s\n' "$BEGIN" "contains -- $SHIMS \$PATH[1]; or set -gx PATH $SHIMS \$PATH" "$END" > "$fish_dir/pr-ython.fish"
+        cat > "$fish_dir/pr-ython.fish" <<FISH_EOF
+$BEGIN
+# python and python3 run through pr-ython; this keeps the shims first on PATH even when a
+# version manager reorders PATH later. Undo everywhere with: pr-ython-uninstall
+function __pr_ython_first --on-variable PATH
+    test "\$PATH[1]" = "$SHIMS"; and return
+    set -l rest \$PATH
+    if set -l i (contains -i -- "$SHIMS" \$rest)
+        set -e rest[\$i]
+    end
+    set -gx PATH "$SHIMS" \$rest
+end
+__pr_ython_first
+$END
+FISH_EOF
         say "added the shims to PATH in $fish_dir/pr-ython.fish"
     fi
 }
