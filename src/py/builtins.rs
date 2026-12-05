@@ -4,8 +4,8 @@ use super::ast::{BinOp, CmpOp};
 use super::interp::{Ex, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
 use super::objects::{Obj, ViewKind};
 use super::value::{
-    Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, py_eq, range_contains, range_len,
-    range_nonempty, range_value,
+    Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
+    range_value, same_or_eq,
 };
 use num_traits::ToPrimitive;
 use std::cell::RefCell;
@@ -1765,7 +1765,7 @@ const fn relative_index(index: i64, len: i64) -> i64 {
 
 fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
     let ([needle], bounds) = positional(args, if name == "count" { 1 } else { 3 }, name)?;
-    let matches = |value: &Value| value.is(needle) || py_eq(value, needle);
+    let matches = |value: &Value| same_or_eq(value, needle);
     if name == "count" {
         return py_int(items.iter().filter(|value| matches(value)).count());
     }
@@ -1827,7 +1827,7 @@ fn list_method(
         }
         "remove" => {
             let ([needle], _) = positional(&args, 1, name)?;
-            let pos = list.borrow().iter().position(|value| value.is(needle) || py_eq(value, needle));
+            let pos = list.borrow().iter().position(|value| same_or_eq(value, needle));
             let index = pos.ok_or_else(|| Interp::exc(ExcKind::ValueError, "list.remove(x): x not in list"))?;
             list.borrow_mut().remove(index);
         }

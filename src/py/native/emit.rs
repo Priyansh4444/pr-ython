@@ -6,7 +6,7 @@ use super::analyze::{
     Builtin, Callee, Key, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, bin_ty, call_ty, index,
     seq_key, unary_ty,
 };
-use super::{CMPS, OPS, field, tag};
+use super::{CMPS, OPS, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -38,10 +38,11 @@ struct Slot {
     flag: Option<Variable>,
 }
 
-/// A sequence's address and length, refreshed after every callout.
-struct SeqSlot {
-    seq: Seq,
-    at: Variable,
+/// A sequence slot's cell, element data and length, reloaded after every callout.
+#[derive(Clone, Copy)]
+struct Cells {
+    cell: Variable,
+    data: Variable,
     len: Variable,
 }
 
@@ -77,9 +78,10 @@ pub struct Emitter<'a, 'w, 'f> {
     scope: &'a Scope,
     ctx: Cv,
     slots: HashMap<Key, Slot>,
-    seqs: Vec<(Key, SeqSlot)>,
-    /// Nested list loops so far, each holding its list in its own slot after the sequences.
-    holds: usize,
+    /// Named sequences, in slot order.
+    seqs: Vec<(Key, Seq)>,
+    /// Every sequence slot: the named sequences, the root list, then nested list loops.
+    cells: Vec<Cells>,
     loops: Vec<(Block, Block)>,
     err: Block,
     line_var: Variable,
@@ -124,7 +126,10 @@ pub fn loop_region(
             let cur = load(&mut emitter, n)?;
             let end = load(&mut emitter, n.saturating_add(1))?;
             let known_step = match shape {
-                Shape::Items(ty) => return emitter.finish_loop(|e| e.list_loop(name, (end, cur, ty), body, orelse)),
+                Shape::Items(ty) => {
+                    let slot = emitter.seqs.len();
+                    return emitter.finish_loop(|e| e.list_loop(name, (slot, cur, ty), body, orelse));
+                }
                 Shape::Step(step) => Some(step),
                 Shape::Any => None,
             };
@@ -165,9 +170,15 @@ impl Emitter<'_, '_, '_> {
         Ok(())
     }
 
-    /// `for name in list`, from item `start` on. The length is read on every iteration, like
-    /// the list iterator does.
-    fn list_loop(&mut self, name: &Name, (list, start, ty): (Cv, Cv, Ty), body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
+    /// `for name in list`, from item `start` on, with the list in sequence slot `slot`. The
+    /// length is read on every iteration, like the list iterator does.
+    fn list_loop(
+        &mut self,
+        name: &Name,
+        (slot, start, ty): (usize, Cv, Ty),
+        body: &[Stmt],
+        orelse: &[Stmt],
+    ) -> Res<()> {
         let cur = self.builder.declare_var(types::I64);
         self.builder.def_var(cur, start);
         let (header, inner, other, after) = (
@@ -179,17 +190,13 @@ impl Emitter<'_, '_, '_> {
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(header);
         let i = self.builder.use_var(cur);
-        let len = self.helper(field::LIST_LEN, &[list])?;
-        self.check();
+        let len = self.cell(slot, |c| c.len)?;
         let active = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
         self.builder.ins().brif(active, inner, &[], other, &[]);
         self.builder.switch_to_block(inner);
-        let tag = self.int(tag(ty));
-        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
-        self.check();
+        let item = self.element(slot, i, ty)?;
         let next = self.builder.ins().iadd_imm_s(i, 1);
         self.builder.def_var(cur, next);
-        let item = self.decode(bits, ty);
         self.store(name, item)?;
         self.loops.push((header, after));
         self.block(body)?;
@@ -203,19 +210,18 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// `for name in seq` nested in a region: the loop holds the list it started with.
-    fn seq_loop(&mut self, name: &Name, seq: &Expr, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
-        let Expr::Name(seq) = seq else { return Err(Reject) };
-        let key = seq_key(seq).ok_or(Reject)?;
-        let index = self.seqs.iter().position(|(k, _)| *k == key).ok_or(Reject)?;
-        let Some((_, SeqSlot { seq: Seq::List(ty), .. })) = self.seqs.get(index) else { return Err(Reject) };
-        let ty = *ty;
-        let slot = self.seqs.len().saturating_add(self.holds);
-        self.holds = self.holds.saturating_add(1);
-        let slot = self.int(i64::try_from(slot).map_err(|_| Reject)?);
-        let seq = self.int(i64::try_from(index).map_err(|_| Reject)?);
-        let list = self.helper(field::HOLD, &[slot, seq])?;
+    fn seq_loop(&mut self, s: &Stmt, name: &Name, seq: &Expr, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
+        let (Seq::List(ty), index) = self.slot_of(seq)? else { return Err(Reject) };
+        let position = self.scope.loops.iter().position(|a| *a == addr(s)).ok_or(Reject)?;
+        let slot = self.seqs.len().saturating_add(usize::from(self.scope.item.is_some())).saturating_add(position);
+        let slot_v = self.int(i64::try_from(slot).map_err(|_| Reject)?);
+        let seq_v = self.int(i64::try_from(index).map_err(|_| Reject)?);
+        self.helper(field::HOLD, &[slot_v, seq_v])?;
+        self.check();
+        self.refresh_seqs()?;
+        self.present(slot)?;
         let start = self.int(0);
-        self.list_loop(name, (list, start, ty), body, orelse)
+        self.list_loop(name, (slot, start, ty), body, orelse)
     }
 }
 
@@ -301,14 +307,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             let flag = (!bound).then(|| builder.declare_var(types::I64));
             slots.insert(*key, Slot { var, ty: *ty, flag });
         }
-        let mut seqs: Vec<(Key, SeqSlot)> = scope
-            .seqs
-            .iter()
-            .map(|(key, seq)| {
-                (*key, SeqSlot { seq: *seq, at: builder.declare_var(types::I64), len: builder.declare_var(types::I64) })
+        let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
+        seqs.sort_unstable_by_key(|(k, _)| *k);
+        let count = seqs.len().saturating_add(usize::from(scope.item.is_some())).saturating_add(scope.loops.len());
+        let cells = (0..count)
+            .map(|_| Cells {
+                cell: builder.declare_var(types::I64),
+                data: builder.declare_var(types::I64),
+                len: builder.declare_var(types::I64),
             })
             .collect();
-        seqs.sort_unstable_by_key(|(k, _)| *k);
         let line_var = builder.declare_var(types::I64);
         let err = builder.create_block();
         Self {
@@ -318,7 +326,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             ctx,
             slots,
             seqs,
-            holds: 0,
+            cells,
             loops: Vec::new(),
             err,
             line_var,
@@ -462,40 +470,50 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
-    /// Reloads every sequence's address and length from its variable (loop regions only).
+    /// Reloads every sequence slot's cell, data and length (loop regions only).
     fn refresh_seqs(&mut self) -> Res<()> {
         let Mode::Loop { vars, .. } = self.mode else { return Ok(()) };
-        if self.seqs.is_empty() {
+        if self.cells.is_empty() {
             return Ok(());
         }
         self.helper(field::SEQS, &[vars])?;
         let base = self.order_len().saturating_mul(2).saturating_add(3);
-        for i in 0..self.seqs.len() {
-            let at = Self::offset(base.saturating_add(i.saturating_mul(2)))?;
-            let len = Self::offset(base.saturating_add(i.saturating_mul(2)).saturating_add(1))?;
-            let (at_var, len_var) = self.seqs.get(i).map(|(_, s)| (s.at, s.len)).ok_or(Reject)?;
-            let at = self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, at);
-            let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, len);
-            self.builder.def_var(at_var, at);
-            self.builder.def_var(len_var, len);
+        for (i, cells) in self.cells.clone().into_iter().enumerate() {
+            let at = base.saturating_add(i.saturating_mul(3));
+            for (word, var) in [cells.cell, cells.data, cells.len].into_iter().enumerate() {
+                let offset = Self::offset(at.saturating_add(word))?;
+                let value = self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, offset);
+                self.builder.def_var(var, value);
+            }
         }
         Ok(())
     }
 
-    /// The address and length of the sequence `target` names, which must be a `seq`.
-    fn seq(&mut self, target: &Expr, want: fn(Seq) -> bool) -> Res<(Seq, Cv, Cv)> {
-        let Expr::Name(name) = target else { return Err(Reject) };
-        let key = seq_key(name).ok_or(Reject)?;
-        let (_, slot) = self.seqs.iter().find(|(k, s)| *k == key && want(s.seq)).ok_or(Reject)?;
-        let (seq, at, len) = (slot.seq, slot.at, slot.len);
-        Ok((seq, self.builder.use_var(at), self.builder.use_var(len)))
+    fn cell(&mut self, slot: usize, which: fn(&Cells) -> Variable) -> Res<Cv> {
+        let var = self.cells.get(slot).map(which).ok_or(Reject)?;
+        Ok(self.builder.use_var(var))
     }
 
-    fn list(&mut self, target: &Expr) -> Res<(Ty, Cv)> {
-        match self.seq(target, |s| matches!(s, Seq::List(_)))? {
-            (Seq::List(ty), at, _) => Ok((ty, at)),
-            _ => Err(Reject),
+    /// The named sequence `target` refers to, and its slot.
+    fn slot_of(&self, target: &Expr) -> Res<(Seq, usize)> {
+        let Expr::Name(name) = target else { return Err(Reject) };
+        let key = seq_key(name).ok_or(Reject)?;
+        let slot = self.seqs.iter().position(|(k, _)| *k == key).ok_or(Reject)?;
+        Ok((self.seqs.get(slot).ok_or(Reject)?.1, slot))
+    }
+
+    fn list(&self, target: &Expr) -> Res<(Ty, usize)> {
+        match self.slot_of(target)? {
+            (Seq::List(ty), slot) => Ok((ty, slot)),
+            (Seq::Str, _) => Err(Reject),
         }
+    }
+
+    /// Fails as "sequence changed" when a slot holds no fitting sequence (cell 0).
+    fn present(&mut self, slot: usize) -> Res<()> {
+        let cell = self.cell(slot, |c| c.cell)?;
+        let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, cell, 0);
+        self.fail_if(gone, 4)
     }
 
     fn index(&mut self, at: &Expr) -> Res<Cv> {
@@ -503,30 +521,91 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if i.ty.int_like() { Ok(i.v) } else { Err(Reject) }
     }
 
-    fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (ty, list) = self.list(target)?;
-        let i = self.index(at)?;
+    /// The address of element `i` of the list in `slot` when it is in range and holds a `ty`;
+    /// otherwise branches to `helper_path`.
+    fn element_at(&mut self, slot: usize, i: Cv, ty: Ty, helper_path: Block) -> Res<Cv> {
+        let (data, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+        let wrapped = self.builder.ins().iadd(i, len);
+        let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
+        let k = self.builder.ins().select(negative, wrapped, i);
+        let inside = self.builder.ins().icmp(IntCC::UnsignedLessThan, k, len);
+        let (typed, fast) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(inside, typed, &[], helper_path, &[]);
+        self.builder.switch_to_block(typed);
+        let size = self.int(layout::SIZE);
+        let offset = self.builder.ins().imul(k, size);
+        let at = self.builder.ins().iadd(data, offset);
+        let tag = self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
+        let fits = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, value_tag(ty));
+        self.builder.ins().brif(fits, fast, &[], helper_path, &[]);
+        self.builder.switch_to_block(fast);
+        Ok(at)
+    }
+
+    /// Element `i` of the list in `slot`, read in place; other cases go through the helper,
+    /// which raises the interpreter's errors.
+    fn element(&mut self, slot: usize, i: Cv, ty: Ty) -> Res<V> {
+        let out = self.builder.declare_var(clif(ty));
+        let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
+        let at = self.element_at(slot, i, ty, helper_path)?;
+        let v = match ty {
+            Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, layout::BOOL_AT),
+            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, layout::NUMBER_AT),
+        };
+        self.builder.def_var(out, v);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(helper_path);
+        let cell = self.cell(slot, |c| c.cell)?;
         let tag = self.int(tag(ty));
-        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
+        let bits = self.helper(field::LIST_GET, &[cell, i, tag])?;
         self.check();
-        Ok(self.decode(bits, ty))
+        let v = self.decode(bits, ty);
+        self.builder.def_var(out, v.v);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        Ok(V { v: self.builder.use_var(out), ty })
+    }
+
+    /// Stores `v` as element `i` of the list in `slot`, in place when the old element has the
+    /// same type (so nothing needs dropping).
+    fn set_element(&mut self, slot: usize, i: Cv, v: V) -> Res<()> {
+        let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
+        let at = self.element_at(slot, i, v.ty, helper_path)?;
+        if v.ty == Ty::Bool {
+            self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::BOOL_AT);
+        } else {
+            self.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::NUMBER_AT);
+        }
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(helper_path);
+        let cell = self.cell(slot, |c| c.cell)?;
+        let (tag, bits) = (self.int(tag(v.ty)), self.bits(v));
+        self.helper(field::LIST_SET, &[cell, i, tag, bits])?;
+        self.check();
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        Ok(())
+    }
+
+    fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
+        let (ty, slot) = self.list(target)?;
+        let i = self.index(at)?;
+        self.element(slot, i, ty)
     }
 
     fn list_set(&mut self, target: &Expr, at: &Expr, v: V) -> Res<()> {
-        let (ty, list) = self.list(target)?;
+        let (ty, slot) = self.list(target)?;
         if ty != v.ty {
             return Err(Reject);
         }
         let i = self.index(at)?;
-        let (tag, bits) = (self.int(tag(ty)), self.bits(v));
-        self.helper(field::LIST_SET, &[list, i, tag, bits])?;
-        self.check();
-        Ok(())
+        self.set_element(slot, i, v)
     }
 
     /// A one-character string as its code point: an indexed ASCII string, read inline.
     fn char_at(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (_, base, len) = self.seq(target, |s| s == Seq::Str)?;
+        let (Seq::Str, slot) = self.slot_of(target)? else { return Err(Reject) };
+        let (base, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
         let i = self.index(at)?;
         let wrapped = self.builder.ins().iadd(i, len);
         let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
@@ -551,7 +630,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     /// A comparison operand; `true` for a one-character string compared by code point.
     fn operand(&mut self, e: &Expr) -> Res<(bool, V)> {
         match e {
-            Expr::Sub(target, at) if self.seq(target, |s| s == Seq::Str).is_ok() => {
+            Expr::Sub(target, at) if matches!(self.slot_of(target), Ok((Seq::Str, _))) => {
                 Ok((true, self.char_at(target, at)?))
             }
             Expr::Const(Value::Str(s)) => {
@@ -643,7 +722,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             }
             StmtKind::While(cond, body, orelse) => self.while_loop(cond, body, orelse),
             StmtKind::For(Expr::Name(name), seq @ Expr::Name(_), body, orelse) => {
-                self.seq_loop(name, seq, body, orelse)
+                self.seq_loop(s, name, seq, body, orelse)
             }
             StmtKind::For(Expr::Name(name), Expr::Call(_, args), body, orelse) => {
                 let mut values = Vec::with_capacity(3);
@@ -722,21 +801,15 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.scope.callouts.contains(&addr(s)) {
             return self.callout_stmt(s);
         }
-        let (ty, list) = self.list(seq)?;
+        let (ty, slot) = self.list(seq)?;
         let i = self.index(at)?;
-        let tag = self.int(tag(ty));
-        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
-        self.check();
-        let old = self.decode(bits, ty);
+        let old = self.element(slot, i, ty)?;
         let b = self.expr(value)?;
         let v = self.binop(op, old, b, value)?;
         if v.ty != ty {
             return Err(Reject);
         }
-        let bits = self.bits(v);
-        self.helper(field::LIST_SET, &[list, i, tag, bits])?;
-        self.check();
-        Ok(())
+        self.set_element(slot, i, v)
     }
 
     fn ret(&mut self, v: V) -> Res<()> {
@@ -1161,16 +1234,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if let [Arg::Pos(target)] = args
             && self.sh.world.is_len(f)
         {
-            let (seq, at, len) = self.seq(target, |_| true)?;
-            if seq == Seq::Str {
-                // Address 0 means the variable changed; reading its length fails like an index.
-                let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, at, 0);
-                self.fail_if(gone, 4)?;
-                return Ok(V { v: len, ty: Ty::Int });
-            }
-            let n = self.helper(field::LIST_LEN, &[at])?;
-            self.check();
-            return Ok(V { v: n, ty: Ty::Int });
+            let (_, slot) = self.slot_of(target)?;
+            self.present(slot)?;
+            return Ok(V { v: self.cell(slot, |c| c.len)?, ty: Ty::Int });
         }
         let mut values = Vec::with_capacity(args.len());
         for arg in args {

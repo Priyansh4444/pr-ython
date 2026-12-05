@@ -8,7 +8,7 @@ use super::ast::{
 use super::objects::{Obj, ViewKind};
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, StrKey, TypeKind, Value,
-    is_hashable, py_eq, range_contains, range_len, range_value, set_order_checked,
+    is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
 };
 use num_traits::AsPrimitive;
 use smallvec::{SmallVec, smallvec};
@@ -293,7 +293,8 @@ impl Output {
     }
 
     fn sink(&mut self, fd: u8, data: Vec<u8>) {
-        if self.overflowed {
+        // Output after a result that may differ from `CPython`'s is withheld.
+        if self.overflowed || super::value::unreproducible().is_some() {
             return;
         }
         if !self.strict && self.log_size.saturating_add(data.len()) > LOG_LIMIT {
@@ -309,6 +310,16 @@ impl Output {
         } else {
             write_fd(fd, &data, &mut self.broken_pipe);
         }
+    }
+
+    /// Drops buffered stdout, which may hold an unordered set display.
+    pub fn discard_stdout(&mut self) {
+        self.stdout.clear();
+    }
+
+    /// Writes to stderr past the unordered-display check, for pr-ython's own error message.
+    pub fn stderr_unchecked(&mut self, bytes: &[u8]) {
+        write_fd(2, bytes, &mut self.broken_pipe);
     }
 
     pub const fn committed(&self) -> bool {
@@ -407,6 +418,9 @@ impl Interp {
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
     pub fn commit(&mut self) -> R<()> {
+        if let Some(reason) = super::value::unreproducible() {
+            return unsupported(reason);
+        }
         if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
@@ -601,7 +615,8 @@ impl Interp {
     pub fn run_module(&mut self, module: &Module) -> R<()> {
         let mut frame = Frame::empty();
         if std::env::var_os("PR_YTHON_JIT").is_none_or(|v| v != "0") {
-            self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len())));
+            self.native =
+                super::native::layout_ok().then(|| Box::new(super::native::Jit::new(module, self.globals.len())));
         }
         self.stack.push((Rc::from("<module>"), 0));
         match self.block(&module.body, &mut frame)? {
@@ -783,7 +798,7 @@ impl Interp {
         &mut self,
         stmt: &Stmt,
         target: &Expr,
-        items: &RefCell<Vec<Value>>,
+        items: &Rc<RefCell<Vec<Value>>>,
         (body, orelse): (&[Stmt], &[Stmt]),
         f: &mut Frame,
     ) -> R<Flow> {
@@ -2673,7 +2688,7 @@ impl Interp {
 
     fn order_sequence(&mut self, lhs: &[Value], rhs: &[Value], op: CmpOp) -> R<Option<Ordering>> {
         for (left, right) in lhs.iter().zip(rhs) {
-            if !(left.is(right) || py_eq(left, right)) {
+            if !same_or_eq(left, right) {
                 return self.order(left, right, op);
             }
         }
@@ -2712,7 +2727,7 @@ impl Interp {
                 || if user_equality {
                     super::classes::rich_compare(self, CmpOp::Eq, &value, item)?
                 } else {
-                    py_eq(&value, item)
+                    same_or_eq(&value, item)
                 }
             {
                 return Ok(true);
@@ -2730,8 +2745,8 @@ impl Interp {
                     other.type_name()
                 ))),
             },
-            Value::List(l) => Ok(l.borrow().iter().any(|v| v.is(item) || py_eq(v, item))),
-            Value::Tuple(t) => Ok(t.iter().any(|v| v.is(item) || py_eq(v, item))),
+            Value::List(l) => Ok(l.borrow().iter().any(|v| same_or_eq(v, item))),
+            Value::Tuple(t) => Ok(t.iter().any(|v| same_or_eq(v, item))),
             Value::Dict(d) => {
                 let key = Self::key_ref(item)?;
                 Ok(d.borrow().map.contains_key(&key))
@@ -2765,13 +2780,13 @@ impl Interp {
                     let key = Self::key_ref(item)?;
                     Ok(d.borrow().map.contains_key(&key))
                 }
-                Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| v.is(item) || py_eq(v, item))),
+                Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| same_or_eq(v, item))),
                 Obj::DictView(ViewKind::Items, d) => {
                     let Ok([key, value]) = <[Value; 2]>::try_from(self.collect_values(item)?) else {
                         return Ok(false);
                     };
                     let key = Self::key(key)?;
-                    Ok(d.borrow().map.get(&key).is_some_and(|item| py_eq(item, &value)))
+                    Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, &value)))
                 }
                 _ => unsupported("membership test on library object"),
             },

@@ -3,7 +3,7 @@
 use super::ast::FuncDef;
 use indexmap::{Equivalent, IndexMap, IndexSet};
 use num_traits::ToPrimitive;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -14,6 +14,7 @@ pub type Map = IndexMap<Key, Value, Hasher64>;
 pub type KeySet = IndexSet<Key, Hasher64>;
 
 #[derive(Clone, Debug)]
+#[repr(u8)]
 pub enum Value {
     None,
     Ellipsis,
@@ -649,6 +650,40 @@ fn set_repr(set: &KeySet, out: &mut String, depth: usize, frozen: bool) {
     }
 }
 
+thread_local! {
+    /// Why some result computed so far may differ from `CPython`'s: a set displayed in an order
+    /// `CPython` might not produce, or a comparison that depends on float object identity. Output
+    /// and side effects check it, so such a run hands off to `CPython` instead of printing a
+    /// wrong answer.
+    static UNREPRODUCIBLE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// Whether `PYTHONHASHSEED` pins string hashes, which makes `CPython`'s string set order fixed.
+    static SEEDED: bool = std::env::var_os("PYTHONHASHSEED").is_some_and(|v| v != "random");
+}
+
+/// Why a result computed so far may differ from `CPython`'s, if it may.
+pub fn unreproducible() -> Option<&'static str> {
+    UNREPRODUCIBLE.with(Cell::get)
+}
+
+fn mark_unreproducible(reason: &'static str) {
+    UNREPRODUCIBLE.with(|flag| flag.set(Some(reason)));
+}
+
+/// `a is b or a == b`, the equality `CPython` containers use (`in`, `count`, `index`, `==` on
+/// sequences and dicts, dict and set keys). For two NaN floats the answer depends on whether
+/// they are the same object, which pr-ython does not track, so the run is marked
+/// unreproducible.
+pub fn same_or_eq(a: &Value, b: &Value) -> bool {
+    if let (Value::Float(x), Value::Float(y)) = (a, b)
+        && x.is_nan()
+        && y.is_nan()
+    {
+        mark_unreproducible("NaN compared by identity");
+        return false;
+    }
+    a.is(b) || py_eq(a, b)
+}
+
 /// Iteration order for a set, or `None` when `CPython`'s order is deterministic but
 /// not reproducible here. Sets that hold strings have randomized order in `CPython`.
 pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
@@ -656,7 +691,10 @@ pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
     if items.len() <= 1 {
         return Some(items);
     }
-    if items.iter().any(|v| matches!(v, Value::Str(_) | Value::Bytes(_))) {
+    // String hashes are randomized per process, so any order of strings is one CPython can
+    // print, unless the seed is pinned. Other members have fixed slots, so a mixed set does not
+    // qualify.
+    if !SEEDED.with(|seeded| *seeded) && items.iter().all(|v| matches!(v, Value::Str(_) | Value::Bytes(_))) {
         return Some(items);
     }
     let small_int = |value: &Value| match value {
@@ -673,7 +711,10 @@ pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
 }
 
 fn set_order(set: &KeySet) -> Vec<Value> {
-    set_order_checked(set).unwrap_or_else(|| set.iter().map(|k| k.0.clone()).collect())
+    set_order_checked(set).unwrap_or_else(|| {
+        mark_unreproducible("set display order");
+        set.iter().map(|k| k.0.clone()).collect()
+    })
 }
 
 pub const fn range_nonempty(start: i64, stop: i64, stride: i64) -> bool {
@@ -811,7 +852,7 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
                 return true;
             }
             let (x, y) = (x.borrow(), y.borrow());
-            x.map.len() == y.map.len() && x.map.iter().all(|(k, v)| y.map.get(k).is_some_and(|w| py_eq(v, w)))
+            x.map.len() == y.map.len() && x.map.iter().all(|(k, v)| y.map.get(k).is_some_and(|w| same_or_eq(v, w)))
         }
         (Value::Set(x), Value::Set(y)) => set_eq(&x.borrow(), &y.borrow()),
         (Value::FrozenSet(x), Value::FrozenSet(y)) => set_eq(x, y),
@@ -850,7 +891,7 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 }
 
 fn seq_eq(x: &[Value], y: &[Value]) -> bool {
-    x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.is(b) || py_eq(a, b))
+    x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_or_eq(a, b))
 }
 
 /// A hashable value used as a dict key or set element.
@@ -898,7 +939,7 @@ impl Equivalent<Key> for KeyRef<'_> {
         match (self.0, &key.0) {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
-            (value, other) => value.is(other) || py_eq(value, other),
+            (value, other) => same_or_eq(value, other),
         }
     }
 }

@@ -52,7 +52,6 @@ type Fail = extern "C" fn(*mut Ctx, i64) -> i64;
 type Unwind = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type ListGet = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type ListSet = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
-type ListLen = extern "C" fn(*mut Ctx, i64) -> i64;
 type Seqs = extern "C" fn(*mut Ctx, *mut i64) -> i64;
 type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
@@ -73,7 +72,6 @@ pub struct Ctx {
     unwind: Unwind,
     list_get: ListGet,
     list_set: ListSet,
-    list_len: ListLen,
     seqs: Seqs,
     hold: Hold,
     interp: *mut Interp,
@@ -101,9 +99,8 @@ pub mod field {
     pub const UNWIND: i32 = 80;
     pub const LIST_GET: i32 = 88;
     pub const LIST_SET: i32 = 96;
-    pub const LIST_LEN: i32 = 104;
-    pub const SEQS: i32 = 112;
-    pub const HOLD: i32 = 120;
+    pub const SEQS: i32 = 104;
+    pub const HOLD: i32 = 112;
 }
 
 const _: () = {
@@ -112,7 +109,7 @@ const _: () = {
     assert!(offset_of!(Ctx, ret_bits) == 32 && offset_of!(Ctx, binop) == 40 && offset_of!(Ctx, compare) == 48);
     assert!(offset_of!(Ctx, call1) == 56 && offset_of!(Ctx, callout) == 64 && offset_of!(Ctx, fail) == 72);
     assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
-    assert!(offset_of!(Ctx, list_len) == 104 && offset_of!(Ctx, seqs) == 112 && offset_of!(Ctx, hold) == 120);
+    assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
 };
 
 impl Ctx {
@@ -132,7 +129,6 @@ impl Ctx {
             unwind: h_unwind,
             list_get: h_list_get,
             list_set: h_list_set,
-            list_len: h_list_len,
             seqs: h_seqs,
             hold: h_hold,
             interp: std::ptr::from_mut(interp),
@@ -170,6 +166,46 @@ impl Ctx {
         }
         error
     }
+}
+
+/// How a `Value` is laid out, which `#[repr(u8)]` fixes: a tag byte at offset 0, a `bool`
+/// payload at offset 1, and `int` and `float` payloads at offset 8. Compiled code reads and
+/// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
+pub mod layout {
+    pub const SIZE: i64 = 24;
+    pub const BOOL_AT: i32 = 1;
+    pub const NUMBER_AT: i32 = 8;
+    pub const TAGS: [i64; 3] = [3, 4, 2];
+}
+
+const _: () = assert!(std::mem::size_of::<Value>() == 24);
+
+/// The tag byte of a `Value` holding a `ty`.
+pub const fn value_tag(ty: Ty) -> i64 {
+    match ty {
+        Ty::Int => layout::TAGS[0],
+        Ty::Float => layout::TAGS[1],
+        Ty::Bool => layout::TAGS[2],
+    }
+}
+
+/// Whether `Value` matches [`layout`]; the native tier stays off otherwise.
+pub fn layout_ok() -> bool {
+    let tag = |v: &Value| {
+        // SAFETY: `Value` is `#[repr(u8)]`, so its first byte is the initialized tag.
+        i64::from(unsafe { *std::ptr::from_ref(v).cast::<u8>() })
+    };
+    let (int, float, flag) = (Value::Int(-0x1234_5678_9abc_def0), Value::Float(-2.5), Value::Bool(true));
+    let word = |v: &Value| {
+        // SAFETY: as above; bytes 8..16 are the payload of an `Int` or `Float`.
+        unsafe { std::ptr::from_ref(v).cast::<u8>().add(8).cast::<[u8; 8]>().read() }
+    };
+    // SAFETY: as above; byte 1 is the payload of a `Bool`.
+    let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(1).read() };
+    [tag(&int), tag(&float), tag(&flag)] == layout::TAGS
+        && i64::from_ne_bytes(word(&int)) == -0x1234_5678_9abc_def0
+        && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
+        && flag_byte == 1
 }
 
 pub const fn tag(ty: Ty) -> i64 {
@@ -229,8 +265,11 @@ fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
 /// A compiled loop, specialized for the types its variables had on entry.
 pub struct Region {
     vars: Vec<(Key, Ty)>,
-    /// Sequences indexed natively; their pointers follow the range state in the variable array.
+    /// Sequences indexed natively, by variable.
     seqs: Vec<(Key, Seq)>,
+    /// Sequence slots: the named sequences, then the list a `for` root iterates over, then
+    /// one per nested list loop. Each holds (cell, data, length) after the range state.
+    slots: usize,
     shape: Shape,
     entry: Vec<Option<Ty>>,
     module_level: bool,
@@ -412,8 +451,9 @@ impl Jit {
         let guards = session.guards.iter().cloned().collect();
         let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
         seqs.sort_unstable_by_key(|(k, _)| *k);
+        let slots = seqs.len().saturating_add(usize::from(item.is_some())).saturating_add(scope.loops.len());
         let code = self.compile(&world, &session, &Root::Loop { stmt, scope: &scope, order, shape })?;
-        Ok(Rc::new(Region { vars, seqs, shape, entry, module_level, guards, code }))
+        Ok(Rc::new(Region { vars, seqs, slots, shape, entry, module_level, guards, code }))
     }
 
     fn compile_function(&mut self, interp: &Interp, func: &Function, sig: Vec<Ty>) -> Res<Rc<FnEntry>> {
@@ -461,7 +501,7 @@ pub enum Iteration<'a> {
     /// A `for` over a range: the next value, the end and the step.
     Range(i64, i64, i64),
     /// A `for` over a list: the list and the index of the next item.
-    List(&'a RefCell<Vec<Value>>, usize),
+    List(&'a Rc<RefCell<Vec<Value>>>, usize),
 }
 
 impl Iteration<'_> {
@@ -493,9 +533,7 @@ impl Iteration<'_> {
         match self {
             Self::While => [0; 3],
             Self::Range(cur, end, step) => [*cur, *end, *step],
-            Self::List(items, at) => {
-                [i64::try_from(*at).unwrap_or(i64::MAX), i64::try_from(expose(*items)).unwrap_or(0), 0]
-            }
+            Self::List(_, at) => [i64::try_from(*at).unwrap_or(i64::MAX), 0, 0],
         }
     }
 }
@@ -547,9 +585,12 @@ pub fn run_loop(
         vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
     }
     vars.extend(iteration.state());
-    vars.resize(vars.len().saturating_add(region.seqs.len().saturating_mul(2)), 0);
+    vars.resize(vars.len().saturating_add(region.slots.saturating_mul(3)), 0);
     let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(&region));
-    ctx.held = vec![Value::None; region.seqs.len()];
+    ctx.held = vec![Value::None; region.slots];
+    if let (Iteration::List(items, _), Some(root)) = (iteration, ctx.held.get_mut(region.seqs.len())) {
+        *root = Value::List(Rc::clone(items));
+    }
     // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
     let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
     for (i, (key, ty)) in region.vars.iter().enumerate() {
@@ -776,26 +817,16 @@ extern "C" fn h_list_set(ctx: *mut Ctx, list: i64, at: i64, ty: i64, bits: i64) 
     0
 }
 
-extern "C" fn h_list_len(ctx: *mut Ctx, list: i64) -> i64 {
-    // SAFETY: called only from native code with its live context.
-    let (ctx, _) = unsafe { parts(ctx) };
-    let Some(items) = list_at(list).and_then(|l| l.try_borrow().ok()) else { return ctx.set_error(changed()) };
-    i64::try_from(items.len()).unwrap_or(i64::MAX)
-}
-
-/// Reads each sequence of the region from its variable, holding it, and writes its
-/// (address, length) after the range state in `vars`. An address of 0 means the variable no
-/// longer holds a fitting sequence; native accesses then fail.
+/// Reads each named sequence of the region from its variable and holds it, then writes every
+/// slot's (cell, data, length) after the range state in `vars`. Compiled code reads and writes
+/// elements through `data` until the next callout, the only place a list can be resized or
+/// rebound; then it calls this again. A cell of 0 means the slot holds no fitting sequence.
 extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
     // SAFETY: loop regions always carry their frame and region.
     let (frame, region) = unsafe { (&*ctx.frame, &*ctx.region) };
-    let base = region.vars.len().saturating_mul(2).saturating_add(3);
-    // SAFETY: `vars` holds the variable pairs, the range state, then a pair per sequence.
-    let out = unsafe { std::slice::from_raw_parts_mut(vars.add(base), region.seqs.len().saturating_mul(2)) };
-    let (out, _) = out.as_chunks_mut::<2>();
-    for (((key, seq), held), pair) in region.seqs.iter().zip(&mut ctx.held).zip(out) {
+    for ((key, seq), held) in region.seqs.iter().zip(&mut ctx.held) {
         let current = read(&interp.globals, frame, *key);
         let same = match (&current, &*held) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
@@ -810,31 +841,35 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
             };
             *held = if fits { current } else { Value::None };
         }
-        let (at, len) = match &*held {
-            Value::List(items) => (expose(&**items), 0),
-            Value::Str(s) => (s.as_ptr().expose_provenance(), s.len()),
-            _ => (0, 0),
+    }
+    let base = region.vars.len().saturating_mul(2).saturating_add(3);
+    // SAFETY: `vars` holds the variable pairs, the range state, then three words per slot.
+    let out = unsafe { std::slice::from_raw_parts_mut(vars.add(base), region.slots.saturating_mul(3)) };
+    let (out, _) = out.as_chunks_mut::<3>();
+    for (held, slot) in ctx.held.iter().zip(out) {
+        let [cell, data, len] = match held {
+            Value::List(items) => items
+                .try_borrow_mut()
+                .map_or([0; 3], |mut list| [expose(&**items), list.as_mut_ptr().expose_provenance(), list.len()]),
+            Value::Str(s) => [s.as_ptr().expose_provenance(), s.as_ptr().expose_provenance(), s.len()],
+            _ => [0; 3],
         };
-        *pair = [i64::try_from(at).unwrap_or(0), i64::try_from(len).unwrap_or(0)];
+        *slot = [cell, data, len].map(|word| i64::try_from(word).unwrap_or(0));
     }
     0
 }
 
 /// Holds the list sequence `seq` currently refers to in `slot`, for a nested loop over it.
+/// Compiled code refreshes the slots afterwards.
 extern "C" fn h_hold(ctx: *mut Ctx, slot: i64, seq: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
     let (Ok(slot), Ok(seq)) = (usize::try_from(slot), usize::try_from(seq)) else { return ctx.set_error(changed()) };
-    let list = ctx.held.get(seq).cloned().unwrap_or(Value::None);
-    let at = match &list {
-        Value::List(items) => expose(&**items),
-        _ => 0,
+    let list = match ctx.held.get(seq) {
+        Some(list @ Value::List(_)) => list.clone(),
+        _ => Value::None,
     };
-    if ctx.held.len() <= slot {
-        ctx.held.resize(slot.saturating_add(1), Value::None);
-    }
-    if let Some(held) = ctx.held.get_mut(slot) {
-        *held = list;
-    }
-    i64::try_from(at).unwrap_or(0)
+    let Some(held) = ctx.held.get_mut(slot) else { return ctx.set_error(changed()) };
+    *held = list;
+    0
 }

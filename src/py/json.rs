@@ -506,11 +506,14 @@ impl Encoder<'_> {
         if !empty {
             self.enter(id)?;
             let inner = level.saturating_add(1);
-            match entries {
+            // With skipkeys every key may be dropped; CPython then writes `{}` with no newline.
+            let wrote = match entries {
                 Entries::Array(values) => self.items(values.iter().map(|value| (None::<&str>, value)), inner)?,
                 Entries::Object(map) => self.object(map, inner)?,
+            };
+            if wrote {
+                self.newline(level);
             }
-            self.newline(level);
             self.stack.pop();
         }
         self.out.push(close);
@@ -521,8 +524,10 @@ impl Encoder<'_> {
         &mut self,
         entries: impl IntoIterator<Item = (Option<impl AsRef<str>>, &'a Value)>,
         level: usize,
-    ) -> R<()> {
+    ) -> R<bool> {
+        let mut wrote = false;
         for (index, (key, value)) in entries.into_iter().enumerate() {
+            wrote = true;
             if index > 0 {
                 self.out.push_str(&self.opts.item_sep);
             }
@@ -533,10 +538,11 @@ impl Encoder<'_> {
             }
             self.value(value, level)?;
         }
-        Ok(())
+        Ok(wrote)
     }
 
-    fn object(&mut self, map: &Map, level: usize) -> R<()> {
+    /// Writes the entries of `map`; returns whether any were written.
+    fn object(&mut self, map: &Map, level: usize) -> R<bool> {
         let strings = || {
             map.iter().filter_map(|(key, value)| match &key.0 {
                 Value::Str(text) => Some((Some(text.as_ref()), value)),
@@ -556,7 +562,8 @@ impl Encoder<'_> {
         let mut encoded = Vec::with_capacity(map.len());
         for (key, value) in map {
             let text = self.key(&key.0)?;
-            if self.opts.sort_keys && text.is_some() {
+            // CPython sorts every key, skipped or not, so mixed key types raise TypeError.
+            if self.opts.sort_keys {
                 keys.push(key.0.clone());
             }
             encoded.push((text, value));
@@ -572,7 +579,7 @@ impl Encoder<'_> {
             entries
                 .push(encoded.get_mut(index).map(|(key, value)| (key.take(), *value)).ok_or_else(invalid_key_order)?);
         }
-        self.items(entries, level)
+        self.items(entries.into_iter().filter(|(key, _)| key.is_some()), level)
     }
 
     fn key<'a>(&self, key: &'a Value) -> R<Option<Cow<'a, str>>> {

@@ -24,6 +24,25 @@ impl Fixture {
 
     fn command(&self, launcher: bool, no_python: bool) -> Command {
         let mut command = Command::new(if launcher { BIN } else { "python3" });
+        self.clean(&mut command);
+        if launcher {
+            command.args(["--as", "python3"]);
+        }
+        if no_python {
+            command.env("PATH", self.0.join("empty-path"));
+        }
+        command
+    }
+
+    /// `program args` with at most 2 GiB of address space, so a runaway allocation fails with
+    /// `MemoryError` instead of exhausting the machine.
+    fn capped(&self, program: &str, args: &[&str]) -> Output {
+        let mut command = Command::new("sh");
+        self.clean(&mut command);
+        command.args(["-c", "ulimit -v 2097152 && exec \"$@\"", "sh", program]).args(args).output().unwrap()
+    }
+
+    fn clean(&self, command: &mut Command) {
         for (name, _) in env::vars_os() {
             let name_bytes = name.as_encoded_bytes();
             if name_bytes.starts_with(b"PYTHON")
@@ -34,13 +53,6 @@ impl Fixture {
             }
         }
         command.current_dir(&self.0);
-        if launcher {
-            command.args(["--as", "python3"]);
-        }
-        if no_python {
-            command.env("PATH", self.0.join("empty-path"));
-        }
-        command
     }
 
     fn output(&self, launcher: bool, no_python: bool, args: &[&str]) -> Output {
@@ -459,4 +471,69 @@ fn fixtures_match_cpython(group: &str) {
         // No CPython on PATH: any fallback would fail with PRY001.
         assert_same(&path.display().to_string(), &expected, &fixture.output(true, true, &args));
     }
+}
+
+#[test]
+fn corpus_regressions_match_cpython() {
+    fixtures_match_cpython("regressions");
+}
+
+/// Results pr-ython cannot reproduce exactly, because they depend on float object identity or
+/// on a set order `CPython` picks, must hand off to `CPython` before printing anything.
+#[test]
+fn unreproducible_results_fall_back_to_cpython() {
+    let fixture = Fixture::new();
+    for code in [
+        "x = float('nan'); print(x in [x], [x] == [x], (x,) == (x,), [x].count(x))",
+        "x = float('nan'); y = x * 1; d = {x: 1}; d[x] = 2; print(len(d), x in d, y in d)",
+        "x = float('nan'); s = {x}; s.add(x); print(len(s))",
+        "x = float('nan'); print({1: x} == {1: x}, (1, x) in {1: x}.items(), x in iter([x]))",
+        "x = float('nan'); L = [x]; L.remove(x); print(L, [[x]] == [[x]])",
+    ] {
+        let expected = fixture.output(false, false, &["-c", code]);
+        assert_same(code, &expected, &fixture.output(true, false, &["-c", code]));
+        assert_delegates(code, &fixture.output(true, true, &["-c", code]));
+    }
+    // CPython's order for these differs between runs, so only the hand-off is checked.
+    for code in ["print({2, 'a', 1})", "print({1.5, 'b', 3})", "print(sorted({2, 'a'}, key=str), {2, 'a'})"] {
+        assert_delegates(code, &fixture.output(true, true, &["-c", code]));
+    }
+    // Identity does not matter here, so these stay native.
+    let code = "x = float('nan'); print(x == x, x != x, [x][0] == x, [x], 1.0 in [x, 1.0])";
+    assert_same(code, &fixture.output(false, false, &["-c", code]), &fixture.output(true, true, &["-c", code]));
+}
+
+/// Random programs from tools/fuzz.py: every one pr-ython runs natively must match `CPython`
+/// exactly, and enough of them must run natively that the test means something. Set
+/// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to soak other programs.
+#[test]
+fn generated_programs_match_cpython() {
+    let fixture = Fixture::new();
+    let seed = env::var("PR_YTHON_FUZZ_SEED").unwrap_or_else(|_| "0".into());
+    let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(120, |n| n.parse().unwrap());
+    let dir = fixture.0.join("fuzz");
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz.py");
+    let made = fixture.output(
+        false,
+        false,
+        &[tool.to_str().unwrap(), dir.to_str().unwrap(), "--seed", &seed, "--count", &count.to_string()],
+    );
+    assert!(made.status.success(), "{made:?}");
+    let mut programs: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    programs.sort();
+    assert_eq!(programs.len(), count);
+    let mut native = 0;
+    for path in &programs {
+        let path = path.to_str().unwrap();
+        let expected = fixture.capped("python3", &[path]);
+        let actual = fixture.capped(BIN, &["--native", path]);
+        if actual.stderr.starts_with(b"error[PRY006]") {
+            assert!(actual.stdout.is_empty(), "{path}: output before declining");
+            continue;
+        }
+        native += 1;
+        assert_same(path, &expected, &actual);
+    }
+    eprintln!("{native} of {count} generated programs ran natively and matched CPython");
+    assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
 }

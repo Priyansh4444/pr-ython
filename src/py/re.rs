@@ -419,14 +419,18 @@ fn substitute(
     let (Some(repl), Some(string)) = (repl, string) else {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
-    let limit = usize::try_from(int_arg(count, "count")?.max(0)).unwrap_or(usize::MAX);
+    // A count of 0 replaces every match; a negative count replaces none.
+    let limit = usize::try_from(int_arg(count, "count")?).ok();
     let text = text_arg(&string)?;
     let template = match &repl {
         Value::Str(r) => Some(parse_template(p, r)?),
         Value::Bytes(_) => return unsupported("bytes replacement"),
         _ => None,
     };
-    let matches = all_matches(p, &text, limit, std::convert::identity)?;
+    let matches = match limit {
+        Some(limit) => all_matches(p, &text, limit, std::convert::identity)?,
+        None => Vec::new(),
+    };
     let count = matches.len();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;

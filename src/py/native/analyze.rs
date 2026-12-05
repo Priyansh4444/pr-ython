@@ -307,6 +307,8 @@ pub struct Scope {
     pub callouts: HashSet<usize>,
     /// The element type of the list a `for` root iterates over.
     pub item: Option<Ty>,
+    /// Nested `for` loops over a sequence, each holding its list in a slot of its own.
+    pub loops: Vec<usize>,
 }
 
 /// A function compiled for one argument signature.
@@ -451,40 +453,7 @@ impl Typer<'_, '_> {
 
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
-            StmtKind::Assign(targets, value) => {
-                if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets.as_slice(), value)
-                    && names.len() == values.len()
-                {
-                    let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
-                    for (name, ty) in names.iter().zip(tys) {
-                        let Expr::Name(name) = name else { return Err(Reject) };
-                        self.store(name, ty)?;
-                    }
-                    return Ok(());
-                }
-                if self.rebinds_seqs(targets)? {
-                    if binds_expr(value) {
-                        return Err(Reject);
-                    }
-                    self.changed |= self.scope.callouts.insert(addr(s));
-                    return Ok(());
-                }
-                if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
-                    return self.tentative(s, |t| {
-                        let ty = t.expr(value)?;
-                        targets.iter().try_for_each(|target| match target {
-                            Expr::Name(n) => t.store(n, ty),
-                            Expr::Sub(seq, at) => t.element(seq, at, ty),
-                            _ => Err(Reject),
-                        })
-                    });
-                }
-                if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
-                    return self.callout(s);
-                }
-                let ty = self.expr(value)?;
-                targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, ty) } else { Err(Reject) })
-            }
+            StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) => {
                 let ty = match (self.load(name)?, self.expr(value)?) {
                     (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
@@ -508,6 +477,9 @@ impl Typer<'_, '_> {
             }
             StmtKind::For(Expr::Name(name), Expr::Name(seq), body, orelse) => {
                 let Seq::List(ty) = self.seq(seq)? else { return Err(Reject) };
+                if !self.scope.loops.contains(&addr(s)) {
+                    self.scope.loops.push(addr(s));
+                }
                 self.store(name, Some(ty))?;
                 self.block(body)?;
                 self.block(orelse)
@@ -550,6 +522,41 @@ impl Typer<'_, '_> {
             StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout(s),
             _ => Err(Reject),
         }
+    }
+
+    fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
+            && names.len() == values.len()
+        {
+            let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
+            for (name, ty) in names.iter().zip(tys) {
+                let Expr::Name(name) = name else { return Err(Reject) };
+                self.store(name, ty)?;
+            }
+            return Ok(());
+        }
+        if self.rebinds_seqs(targets)? {
+            if binds_expr(value) {
+                return Err(Reject);
+            }
+            self.changed |= self.scope.callouts.insert(addr(s));
+            return Ok(());
+        }
+        if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
+            return self.tentative(s, |t| {
+                let ty = t.expr(value)?;
+                targets.iter().try_for_each(|target| match target {
+                    Expr::Name(n) => t.store(n, ty),
+                    Expr::Sub(seq, at) => t.element(seq, at, ty),
+                    _ => Err(Reject),
+                })
+            });
+        }
+        if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
+            return self.callout(s);
+        }
+        let ty = self.expr(value)?;
+        targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, ty) } else { Err(Reject) })
     }
 
     fn callout(&self, s: &Stmt) -> Res<()> {

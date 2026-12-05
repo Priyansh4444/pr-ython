@@ -77,7 +77,7 @@ pub fn called_process_error(_interp: &Interp, returncode: i64, cmd: Value, stdou
             |name| format!("Command '{cmd_repr}' died with <Signals.{name}: {signal}>."),
         )
     } else {
-        format!("Command '{cmd_repr}' returned non-zero exit status {returncode}.")
+        format!("Command {} returned non-zero exit status {returncode}.", cmd.repr_string())
     };
     let mut obj = ExcObj::new(ExcKind::CalledProcessError, vec![Value::Int(returncode), cmd.clone()], true);
     obj.attrs = vec![("returncode", Value::Int(returncode)), ("cmd", cmd), ("stdout", stdout), ("stderr", stderr)];

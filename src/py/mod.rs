@@ -183,6 +183,20 @@ fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, S
     Ok(search_dir)
 }
 
+/// Ends a run whose output may differ from `CPython`'s: hand off when nothing has happened yet,
+/// otherwise stop with an error rather than finish with a possibly wrong answer.
+fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
+    if !interp.out.committed() {
+        return Outcome::Fallback(reason.into());
+    }
+    interp.out.discard_stdout();
+    interp.out.stderr_unchecked(
+        format!("pr-ython: cannot continue natively after side effects ({reason}); rerun with PR_YTHON_DISABLE=1\n")
+            .as_bytes(),
+    );
+    Outcome::Exit(1)
+}
+
 fn run_inner(request: Request) -> Outcome {
     let module = match parser::parse_module(&request.source) {
         Ok(module) => module,
@@ -233,6 +247,11 @@ fn run_inner(request: Request) -> Outcome {
     interp.set_global("__doc__", doc);
 
     let result = interp.run_module(&module);
+    // A result that may differ from CPython's (a set order, a NaN identity) may have reached
+    // the output, which was withheld from that point on.
+    if let Some(reason) = value::unreproducible() {
+        return unreproducible(&mut interp, reason);
+    }
     if interp.out.overflowed {
         return Outcome::Fallback("native output buffer limit exceeded".into());
     }
