@@ -478,6 +478,50 @@ fn corpus_regressions_match_cpython() {
     fixtures_match_cpython("regressions");
 }
 
+/// The tree tests/fixtures/filesystem expects: unwritable and unreadable entries for the error
+/// paths, then a symlink, modes and timestamps for what copies keep.
+const FILESYSTEM_TREE: &str = "
+mkdir ro srcdir locked locked/sub mixed
+echo hi > src.txt; echo x > srcdir/f; touch locked/a locked/sub/b
+echo m > mixed/ok; echo s > mixed/secret
+chmod 555 locked/sub ro; chmod 000 mixed/secret
+chmod 640 src.txt; touch -d 2023-11-14T22:13:20.987654321 src.txt
+ln -s f srcdir/link; mkdir -p srcdir/sub/deep; printf deep > srcdir/sub/deep/x
+chmod 750 srcdir/sub; touch -d 2022-04-15T05:20:00.000000001 srcdir/sub
+";
+
+/// shutil, os and pathlib file operations: their results, and their error messages and
+/// exception attributes on unwritable, unreadable, missing and conflicting paths.
+#[test]
+fn filesystem_operations_match_cpython() {
+    let fixture = Fixture::new();
+    let root = fixture.command(false, false).args(["-c", "import os; print(os.getuid() == 0)"]).output().unwrap();
+    if root.stdout == b"True\n" {
+        // Permissions do not stop root, so the error paths cannot be reached.
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/filesystem");
+    let run = |launcher: bool, script: &str, name: &str| {
+        let tree = fixture.0.join(name);
+        fs::create_dir(&tree).unwrap();
+        let made = Command::new("sh").args(["-c", FILESYSTEM_TREE]).current_dir(&tree).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut command = fixture.command(launcher, launcher);
+        if launcher {
+            command.arg("--native");
+        }
+        let output = command.arg(dir.join(script)).current_dir(&tree).output().unwrap();
+        // Leave the tree removable.
+        Command::new("chmod").args(["-R", "u+rwx"]).arg(&tree).status().unwrap();
+        output
+    };
+    for script in ["errors.py", "results.py"] {
+        let expected = run(false, script, &format!("cpython-{script}"));
+        assert!(expected.status.success(), "{script}: {expected:?}");
+        assert_same(script, &expected, &run(true, script, &format!("native-{script}")));
+    }
+}
+
 /// Results pr-ython cannot reproduce exactly, because they depend on float object identity or
 /// on a set order `CPython` picks, must hand off to `CPython` before printing anything.
 #[test]
@@ -536,4 +580,47 @@ fn generated_programs_match_cpython() {
     }
     eprintln!("{native} of {count} generated programs ran natively and matched CPython");
     assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
+}
+
+/// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs
+/// natively; when it hands off, `CPython` must get the same stdin back: a rewound regular file, or
+/// a pipe with the same bytes, with no extra child process left behind.
+#[test]
+fn stdin_programs_match_cpython_and_survive_handoff() {
+    let fixture = Fixture::new();
+    let inspect = "import sys, os, stat\nmode = os.fstat(0).st_mode\nprint(sys.argv, repr(sys.stdin.read()), \
+                   sys.stdin.seekable(), stat.S_ISFIFO(mode), stat.S_ISREG(mode))\n\
+                   try:\n    os.wait()\nexcept ChildProcessError as e:\n    print('no children:', e)\n";
+    let programs = [
+        ("native", "import json, sys\nprint(json.dumps({'argv': sys.argv, 'n': sum(range(10))}))\n".to_owned()),
+        ("handoff", format!("import sysconfig\n{inspect}")),
+        ("large handoff", format!("import sysconfig\n{}{inspect}", "# padding to pass the pipe size\n".repeat(2000))),
+        ("error", "print('before')\nimport json\njson.loads('{bad')\n".to_owned()),
+    ];
+    for (label, program) in &programs {
+        let path = fixture.0.join("program.py");
+        fs::write(&path, program).unwrap();
+        for args in [&["-", "a"][..], &[][..]] {
+            let run = |launcher: bool, from_file: bool| {
+                let mut command = fixture.command(launcher, false);
+                command.args(args);
+                if from_file {
+                    command.stdin(fs::File::open(&path).unwrap()).output().unwrap()
+                } else {
+                    let mut child = command
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    std::io::Write::write_all(&mut child.stdin.take().unwrap(), program.as_bytes()).unwrap();
+                    child.wait_with_output().unwrap()
+                }
+            };
+            for from_file in [false, true] {
+                let label = format!("{label} {args:?} from_file={from_file}");
+                assert_same(&label, &run(false, from_file), &run(true, from_file));
+            }
+        }
+    }
 }

@@ -2,6 +2,7 @@
 name = "pr-ython"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.97"
 description = "Drop-in python/python3 launcher that runs a Python subset natively with CPython fallback"
 
 [dependencies]

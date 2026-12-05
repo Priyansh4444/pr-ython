@@ -105,21 +105,33 @@ about 2-3x slower.
 
 ## Install and enable
 
+On Linux or macOS (x86_64 or arm64):
+
 ```sh
-cargo install --locked --path .
-source ./shell/pr-ython.bash
+curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
 ```
 
-The Bash file defines both `python` and `python3`. With it loaded, eligible
-`-c` and `.py` invocations pass through pr-ython. Options such as `--version`
-and `-m`, interactive use, and piped source keep their normal interpreter.
-For a noninteractive shell, enable alias expansion and source the file on a
-separate line before using either alias. For programs that spawn Python
-directly, put a directory containing a symlink to pr-ython named `python`
-or `python3` ahead of the corresponding CPython executable on PATH.
-Fallback from a shell alias or symlink uses the same executable name.
-Calling `pr-ython` directly searches for `python` and then `python3`.
-Run `unalias python python3` to remove both Bash aliases for the session.
+The installer downloads a release binary and checks its sha256, or builds
+from source with Rust 1.97+ when no release fits. It puts `python3` (and
+`python`, if you already have one) shims in `~/.local/share/pr-ython/shims`,
+smoke-tests them, and only then adds that directory to the front of PATH in
+your bash, zsh and fish startup files, inside a marked block. Every program
+that runs `python3` from PATH, agents included, now goes through pr-ython;
+CPython stays installed and handles anything pr-ython does not run.
+
+```sh
+sh install.sh --try        # install, but edit no startup file; prints the PATH line to use
+sh install.sh --yes        # no prompts
+pr-ython-uninstall         # remove the shims and the startup-file blocks
+```
+
+From a checkout, `cargo install --locked --path .` builds the binary and
+`PR_YTHON_BINARY=~/.cargo/bin/pr-ython sh install.sh` installs that one.
+
+Inline code, scripts and piped source (`python3 - <<EOF`, `cmd | python3`)
+all run natively when they fit. Anything else, including `-m`, interactive
+use, virtualenvs and `PYTHON*` settings, goes to CPython with the same
+arguments and the same stdin.
 
 ```sh
 python3 -c 'import json; print(json.dumps({"ok": True}))'

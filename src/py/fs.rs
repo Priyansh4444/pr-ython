@@ -3,13 +3,13 @@
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileObj, Obj, Stat};
-use super::value::{ExcKind, Key, Value};
+use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
 
@@ -605,6 +605,50 @@ fn fs_change(interp: &mut Interp, path: &str, operation: impl FnOnce() -> std::i
     operation().map(|()| Value::None).map_err(|e| Interp::os_error(&e, path))
 }
 
+/// Where a file system operation failed: the error and the path it names.
+type FsResult = Result<(), (std::io::Error, String)>;
+
+fn fs_change_at(interp: &mut Interp, operation: impl FnOnce() -> FsResult) -> R<Value> {
+    interp.commit()?;
+    operation().map(|()| Value::None).map_err(|(e, path)| Interp::os_error(&e, &path))
+}
+
+/// `os.makedirs`: missing parents are created first, so an error names the first directory
+/// whose creation failed.
+fn make_dirs(path: &str, exist_ok: bool) -> FsResult {
+    let (mut head, mut tail) = split(path);
+    if tail.is_empty() {
+        (head, tail) = split(head);
+    }
+    if !head.is_empty() && !tail.is_empty() && fs::metadata(head).is_err() {
+        match make_dirs(head, exist_ok) {
+            Err((e, _)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
+        if tail == "." {
+            return Ok(());
+        }
+    }
+    match fs::create_dir(path) {
+        Err(e) if !(exist_ok && is_dir(path)) => Err((e, path.to_owned())),
+        _ => Ok(()),
+    }
+}
+
+/// `Path.mkdir`: the directory itself is tried first and parents are created only when it
+/// reports a missing parent.
+fn path_mkdir(path: &str, parents: bool, exist_ok: bool) -> FsResult {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && parents && parent_of(path) != path => {
+            path_mkdir(parent_of(path), true, true)?;
+            path_mkdir(path, false, exist_ok)
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && exist_ok && is_dir(path) => Ok(()),
+        Err(e) => Err((e, path.to_owned())),
+    }
+}
+
 fn rename(interp: &mut Interp, from: &str, to: &str) -> R<()> {
     interp.commit()?;
     fs::rename(from, to).map_err(|e| Interp::os_error2(&e, from, Some(to)))
@@ -738,13 +782,7 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
             if mode.is_some() {
                 return unsupported("mkdir mode");
             }
-            fs_change(interp, path, || {
-                let result = if parents { fs::create_dir_all(path) } else { fs::create_dir(path) };
-                match result {
-                    Err(e) if exist_ok && e.kind() == std::io::ErrorKind::AlreadyExists && is_dir(path) => Ok(()),
-                    result => result,
-                }
-            })
+            fs_change_at(interp, || path_mkdir(path, parents, exist_ok))
         }
         "touch" => {
             let exist_ok = flag(&mut kw, "exist_ok", true);
@@ -1332,17 +1370,11 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             arity(&args, 1, 3, name)?;
             let [arg] = args.try_into().map_err(|_| Ex::Unsupported("mkdir mode".into()))?;
             let path = fspath(&arg)?;
-            fs_change(interp, &path, || {
-                if name == "mkdir" {
-                    fs::create_dir(&path)
-                } else if fs::symlink_metadata(&path).is_err() {
-                    fs::create_dir_all(&path)
-                } else if exist_ok && is_dir(&path) {
-                    Ok(())
-                } else {
-                    Err(already_exists())
-                }
-            })
+            if name == "mkdir" {
+                fs_change(interp, &path, || fs::create_dir(&path))
+            } else {
+                fs_change_at(interp, || make_dirs(&path, exist_ok))
+            }
         }
         "remove" | "unlink" | "rmdir" => {
             reject_kw(kw, name)?;
@@ -1398,55 +1430,55 @@ pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             reject_kw(kw, name)?;
             which(interp, one_path(args, name)?)
         }
-        "copy" | "copy2" | "copyfile" | "move" => {
+        "copy" | "copy2" | "copyfile" => {
             reject_kw(kw, name)?;
-            let (src, mut dst) = two_paths(args, name)?;
-            if name != "copyfile" && is_dir(&dst) {
-                let file = if name == "move" { src.trim_end_matches('/') } else { &src };
-                dst = os_join(&dst, split(file).1);
+            let [src_arg, dst_arg] = exact_args(args, name)?;
+            let (src, dst) = (fspath(&src_arg)?, fspath(&dst_arg)?);
+            // copy and copy2 copy into a directory; copyfile never does.
+            let into = (name != "copyfile" && is_dir(&dst)).then(|| os_join(&dst, split(&src).1));
+            let target = into.as_deref().unwrap_or(&dst);
+            let metadata = match name {
+                "copy" => CopyMetadata::Mode,
+                "copy2" => CopyMetadata::Stat,
+                _ => CopyMetadata::None,
+            };
+            if same_file(&src, target) {
+                return Err(same_file_error(&src_arg, &into.as_deref().map_or(dst_arg, Value::str)));
             }
-            if name == "move" {
-                interp.commit()?;
-                match fs::rename(&src, &dst) {
-                    Ok(()) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => return unsupported("cross-device move"),
-                    Err(e) => return Err(Interp::os_error(&e, &src)),
-                }
-            } else {
-                if is_dir(&src) {
-                    return Err(Interp::os_error(&std::io::Error::from_raw_os_error(libc::EISDIR), &src));
-                }
-                fs_change(interp, &src, || fs::copy(&src, &dst).map(drop))?;
-                if name == "copy2" {
-                    let meta = fs::metadata(&src).map_err(|e| Interp::os_error(&e, &src))?;
-                    if let Ok(modified) = meta.modified()
-                        && let Ok(file) = fs::File::options().write(true).open(&dst)
-                    {
-                        let _ = file.set_times(fs::FileTimes::new().set_modified(modified));
-                    }
-                }
-            }
-            Ok(Value::string(dst))
+            interp.commit()?;
+            copy_file(&src, target, metadata)?;
+            Ok(into.map_or(dst_arg, Value::string))
+        }
+        "move" => {
+            reject_kw(kw, name)?;
+            let [src_arg, dst_arg] = exact_args(args, name)?;
+            let (src, dst) = (fspath(&src_arg)?, fspath(&dst_arg)?);
+            move_path(interp, &src, &dst, dst_arg)
         }
         "rmtree" => {
             let ignore = flag(&mut kw, "ignore_errors", false);
             reject_kw(kw, name)?;
-            let path = one_path(args, name)?;
-            fs_change(interp, &path, || {
-                let result = fs::remove_dir_all(&path);
-                if ignore { Ok(()) } else { result }
-            })
-        }
-        "copytree" => {
-            let dirs_exist_ok = flag(&mut kw, "dirs_exist_ok", false);
-            reject_kw(kw, name)?;
-            let (src, dst) = two_paths(args, name)?;
-            if !dirs_exist_ok && fs::symlink_metadata(&dst).is_ok() {
-                return Err(Interp::os_error(&already_exists(), &dst));
+            let [top] = exact_args(args, name)?;
+            let path = fspath(&top)?;
+            if is_symlink(&path) {
+                return unsupported("rmtree on a symbolic link");
             }
             interp.commit()?;
-            copy_tree(&src, &dst)?;
-            Ok(Value::string(dst))
+            rmtree(&path, ignore).map_err(|(e, at)| {
+                // An error at the top directory names the object the caller passed.
+                if at == path { Interp::os_error_value(&e, top, None) } else { Interp::os_error(&e, &at) }
+            })?;
+            Ok(Value::None)
+        }
+        "copytree" => {
+            let symlinks = flag(&mut kw, "symlinks", false);
+            let dirs_exist_ok = flag(&mut kw, "dirs_exist_ok", false);
+            reject_kw(kw, name)?;
+            let [src_arg, dst_arg] = exact_args(args, name)?;
+            let (src, dst) = (fspath(&src_arg)?, fspath(&dst_arg)?);
+            interp.commit()?;
+            copy_tree_top(&src, &dst, symlinks, dirs_exist_ok)?;
+            Ok(dst_arg)
         }
         _ => unsupported(format!("shutil.{name}")),
     }
@@ -1469,22 +1501,240 @@ fn which(interp: &Interp, cmd: String) -> R<Value> {
         .map_or(Value::None, Value::string))
 }
 
-fn copy_tree(src: &str, dst: &str) -> R<()> {
-    fs::create_dir_all(dst).map_err(|e| Interp::os_error(&e, dst))?;
-    for entry in fs::read_dir(src).map_err(|e| Interp::os_error(&e, src))? {
-        let entry = entry.map_err(|e| Interp::os_error(&e, src))?;
-        let name = entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 name".into()))?;
-        let from = os_join(src, &name);
-        let to = os_join(dst, &name);
-        let file_type = entry.file_type().map_err(|e| Interp::os_error(&e, &from))?;
-        if file_type.is_symlink() {
-            let target = fs::read_link(&from).map_err(|e| Interp::os_error(&e, &from))?;
-            symlink(target, &to).map_err(|e| Interp::os_error(&e, &to))?;
-        } else if file_type.is_dir() {
-            copy_tree(&from, &to)?;
-        } else {
-            fs::copy(&from, &to).map_err(|e| Interp::os_error(&e, &from))?;
+#[derive(Clone, Copy)]
+enum CopyMetadata {
+    /// `copyfile`: contents only.
+    None,
+    /// `copy`: contents and permission bits.
+    Mode,
+    /// `copy2`: contents, permission bits and access and modification times.
+    Stat,
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+fn same_file_error(src: &Value, dst: &Value) -> Ex {
+    let message = format!("{} and {} are the same file", src.repr_string(), dst.repr_string());
+    shutil_error(ExcKind::SameFileError, Value::string(message))
+}
+
+/// A `shutil.Error` or subclass: an `OSError` built from one argument, so its `errno`,
+/// `strerror` and `filename` attributes are `None`.
+fn shutil_error(kind: ExcKind, arg: Value) -> Ex {
+    let message = if let Value::Str(text) = &arg { text.to_string() } else { arg.repr_string() };
+    let mut obj = ExcObj::new(kind, vec![arg], true);
+    obj.attrs =
+        vec![("errno", Value::None), ("strerror", Value::None), ("filename", Value::None), ("filename2", Value::None)];
+    obj.message = Some(Rc::from(message));
+    Ex::Py(Rc::new(obj))
+}
+
+/// `shutil.copyfile`, then `copymode` or `copystat`. Errors name the file whose open failed,
+/// as `CPython`'s do: the source when reading, the destination when writing.
+fn copy_file(src: &str, dst: &str, metadata: CopyMetadata) -> R<()> {
+    if [src, dst].iter().any(|p| fs::metadata(p).is_ok_and(|m| m.file_type().is_fifo())) {
+        return unsupported("copying a named pipe");
+    }
+    let mut from = fs::File::open(src).map_err(|e| Interp::os_error(&e, src))?;
+    if from.metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Interp::os_error(&std::io::Error::from_raw_os_error(libc::EISDIR), src));
+    }
+    let mut to = match fs::File::create(dst) {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(libc::EISDIR) && fs::metadata(dst).is_err() => {
+            return unsupported("copying to a missing directory");
         }
+        Err(e) => return Err(Interp::os_error(&e, dst)),
+    };
+    std::io::copy(&mut from, &mut to).map_err(|e| Interp::os_error(&e, dst))?;
+    drop(to);
+    match metadata {
+        CopyMetadata::None => Ok(()),
+        CopyMetadata::Mode => copy_mode(src, dst),
+        CopyMetadata::Stat => copy_stat(src, dst),
+    }
+}
+
+fn copy_mode(src: &str, dst: &str) -> R<()> {
+    let mode = fs::metadata(src).map_err(|e| Interp::os_error(&e, src))?.permissions().mode() & 0o7777;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(|e| Interp::os_error(&e, dst))
+}
+
+/// `shutil.copystat` without extended attributes: times to the nanosecond, then mode.
+fn copy_stat(src: &str, dst: &str) -> R<()> {
+    let meta = fs::metadata(src).map_err(|e| Interp::os_error(&e, src))?;
+    let (Ok(accessed), Ok(modified)) = (meta.accessed(), meta.modified()) else {
+        return unsupported("file times");
+    };
+    let times = fs::FileTimes::new().set_accessed(accessed).set_modified(modified);
+    fs::File::open(dst).and_then(|f| f.set_times(times)).map_err(|e| Interp::os_error(&e, dst))?;
+    copy_mode(src, dst)
+}
+
+/// `shutil.move`: a rename, or after any rename error a copy and a delete, as in `CPython`.
+fn move_path(interp: &mut Interp, src: &str, dst: &str, dst_arg: Value) -> R<Value> {
+    let real_dst = if is_dir(dst) {
+        if same_file(src, dst) && !is_symlink(src) {
+            return unsupported("moving a directory onto itself");
+        }
+        let joined = os_join(dst, split(src.trim_end_matches('/')).1);
+        if fs::metadata(&joined).is_ok() {
+            return Err(shutil_error(
+                ExcKind::ShutilError,
+                Value::string(format!("Destination path '{joined}' already exists")),
+            ));
+        }
+        Some(joined)
+    } else {
+        None
+    };
+    let target = real_dst.as_deref().unwrap_or(dst);
+    interp.commit()?;
+    if fs::rename(src, target).is_err() {
+        if is_symlink(src) {
+            return unsupported("moving a symlink across file systems");
+        } else if is_dir(src) {
+            let inside = |p: &str| {
+                let absolute = if p.starts_with('/') { normpath(p) } else { normpath(&os_join(&cwd()?, p)) };
+                Ok::<_, Ex>(if absolute.ends_with('/') { absolute } else { format!("{absolute}/") })
+            };
+            if inside(dst)?.starts_with(&inside(src)?) {
+                return Err(shutil_error(
+                    ExcKind::ShutilError,
+                    Value::string(format!("Cannot move a directory '{src}' into itself '{dst}'.")),
+                ));
+            }
+            if cfg!(target_os = "macos") {
+                return unsupported("moving a directory across file systems on macOS");
+            }
+            copy_tree_top(src, target, true, false)?;
+            rmtree(src, false).map_err(|(e, at)| Interp::os_error(&e, &at))?;
+        } else {
+            copy_file(src, target, CopyMetadata::Stat)?;
+            fs::remove_file(src).map_err(|e| Interp::os_error(&e, src))?;
+        }
+    }
+    Ok(real_dst.map_or(dst_arg, Value::string))
+}
+
+fn is_symlink(path: &str) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `shutil.rmtree` in `CPython`'s order: each directory's files are unlinked as it is listed and
+/// its subdirectories are visited afterwards, last listed first, then it is removed. An error
+/// names the directory being processed. With `ignore`, errors are skipped.
+fn rmtree(top: &str, ignore: bool) -> FsResult {
+    let mut stack = vec![Step::Walk(top.to_owned(), true)];
+    while let Some(step) = stack.pop() {
+        let failure = match step {
+            Step::Remove(path) => fs::remove_dir(&path).err().map(|e| (e, path)),
+            Step::Walk(path, is_top) => match rmtree_dir(&path, is_top, &mut stack) {
+                Ok(failure) => failure,
+                Err(e) if !is_top && e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some((e, path)),
+            },
+        };
+        if let Some(failure) = failure
+            && !ignore
+        {
+            return Err(failure);
+        }
+    }
+    Ok(())
+}
+
+/// A pending `rmtree` operation.
+enum Step {
+    Walk(String, bool),
+    Remove(String),
+}
+
+/// Lists `path`, unlinking files and queueing subdirectories. Returns an unlink failure
+/// (named by `path`) when one stops the listing.
+fn rmtree_dir(path: &str, is_top: bool, stack: &mut Vec<Step>) -> std::io::Result<Option<(std::io::Error, String)>> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_top && meta.file_type().is_symlink() {
+        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    stack.push(Step::Remove(path.to_owned()));
+    let entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(std::io::Error::from_raw_os_error(libc::EILSEQ));
+        };
+        let full = os_join(path, &name);
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                stack.push(Step::Walk(full, false));
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
+        match fs::remove_file(&full) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(Some((e, path.to_owned()))),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// `shutil.copytree`: listing the source and creating the destination fail directly; failures
+/// inside are collected and raised together as `shutil.Error`, as in `CPython`.
+fn copy_tree_top(src: &str, dst: &str, symlinks: bool, dirs_exist_ok: bool) -> R<()> {
+    let mut errors = Vec::new();
+    copy_tree(src, dst, symlinks, dirs_exist_ok, &mut errors)?;
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let list = errors
+        .into_iter()
+        .map(|(a, b, why)| Value::tuple(vec![Value::string(a), Value::string(b), Value::string(why)]));
+    Err(shutil_error(ExcKind::ShutilError, Value::list(list.collect())))
+}
+
+fn copy_tree(
+    src: &str,
+    dst: &str,
+    symlinks: bool,
+    dirs_exist_ok: bool,
+    errors: &mut Vec<(String, String, String)>,
+) -> R<()> {
+    let entries = fs::read_dir(src)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map_err(|e| Interp::os_error(&e, src))?;
+    make_dirs(dst, dirs_exist_ok).map_err(|(e, at)| Interp::os_error(&e, &at))?;
+    for entry in entries {
+        let name = entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 name".into()))?;
+        let (from, to) = (os_join(src, &name), os_join(dst, &name));
+        let copied = (|| {
+            let kind = entry.file_type().map_err(|e| Interp::os_error(&e, &from))?;
+            if kind.is_symlink() && symlinks {
+                let target = fs::read_link(&from).map_err(|e| Interp::os_error(&e, &from))?;
+                let shown = target.to_str().ok_or_else(|| Ex::Unsupported("non-UTF-8 link".into()))?.to_owned();
+                symlink(&target, &to).map_err(|e| Interp::os_error2(&e, &shown, Some(&to)))
+            } else if is_dir(&from) {
+                copy_tree(&from, &to, symlinks, dirs_exist_ok, errors)
+            } else {
+                copy_file(&from, &to, CopyMetadata::Stat)
+            }
+        })();
+        match copied {
+            Ok(()) => {}
+            Err(Ex::Py(exc)) if exc.kind.is_subclass(ExcKind::OSError) => {
+                errors.push((from, to, exc.message.as_deref().unwrap_or_default().to_owned()));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    if let Err(Ex::Py(exc)) = copy_stat(src, dst) {
+        errors.push((src.to_owned(), dst.to_owned(), exc.message.as_deref().unwrap_or_default().to_owned()));
     }
     Ok(())
 }

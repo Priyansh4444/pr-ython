@@ -1,4 +1,5 @@
 mod py;
+mod replay;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -9,6 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use replay::Consumed;
 
 /// Largest script or stdin program the native runtime accepts.
 const SOURCE_LIMIT: u64 = 8 << 20;
@@ -47,9 +50,11 @@ fn main() -> ExitCode {
         [flag, rest @ ..] if flag == "--native" => return run_native_strict(rest),
         _ => {}
     }
+    // Program text read from stdin, which CPython must receive again on hand-off.
+    let mut consumed = None;
     if let Some(invocation) = parse_invocation(args, false)
         && native_environment()
-        && let Ok(request) = invocation.load(false)
+        && let Ok(request) = invocation.load(false, &mut consumed)
     {
         if let Some(module) = py::leading_external_import(&request.source) {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
@@ -66,7 +71,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    let error = exec_python(&interpreter, args);
+    let error = exec_python(&interpreter, args, consumed.as_ref());
     eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
     eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
     ExitCode::from(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
@@ -89,8 +94,8 @@ fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
     };
     let (source, program, rest) = match (first, rest) {
         (Some("-c"), [code, rest @ ..]) => (Source::Command(code.to_str()?.to_owned()), "-c", rest),
-        (Some("-"), _) if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "-", rest),
-        (None, _) if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "", rest),
+        (Some("-"), _) if !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "-", rest),
+        (None, _) if !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "", rest),
         (Some(path), _) if !path.starts_with('-') => (Source::File(PathBuf::from(path)), path, rest),
         _ => return None,
     };
@@ -103,7 +108,9 @@ fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
 }
 
 impl Invocation {
-    fn load(self, strict: bool) -> io::Result<py::Request> {
+    /// Reads the program. A program read from stdin is kept in `consumed`, even when it is not
+    /// usable, so a hand-off can give `CPython` the same input.
+    fn load(self, strict: bool, consumed: &mut Option<Consumed>) -> io::Result<py::Request> {
         let (mode, source) = match self.source {
             Source::Command(code) => (py::Mode::Command, code),
             Source::File(path) => {
@@ -111,8 +118,14 @@ impl Invocation {
                 (py::Mode::File(path), source)
             }
             Source::Stdin => {
-                let mut source = String::new();
-                io::stdin().lock().take(SOURCE_LIMIT.saturating_add(1)).read_to_string(&mut source)?;
+                let Some(read) = Consumed::read() else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "stdin is not a pipe or a regular file"));
+                };
+                let stdin = consumed.insert(read);
+                if let Some(error) = stdin.error.take() {
+                    return Err(error);
+                }
+                let source = std::str::from_utf8(&stdin.bytes).map_err(io::Error::other)?.to_owned();
                 (py::Mode::Stdin, source)
             }
         };
@@ -141,7 +154,7 @@ fn run_native_strict(args: &[OsString]) -> ExitCode {
         eprintln!("error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -");
         return ExitCode::from(2);
     };
-    let request = match invocation.load(true) {
+    let request = match invocation.load(true, &mut None) {
         Ok(request) => request,
         Err(error) => {
             eprintln!("error[PRY006]: could not load the program: {error}");
@@ -190,13 +203,17 @@ fn check_files(paths: &[OsString]) -> ExitCode {
 }
 
 fn native_environment() -> bool {
-    !env::vars_os().any(|(name, _)| {
-        name.as_encoded_bytes().starts_with(b"PYTHON")
-            || matches!(
-                name.to_str(),
-                Some("PR_YTHON_DISABLE" | "PR_YTHON_CPYTHON" | "FASTPYTHON_DISABLE" | "VIRTUAL_ENV" | "CONDA_PREFIX")
-            )
-    })
+    // Native runs report Linux or macOS platform details; elsewhere CPython runs everything.
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && !env::vars_os().any(|(name, _)| {
+            name.as_encoded_bytes().starts_with(b"PYTHON")
+                || matches!(
+                    name.to_str(),
+                    Some(
+                        "PR_YTHON_DISABLE" | "PR_YTHON_CPYTHON" | "FASTPYTHON_DISABLE" | "VIRTUAL_ENV" | "CONDA_PREFIX"
+                    )
+                )
+        })
 }
 
 fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
@@ -340,7 +357,12 @@ fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
     }
 }
 
-fn exec_python(selection: &Interpreter<'_>, args: &[OsString]) -> io::Error {
+fn exec_python(selection: &Interpreter<'_>, args: &[OsString], consumed: Option<&Consumed>) -> io::Error {
+    if let Some(stdin) = consumed
+        && let Err(error) = stdin.replay()
+    {
+        return error;
+    }
     let lookup = env::current_exe()
         .and_then(fs::metadata)
         .and_then(|own_file| cpython_paths(selection, &own_file).map(|paths| (own_file, paths)));

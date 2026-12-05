@@ -447,6 +447,11 @@ impl Interp {
     }
 
     pub fn os_error2(error: &std::io::Error, path: &str, path2: Option<&str>) -> Ex {
+        Self::os_error_value(error, Value::str(path), path2.map(Value::str))
+    }
+
+    /// An `OSError` whose `filename` is the object the caller passed, such as a `PosixPath`.
+    pub fn os_error_value(error: &std::io::Error, path: Value, path2: Option<Value>) -> Ex {
         let Some(code) = error.raw_os_error() else {
             return Ex::Unsupported(format!("I/O error without errno: {error}"));
         };
@@ -460,17 +465,17 @@ impl Interp {
         };
         let text = std::io::Error::from_raw_os_error(code).to_string();
         let strerror = text.rsplit_once(" (os error").map(|(head, _)| head.to_string()).unwrap_or(text);
-        let mut message = format!("[Errno {code}] {strerror}: {}", Value::str(path).repr_string());
-        if let Some(other) = path2 {
+        let mut message = format!("[Errno {code}] {strerror}: {}", path.repr_string());
+        if let Some(other) = &path2 {
             message.push_str(" -> ");
-            message.push_str(&Value::str(other).repr_string());
+            message.push_str(&other.repr_string());
         }
         let mut obj = ExcObj::new(kind, vec![Value::Int(i64::from(code)), Value::string(strerror.clone())], true);
         obj.attrs = vec![
             ("errno", Value::Int(i64::from(code))),
             ("strerror", Value::string(strerror)),
-            ("filename", Value::str(path)),
-            ("filename2", path2.map_or(Value::None, Value::str)),
+            ("filename", path),
+            ("filename2", path2.unwrap_or(Value::None)),
         ];
         obj.message = Some(Rc::from(message));
         Ex::Py(Rc::new(obj))

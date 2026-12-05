@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # The differential tests compare against the CPython version pr-ython reproduces.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --release --all-targets --locked
+      - run: cargo test --release --locked
+      - name: installer smoke test
+        run: |
+          home=$(mktemp -d)
+          HOME=$home PR_YTHON_BINARY=target/release/pr-ython sh install.sh --yes
+          HOME=$home bash -lc 'command -v python3 && python3 -c "import sys; print(sys.platform)"'
+          HOME=$home bash -lc pr-ython-uninstall

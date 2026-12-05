@@ -69,7 +69,7 @@ stdlib! { interp;
         "stdin" => stream(0),
         "stdout" => stream(1),
         "stderr" => stream(2),
-        "platform" => Value::str("linux"),
+        "platform" => Value::str(if cfg!(target_os = "macos") { "darwin" } else { "linux" }),
         "byteorder" => Value::str("little"),
         "maxsize" => Value::Int(i64::MAX),
     },
@@ -119,6 +119,7 @@ stdlib! { interp;
     },
     "shutil" => [which, copy, copy2, copyfile, move, rmtree, copytree] {
         "Error" => Value::ExcType(ExcKind::ShutilError),
+        "SameFileError" => Value::ExcType(ExcKind::SameFileError),
     },
     "glob" => [glob, iglob, escape, has_magic],
     "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep],

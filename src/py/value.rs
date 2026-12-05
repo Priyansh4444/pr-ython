@@ -264,6 +264,7 @@ exc_kinds! {
     ReError => "re.PatternError", Some(ExcKind::Exception);
     StatisticsError => "statistics.StatisticsError", Some(ExcKind::ValueError);
     ShutilError => "shutil.Error", Some(ExcKind::OSError);
+    SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
 }
 
 impl ExcKind {
