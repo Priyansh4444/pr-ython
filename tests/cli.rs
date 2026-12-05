@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -30,6 +32,7 @@ impl Drop for Fixture {
 
 fn clean_command(program: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program.as_ref());
+    command.env("PATH", common::reference_path());
     for (name, _) in env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"PYTHON")
             || matches!(

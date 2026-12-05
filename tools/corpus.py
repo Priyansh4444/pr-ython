@@ -32,7 +32,18 @@ TIMEOUT = 10
 MEMORY = 2 << 30
 WORKERS = max(1, (os.cpu_count() or 2) // 2)
 UNSUPPORTED = b"error[PRY006]: not runnable natively"
-CPYTHON = shutil.which("python3")
+
+
+def reference_python():
+    """The first python3 on PATH that is not a pr-ython launcher, such as install.sh's shims."""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("python3", path=entry)
+        if found and Path(found).resolve().name != "pr-ython":
+            return found
+    sys.exit("no CPython python3 on PATH")
+
+
+CPYTHON = reference_python()
 ENV = {"PATH": "/run/bin:" + os.environ["PATH"], "HOME": "/tmp", "LANG": "C.UTF-8", "TZ": "UTC"}
 
 

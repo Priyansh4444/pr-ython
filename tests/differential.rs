@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +54,7 @@ impl Fixture {
                 command.env_remove(name);
             }
         }
+        command.env("PATH", common::reference_path());
         command.current_dir(&self.0);
     }
 
