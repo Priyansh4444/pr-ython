@@ -18,7 +18,7 @@ pub const STDOUT: i64 = -2;
 pub const DEVNULL: i64 = -3;
 
 pub fn environ_pairs(interp: &Interp) -> Vec<(String, String)> {
-    let Value::Dict(d) = &interp.environ else { return Vec::new() };
+    let Value::Dict(d) = interp.environ() else { return Vec::new() };
     d.borrow().map.iter().filter_map(|(k, v)| env_pair(&k.0, v)).collect()
 }
 

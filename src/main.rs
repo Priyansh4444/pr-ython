@@ -257,11 +257,14 @@ fn cpython_paths(interpreter: &Interpreter<'_>, own_file: &Metadata) -> io::Resu
         if path.is_absolute() { Some(path.to_path_buf()) } else { Some(cwd.as_ref()?.join(path)) }
     };
     let mut paths = Vec::new();
+    // Duplicates compare as bytes: comparing paths component by component made this scan a
+    // visible share of startup, and a duplicate spelled differently is only a second stat.
+    let mut seen = std::collections::HashSet::new();
     for name in interpreter.names() {
         for directory in env::split_paths(&path) {
             if let Some(directory) = absolute(&directory) {
                 let candidate = directory.join(name);
-                if !paths.contains(&candidate) {
+                if seen.insert(candidate.as_os_str().to_owned()) {
                     paths.push(candidate);
                 }
             }

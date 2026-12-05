@@ -101,6 +101,8 @@ pub enum Iter {
     Csv(Rc<Obj>),
     StdinLines(String, usize),
     Walk(Box<super::modules::WalkState>),
+    /// `re.finditer`, matching as it goes.
+    Regex(Box<super::re::Scan>),
     /// A user object implementing `__next__`.
     User(Value),
     Running,
@@ -370,7 +372,8 @@ pub struct Interp {
     genexpr: Rc<str>,
     pub handling: Vec<Rc<ExcObj>>,
     pub argv: Value,
-    pub environ: Value,
+    /// `os.environ`, copied from the process environment on first use.
+    environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
     pub regex_cache: HashMap<(Rc<str>, i64), Rc<super::objects::Pattern>>,
     pub script_dir: Option<std::path::PathBuf>,
@@ -393,12 +396,6 @@ pub const MAX_DEPTH: usize = 900;
 
 impl Interp {
     pub fn new(global_names: Vec<Rc<str>>, argv: Vec<String>) -> Self {
-        let mut environ = Map::default();
-        for (key, value) in std::env::vars_os() {
-            if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
-                environ.insert(Key(Value::str(k)), Value::str(v));
-            }
-        }
         Self {
             strict: false,
             globals: vec![Value::Undef; global_names.len()],
@@ -408,7 +405,7 @@ impl Interp {
             genexpr: Rc::from("<genexpr>"),
             handling: Vec::new(),
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
-            environ: Value::dict(environ),
+            environ: std::cell::OnceCell::new(),
             optimize: false,
             regex_cache: HashMap::new(),
             script_dir: None,
@@ -422,6 +419,19 @@ impl Interp {
                 Effects::Native
             },
         }
+    }
+
+    /// `os.environ`: the process environment as it was when the program first looked.
+    pub fn environ(&self) -> &Value {
+        self.environ.get_or_init(|| {
+            let mut environ = Map::default();
+            for (key, value) in std::env::vars_os() {
+                if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
+                    environ.insert(Key(Value::str(k)), Value::str(v));
+                }
+            }
+            Value::dict(environ)
+        })
     }
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
@@ -2375,6 +2385,7 @@ impl Interp {
             }
             Iter::Lines(obj) => super::modules::file_readline(obj),
             Iter::Csv(obj) => super::csv::next(self, obj),
+            Iter::Regex(scan) => scan.next_value(),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),

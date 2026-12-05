@@ -201,9 +201,45 @@ fn cached_pattern(interp: &mut Interp, source: &Rc<str>, flags: i64, anchor: Opt
         .build()
         .map_err(|error| Ex::Unsupported(format!("regex compile: {error}")))?;
     let group_names = regex.capture_names().map(|n| n.map(Rc::from)).collect();
-    let pattern = Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, regex, group_names });
+    let prefix = if anchor.is_none() { literal_prefix(source, flags) } else { None };
+    let prefix = prefix.map(|text| memchr::memmem::Finder::new(text.as_bytes()).into_owned());
+    let pattern =
+        Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, regex, group_names, prefix });
     interp.regex_cache.insert(key, pattern.clone());
     Ok(pattern)
+}
+
+/// The literal text every match of `source` begins with, if any. Conservative: it stops at
+/// anything that is not a plain ASCII character or an escaped punctuation mark, gives up on
+/// alternation and case folding, and drops a final character a quantifier makes optional.
+fn literal_prefix(source: &str, flags: i64) -> Option<String> {
+    if flags & IGNORECASE != 0 || source.contains('|') {
+        return None;
+    }
+    let mut prefix = String::new();
+    let mut chars = source.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_alphanumeric() || " _-,:;=\"'/@%&!~<>".contains(c) {
+            prefix.push(c);
+            chars.next();
+        } else if c == '\\' {
+            let mut ahead = chars.clone();
+            ahead.next();
+            match ahead.next() {
+                Some(escaped) if escaped.is_ascii_punctuation() => {
+                    prefix.push(escaped);
+                    chars = ahead;
+                }
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+    if chars.peek().is_some_and(|c| matches!(c, '?' | '*' | '{')) {
+        prefix.pop();
+    }
+    (!prefix.is_empty()).then_some(prefix)
 }
 
 fn capture_match(
@@ -212,6 +248,14 @@ fn capture_match(
     text: &Rc<str>,
     start: usize,
 ) -> R<Option<MatchObj>> {
+    let start = match &pattern.prefix {
+        // Every match begins with the prefix, so none starts before its next occurrence.
+        Some(finder) => match text.as_bytes().get(start..).and_then(|tail| finder.find(tail)) {
+            Some(offset) => start.saturating_add(offset),
+            None => return Ok(None),
+        },
+        None => start,
+    };
     let captures = regex.captures_from_pos(text, start).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
     Ok(captures.map(|caps| MatchObj {
         text: text.clone(),
@@ -239,6 +283,54 @@ fn make_match(m: MatchObj) -> Value {
     Value::Obj(Rc::new(Obj::Match(m)))
 }
 
+/// Whether an empty match can be skipped by one character, as `CPython` does, without it
+/// first retrying a nonempty branch at the same position.
+fn empty_retry_safe(pattern: &Pattern) -> bool {
+    matches!(&pattern.source, Value::Str(s) if !s.contains('|')
+        && !["*?", "+?", "??", "}?"].iter().any(|marker| s.contains(marker)))
+}
+
+/// Successive non-overlapping matches, as `finditer` produces them.
+#[derive(Debug)]
+pub struct Scan {
+    pattern: Rc<Pattern>,
+    text: Rc<str>,
+    pos: usize,
+    must_advance: bool,
+    done: bool,
+}
+
+impl Scan {
+    const fn new(pattern: Rc<Pattern>, text: Rc<str>) -> Self {
+        Self { pattern, text, pos: 0, must_advance: false, done: false }
+    }
+
+    pub fn next_match(&mut self) -> R<Option<MatchObj>> {
+        while !self.done {
+            let Some(m) = capture_match(&self.pattern.regex, &self.pattern, &self.text, self.pos)? else { break };
+            let (start, end) = whole_match(&m)?;
+            if self.must_advance && start == self.pos && end == self.pos {
+                if !empty_retry_safe(&self.pattern) {
+                    return unsupported("empty match retry with alternation");
+                }
+                let Some(c) = self.text.get(self.pos..).and_then(|tail| tail.chars().next()) else { break };
+                self.pos = self.pos.saturating_add(c.len_utf8());
+                self.must_advance = false;
+            } else {
+                self.pos = end;
+                self.must_advance = start == end;
+                return Ok(Some(m));
+            }
+        }
+        self.done = true;
+        Ok(None)
+    }
+
+    pub fn next_value(&mut self) -> R<Option<Value>> {
+        Ok(self.next_match()?.map(make_match))
+    }
+}
+
 fn all_matches<T>(
     pattern: &Rc<Pattern>,
     text: &Rc<str>,
@@ -246,26 +338,10 @@ fn all_matches<T>(
     mut map: impl FnMut(MatchObj) -> T,
 ) -> R<Vec<T>> {
     let mut out = Vec::new();
-    let mut pos = 0;
-    let mut must_advance = false;
+    let mut scan = Scan::new(pattern.clone(), text.clone());
     while limit == 0 || out.len() < limit {
-        let Some(m) = capture_match(&pattern.regex, pattern, text, pos)? else { break };
-        let (start, end) = whole_match(&m)?;
-        if must_advance && start == pos && end == pos {
-            // CPython may retry a nonempty branch at the same position.
-            if !matches!(&pattern.source, Value::Str(s) if !s.contains('|')
-                && !["*?", "+?", "??", "}?"].iter().any(|marker| s.contains(marker)))
-            {
-                return unsupported("empty match retry with alternation");
-            }
-            let Some(c) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
-            pos = pos.saturating_add(c.len_utf8());
-            must_advance = false;
-        } else {
-            pos = end;
-            must_advance = start == end;
-            out.push(map(m));
-        }
+        let Some(m) = scan.next_match()? else { break };
+        out.push(map(m));
     }
     Ok(out)
 }
@@ -374,6 +450,11 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             }
             let text = text_arg(&string.unwrap_or(Value::None))?;
             if name == "finditer" {
+                // Lazily, as CPython does, when no later match can be unsupported.
+                if empty_retry_safe(p) {
+                    let scan = Box::new(Scan::new(p.clone(), text));
+                    return Ok(Interp::make_iter(super::interp::Iter::Regex(scan)));
+                }
                 let items = all_matches(p, &text, 0, make_match)?;
                 return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter())));
             }

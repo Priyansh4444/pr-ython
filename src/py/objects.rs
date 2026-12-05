@@ -77,6 +77,8 @@ pub struct Pattern {
     pub flags: i64,
     pub regex: fancy_regex::Regex,
     pub group_names: Vec<Option<Rc<str>>>,
+    /// Text every match starts with, so a search can skip to its occurrences.
+    pub prefix: Option<memchr::memmem::Finder<'static>>,
 }
 
 #[derive(Debug)]

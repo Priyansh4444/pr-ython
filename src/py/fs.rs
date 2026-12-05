@@ -1410,7 +1410,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             reject_kw(kw, name)?;
             arity(&args, 1, 2, name)?;
             let mut args = args.into_iter();
-            let environ = interp.environ.clone();
+            let environ = interp.environ().clone();
             let Value::Dict(d) = environ else { return unsupported("environ") };
             let key = Interp::key(args.next().ok_or_else(|| Ex::Unsupported("getenv without key".into()))?)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
@@ -1509,7 +1509,7 @@ fn which(interp: &Interp, cmd: String) -> R<Value> {
     if cmd.contains('/') {
         return Ok(if executable(&cmd) { Value::string(cmd) } else { Value::None });
     }
-    let Value::Dict(env) = &interp.environ else { return unsupported("which without PATH") };
+    let Value::Dict(env) = interp.environ() else { return unsupported("which without PATH") };
     let env = env.borrow();
     let Some(Value::Str(path)) = env.map.get(&Key(Value::str("PATH"))) else {
         return unsupported("which without PATH");
