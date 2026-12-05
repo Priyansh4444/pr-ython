@@ -28,36 +28,26 @@ enum Source {
 fn main() -> ExitCode {
     let mut invocation = env::args_os();
     let launcher = PathBuf::from(invocation.next().unwrap_or_default());
-    let mut args: Vec<_> = invocation.collect();
-    let alias = match args.as_slice() {
-        [flag, name, ..] if flag == "--as" => match name.to_str() {
-            Some("python") => Some("python"),
-            Some("python3") => Some("python3"),
+    let invocation: Vec<_> = invocation.collect();
+    let (alias, args) = match invocation.as_slice() {
+        [flag, name, rest @ ..] if flag == "--as" => match name.to_str() {
+            Some("python") => (Some("python"), rest),
+            Some("python3") => (Some("python3"), rest),
             _ => {
                 eprintln!("error[PRY007]: expected --as python or --as python3");
                 return ExitCode::from(2);
             }
         },
-        _ => None,
+        args => (None, args),
     };
-    if alias.is_some() {
-        args.drain(..2);
-    }
     let interpreter = Interpreter { launcher: &launcher, alias };
-    if args == ["--cpython-path"] {
-        return print_cpython_path(&interpreter);
+    match args {
+        [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
+        [flag, paths @ ..] if flag == "--check" => return check_files(paths),
+        [flag, rest @ ..] if flag == "--native" => return run_native_strict(rest),
+        _ => {}
     }
-    if let [flag, paths @ ..] = args.as_slice()
-        && flag == "--check"
-    {
-        return check_files(paths);
-    }
-    if let [flag, rest @ ..] = args.as_slice()
-        && flag == "--native"
-    {
-        return run_native_strict(rest);
-    }
-    if let Some(invocation) = parse_invocation(&args, false)
+    if let Some(invocation) = parse_invocation(args, false)
         && native_environment()
         && let Ok(request) = invocation.load(false)
     {
@@ -67,7 +57,7 @@ fn main() -> ExitCode {
             }
         } else if !path_selects_venv(&interpreter) {
             match py::run(request) {
-                py::Outcome::Exit(code) => std::process::exit(code),
+                py::Outcome::Exit(code) => return exit_status(code),
                 py::Outcome::Fallback(reason) => {
                     if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                         eprintln!("  note: pr-ython native runtime declined: {reason}");
@@ -76,31 +66,40 @@ fn main() -> ExitCode {
             }
         }
     }
-    let error = exec_python(&interpreter, &args);
+    let error = exec_python(&interpreter, args);
     eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
     eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
     ExitCode::from(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
 }
 
+fn exit_status(code: i32) -> ExitCode {
+    let [status, ..] = code.to_le_bytes();
+    ExitCode::from(status)
+}
+
 /// Parse the `CPython` command line forms the native runtime handles.
 fn parse_invocation(args: &[OsString], strict: bool) -> Option<Invocation> {
-    let (optimize, args) =
-        if strict && args.first().is_some_and(|arg| arg == "-O") { (true, &args[1..]) } else { (false, args) };
-    let mut strings = args.iter().map(|arg| arg.to_str().map(str::to_owned));
-    let first = match strings.next() {
-        Some(arg) => Some(arg?),
-        None => None,
+    let (optimize, args) = match args {
+        [flag, rest @ ..] if strict && flag == "-O" => (true, rest),
+        _ => (false, args),
     };
-    let (source, first) = match first.as_deref() {
-        Some("-c") => (Source::Command(strings.next()??), "-c".into()),
-        Some("-") if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "-".into()),
-        None if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, String::new()),
-        Some(path) if !path.starts_with('-') => (Source::File(PathBuf::from(path)), first?),
+    let (first, rest) = match args {
+        [arg, rest @ ..] => (Some(arg.to_str()?), rest),
+        [] => (None, args),
+    };
+    let (source, program, rest) = match (first, rest) {
+        (Some("-c"), [code, rest @ ..]) => (Source::Command(code.to_str()?.to_owned()), "-c", rest),
+        (Some("-"), _) if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "-", rest),
+        (None, _) if strict && !io::IsTerminal::is_terminal(&io::stdin()) => (Source::Stdin, "", rest),
+        (Some(path), _) if !path.starts_with('-') => (Source::File(PathBuf::from(path)), path, rest),
         _ => return None,
     };
-    let mut argv = vec![first];
-    argv.extend(strings.collect::<Option<Vec<_>>>()?);
-    Some(Invocation { source, argv, optimize })
+    let mut arguments = Vec::with_capacity(rest.len().saturating_add(1));
+    arguments.push(program.to_owned());
+    for arg in rest {
+        arguments.push(arg.to_str()?.to_owned());
+    }
+    Some(Invocation { source, argv: arguments, optimize })
 }
 
 impl Invocation {
@@ -113,11 +112,14 @@ impl Invocation {
             }
             Source::Stdin => {
                 let mut source = String::new();
-                io::stdin().lock().take(SOURCE_LIMIT + 1).read_to_string(&mut source)?;
+                io::stdin().lock().take(SOURCE_LIMIT.saturating_add(1)).read_to_string(&mut source)?;
                 (py::Mode::Stdin, source)
             }
         };
-        if source.len() as u64 > SOURCE_LIMIT || source.contains('\0') || declares_other_encoding(&source) {
+        if u64::try_from(source.len()).unwrap_or(u64::MAX) > SOURCE_LIMIT
+            || source.contains('\0')
+            || declares_other_encoding(&source)
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "expected bounded UTF-8 Python source"));
         }
         Ok(py::Request { mode, source, argv: self.argv, optimize: self.optimize, check_only: false, strict })
@@ -147,7 +149,7 @@ fn run_native_strict(args: &[OsString]) -> ExitCode {
         }
     };
     match py::run(request) {
-        py::Outcome::Exit(code) => std::process::exit(code),
+        py::Outcome::Exit(code) => exit_status(code),
         py::Outcome::Fallback(reason) => {
             eprintln!("error[PRY006]: not runnable natively: {reason}");
             eprintln!("  help: run pr-ython --cpython-path to locate the reference interpreter");
@@ -158,7 +160,7 @@ fn run_native_strict(args: &[OsString]) -> ExitCode {
 
 /// Parse and statically check scripts without executing them.
 fn check_files(paths: &[OsString]) -> ExitCode {
-    let mut native = 0;
+    let mut native = 0usize;
     for path in paths {
         let path = Path::new(path);
         let verdict = match read_regular_text(path, SOURCE_LIMIT) {
@@ -174,7 +176,7 @@ fn check_files(paths: &[OsString]) -> ExitCode {
                 };
                 match py::run(request) {
                     py::Outcome::Exit(_) => {
-                        native += 1;
+                        native = native.saturating_add(1);
                         "candidate".to_string()
                     }
                     py::Outcome::Fallback(reason) => format!("fallback\t{reason}"),
@@ -210,8 +212,8 @@ fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
         ));
     }
     let mut source = String::new();
-    file.take(limit + 1).read_to_string(&mut source)?;
-    if source.len() as u64 > limit {
+    file.take(limit.saturating_add(1)).read_to_string(&mut source)?;
+    if u64::try_from(source.len()).unwrap_or(u64::MAX) > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("file exceeds {limit} bytes")));
     }
     Ok(source)
@@ -277,6 +279,10 @@ impl Interpreter<'_> {
     }
 }
 
+fn is_other_executable(own_file: &Metadata, candidate: &Metadata) -> bool {
+    candidate.is_file() && candidate.permissions().mode() & 0o111 != 0 && !same_file(own_file, candidate)
+}
+
 fn path_selects_venv(interpreter: &Interpreter<'_>) -> bool {
     let Ok(own_file) = env::current_exe().and_then(fs::metadata) else {
         return true;
@@ -288,7 +294,7 @@ fn path_selects_venv(interpreter: &Interpreter<'_>) -> bool {
         let Ok(file) = fs::metadata(&path) else {
             continue;
         };
-        if !file.is_file() || file.permissions().mode() & 0o111 == 0 || same_file(&own_file, &file) {
+        if !is_other_executable(&own_file, &file) {
             continue;
         }
         return path.parent().is_some_and(|directory| {
@@ -309,7 +315,7 @@ fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
                 let Ok(file) = fs::metadata(path) else {
                     return false;
                 };
-                if !file.is_file() || same_file(&own_file, &file) || file.permissions().mode() & 0o111 == 0 {
+                if !is_other_executable(&own_file, &file) {
                     return false;
                 }
                 if file.len() == own_file.len() {
@@ -370,6 +376,7 @@ fn exec_python(selection: &Interpreter<'_>, args: &[OsString]) -> io::Error {
 }
 
 fn describe_handoff(interpreter: &Path) {
-    eprintln!("  note: pr-ython is handing off to {interpreter:?}");
+    let quoted_path = std::fmt::from_fn(|formatter| std::fmt::Debug::fmt(interpreter, formatter));
+    eprintln!("  note: pr-ython is handing off to {quoted_path}");
     eprintln!("  help: to bypass pr-ython, invoke that executable with the original arguments and input");
 }

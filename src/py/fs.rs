@@ -1,51 +1,46 @@
 //! pathlib, `open()`, os/os.path, shutil and glob, following `CPython` 3.15 semantics.
 
-use super::builtins::{Kw, arity, expect_int, no_kw, take_kw};
+use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileObj, Obj, Stat};
 use super::value::{ExcKind, Key, Value};
-use std::cell::RefCell;
+use num_traits::AsPrimitive;
+use std::borrow::Cow;
+use std::cell::{RefCell, RefMut};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
-
-// ------------------------------------------------------------------ path strings
 
 /// Normalize like `PurePosixPath`: collapse separators and '.' components.
 pub fn normalize(path: &str) -> String {
-    let root = if path.starts_with("//") && !path.starts_with("///") {
-        "//"
-    } else if path.starts_with('/') {
-        "/"
-    } else {
-        ""
-    };
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    let joined = parts.join("/");
-    if root.is_empty() && joined.is_empty() {
-        return ".".to_string();
+    let mut result = anchor(path).to_string();
+    for part in path.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        if !result.is_empty() && !result.ends_with('/') {
+            result.push('/');
+        }
+        result.push_str(part);
     }
-    format!("{root}{joined}")
+    if result.is_empty() { ".".into() } else { result }
+}
+
+fn path_obj(text: impl Into<Rc<str>>) -> Value {
+    Value::Obj(Rc::new(Obj::Path(text.into())))
 }
 
 pub fn path_value(text: &str) -> Value {
-    Value::Obj(Rc::new(Obj::Path(Rc::from(normalize(text)))))
+    path_obj(normalize(text))
 }
 
 pub fn path_parts(p: &str) -> Vec<String> {
+    let root = anchor(p);
     let mut parts = Vec::new();
-    let rest = if let Some(r) = p.strip_prefix("//").filter(|_| !p.starts_with("///")) {
-        parts.push("//".to_string());
-        r
-    } else if let Some(r) = p.strip_prefix('/') {
-        parts.push("/".to_string());
-        r
-    } else {
-        p
-    };
+    if !root.is_empty() {
+        parts.push(root.to_string());
+    }
     if p != "." {
-        parts.extend(rest.split('/').filter(|s| !s.is_empty()).map(String::from));
+        parts.extend(p.split('/').filter(|s| !s.is_empty()).map(String::from));
     }
     parts
 }
@@ -65,45 +60,41 @@ pub fn fspath(interp: &Interp, v: &Value) -> R<String> {
         Value::Str(s) => Ok(s.to_string()),
         Value::Obj(o) => match &**o {
             Obj::Path(p) => Ok(p.to_string()),
-            _ => Err(interp.exc_inexact(
+            _ => Err(Interp::exc_inexact(
                 ExcKind::TypeError,
                 format!("expected str, bytes or os.PathLike object, not {}", o.type_name()),
             )),
         },
         Value::Bytes(_) => unsupported("bytes paths"),
-        other => Err(interp
-            .exc(ExcKind::TypeError, format!("expected str, bytes or os.PathLike object, not {}", other.type_name()))),
+        other => Err(Interp::exc(
+            ExcKind::TypeError,
+            format!("expected str, bytes or os.PathLike object, not {}", other.type_name()),
+        )),
     }
 }
 
 fn join_raw(base: &str, other: &str) -> String {
-    if other.starts_with('/') {
-        other.to_string()
-    } else if base.is_empty() || base == "." {
-        other.to_string()
-    } else if base.ends_with('/') {
-        format!("{base}{other}")
-    } else {
-        format!("{base}/{other}")
-    }
+    os_join(if base == "." { "" } else { base }, other)
 }
 
-pub fn path_new(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
-    no_kw(&kw, "Path")?;
-    let mut acc = String::new();
-    for a in &args {
-        let part = fspath(interp, a)?;
-        acc = if acc.is_empty() { part } else { join_raw(&acc, &part) };
+fn join_paths(interp: &Interp, mut path: String, args: Vec<Value>) -> R<Value> {
+    for arg in args {
+        path = join_raw(&path, &fspath(interp, &arg)?);
     }
-    Ok(path_value(&acc))
+    Ok(path_value(&path))
 }
 
-pub fn path_join(interp: &mut Interp, a: &Value, b: &Value) -> R<Value> {
+pub fn path_new(interp: &Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
+    reject_kw(kw, "Path")?;
+    join_paths(interp, String::new(), args)
+}
+
+pub fn path_join(interp: &Interp, a: &Value, b: &Value) -> R<Value> {
     let left = fspath(interp, a)?;
     let right = match b {
         Value::Str(_) | Value::Obj(_) => fspath(interp, b)?,
         other => {
-            return Err(interp.exc(
+            return Err(Interp::exc(
                 ExcKind::TypeError,
                 format!("unsupported operand type(s) for /: '{}' and '{}'", a.type_name(), other.type_name()),
             ));
@@ -120,40 +111,34 @@ fn name_of(p: &str) -> &str {
 }
 
 fn suffix_of(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(i) if i > 0 && i < name.len() - 1 => &name[i..],
-        _ => "",
-    }
+    name.rfind('.').and_then(|i| name.get(i..)).filter(|s| *s != "." && *s != name).unwrap_or("")
 }
 
-fn parent_of(p: &str) -> String {
-    let a = anchor(p);
-    if p == "." || p == a {
-        return p.to_string();
+fn stem_of(name: &str) -> &str {
+    name.strip_suffix(suffix_of(name)).unwrap_or(name)
+}
+
+fn parent_of(p: &str) -> &str {
+    let root = anchor(p);
+    if p == root {
+        return p;
     }
-    match p.rfind('/') {
-        Some(i) if i < a.len() => a.to_string(),
-        Some(i) => p[..i].to_string(),
-        None => ".".to_string(),
-    }
+    p.rsplit_once('/').map_or(".", |(head, _)| if head.len() < root.len() { root } else { head })
 }
 
 pub fn cwd(interp: &Interp) -> R<String> {
     std::env::current_dir()
-        .map_err(|e| interp.os_error(&e, "."))?
+        .map_err(|e| Interp::os_error(&e, "."))?
         .into_os_string()
         .into_string()
         .map_err(|_| Ex::Unsupported("non-UTF-8 working directory".into()))
 }
 
 pub fn path_home(_interp: &mut Interp) -> R<Value> {
-    match std::env::var("HOME") {
-        Ok(home) => Ok(path_value(&home)),
-        Err(_) => unsupported("Path.home without HOME"),
-    }
+    std::env::var("HOME").map_or_else(|_| unsupported("Path.home without HOME"), |home| Ok(path_value(&home)))
 }
 
-pub fn path_cwd(interp: &mut Interp) -> R<Value> {
+pub fn path_cwd(interp: &Interp) -> R<Value> {
     Ok(path_value(&cwd(interp)?))
 }
 
@@ -169,24 +154,16 @@ fn absolute(interp: &Interp, p: &str) -> R<String> {
 
 /// posixpath.normpath semantics, including '..' collapsing.
 pub fn normpath(p: &str) -> String {
-    if p.is_empty() {
-        return ".".to_string();
-    }
-    let initial = if p.starts_with("//") && !p.starts_with("///") { 2 } else { usize::from(p.starts_with('/')) };
-    let mut out: Vec<&str> = Vec::new();
-    for comp in p.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".." || (initial == 0 && out.is_empty()) || out.last() == Some(&"..") {
-            out.push(comp);
-        } else if !out.is_empty() {
-            out.pop();
+    let root = anchor(p);
+    let mut parts = Vec::new();
+    for part in p.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        if part != ".." || parts.last() == Some(&"..") || (parts.is_empty() && root.is_empty()) {
+            parts.push(part);
+        } else {
+            parts.pop();
         }
     }
-    let joined = out.join("/");
-    let result = format!("{}{joined}", "/".repeat(initial));
-    if result.is_empty() { ".".to_string() } else { result }
+    if root.is_empty() && parts.is_empty() { ".".into() } else { format!("{root}{}", parts.join("/")) }
 }
 
 /// Non-strict realpath: resolve the longest existing prefix, then append the rest.
@@ -199,72 +176,69 @@ pub fn realpath(interp: &Interp, p: &str) -> R<String> {
             let mut result = real.to_str().ok_or_else(|| Ex::Unsupported("non-UTF-8 path".into()))?.to_string();
             for part in tail.iter().rev() {
                 if part == ".." {
-                    result = parent_of(&result);
+                    result = parent_of(&result).to_string();
                 } else if part != "." {
                     result = join_raw(&result, part);
                 }
             }
             return Ok(result);
-        } else {
-            if fs::symlink_metadata(&existing).is_ok() {
-                return unsupported("realpath through a dangling symlink");
+        }
+        if fs::symlink_metadata(&existing).is_ok() {
+            return unsupported("realpath through a dangling symlink");
+        }
+        let Some(name) = existing.file_name().and_then(|n| n.to_str()) else {
+            if existing.to_string_lossy().ends_with("..") {
+                return unsupported("realpath with unresolved '..'");
             }
-            let name = existing.file_name().and_then(|n| n.to_str()).map(String::from);
-            if let Some(n) = name {
-                tail.push(n);
-            } else {
-                let text = existing.to_string_lossy().to_string();
-                if text.ends_with("..") {
-                    return unsupported("realpath with unresolved '..'");
-                }
-                return Ok(normpath(&abs));
-            }
-            if !existing.pop() {
-                return Ok(normpath(&abs));
-            }
+            return Ok(normpath(&abs));
+        };
+        tail.push(name.to_string());
+        if !existing.pop() {
+            return Ok(normpath(&abs));
         }
     }
 }
 
 fn expanduser(p: &str) -> String {
-    if (p == "~" || p.starts_with("~/"))
+    if let Some(rest) = p.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))
         && let Ok(home) = std::env::var("HOME")
     {
         let home = home.trim_end_matches('/');
         let home = if home.is_empty() { "/" } else { home };
-        return format!("{home}{}", &p[1..]);
+        return format!("{home}{rest}");
     }
     p.to_string()
 }
 
-// ------------------------------------------------------------------ files
-
 pub fn read_file(interp: &Interp, path: &str) -> R<Vec<u8>> {
     if interp.strict {
-        return fs::read(path).map_err(|e| interp.os_error(&e, path));
+        return fs::read(path).map_err(|e| Interp::os_error(&e, path));
     }
     read_bounded_regular_file(interp, path)
 }
 
 pub fn read_bounded_regular_file(interp: &Interp, path: &str) -> R<Vec<u8>> {
-    const LIMIT: u64 = 64 << 20;
+    const LIMIT: usize = 64 << 20;
+    const READ_LIMIT: u64 = (64 << 20) + 1;
     let check = |metadata: fs::Metadata| {
-        if metadata.is_file() && metadata.len() <= LIMIT {
-            Ok(metadata.len() as usize)
-        } else {
-            unsupported("non-regular or large file requires CPython")
+        if metadata.is_file()
+            && let Ok(size) = usize::try_from(metadata.len())
+            && size <= LIMIT
+        {
+            return Ok(size);
         }
+        unsupported("non-regular or large file requires CPython")
     };
-    check(fs::metadata(path).map_err(|e| interp.os_error(&e, path))?)?;
+    check(fs::metadata(path).map_err(|e| Interp::os_error(&e, path))?)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| interp.os_error(&e, path))?;
-    let length = check(file.metadata().map_err(|e| interp.os_error(&e, path))?)?;
+        .map_err(|e| Interp::os_error(&e, path))?;
+    let length = check(file.metadata().map_err(|e| Interp::os_error(&e, path))?)?;
     let mut bytes = Vec::with_capacity(length);
-    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| interp.os_error(&e, path))?;
-    if bytes.len() as u64 > LIMIT {
+    file.take(READ_LIMIT).read_to_end(&mut bytes).map_err(|e| Interp::os_error(&e, path))?;
+    if bytes.len() > LIMIT {
         return unsupported("large file requires CPython");
     }
     Ok(bytes)
@@ -290,7 +264,7 @@ pub fn decode_text(interp: &Interp, data: Vec<u8>, errors: Option<&str>, transla
     Ok(text)
 }
 
-fn check_encoding(interp: &Interp, encoding: &Option<Value>) -> R<()> {
+fn check_encoding(interp: &Interp, encoding: Option<Value>) -> R<()> {
     match encoding {
         None | Some(Value::None) => Ok(()),
         Some(Value::Str(e)) => {
@@ -304,42 +278,71 @@ fn check_encoding(interp: &Interp, encoding: &Option<Value>) -> R<()> {
             }
         }
         Some(other) => {
-            Err(interp.exc_inexact(ExcKind::TypeError, format!("encoding must be str, not {}", other.type_name())))
+            Err(Interp::exc_inexact(ExcKind::TypeError, format!("encoding must be str, not {}", other.type_name())))
         }
     }
 }
 
-fn errors_arg(errors: &Option<Value>) -> R<Option<String>> {
+fn errors_arg(errors: Option<Value>) -> R<Option<Rc<str>>> {
     match errors {
         None | Some(Value::None) => Ok(None),
-        Some(Value::Str(e)) if matches!(&**e, "strict" | "replace" | "ignore") => Ok(Some(e.to_string())),
+        Some(Value::Str(e)) if matches!(&*e, "strict" | "replace" | "ignore") => Ok(Some(e)),
         Some(_) => unsupported("errors handler"),
     }
 }
 
+fn reject_kw(kw: Kw, name: &str) -> R<()> {
+    match kw.into_iter().next() {
+        Some((key, _)) => unsupported(format!("{name}() keyword argument '{key}'")),
+        None => Ok(()),
+    }
+}
+
+fn flag(kw: &mut Kw, name: &str, default: bool) -> bool {
+    take_kw(kw, name).map_or(default, |v| v.truthy())
+}
+
+fn exact_args<const N: usize>(interp: &Interp, args: Vec<Value>, name: &str) -> R<[Value; N]> {
+    arity(interp, &args, N, N, name)?;
+    args.try_into().map_err(|_| Ex::Unsupported("invalid argument count".into()))
+}
+
+fn one_path(interp: &Interp, args: Vec<Value>, name: &str) -> R<String> {
+    let [arg] = exact_args(interp, args, name)?;
+    fspath(interp, &arg)
+}
+
+fn two_paths(interp: &Interp, args: Vec<Value>, name: &str) -> R<(String, String)> {
+    let [src, dst] = exact_args(interp, args, name)?;
+    Ok((fspath(interp, &src)?, fspath(interp, &dst)?))
+}
+
+fn text_options(mut kw: Kw) -> R<[Option<Value>; 3]> {
+    let options = [take_kw(&mut kw, "encoding"), take_kw(&mut kw, "errors"), take_kw(&mut kw, "newline")];
+    reject_kw(kw, "open")?;
+    Ok(options)
+}
+
 pub fn open(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let file = args.first().cloned().or_else(|| take_kw(&mut kw, "file"));
-    let mode = args.get(1).cloned().or_else(|| take_kw(&mut kw, "mode"));
-    if args.len() > 2 {
+    let mut args = args.into_iter();
+    let file = args.next().or_else(|| take_kw(&mut kw, "file"));
+    let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
+    if args.next().is_some() {
         return unsupported("open() buffering argument");
     }
-    let encoding = take_kw(&mut kw, "encoding");
-    let errors = take_kw(&mut kw, "errors");
-    let newline = take_kw(&mut kw, "newline");
-    no_kw(&kw, "open")?;
-    let Some(file) = file else {
-        return Err(interp.exc_inexact(ExcKind::TypeError, "open() missing required argument 'file'"));
-    };
-    if let Value::Int(_) = file {
+    let [encoding, errors, newline] = text_options(kw)?;
+    let file =
+        file.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "open() missing required argument 'file'"))?;
+    if matches!(file, Value::Int(_)) {
         return unsupported("open() of a file descriptor");
     }
     let path = fspath(interp, &file)?;
     let mode = match &mode {
-        None => "r".to_string(),
-        Some(Value::Str(m)) => m.to_string(),
-        Some(_) => return Err(interp.exc_inexact(ExcKind::TypeError, "open() argument 'mode' must be str")),
+        None => "r",
+        Some(Value::Str(m)) => m,
+        Some(_) => return Err(Interp::exc_inexact(ExcKind::TypeError, "open() argument 'mode' must be str")),
     };
-    open_path(interp, &path, &mode, encoding, errors, newline)
+    open_path(interp, &path, mode, encoding, errors, newline)
 }
 
 pub fn open_path(
@@ -351,48 +354,42 @@ pub fn open_path(
     newline: Option<Value>,
 ) -> R<Value> {
     let binary = mode.contains('b');
-    let kind = mode.replace(['b', 't'], "");
-    if !matches!(kind.as_str(), "r" | "w" | "a" | "x") {
+    let mut modes = mode.bytes().filter(|b| !matches!(b, b'b' | b't'));
+    let (Some(kind @ (b'r' | b'w' | b'a' | b'x')), None) = (modes.next(), modes.next()) else {
         return unsupported(format!("open mode {mode}"));
-    }
+    };
     if binary && (encoding.is_some() || errors.is_some() || newline.is_some()) {
-        return Err(interp.exc(ExcKind::ValueError, "binary mode doesn't take an encoding argument"));
+        return Err(Interp::exc(ExcKind::ValueError, "binary mode doesn't take an encoding argument"));
     }
-    check_encoding(interp, &encoding)?;
-    let errors = errors_arg(&errors)?;
-    let translate = match &newline {
+    check_encoding(interp, encoding)?;
+    let errors = errors_arg(errors)?;
+    let translate = match newline {
         None | Some(Value::None) => true,
-        Some(Value::Str(s)) if s.is_empty() => false,
-        Some(Value::Str(s)) if &**s == "\n" => false,
+        Some(Value::Str(s)) if matches!(&*s, "" | "\n") => false,
         Some(_) => return unsupported("newline translation mode"),
     };
     let mut obj = FileObj {
         path: Rc::from(path),
         mode: Rc::from(mode),
         binary,
-        reading: kind == "r",
+        reading: kind == b'r',
         data: Vec::new(),
         pos: 0,
         writer: None,
         closed: false,
     };
-    if kind == "r" {
+    if kind == b'r' {
         let data = read_file(interp, path)?;
-        if binary {
-            obj.data = data;
-        } else {
-            let text = decode_text(interp, data, errors.as_deref(), translate)?;
-            obj.data = text.into_bytes();
-        }
+        obj.data = if binary { data } else { decode_text(interp, data, errors.as_deref(), translate)?.into_bytes() };
     } else {
         interp.commit()?;
         let mut options = fs::OpenOptions::new();
-        match kind.as_str() {
-            "w" => options.write(true).create(true).truncate(true),
-            "a" => options.append(true).create(true),
+        match kind {
+            b'w' => options.write(true).create(true).truncate(true),
+            b'a' => options.append(true).create(true),
             _ => options.write(true).create_new(true),
         };
-        let handle = options.open(path).map_err(|e| interp.os_error(&e, path))?;
+        let handle = options.open(path).map_err(|e| Interp::os_error(&e, path))?;
         obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
     }
     Ok(Value::Obj(Rc::new(Obj::File(RefCell::new(obj)))))
@@ -407,10 +404,10 @@ pub fn close_file(file: &mut FileObj) -> std::io::Result<()> {
 }
 
 fn closed_error(interp: &Interp) -> Ex {
-    interp.exc(ExcKind::ValueError, "I/O operation on closed file.")
+    Interp::exc(ExcKind::ValueError, "I/O operation on closed file.")
 }
 
-pub fn file_write(interp: &mut Interp, obj: &Rc<Obj>, data: &Value) -> R<Value> {
+pub fn file_write(interp: &Interp, obj: &Rc<Obj>, data: &Value) -> R<Value> {
     let Obj::File(file) = &**obj else {
         return unsupported("write to non-file");
     };
@@ -419,46 +416,58 @@ pub fn file_write(interp: &mut Interp, obj: &Rc<Obj>, data: &Value) -> R<Value> 
         return Err(closed_error(interp));
     }
     let (bytes, count) = match (data, f.binary) {
-        (Value::Str(s), false) => (s.as_bytes().to_vec(), super::builtins::char_len(s)),
-        (Value::Bytes(b), true) => (b.to_vec(), b.len()),
-        (other, false) => {
-            return Err(
-                interp.exc(ExcKind::TypeError, format!("write() argument must be str, not {}", other.type_name()))
-            );
-        }
-        (other, true) => {
-            return Err(
-                interp.exc(ExcKind::TypeError, format!("a bytes-like object is required, not '{}'", other.type_name()))
-            );
+        (Value::Str(s), false) => (s.as_bytes(), super::builtins::char_len(s)),
+        (Value::Bytes(b), true) => (b.as_ref(), b.len()),
+        (other, binary) => {
+            let typ = other.type_name();
+            let message = if binary {
+                format!("a bytes-like object is required, not '{typ}'")
+            } else {
+                format!("write() argument must be str, not {typ}")
+            };
+            return Err(Interp::exc(ExcKind::TypeError, message));
         }
     };
     let path = f.path.clone();
     let Some(writer) = f.writer.as_mut() else {
-        drop(f);
         return unsupported("write to a file opened for reading");
     };
-    writer.write_all(&bytes).map_err(|e| interp.os_error(&e, &path))?;
-    Ok(Value::Int(count as i64))
+    writer.write_all(bytes).map_err(|e| Interp::os_error(&e, &path))?;
+    int_size(count)
 }
 
-pub fn file_readline(interp: &mut Interp, obj: &Rc<Obj>) -> R<Vec<u8>> {
-    let Obj::File(file) = &**obj else {
-        return unsupported("readline on non-file");
-    };
-    let mut f = file.borrow_mut();
-    if f.closed {
-        return Err(closed_error(interp));
+fn readable_file<'a>(interp: &Interp, file: &'a RefCell<FileObj>) -> R<RefMut<'a, FileObj>> {
+    let file = file.borrow_mut();
+    match (file.closed, file.reading) {
+        (true, _) => Err(closed_error(interp)),
+        (_, true) => Ok(file),
+        _ => unsupported("reading a write-mode file"),
     }
-    if !f.reading {
-        return unsupported("reading a write-mode file");
-    }
-    let start = f.pos;
-    let end = match memchr::memchr(b'\n', &f.data[start..]) {
-        Some(i) => start + i + 1,
-        None => f.data.len(),
-    };
-    f.pos = end;
-    Ok(f.data[start..end].to_vec())
+}
+
+fn line_len(data: &[u8]) -> usize {
+    memchr::memchr(b'\n', data).map_or(data.len(), |i| i.saturating_add(1))
+}
+
+fn remaining_file(file: &FileObj) -> R<&[u8]> {
+    file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))
+}
+
+fn read_file_bytes(file: &mut FileObj, limit: impl FnOnce(&[u8]) -> usize) -> R<Vec<u8>> {
+    let rest = remaining_file(file)?;
+    let length = limit(rest);
+    let bytes = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid file read length".into()))?.to_vec();
+    file.pos = file.pos.saturating_add(length);
+    Ok(bytes)
+}
+
+pub fn file_readline(interp: &Interp, obj: &Rc<Obj>) -> R<Vec<u8>> {
+    let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
+    read_file_bytes(&mut *readable_file(interp, file)?, line_len)
+}
+
+fn int_size(count: usize) -> R<Value> {
+    i64::try_from(count).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
 fn bytes_or_text(binary: bool, data: Vec<u8>) -> Value {
@@ -469,546 +478,454 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
     let Obj::File(file) = &**obj else {
         return unsupported("file method");
     };
-    no_kw(&kw, name)?;
+    reject_kw(kw, name)?;
     match name {
-        "read" => {
-            let mut f = file.borrow_mut();
-            if f.closed {
-                return Err(closed_error(interp));
+        "read" | "readline" | "readlines" => {
+            let mut file = readable_file(interp, file)?;
+            let binary = file.binary;
+            if name == "readlines" {
+                let lines = remaining_file(&file)?
+                    .split_inclusive(|b| *b == b'\n')
+                    .map(|line| bytes_or_text(binary, line.to_vec()))
+                    .collect();
+                file.pos = file.data.len();
+                return Ok(Value::list(lines));
             }
-            if !f.reading {
-                return unsupported("reading a write-mode file");
-            }
-            let n = match args.first() {
-                None | Some(Value::None) => -1,
-                Some(v) => expect_int(interp, v, "size")?,
-            };
-            let start = f.pos;
-            let end = if n < 0 {
-                f.data.len()
-            } else if f.binary {
-                (start + n as usize).min(f.data.len())
+            let size = if name == "read" {
+                args.into_iter()
+                    .next()
+                    .filter(|v| !matches!(v, Value::None))
+                    .map(|v| expect_int(interp, &v, "size"))
+                    .transpose()?
             } else {
-                let text = std::str::from_utf8(&f.data[start..]).unwrap_or("");
-                start + super::builtins::byte_offset(text, n as usize)
+                None
             };
-            f.pos = end;
-            let data = f.data[start..end].to_vec();
-            Ok(bytes_or_text(f.binary, data))
-        }
-        "readline" => {
-            let line = file_readline(interp, obj)?;
-            let binary = file.borrow().binary;
-            Ok(bytes_or_text(binary, line))
-        }
-        "readlines" => {
-            let mut out = Vec::new();
-            let binary = file.borrow().binary;
-            loop {
-                let line = file_readline(interp, obj)?;
-                if line.is_empty() {
-                    break;
+            let data = read_file_bytes(&mut file, |rest| match size {
+                _ if name == "readline" => line_len(rest),
+                Some(n) if n >= 0 => {
+                    let n = usize::try_from(n).unwrap_or(usize::MAX);
+                    if binary {
+                        n.min(rest.len())
+                    } else {
+                        super::builtins::byte_offset(std::str::from_utf8(rest).unwrap_or(""), n)
+                    }
                 }
-                out.push(bytes_or_text(binary, line));
-            }
-            Ok(Value::list(out))
+                _ => rest.len(),
+            })?;
+            Ok(bytes_or_text(binary, data))
         }
         "write" => {
-            arity(interp, &args, 1, 1, "write")?;
-            file_write(interp, obj, &args[0])
+            let [data] = exact_args(interp, args, name)?;
+            file_write(interp, obj, &data)
         }
         "writelines" => {
-            arity(interp, &args, 1, 1, "writelines")?;
-            for line in interp.to_vec(&args[0])? {
+            let [data] = exact_args(interp, args, name)?;
+            for line in interp.collect_values(&data)? {
                 file_write(interp, obj, &line)?;
             }
             Ok(Value::None)
         }
-        "close" => {
-            let path = file.borrow().path.clone();
-            close_file(&mut file.borrow_mut()).map_err(|e| interp.os_error(&e, &path))?;
-            Ok(Value::None)
+        "close" | "flush" => {
+            let mut file = file.borrow_mut();
+            let result =
+                if name == "close" { close_file(&mut file) } else { file.writer.as_mut().map_or(Ok(()), Write::flush) };
+            result.map(|()| Value::None).map_err(|e| Interp::os_error(&e, &file.path))
         }
-        "flush" => {
-            let mut f = file.borrow_mut();
-            let path = f.path.clone();
-            if let Some(w) = f.writer.as_mut() {
-                w.flush().map_err(|e| interp.os_error(&e, &path))?;
-            }
-            Ok(Value::None)
-        }
-        "readable" => Ok(Value::Bool(file.borrow().reading)),
-        "writable" => Ok(Value::Bool(!file.borrow().reading)),
+        "readable" | "writable" => Ok(Value::Bool(file.borrow().reading == (name == "readable"))),
         "__enter__" => Ok(Value::Obj(obj.clone())),
         _ => unsupported(format!("file method {name}")),
     }
 }
 
-// ------------------------------------------------------------------ Path methods
-
-pub fn path_attr(interp: &mut Interp, p: &Rc<str>, name: &str) -> R<Option<Value>> {
+pub fn path_attr(_interp: &Interp, p: &Rc<str>, name: &str) -> R<Option<Value>> {
     Ok(Some(match name {
         "name" => Value::str(name_of(p)),
         "suffix" => Value::str(suffix_of(name_of(p))),
         "suffixes" => {
             let n = name_of(p);
-            if n.ends_with('.') {
-                Value::list(Vec::new())
+            let suffixes = if n.ends_with('.') {
+                Vec::new()
             } else {
-                let trimmed = n.trim_start_matches('.');
-                let mut parts: Vec<&str> = trimmed.split('.').collect();
-                parts.remove(0);
-                Value::list(parts.into_iter().map(|s| Value::string(format!(".{s}"))).collect())
-            }
+                n.trim_start_matches('.').split('.').skip(1).map(|s| Value::string(format!(".{s}"))).collect()
+            };
+            Value::list(suffixes)
         }
-        "stem" => {
-            let n = name_of(p);
-            let s = suffix_of(n);
-            Value::str(&n[..n.len() - s.len()])
-        }
-        "parent" => path_value(&parent_of(p)),
-        "parents" => {
-            let mut out = Vec::new();
-            let mut current = p.to_string();
-            loop {
-                let parent = parent_of(&current);
-                if parent == current {
-                    break;
-                }
-                out.push(path_value(&parent));
-                current = parent;
-            }
-            Value::tuple(out)
-        }
+        "stem" => Value::str(stem_of(name_of(p))),
+        "parent" => path_value(parent_of(p)),
+        "parents" => Value::tuple(
+            std::iter::successors(Some(p.as_ref()), |&child| {
+                let parent = parent_of(child);
+                (parent != child).then_some(parent)
+            })
+            .skip(1)
+            .map(path_value)
+            .collect(),
+        ),
         "parts" => Value::tuple(path_parts(p).into_iter().map(Value::string).collect()),
         "anchor" | "root" => Value::str(anchor(p)),
         "drive" => Value::str(""),
-        _ => {
-            let _ = interp;
-            return Ok(None);
-        }
+        _ => return Ok(None),
     }))
 }
 
-fn exists_check(path: &str, follow: bool) -> Option<fs::Metadata> {
-    if follow { fs::metadata(path).ok() } else { fs::symlink_metadata(path).ok() }
+fn metadata_test(path: &str, name: &str, follow: bool) -> Value {
+    let meta = metadata(path, follow && !matches!(name, "islink" | "lexists" | "is_symlink")).ok();
+    Value::Bool(meta.is_some_and(|m| match name {
+        "isfile" | "is_file" => m.is_file(),
+        "isdir" | "is_dir" => m.is_dir(),
+        "islink" | "is_symlink" => m.file_type().is_symlink(),
+        _ => true,
+    }))
+}
+
+fn metadata(path: &str, follow: bool) -> std::io::Result<fs::Metadata> {
+    if follow { fs::metadata(path) } else { fs::symlink_metadata(path) }
+}
+
+fn stat_at(interp: &Interp, path: &str, follow: bool) -> R<Value> {
+    metadata(path, follow).map(|m| stat_value(&m)).map_err(|e| Interp::os_error(&e, path))
+}
+
+fn fs_change(interp: &mut Interp, path: &str, operation: impl FnOnce() -> std::io::Result<()>) -> R<Value> {
+    interp.commit()?;
+    operation().map(|()| Value::None).map_err(|e| Interp::os_error(&e, path))
+}
+
+fn rename(interp: &mut Interp, from: &str, to: &str) -> R<()> {
+    interp.commit()?;
+    fs::rename(from, to).map_err(|e| Interp::os_error2(&e, from, Some(to)))
 }
 
 pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let path: &str = p;
+    match name {
+        "read_text" | "read_bytes" | "write_text" | "write_bytes" | "open" => path_io(interp, p, name, args, kw),
+        "mkdir" | "touch" | "unlink" | "rmdir" | "rename" | "replace" | "symlink_to" | "hardlink_to" | "chmod" => {
+            path_change(interp, p, name, args, kw)
+        }
+        "exists" | "is_file" | "is_dir" | "is_symlink" => {
+            let follow = flag(&mut kw, "follow_symlinks", true);
+            reject_kw(kw, name)?;
+            Ok(metadata_test(p, name, follow))
+        }
+        "iterdir" | "glob" | "rglob" => path_iter(interp, p, name, args, kw),
+        "resolve" => {
+            let strict = args.into_iter().next().or_else(|| take_kw(&mut kw, "strict")).is_some_and(|v| v.truthy());
+            reject_kw(kw, name)?;
+            if strict {
+                let real = fs::canonicalize(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
+                Ok(path_value(real.to_str().unwrap_or(p)))
+            } else {
+                Ok(path_value(&realpath(interp, p)?))
+            }
+        }
+        "absolute" => Ok(path_value(&absolute(interp, p)?)),
+        "expanduser" => Ok(path_value(&expanduser(p))),
+        "is_absolute" => Ok(Value::Bool(p.starts_with('/'))),
+        "as_posix" | "__str__" | "__fspath__" => Ok(Value::Str(p.clone())),
+        "as_uri" if !p.starts_with('/') => {
+            Err(Interp::exc(ExcKind::ValueError, "relative paths can't be expressed as file URIs"))
+        }
+        "as_uri" => unsupported("as_uri quoting"),
+        "joinpath" => join_paths(interp, p.to_string(), args),
+        "with_name" | "with_stem" | "with_suffix" => path_with_name(interp, p, name, one_path(interp, args, name)?),
+        "relative_to" | "is_relative_to" => path_relative_to(interp, p, name, args, kw),
+        "stat" | "lstat" => {
+            reject_kw(kw, name)?;
+            stat_at(interp, p, name == "stat")
+        }
+        "samefile" => {
+            let other = one_path(interp, args, name)?;
+            let a = fs::metadata(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
+            let b = fs::metadata(&other).map_err(|e| Interp::os_error(&e, &other))?;
+            Ok(Value::Bool(a.dev() == b.dev() && a.ino() == b.ino()))
+        }
+        "match" | "full_match" => unsupported("Path.match"),
+        "walk" => unsupported("Path.walk"),
+        _ => super::builtins::no_method(interp, &path_obj(p.clone()), name),
+    }
+}
+
+fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let mut args = args.into_iter();
     match name {
         "read_text" => {
-            let encoding = args.first().cloned().or_else(|| take_kw(&mut kw, "encoding"));
-            let errors = args.get(1).cloned().or_else(|| take_kw(&mut kw, "errors"));
+            let encoding = args.next().or_else(|| take_kw(&mut kw, "encoding"));
+            let errors = args.next().or_else(|| take_kw(&mut kw, "errors"));
             let newline = take_kw(&mut kw, "newline");
-            no_kw(&kw, name)?;
-            check_encoding(interp, &encoding)?;
-            let errors = errors_arg(&errors)?;
-            let translate = !matches!(&newline, Some(Value::Str(s)) if s.is_empty() || &**s == "\n");
+            reject_kw(kw, name)?;
+            check_encoding(interp, encoding)?;
+            let errors = errors_arg(errors)?;
+            let translate = !matches!(&newline, Some(Value::Str(s)) if matches!(&**s, "" | "\n"));
             let data = read_file(interp, path)?;
             Ok(Value::string(decode_text(interp, data, errors.as_deref(), translate)?))
         }
         "read_bytes" => {
-            no_kw(&kw, name)?;
+            reject_kw(kw, name)?;
             Ok(Value::Bytes(Rc::from(read_file(interp, path)?)))
         }
+        "open" => {
+            let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
+            let [encoding, errors, newline] = text_options(kw)?;
+            let mode = match &mode {
+                None => "r",
+                Some(Value::Str(m)) => m,
+                Some(_) => return unsupported("open mode type"),
+            };
+            open_path(interp, path, mode, encoding, errors, newline)
+        }
         "write_text" | "write_bytes" => {
-            let data = args.first().cloned().or_else(|| take_kw(&mut kw, "data"));
-            let encoding = args.get(1).cloned().or_else(|| take_kw(&mut kw, "encoding"));
-            let errors = args.get(2).cloned().or_else(|| take_kw(&mut kw, "errors"));
-            let newline = args.get(3).cloned().or_else(|| take_kw(&mut kw, "newline"));
-            no_kw(&kw, name)?;
-            check_encoding(interp, &encoding)?;
-            let _ = errors;
+            let data = args.next().or_else(|| take_kw(&mut kw, "data"));
+            let encoding = args.next().or_else(|| take_kw(&mut kw, "encoding"));
+            let _errors = args.next().or_else(|| take_kw(&mut kw, "errors"));
+            let newline = args.next().or_else(|| take_kw(&mut kw, "newline"));
+            reject_kw(kw, name)?;
+            check_encoding(interp, encoding)?;
             let (bytes, count) = match (name, &data) {
                 ("write_text", Some(Value::Str(s))) => {
-                    let text = match &newline {
-                        Some(Value::Str(nl)) if !nl.is_empty() && &**nl != "\n" => s.replace('\n', nl),
-                        _ => s.to_string(),
+                    let bytes = match &newline {
+                        Some(Value::Str(nl)) if !matches!(&**nl, "" | "\n") => {
+                            Cow::Owned(s.replace('\n', nl).into_bytes())
+                        }
+                        _ => Cow::Borrowed(s.as_bytes()),
                     };
-                    (text.into_bytes(), super::builtins::char_len(s))
+                    (bytes, super::builtins::char_len(s))
                 }
-                ("write_bytes", Some(Value::Bytes(b))) => (b.to_vec(), b.len()),
+                ("write_bytes", Some(Value::Bytes(b))) => (Cow::Borrowed(b.as_ref()), b.len()),
                 ("write_text", Some(other)) => {
-                    return Err(interp.exc(ExcKind::TypeError, format!("data must be str, not {}", other.type_name())));
+                    return Err(Interp::exc(
+                        ExcKind::TypeError,
+                        format!("data must be str, not {}", other.type_name()),
+                    ));
                 }
                 (_, Some(other)) => {
-                    return Err(interp.exc_inexact(
+                    return Err(Interp::exc_inexact(
                         ExcKind::TypeError,
                         format!("memoryview: a bytes-like object is required, not '{}'", other.type_name()),
                     ));
                 }
-                _ => return Err(interp.exc_inexact(ExcKind::TypeError, "missing data argument")),
+                _ => return Err(Interp::exc_inexact(ExcKind::TypeError, "missing data argument")),
             };
-            interp.commit()?;
-            fs::write(path, &bytes).map_err(|e| interp.os_error(&e, path))?;
-            Ok(Value::Int(count as i64))
+            let count = int_size(count)?;
+            fs_change(interp, path, || fs::write(path, bytes))?;
+            Ok(count)
         }
-        "open" => {
-            let mode = args.first().cloned().or_else(|| take_kw(&mut kw, "mode"));
-            let encoding = take_kw(&mut kw, "encoding");
-            let errors = take_kw(&mut kw, "errors");
-            let newline = take_kw(&mut kw, "newline");
-            no_kw(&kw, name)?;
-            let mode = match mode {
-                None => "r".to_string(),
-                Some(Value::Str(m)) => m.to_string(),
-                Some(_) => return unsupported("open mode type"),
-            };
-            open_path(interp, path, &mode, encoding, errors, newline)
-        }
-        "exists" | "is_file" | "is_dir" | "is_symlink" => {
-            let follow = take_kw(&mut kw, "follow_symlinks").is_none_or(|v| v.truthy());
-            no_kw(&kw, name)?;
-            let meta = exists_check(path, follow && name != "is_symlink");
-            Ok(Value::Bool(match name {
-                "exists" => meta.is_some(),
-                "is_file" => meta.is_some_and(|m| m.is_file()),
-                "is_dir" => meta.is_some_and(|m| m.is_dir()),
-                _ => meta.is_some_and(|m| m.file_type().is_symlink()),
-            }))
-        }
+        _ => unsupported("Path I/O method"),
+    }
+}
+
+fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    match name {
         "mkdir" => {
-            let mode = args.first().cloned().or_else(|| take_kw(&mut kw, "mode"));
-            let parents = args.get(1).cloned().or_else(|| take_kw(&mut kw, "parents")).is_some_and(|v| v.truthy());
-            let exist_ok = args.get(2).cloned().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
+            let mut args = args.into_iter();
+            let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
+            let parents = args.next().or_else(|| take_kw(&mut kw, "parents")).is_some_and(|v| v.truthy());
+            let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
+            reject_kw(kw, name)?;
             if mode.is_some() {
                 return unsupported("mkdir mode");
             }
-            interp.commit()?;
-            let result = if parents { fs::create_dir_all(path) } else { fs::create_dir(path) };
-            match result {
-                Ok(()) => Ok(Value::None),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        && exist_ok
-                        && fs::metadata(path).is_ok_and(|m| m.is_dir()) =>
-                {
-                    Ok(Value::None)
+            fs_change(interp, path, || {
+                let result = if parents { fs::create_dir_all(path) } else { fs::create_dir(path) };
+                match result {
+                    Err(e) if exist_ok && e.kind() == std::io::ErrorKind::AlreadyExists && is_dir(path) => Ok(()),
+                    result => result,
                 }
-                Err(e) => {
-                    if parents && e.raw_os_error() == Some(libc::EEXIST) && !exist_ok {
-                        return Err(interp.os_error(&e, path));
-                    }
-                    Err(interp.os_error(&e, path))
-                }
-            }
+            })
         }
         "touch" => {
-            let exist_ok = take_kw(&mut kw, "exist_ok").is_none_or(|v| v.truthy());
-            no_kw(&kw, name)?;
-            interp.commit()?;
-            if fs::metadata(path).is_ok() {
-                if !exist_ok {
-                    return Err(interp.os_error(&std::io::Error::from_raw_os_error(libc::EEXIST), path));
-                }
-                let now = fs::FileTimes::new()
-                    .set_modified(std::time::SystemTime::now())
-                    .set_accessed(std::time::SystemTime::now());
-                fs::File::options()
-                    .append(true)
-                    .open(path)
-                    .and_then(|f| f.set_times(now))
-                    .map_err(|e| interp.os_error(&e, path))?;
-            } else {
-                fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| interp.os_error(&e, path))?;
-            }
-            Ok(Value::None)
+            let exist_ok = flag(&mut kw, "exist_ok", true);
+            reject_kw(kw, name)?;
+            fs_change(interp, path, || touch(path, exist_ok))
         }
         "unlink" => {
             let missing_ok =
-                args.first().cloned().or_else(|| take_kw(&mut kw, "missing_ok")).is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
-            interp.commit()?;
-            match fs::remove_file(path) {
-                Ok(()) => Ok(Value::None),
-                Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::None),
-                Err(e) => Err(interp.os_error(&e, path)),
-            }
+                args.into_iter().next().or_else(|| take_kw(&mut kw, "missing_ok")).is_some_and(|v| v.truthy());
+            reject_kw(kw, name)?;
+            fs_change(interp, path, || match fs::remove_file(path) {
+                Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            })
         }
         "rmdir" => {
-            no_kw(&kw, name)?;
-            interp.commit()?;
-            fs::remove_dir(path).map_err(|e| interp.os_error(&e, path))?;
-            Ok(Value::None)
+            reject_kw(kw, name)?;
+            fs_change(interp, path, || fs::remove_dir(path))
         }
         "rename" | "replace" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
-            let target = fspath(interp, &args[0])?;
-            interp.commit()?;
-            fs::rename(path, &target).map_err(|e| interp.os_error2(&e, path, Some(&target)))?;
+            reject_kw(kw, name)?;
+            let target = one_path(interp, args, name)?;
+            rename(interp, path, &target)?;
             Ok(path_value(&target))
         }
-        "iterdir" => {
-            no_kw(&kw, name)?;
-            let entries = list_dir(interp, path)?;
-            let items: Vec<Value> = entries
-                .into_iter()
-                .map(|n| if path == "." { path_value(&n) } else { path_value(&join_raw(path, &n)) })
-                .collect();
-            Ok(interp.make_iter(Iter::Values(items.into_iter())))
-        }
-        "glob" | "rglob" => {
-            let case_sensitive = take_kw(&mut kw, "case_sensitive");
-            let recurse = take_kw(&mut kw, "recurse_symlinks");
-            no_kw(&kw, name)?;
-            if case_sensitive.is_some_and(|v| !matches!(v, Value::None)) || recurse.is_some_and(|v| v.truthy()) {
-                return unsupported("glob options");
-            }
-            arity(interp, &args, 1, 1, name)?;
-            let pattern = fspath(interp, &args[0])?;
-            let pattern = if name == "rglob" { join_raw("**", &pattern) } else { pattern };
-            let results = path_glob(interp, path, &pattern)?;
-            let items: Vec<Value> = results.into_iter().map(|s| Value::Obj(Rc::new(Obj::Path(Rc::from(s))))).collect();
-            Ok(interp.make_iter(Iter::Values(items.into_iter())))
-        }
-        "resolve" => {
-            let strict = args.first().cloned().or_else(|| take_kw(&mut kw, "strict")).is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
-            if strict {
-                let real = fs::canonicalize(path).map_err(|e| interp.os_error(&e, path))?;
-                return Ok(path_value(real.to_str().unwrap_or(path)));
-            }
-            Ok(path_value(&realpath(interp, path)?))
-        }
-        "absolute" => Ok(path_value(&absolute(interp, path)?)),
-        "expanduser" => Ok(path_value(&expanduser(path))),
-        "is_absolute" => Ok(Value::Bool(path.starts_with('/'))),
-        "as_posix" | "__str__" | "__fspath__" => Ok(Value::Str(p.clone())),
-        "as_uri" => {
-            if !path.starts_with('/') {
-                return Err(interp.exc(ExcKind::ValueError, "relative paths can't be expressed as file URIs"));
-            }
-            unsupported("as_uri quoting")
-        }
-        "joinpath" => {
-            let mut acc = path.to_string();
-            for a in &args {
-                acc = join_raw(&acc, &fspath(interp, a)?);
-            }
-            Ok(path_value(&acc))
-        }
-        "with_name" | "with_stem" | "with_suffix" => {
-            arity(interp, &args, 1, 1, name)?;
-            let arg = fspath(interp, &args[0])?;
-            let n = name_of(path);
-            if n.is_empty() {
-                return Err(interp.exc(
-                    ExcKind::ValueError,
-                    format!("{} has an empty name", Value::Obj(Rc::new(Obj::Path(p.clone()))).repr_string()),
-                ));
-            }
-            let parent = parent_of(path);
-            let new_name = match name {
-                "with_name" => {
-                    if arg.is_empty() || arg.contains('/') || arg == "." {
-                        return Err(
-                            interp.exc(ExcKind::ValueError, format!("Invalid name {}", Value::str(&arg).repr_string()))
-                        );
-                    }
-                    arg
-                }
-                "with_stem" => format!("{arg}{}", suffix_of(n)),
-                _ => {
-                    if !arg.is_empty() && (!arg.starts_with('.') || arg == "." || arg.contains('/')) {
-                        return Err(interp
-                            .exc(ExcKind::ValueError, format!("Invalid suffix {}", Value::str(&arg).repr_string())));
-                    }
-                    let stem = &n[..n.len() - suffix_of(n).len()];
-                    format!("{stem}{arg}")
-                }
-            };
-            Ok(path_value(&if parent == "." && !path.starts_with("./") {
-                new_name
-            } else {
-                join_raw(&parent, &new_name)
-            }))
-        }
-        "relative_to" | "is_relative_to" => {
-            let walk_up = take_kw(&mut kw, "walk_up").is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
-            if walk_up || args.len() != 1 {
-                return unsupported("relative_to options");
-            }
-            let other = normalize(&fspath(interp, &args[0])?);
-            let mine = path_parts(path);
-            let theirs = path_parts(&other);
-            let ok = theirs.len() <= mine.len()
-                && mine[..theirs.len()] == theirs[..]
-                && (other != "." || !path.starts_with('/'));
-            if name == "is_relative_to" {
-                return Ok(Value::Bool(ok));
-            }
-            if !ok {
-                return Err(interp.exc(
-                    ExcKind::ValueError,
-                    format!(
-                        "{} is not in the subpath of {}",
-                        Value::str(path).repr_string(),
-                        Value::str(&other).repr_string()
-                    ),
-                ));
-            }
-            let rest = if other == "." { mine } else { mine[theirs.len()..].to_vec() };
-            Ok(path_value(&rest.join("/")))
-        }
-        "stat" | "lstat" => {
-            no_kw(&kw, name)?;
-            let meta = if name == "stat" { fs::metadata(path) } else { fs::symlink_metadata(path) };
-            let meta = meta.map_err(|e| interp.os_error(&e, path))?;
-            Ok(stat_value(&meta))
-        }
-        "samefile" => {
-            arity(interp, &args, 1, 1, name)?;
-            let other = fspath(interp, &args[0])?;
-            let a = fs::metadata(path).map_err(|e| interp.os_error(&e, path))?;
-            let b = fs::metadata(&other).map_err(|e| interp.os_error(&e, &other))?;
-            Ok(Value::Bool(a.dev() == b.dev() && a.ino() == b.ino()))
-        }
-        "match" | "full_match" => unsupported("Path.match"),
         "symlink_to" | "hardlink_to" => {
-            arity(interp, &args, 1, 1, name)?;
-            let target = fspath(interp, &args[0])?;
+            let target = one_path(interp, args, name)?;
             interp.commit()?;
-            let result = if name == "symlink_to" {
-                std::os::unix::fs::symlink(&target, path)
-            } else {
-                fs::hard_link(&target, path)
-            };
-            result.map_err(|e| interp.os_error2(&e, &target, Some(path)))?;
-            Ok(Value::None)
+            let result = if name == "symlink_to" { symlink(&target, path) } else { fs::hard_link(&target, path) };
+            result.map(|()| Value::None).map_err(|e| Interp::os_error2(&e, &target, Some(path)))
         }
         "chmod" => {
-            arity(interp, &args, 1, 1, name)?;
-            let mode = expect_int(interp, &args[0], "mode")?;
-            interp.commit()?;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode as u32))
-                .map_err(|e| interp.os_error(&e, path))?;
-            Ok(Value::None)
+            let [mode] = exact_args(interp, args, name)?;
+            let mode = expect_int(interp, &mode, "mode")?;
+            let bits = u32::try_from(mode.cast_unsigned() & u64::from(u32::MAX))
+                .map_err(|_| Ex::Unsupported("chmod mode overflow".into()))?;
+            fs_change(interp, path, || fs::set_permissions(path, fs::Permissions::from_mode(bits)))
         }
-        "walk" => unsupported("Path.walk"),
-        _ => super::builtins::no_method(interp, &Value::Obj(Rc::new(Obj::Path(p.clone()))), name),
+        _ => unsupported("Path mutation method"),
     }
+}
+
+fn already_exists() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::EEXIST)
+}
+
+fn touch(path: &str, exist_ok: bool) -> std::io::Result<()> {
+    if fs::metadata(path).is_err() {
+        return fs::OpenOptions::new().create(true).append(true).open(path).map(drop);
+    }
+    if !exist_ok {
+        return Err(already_exists());
+    }
+    let times =
+        fs::FileTimes::new().set_modified(std::time::SystemTime::now()).set_accessed(std::time::SystemTime::now());
+    fs::File::options().append(true).open(path)?.set_times(times)
+}
+
+fn path_iter(interp: &Interp, root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let items = if name == "iterdir" {
+        reject_kw(kw, name)?;
+        Vec::from_iter(list_dir(interp, root)?.into_iter().map(|n| path_value(&join_raw(root, &n))))
+    } else {
+        let case_sensitive = take_kw(&mut kw, "case_sensitive");
+        let recurse = flag(&mut kw, "recurse_symlinks", false);
+        reject_kw(kw, name)?;
+        if case_sensitive.is_some_and(|v| !matches!(v, Value::None)) || recurse {
+            return unsupported("glob options");
+        }
+        let pattern = one_path(interp, args, name)?;
+        let pattern = if name == "rglob" { join_raw("**", &pattern) } else { pattern };
+        Vec::from_iter(path_glob(interp, root, &pattern)?.into_iter().map(path_obj))
+    };
+    Ok(Interp::make_iter(Iter::Values(items.into_iter())))
+}
+
+fn path_with_name(interp: &Interp, path: &Rc<str>, method: &str, arg: String) -> R<Value> {
+    let name = name_of(path);
+    if name.is_empty() {
+        return Err(Interp::exc(
+            ExcKind::ValueError,
+            format!("{} has an empty name", path_obj(path.clone()).repr_string()),
+        ));
+    }
+    let name = match method {
+        "with_name" if arg.is_empty() || arg.contains('/') || arg == "." => {
+            return Err(Interp::exc(ExcKind::ValueError, format!("Invalid name {}", Value::str(&arg).repr_string())));
+        }
+        "with_name" => arg,
+        "with_stem" => format!("{arg}{}", suffix_of(name)),
+        _ if !arg.is_empty() && (!arg.starts_with('.') || arg == "." || arg.contains('/')) => {
+            return Err(Interp::exc(ExcKind::ValueError, format!("Invalid suffix {}", Value::str(&arg).repr_string())));
+        }
+        _ => format!("{}{arg}", stem_of(name)),
+    };
+    Ok(path_value(&join_raw(parent_of(path), &name)))
+}
+
+fn path_relative_to(interp: &Interp, path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let walk_up = flag(&mut kw, "walk_up", false);
+    reject_kw(kw, name)?;
+    let [arg] = args.try_into().map_err(|_| Ex::Unsupported("relative_to options".into()))?;
+    if walk_up {
+        return unsupported("relative_to options");
+    }
+    let other = normalize(&fspath(interp, &arg)?);
+    let mine = path_parts(path);
+    let theirs = path_parts(&other);
+    let rest = mine.strip_prefix(theirs.as_slice()).filter(|_| other != "." || !path.starts_with('/'));
+    if name == "is_relative_to" {
+        return Ok(Value::Bool(rest.is_some()));
+    }
+    let rest = rest.ok_or_else(|| {
+        Interp::exc(
+            ExcKind::ValueError,
+            format!("{} is not in the subpath of {}", Value::str(path).repr_string(), Value::str(&other).repr_string()),
+        )
+    })?;
+    Ok(path_value(&rest.join("/")))
+}
+
+fn mtime(meta: &fs::Metadata) -> f64 {
+    let seconds: f64 = meta.mtime().as_();
+    let nanos: f64 = meta.mtime_nsec().as_();
+    seconds + nanos / 1e9
 }
 
 pub fn stat_value(meta: &fs::Metadata) -> Value {
-    let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
-    Value::Obj(Rc::new(Obj::Stat(Stat { size: meta.len() as i64, mtime, mode: i64::from(meta.mode()) })))
+    Value::Obj(Rc::new(Obj::Stat(Stat {
+        size: meta.len().cast_signed(),
+        mtime: mtime(meta),
+        mode: i64::from(meta.mode()),
+    })))
 }
 
 pub fn list_dir(interp: &Interp, path: &str) -> R<Vec<String>> {
-    let entries = fs::read_dir(path).map_err(|e| interp.os_error(&e, path))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| interp.os_error(&e, path))?;
-        match entry.file_name().into_string() {
-            Ok(n) => names.push(n),
-            Err(_) => return unsupported("non-UTF-8 file names"),
-        }
-    }
-    Ok(names)
+    fs::read_dir(path)
+        .map_err(|e| Interp::os_error(&e, path))?
+        .map(|entry| entry.map_err(|e| Interp::os_error(&e, path)).and_then(|e| entry_name(&e)))
+        .collect()
+}
+
+fn entry_name(entry: &fs::DirEntry) -> R<String> {
+    entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 file names".into()))
 }
 
 struct DirEntry {
     name: String,
-    path: String,
     is_dir: bool,
     is_dir_nofollow: bool,
 }
 
-fn scandir(path: &str) -> R<Option<Vec<DirEntry>>> {
-    let arg = if path.is_empty() { "." } else { path };
-    let Ok(entries) = fs::read_dir(arg) else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else {
-            return unsupported("non-UTF-8 file names");
-        };
-        let file_type = entry.file_type().ok();
-        let is_dir_nofollow = file_type.is_some_and(|t| t.is_dir());
-        let is_dir = if file_type.is_some_and(|t| t.is_symlink()) {
-            fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
-        } else {
-            is_dir_nofollow
-        };
-        let full = if path.is_empty() {
-            name.clone()
-        } else if path.ends_with('/') {
-            format!("{path}{name}")
-        } else {
-            format!("{path}/{name}")
-        };
-        out.push(DirEntry { name, path: full, is_dir, is_dir_nofollow });
-    }
-    Ok(Some(out))
+fn scandir(path: &str) -> R<Vec<DirEntry>> {
+    Ok(scan_walk_dir(path)?.unwrap_or_default())
 }
 
-// ------------------------------------------------------------------ fnmatch
+fn scan_walk_dir(path: &str) -> R<Option<Vec<DirEntry>>> {
+    fs::read_dir(dot_if_empty(path)).ok().map(read_dir_entries).transpose()
+}
+
+fn read_dir_entries(entries: fs::ReadDir) -> R<Vec<DirEntry>> {
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry_name(&entry)?;
+            let file_type = entry.file_type().ok();
+            let is_dir_nofollow = file_type.is_some_and(|t| t.is_dir());
+            let is_dir = is_dir_nofollow
+                || (file_type.is_some_and(|t| t.is_symlink()) && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            Ok(DirEntry { name, is_dir, is_dir_nofollow })
+        })
+        .collect()
+}
 
 pub fn has_magic(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
 /// Translate one fnmatch pattern into an anchored regex.
-pub fn fnmatch_regex(pattern: &str) -> String {
-    let chars: Vec<char> = pattern.chars().collect();
+pub fn fnmatch_regex(mut pattern: &str) -> String {
     let mut out = String::from("(?s)^");
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
+    while let Some(c) = pattern.chars().next() {
+        pattern = pattern.get(c.len_utf8()..).unwrap_or_default();
         match c {
             '*' => {
-                while chars.get(i) == Some(&'*') {
-                    i += 1;
-                }
+                pattern = pattern.trim_start_matches('*');
                 out.push_str(".*");
             }
             '?' => out.push('.'),
             '[' => {
-                let mut j = i;
-                if chars.get(j) == Some(&'!') {
-                    j += 1;
-                }
-                if chars.get(j) == Some(&']') {
-                    j += 1;
-                }
-                while j < chars.len() && chars[j] != ']' {
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    out.push_str("\\[");
-                } else {
-                    let inner: String = chars[i..j].iter().collect();
-                    i = j + 1;
-                    let (negate, body) = match inner.strip_prefix('!') {
-                        Some(rest) => (true, rest.to_string()),
-                        None => (false, inner),
-                    };
-                    if body.is_empty() {
-                        out.push_str(if negate { "." } else { "[^\\s\\S]" });
-                        continue;
-                    }
-                    let mut class = String::from("[");
-                    if negate {
-                        class.push('^');
-                    }
-                    for ch in body.chars() {
-                        match ch {
-                            '\\' | '[' | ']' | '^' | '&' | '~' => {
-                                class.push('\\');
-                                class.push(ch);
-                            }
-                            _ => class.push(ch),
-                        }
-                    }
-                    class.push(']');
+                if let Some((class, rest)) = glob_class(pattern) {
                     out.push_str(&class);
+                    pattern = rest;
+                } else {
+                    out.push_str("\\[");
                 }
             }
             other => out.push_str(&regex::escape(&other.to_string())),
@@ -1018,129 +935,130 @@ pub fn fnmatch_regex(pattern: &str) -> String {
     out
 }
 
-pub fn fnmatch(name: &str, pattern: &str) -> R<bool> {
-    let re = regex::Regex::new(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
-    Ok(re.is_match(name))
+fn glob_class(pattern: &str) -> Option<(String, &str)> {
+    let body = pattern.strip_prefix('!').unwrap_or(pattern);
+    let negated = body.len() != pattern.len();
+    let search = body.strip_prefix(']').unwrap_or(body);
+    let (_, rest) = search.split_once(']')?;
+    let end = body.len().saturating_sub(rest.len().saturating_add(1));
+    let body = body.get(..end)?;
+    let mut class = String::from(if negated { "[^" } else { "[" });
+    for ch in body.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '^' | '&' | '~') {
+            class.push('\\');
+        }
+        class.push(ch);
+    }
+    class.push(']');
+    Some((class, rest))
 }
 
-// ------------------------------------------------------------------ pathlib glob
+fn glob_matcher(pattern: &str, kind: &str) -> R<regex::Regex> {
+    regex::Regex::new(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))
+}
+
+pub fn fnmatch(name: &str, pattern: &str) -> R<bool> {
+    Ok(glob_matcher(pattern, "fnmatch")?.is_match(name))
+}
 
 /// Port of `CPython` 3.15's `_GlobberBase` for pathlib, including its traversal order.
 pub fn path_glob(interp: &Interp, root: &str, pattern: &str) -> R<Vec<String>> {
     if pattern.starts_with('/') {
-        return Err(interp.exc(ExcKind::NotImplementedError, "Non-relative patterns are unsupported"));
+        return Err(Interp::exc(ExcKind::NotImplementedError, "Non-relative patterns are unsupported"));
     }
-    let mut parts: Vec<String> = pattern.split('/').filter(|x| !x.is_empty() && *x != ".").map(String::from).collect();
+    let mut parts: Vec<_> = pattern.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
     if parts.is_empty() {
-        return Err(
-            interp.exc(ExcKind::ValueError, format!("Unacceptable pattern: {}", Value::str(pattern).repr_string()))
-        );
+        return Err(Interp::exc(
+            ExcKind::ValueError,
+            format!("Unacceptable pattern: {}", Value::str(pattern).repr_string()),
+        ));
     }
-    if pattern.ends_with('/') {
-        parts.push(String::new());
+    let trailing_slash = pattern.ends_with('/');
+    if trailing_slash {
+        parts.push("");
     }
-    let last = parts.last().cloned().unwrap();
-    let mut reversed: Vec<String> = parts.into_iter().rev().collect();
-    let start = join_raw(root, "");
-    let start = if start.is_empty() || !start.ends_with('/') { format!("{root}/") } else { start };
+    let trim_recursive = parts.last() == Some(&"**");
+    let start = if root.is_empty() { "/".into() } else { os_join(root, "") };
     let mut out = Vec::new();
-    select(&mut reversed, &start, false, &mut out)?;
+    select(&parts, &start, false, &mut out)?;
     let anchor_len = anchor(root).len();
-    let results = out
-        .into_iter()
-        .map(|mut s| {
-            if root == "." {
-                s = s[2..].to_string();
-            }
-            if last.is_empty() {
-                s.pop();
-            } else if last == "**" && s.len() > anchor_len && s.ends_with('/') {
-                s.pop();
-            }
-            s
-        })
-        .collect();
-    Ok(results)
+    for path in &mut out {
+        if root == "." {
+            *path = path.strip_prefix("./").ok_or_else(|| Ex::Unsupported("invalid glob path".into()))?.to_string();
+        }
+        if trailing_slash || (trim_recursive && path.len() > anchor_len && path.ends_with('/')) {
+            path.pop();
+        }
+    }
+    Ok(out)
 }
 
-fn select(parts: &mut Vec<String>, path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
-    let Some(part) = parts.pop() else {
+fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
+    let Some((&part, rest)) = parts.split_first() else {
         if exists || fs::symlink_metadata(path).is_ok() {
             out.push(path.to_string());
         }
         return Ok(());
     };
-
     if part == "**" {
-        while parts.last().is_some_and(|p| p == "**") {
-            parts.pop();
-        }
-        let dir_only = !parts.is_empty();
-        let rest = parts.clone();
-        // select_next(path) for the path itself.
-        select(&mut rest.clone(), path, exists, out)?;
-        let mut stack = vec![path.to_string()];
-        while let Some(dir) = stack.pop() {
-            let Some(entries) = scandir(&dir)? else { continue };
-            for entry in entries {
-                let is_dir = entry.is_dir_nofollow;
-                if is_dir || !dir_only {
-                    let mut entry_path = entry.path.clone();
-                    if dir_only {
-                        entry_path.push('/');
-                        select(&mut rest.clone(), &entry_path, true, out)?;
-                    } else {
-                        out.push(entry_path.clone());
-                    }
-                    if is_dir {
-                        stack.push(if dir_only { entry_path } else { entry.path });
-                    }
-                }
+        let rest = rest.iter().position(|p| *p != "**").and_then(|i| rest.get(i..)).unwrap_or_default();
+        select_recursive(rest, path, exists, out)?;
+    } else if matches!(part, "" | "." | "..") {
+        let slash = if rest.is_empty() { "" } else { "/" };
+        select(rest, &format!("{path}{part}{slash}"), exists, out)?;
+    } else if has_magic(part) {
+        let matcher = (part != "*").then(|| glob_matcher(part, "glob")).transpose()?;
+        for entry in scandir(path)? {
+            if !matcher.as_ref().is_none_or(|m| m.is_match(&entry.name)) {
+                continue;
+            }
+            let mut child = os_join(path, &entry.name);
+            if rest.is_empty() {
+                out.push(child);
+            } else if entry.is_dir {
+                child.push('/');
+                select(rest, &child, true, out)?;
             }
         }
-        Ok(())
-    } else if matches!(part.as_str(), "" | "." | "..") {
-        let mut part = part;
-        if !parts.is_empty() {
-            part.push('/');
-        }
-        select(parts, &format!("{path}{part}"), exists, out)
-    } else if !has_magic(&part) {
-        let mut part = part;
-        while parts.last().is_some_and(|p| !has_magic(p)) {
-            part = format!("{part}/{}", parts.pop().unwrap());
-        }
-        if !parts.is_empty() {
-            part.push('/');
-        }
-        select(parts, &format!("{path}{part}"), false, out)
     } else {
-        let matcher = if part == "*" {
-            None
-        } else {
-            Some(regex::Regex::new(&fnmatch_regex(&part)).map_err(|_| Ex::Unsupported("glob pattern".into()))?)
+        let literal_count = rest.iter().take_while(|p| !has_magic(p)).count();
+        let Some((literal_parts, rest)) = rest.split_at_checked(literal_count) else {
+            return unsupported("invalid glob components");
         };
-        let dir_only = !parts.is_empty();
-        if let Some(entries) = scandir(path)? {
-            for entry in entries {
-                if matcher.as_ref().is_none_or(|m| m.is_match(&entry.name)) {
-                    if dir_only {
-                        if !entry.is_dir {
-                            continue;
-                        }
-                        let next = format!("{}/", entry.path);
-                        select(&mut parts.clone(), &next, true, out)?;
-                    } else {
-                        out.push(entry.path);
-                    }
-                }
-            }
+        let mut next = format!("{path}{part}");
+        for component in literal_parts {
+            next.push('/');
+            next.push_str(component);
         }
-        Ok(())
+        if !rest.is_empty() {
+            next.push('/');
+        }
+        select(rest, &next, false, out)?;
     }
+    Ok(())
 }
 
-// ------------------------------------------------------------------ glob module
+fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
+    select(rest, path, exists, out)?;
+    let mut stack = vec![path.to_string()];
+    while let Some(dir) = stack.pop() {
+        for entry in scandir(&dir)? {
+            if rest.is_empty() || entry.is_dir_nofollow {
+                let mut child = os_join(&dir, &entry.name);
+                if rest.is_empty() {
+                    out.push(child.clone());
+                } else {
+                    child.push('/');
+                    select(rest, &child, true, out)?;
+                }
+                if entry.is_dir_nofollow {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 fn os_join(a: &str, b: &str) -> String {
     if b.starts_with('/') || a.is_empty() {
@@ -1152,503 +1070,365 @@ fn os_join(a: &str, b: &str) -> String {
     }
 }
 
-fn glob_join(dirname: &str, basename: &str) -> String {
-    if dirname.is_empty() || basename.is_empty() {
-        if dirname.is_empty() { basename.to_string() } else { dirname.to_string() }
+fn split(path: &str) -> (&str, &str) {
+    let Some((head, tail)) = path.rsplit_once('/') else { return ("", path) };
+    let trimmed = head.trim_end_matches('/');
+    if trimmed.is_empty() {
+        (path.get(..path.len().saturating_sub(tail.len())).unwrap_or_default(), tail)
     } else {
-        os_join(dirname, basename)
+        (trimmed, tail)
     }
 }
 
-fn split(p: &str) -> (String, String) {
-    match p.rfind('/') {
-        Some(i) => {
-            let head = &p[..=i];
-            let tail = &p[i + 1..];
-            let trimmed = head.trim_end_matches('/');
-            let head = if trimmed.is_empty() { head } else { trimmed };
-            (head.to_string(), tail.to_string())
-        }
-        None => (String::new(), p.to_string()),
-    }
+const fn dot_if_empty(s: &str) -> &str {
+    if s.is_empty() { "." } else { s }
 }
 
-fn iterdir_names(dirname: &str, dironly: bool) -> R<Vec<String>> {
-    let arg = if dirname.is_empty() { "." } else { dirname };
-    let Some(entries) = scandir(arg)? else {
-        return Ok(Vec::new());
-    };
-    Ok(entries.into_iter().filter(|e| !dironly || e.is_dir).map(|e| e.name).collect())
+fn is_dir(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-fn rlistdir(dirname: &str, dironly: bool, hidden: bool, out: &mut Vec<String>) -> R<()> {
-    for x in iterdir_names(dirname, dironly)? {
-        if hidden || !x.starts_with('.') {
-            out.push(x.clone());
-            let path = if dirname.is_empty() { x.clone() } else { glob_join(dirname, &x) };
-            let mut sub = Vec::new();
-            rlistdir(&path, dironly, hidden, &mut sub)?;
-            out.extend(sub.into_iter().map(|y| glob_join(&x, &y)));
+fn recursive_names(dirname: &str, prefix: &str, dironly: bool, hidden: bool, out: &mut Vec<String>) -> R<()> {
+    for entry in scandir(dirname)? {
+        if (!dironly || entry.is_dir) && (hidden || !entry.name.starts_with('.')) {
+            let relative = os_join(prefix, &entry.name);
+            let path = os_join(dirname, &entry.name);
+            out.push(relative.clone());
+            recursive_names(&path, &relative, dironly, hidden, out)?;
         }
     }
     Ok(())
 }
 
+fn glob_literal_exists(dir: &str, base: &str, path: &str) -> bool {
+    if base.is_empty() { is_dir(dot_if_empty(dir)) } else { fs::symlink_metadata(path).is_ok() }
+}
+
 fn iglob(pathname: &str, recursive: bool, dironly: bool, hidden: bool) -> R<Vec<String>> {
     let (dirname, basename) = split(pathname);
-    let isdir = |p: &str| fs::metadata(if p.is_empty() { "." } else { p }).is_ok_and(|m| m.is_dir());
     if !has_magic(pathname) {
-        if !basename.is_empty() {
-            if fs::symlink_metadata(pathname).is_ok() {
-                return Ok(vec![pathname.to_string()]);
-            }
-        } else if isdir(&dirname) {
-            return Ok(vec![pathname.to_string()]);
-        }
-        return Ok(Vec::new());
+        return Ok(glob_literal_exists(dirname, basename, pathname)
+            .then(|| pathname.to_string())
+            .into_iter()
+            .collect());
     }
-    let glob_in_dir = |dir: &str, base: &str| -> R<Vec<String>> {
-        if has_magic(base) {
-            if recursive && base == "**" {
-                let mut out = Vec::new();
-                if dir.is_empty() || isdir(dir) {
-                    out.push(String::new());
-                }
-                rlistdir(dir, dironly, hidden, &mut out)?;
-                Ok(out)
-            } else {
-                let names = iterdir_names(dir, dironly)?;
-                let re = regex::Regex::new(&fnmatch_regex(base)).map_err(|_| Ex::Unsupported("glob pattern".into()))?;
-                Ok(names
-                    .into_iter()
-                    .filter(|n| hidden || base.starts_with('.') || !n.starts_with('.'))
-                    .filter(|n| re.is_match(n))
-                    .collect())
-            }
-        } else if !base.is_empty() {
-            if fs::symlink_metadata(glob_join(dir, base)).is_ok() { Ok(vec![base.to_string()]) } else { Ok(Vec::new()) }
-        } else if isdir(dir) {
-            Ok(vec![String::new()])
-        } else {
-            Ok(Vec::new())
+    let glob_in_dir = |dir: &str| -> R<Vec<String>> {
+        if !has_magic(basename) {
+            let path = os_join(dir, basename);
+            return Ok(glob_literal_exists(dir, basename, &path).then(|| basename.to_string()).into_iter().collect());
         }
+        if recursive && basename == "**" {
+            let mut out = Vec::new();
+            if dir.is_empty() || is_dir(dir) {
+                out.push(String::new());
+            }
+            recursive_names(dir, "", dironly, hidden, &mut out)?;
+            return Ok(out);
+        }
+        let entries = scandir(dir)?;
+        let matcher = glob_matcher(basename, "glob")?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !dironly || entry.is_dir)
+            .map(|entry| entry.name)
+            .filter(|n| (hidden || basename.starts_with('.') || !n.starts_with('.')) && matcher.is_match(n))
+            .collect())
     };
     if dirname.is_empty() {
-        return glob_in_dir("", &basename);
+        return glob_in_dir("");
     }
-    let dirs = if dirname != pathname && has_magic(&dirname) {
-        iglob(&dirname, recursive, true, hidden)?
+    let dirs = if dirname != pathname && has_magic(dirname) {
+        iglob(dirname, recursive, true, hidden)?
     } else {
-        vec![dirname]
+        vec![dirname.to_string()]
     };
     let mut out = Vec::new();
-    for d in dirs {
-        for name in glob_in_dir(&d, &basename)? {
-            out.push(os_join(&d, &name));
-        }
+    for dir in dirs {
+        out.extend(glob_in_dir(&dir)?.into_iter().map(|name| os_join(&dir, &name)));
     }
     Ok(out)
 }
 
-pub fn glob_glob(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Vec<String>> {
-    let recursive = take_kw(&mut kw, "recursive").is_some_and(|v| v.truthy());
-    let hidden = take_kw(&mut kw, "include_hidden").is_some_and(|v| v.truthy());
+pub fn glob_glob(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Vec<String>> {
+    let recursive = flag(&mut kw, "recursive", false);
+    let hidden = flag(&mut kw, "include_hidden", false);
     if take_kw(&mut kw, "root_dir").is_some_and(|v| !matches!(v, Value::None)) {
         return unsupported("glob root_dir");
     }
-    no_kw(&kw, "glob")?;
-    arity(interp, &args, 1, 1, "glob")?;
-    let pattern = fspath(interp, &args[0])?;
+    reject_kw(kw, "glob")?;
+    let pattern = one_path(interp, args, "glob")?;
     let mut results = iglob(&pattern, recursive, false, hidden)?;
-    if (pattern.is_empty() || (recursive && pattern.starts_with("**")))
-        && results.first().is_some_and(std::string::String::is_empty)
+    if (pattern.is_empty() || (recursive && pattern.starts_with("**"))) && results.first().is_some_and(String::is_empty)
     {
         results.remove(0);
     }
     Ok(results)
 }
 
-// ------------------------------------------------------------------ os & os.path
-
 pub struct WalkState {
     pending: Vec<String>,
     last: Option<(String, Value)>,
-    topdown: bool,
 }
 
-pub fn walk_start(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let topdown = take_kw(&mut kw, "topdown").is_none_or(|v| v.truthy());
-    if take_kw(&mut kw, "followlinks").is_some_and(|v| v.truthy())
-        || take_kw(&mut kw, "onerror").is_some_and(|v| !matches!(v, Value::None))
-    {
+pub fn walk_start(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let topdown = flag(&mut kw, "topdown", true);
+    if flag(&mut kw, "followlinks", false) || take_kw(&mut kw, "onerror").is_some_and(|v| !matches!(v, Value::None)) {
         return unsupported("os.walk options");
     }
-    no_kw(&kw, "walk")?;
+    reject_kw(kw, "walk")?;
     if !topdown {
         return unsupported("os.walk bottom-up");
     }
-    arity(interp, &args, 1, 1, "walk")?;
-    let top = fspath(interp, &args[0])?;
-    Ok(interp.make_iter(Iter::Walk(Box::new(WalkState { pending: vec![top], last: None, topdown }))))
+    let top = one_path(interp, args, "walk")?;
+    Ok(Interp::make_iter(Iter::Walk(Box::new(WalkState { pending: vec![top], last: None }))))
+}
+
+impl WalkState {
+    fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
+        if let Some((dirpath, dirs)) = self.last.take() {
+            for name in interp.collect_values(&dirs)?.into_iter().rev() {
+                let Value::Str(n) = name else { return unsupported("non-str directory name") };
+                let child = os_join(&dirpath, &n);
+                if !fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink()) {
+                    self.pending.push(child);
+                }
+            }
+        }
+        while let Some(dir) = self.pending.pop() {
+            let Some(entries) = scan_walk_dir(&dir)? else { continue };
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for entry in entries {
+                let bucket = if entry.is_dir { &mut dirs } else { &mut files };
+                bucket.push(Value::string(entry.name));
+            }
+            let dirs = Value::list(dirs);
+            self.last = Some((dir.clone(), dirs.clone()));
+            return Ok(Some(Value::tuple(vec![Value::string(dir), dirs, Value::list(files)])));
+        }
+        Ok(None)
+    }
 }
 
 pub fn walk_next(interp: &mut Interp, mut state: Box<WalkState>) -> (R<Option<Value>>, Iter) {
-    let _ = state.topdown;
-    if let Some((dirpath, dirs)) = state.last.take() {
-        let names = match interp.to_vec(&dirs) {
-            Ok(n) => n,
-            Err(e) => return (Err(e), Iter::Done),
-        };
-        for name in names.into_iter().rev() {
-            let Value::Str(n) = name else {
-                return (unsupported("non-str directory name"), Iter::Done);
-            };
-            let child = os_join(&dirpath, &n);
-            if fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink()) {
-                continue;
-            }
-            state.pending.push(child);
-        }
-    }
-    while let Some(dir) = state.pending.pop() {
-        let entries = match scandir(&dir) {
-            Ok(Some(e)) => e,
-            Ok(None) => continue,
-            Err(e) => return (Err(e), Iter::Done),
-        };
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for e in entries {
-            if e.is_dir {
-                dirs.push(Value::string(e.name));
-            } else {
-                files.push(Value::string(e.name));
-            }
-        }
-        let dirs = Value::list(dirs);
-        state.last = Some((dir.clone(), dirs.clone()));
-        let item = Value::tuple(vec![Value::string(dir), dirs, Value::list(files)]);
-        return (Ok(Some(item)), Iter::Walk(state));
-    }
-    (Ok(None), Iter::Done)
+    let item = state.next(interp);
+    let iter = if matches!(item, Ok(Some(_))) { Iter::Walk(state) } else { Iter::Done };
+    (item, iter)
 }
 
 pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
-    no_kw(&kw, name)?;
-    let one = |interp: &Interp, args: &[Value]| -> R<String> {
-        arity(interp, args, 1, 1, name)?;
-        fspath(interp, &args[0])
-    };
+    reject_kw(kw, name)?;
     match name {
         "join" => {
-            if args.is_empty() {
-                return Err(
-                    interp.exc_inexact(ExcKind::TypeError, "join() missing 1 required positional argument: 'a'")
-                );
+            let mut args = args.into_iter();
+            let first = args.next().ok_or_else(|| {
+                Interp::exc_inexact(ExcKind::TypeError, "join() missing 1 required positional argument: 'a'")
+            })?;
+            let mut path = fspath(interp, &first)?;
+            for arg in args {
+                path = os_join(&path, &fspath(interp, &arg)?);
             }
-            let mut acc = fspath(interp, &args[0])?;
-            for a in &args[1..] {
-                let b = fspath(interp, a)?;
-                acc = os_join(&acc, &b);
-            }
-            Ok(Value::string(acc))
+            Ok(Value::string(path))
         }
         "exists" | "isfile" | "isdir" | "islink" | "lexists" => {
-            arity(interp, &args, 1, 1, name)?;
-            let path = match &args[0] {
-                Value::Int(_) => return unsupported("path from file descriptor"),
-                v => fspath(interp, v)?,
-            };
-            let meta = if matches!(name, "islink" | "lexists") {
-                fs::symlink_metadata(&path).ok()
-            } else {
-                fs::metadata(&path).ok()
-            };
-            Ok(Value::Bool(match name {
-                "exists" | "lexists" => meta.is_some(),
-                "isfile" => meta.is_some_and(|m| m.is_file()),
-                "isdir" => meta.is_some_and(|m| m.is_dir()),
-                _ => meta.is_some_and(|m| m.file_type().is_symlink()),
-            }))
-        }
-        "basename" => {
-            let p = one(interp, &args)?;
-            Ok(Value::string(split(&p).1))
-        }
-        "dirname" => {
-            let p = one(interp, &args)?;
-            Ok(Value::string(split(&p).0))
-        }
-        "split" => {
-            let p = one(interp, &args)?;
-            let (a, b) = split(&p);
-            Ok(Value::tuple(vec![Value::string(a), Value::string(b)]))
-        }
-        "splitext" => {
-            let p = one(interp, &args)?;
-            let sep = p.rfind('/').map_or(0, |i| i + 1);
-            let name = &p[sep..];
-            let dot = name.rfind('.');
-            let leading = name.len() - name.trim_start_matches('.').len();
-            match dot {
-                Some(i) if i >= leading => Ok(Value::tuple(vec![Value::str(&p[..sep + i]), Value::str(&p[sep + i..])])),
-                _ => Ok(Value::tuple(vec![Value::string(p.clone()), Value::str("")])),
+            let [arg] = exact_args(interp, args, name)?;
+            if matches!(arg, Value::Int(_)) {
+                return unsupported("path from file descriptor");
             }
+            Ok(metadata_test(&fspath(interp, &arg)?, name, true))
         }
-        "abspath" => {
-            let p = one(interp, &args)?;
-            let abs = if p.starts_with('/') { p } else { os_join(&cwd(interp)?, &p) };
-            Ok(Value::string(normpath(&abs)))
-        }
-        "normpath" => Ok(Value::string(normpath(&one(interp, &args)?))),
-        "realpath" => Ok(Value::string(realpath(interp, &one(interp, &args)?)?)),
-        "expanduser" => Ok(Value::string(expanduser(&one(interp, &args)?))),
-        "isabs" => Ok(Value::Bool(one(interp, &args)?.starts_with('/'))),
-        "getsize" | "getmtime" => {
-            let p = one(interp, &args)?;
-            let meta = fs::metadata(&p).map_err(|e| interp.os_error(&e, &p))?;
-            Ok(if name == "getsize" {
-                Value::Int(meta.len() as i64)
-            } else {
-                Value::Float(meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9)
+        "basename" | "dirname" | "split" => {
+            let path = one_path(interp, args, name)?;
+            let (dir, base) = split(&path);
+            Ok(match name {
+                "basename" => Value::str(base),
+                "dirname" => Value::str(dir),
+                _ => Value::tuple(vec![Value::str(dir), Value::str(base)]),
             })
         }
-        "relpath" => {
-            arity(interp, &args, 1, 2, name)?;
-            let path = fspath(interp, &args[0])?;
-            if path.is_empty() {
-                return Err(interp.exc(ExcKind::ValueError, "no path specified"));
-            }
-            let start = match args.get(1) {
-                Some(v) => fspath(interp, v)?,
-                None => ".".to_string(),
-            };
-            let base = cwd(interp)?;
-            let abs = |p: &str| normpath(&if p.starts_with('/') { p.to_string() } else { os_join(&base, p) });
-            let start_list: Vec<String> = abs(&start).split('/').filter(|s| !s.is_empty()).map(String::from).collect();
-            let path_list: Vec<String> = abs(&path).split('/').filter(|s| !s.is_empty()).map(String::from).collect();
-            let common = start_list.iter().zip(path_list.iter()).take_while(|(a, b)| a == b).count();
-            let mut rel: Vec<String> = vec!["..".to_string(); start_list.len() - common];
-            rel.extend(path_list[common..].iter().cloned());
-            Ok(Value::string(if rel.is_empty() { ".".to_string() } else { rel.join("/") }))
+        "splitext" => {
+            let path = one_path(interp, args, name)?;
+            let name = path.rsplit('/').next().unwrap_or_default().trim_start_matches('.');
+            let suffix = name.rfind('.').and_then(|i| name.get(i..)).unwrap_or_default();
+            let stem = path.strip_suffix(suffix).unwrap_or(&path);
+            Ok(Value::tuple(vec![Value::str(stem), Value::str(suffix)]))
         }
-        "commonprefix" => {
-            arity(interp, &args, 1, 1, name)?;
-            let items = interp.to_vec(&args[0])?;
-            let mut strings = Vec::new();
-            for i in &items {
-                strings.push(fspath(interp, i)?);
-            }
-            let Some(first) = strings.iter().min() else {
-                return Ok(Value::str(""));
-            };
-            let last = strings.iter().max().unwrap();
-            let n = first.chars().zip(last.chars()).take_while(|(a, b)| a == b).count();
-            Ok(Value::string(first.chars().take(n).collect()))
+        "abspath" => {
+            let path = one_path(interp, args, name)?;
+            let path = if path.starts_with('/') { path } else { os_join(&cwd(interp)?, &path) };
+            Ok(Value::string(normpath(&path)))
         }
+        "normpath" => Ok(Value::string(normpath(&one_path(interp, args, name)?))),
+        "realpath" => Ok(Value::string(realpath(interp, &one_path(interp, args, name)?)?)),
+        "expanduser" => Ok(Value::string(expanduser(&one_path(interp, args, name)?))),
+        "isabs" => Ok(Value::Bool(one_path(interp, args, name)?.starts_with('/'))),
+        "getsize" | "getmtime" => {
+            let path = one_path(interp, args, name)?;
+            let meta = fs::metadata(&path).map_err(|e| Interp::os_error(&e, &path))?;
+            Ok(if name == "getsize" { Value::Int(meta.len().cast_signed()) } else { Value::Float(mtime(&meta)) })
+        }
+        "relpath" => relpath(interp, args),
+        "commonprefix" => commonprefix(interp, args),
         _ => unsupported(format!("os.path.{name}")),
     }
+}
+
+fn relpath(interp: &Interp, args: Vec<Value>) -> R<Value> {
+    arity(interp, &args, 1, 2, "relpath")?;
+    let mut args = args.into_iter();
+    let path = fspath(interp, &args.next().ok_or_else(|| Ex::Unsupported("missing path".into()))?)?;
+    if path.is_empty() {
+        return Err(Interp::exc(ExcKind::ValueError, "no path specified"));
+    }
+    let start = args.next().map_or_else(|| Ok(".".to_string()), |v| fspath(interp, &v))?;
+    let base = cwd(interp)?;
+    let abs = |p: &str| if p.starts_with('/') { normpath(p) } else { normpath(&os_join(&base, p)) };
+    let (start, path) = (abs(&start), abs(&path));
+    let (start, path) = (components(&start), components(&path));
+    let common = start.iter().zip(&path).take_while(|(a, b)| a == b).count();
+    let mut relative = vec![".."; start.len().saturating_sub(common)];
+    relative.extend(path.into_iter().skip(common));
+    Ok(Value::string(if relative.is_empty() { ".".into() } else { relative.join("/") }))
+}
+
+fn components(path: &str) -> Vec<&str> {
+    path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+fn commonprefix(interp: &mut Interp, args: Vec<Value>) -> R<Value> {
+    let [arg] = exact_args(interp, args, "commonprefix")?;
+    let strings = interp.collect_values(&arg)?.iter().map(|v| fspath(interp, v)).collect::<R<Vec<_>>>()?;
+    let (Some(first), Some(last)) = (strings.iter().min(), strings.iter().max()) else { return Ok(Value::str("")) };
+    let prefix = first.chars().zip(last.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c).collect();
+    Ok(Value::string(prefix))
 }
 
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "getcwd" => Ok(Value::string(cwd(interp)?)),
         "listdir" => {
-            no_kw(&kw, name)?;
-            let path = match args.first() {
-                Some(v) => fspath(interp, v)?,
-                None => ".".to_string(),
-            };
-            let names = list_dir(interp, &path)?;
-            Ok(Value::list(names.into_iter().map(Value::string).collect()))
+            reject_kw(kw, name)?;
+            let path = args.into_iter().next().map_or_else(|| Ok(".".to_string()), |v| fspath(interp, &v))?;
+            Ok(Value::list(list_dir(interp, &path)?.into_iter().map(Value::string).collect()))
         }
         "walk" => walk_start(interp, args, kw),
         "makedirs" | "mkdir" => {
-            let exist_ok = take_kw(&mut kw, "exist_ok").is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
+            let exist_ok = flag(&mut kw, "exist_ok", false);
+            reject_kw(kw, name)?;
             arity(interp, &args, 1, 3, name)?;
-            if args.len() > 1 {
-                return unsupported("mkdir mode");
-            }
-            let path = fspath(interp, &args[0])?;
-            interp.commit()?;
-            if name == "makedirs" {
-                if fs::symlink_metadata(&path).is_ok() {
-                    if exist_ok && fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-                        return Ok(Value::None);
-                    }
-                    return Err(interp.os_error(&std::io::Error::from_raw_os_error(libc::EEXIST), &path));
+            let [arg] = args.try_into().map_err(|_| Ex::Unsupported("mkdir mode".into()))?;
+            let path = fspath(interp, &arg)?;
+            fs_change(interp, &path, || {
+                if name == "mkdir" {
+                    fs::create_dir(&path)
+                } else if fs::symlink_metadata(&path).is_err() {
+                    fs::create_dir_all(&path)
+                } else if exist_ok && is_dir(&path) {
+                    Ok(())
+                } else {
+                    Err(already_exists())
                 }
-                fs::create_dir_all(&path).map_err(|e| interp.os_error(&e, &path))?;
-            } else {
-                fs::create_dir(&path).map_err(|e| interp.os_error(&e, &path))?;
-            }
-            Ok(Value::None)
+            })
         }
         "remove" | "unlink" | "rmdir" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
-            let path = fspath(interp, &args[0])?;
-            interp.commit()?;
-            let result = if name == "rmdir" { fs::remove_dir(&path) } else { fs::remove_file(&path) };
-            result.map_err(|e| interp.os_error(&e, &path))?;
-            Ok(Value::None)
+            reject_kw(kw, name)?;
+            let path = one_path(interp, args, name)?;
+            fs_change(interp, &path, || if name == "rmdir" { fs::remove_dir(&path) } else { fs::remove_file(&path) })
         }
         "rename" | "replace" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 2, 2, name)?;
-            let a = fspath(interp, &args[0])?;
-            let b = fspath(interp, &args[1])?;
-            interp.commit()?;
-            fs::rename(&a, &b).map_err(|e| interp.os_error2(&e, &a, Some(&b)))?;
-            Ok(Value::None)
+            reject_kw(kw, name)?;
+            let (from, to) = two_paths(interp, args, name)?;
+            rename(interp, &from, &to).map(|()| Value::None)
         }
         "getenv" => {
-            no_kw(&kw, name)?;
+            reject_kw(kw, name)?;
             arity(interp, &args, 1, 2, name)?;
+            let mut args = args.into_iter();
             let environ = interp.environ.clone();
             let Value::Dict(d) = environ else { return unsupported("environ") };
-            let key = interp.key(args[0].clone())?;
-            Ok(d.borrow().map.get(&key).cloned().unwrap_or_else(|| args.get(1).cloned().unwrap_or(Value::None)))
+            let key = Interp::key(args.next().ok_or_else(|| Ex::Unsupported("getenv without key".into()))?)?;
+            Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),
         "cpu_count" => {
-            let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-            Ok(if n > 0 { Value::Int(n as i64) } else { Value::None })
+            let n: i64 = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.as_();
+            Ok(if n > 0 { Value::Int(n) } else { Value::None })
         }
         "stat" | "lstat" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
-            let path = fspath(interp, &args[0])?;
-            let meta = if name == "stat" { fs::metadata(&path) } else { fs::symlink_metadata(&path) };
-            Ok(stat_value(&meta.map_err(|e| interp.os_error(&e, &path))?))
+            reject_kw(kw, name)?;
+            stat_at(interp, &one_path(interp, args, name)?, name == "stat")
         }
-        "fspath" => {
-            arity(interp, &args, 1, 1, name)?;
-            Ok(Value::string(fspath(interp, &args[0])?))
-        }
+        "fspath" => Ok(Value::string(one_path(interp, args, name)?)),
         "system" => {
-            arity(interp, &args, 1, 1, name)?;
-            let cmd = fspath(interp, &args[0])?;
+            let cmd = one_path(interp, args, name)?;
             interp.commit()?;
             let status = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(&cmd)
+                .args(["-c", &cmd])
                 .env_clear()
                 .envs(super::process::environ_pairs(interp))
                 .status()
-                .map_err(|e| interp.os_error(&e, "/bin/sh"))?;
-            use std::os::unix::process::ExitStatusExt;
+                .map_err(|e| Interp::os_error(&e, "/bin/sh"))?;
             Ok(Value::Int(i64::from(status.into_raw())))
         }
         "chdir" => {
-            arity(interp, &args, 1, 1, name)?;
-            let path = fspath(interp, &args[0])?;
-            interp.commit()?;
-            std::env::set_current_dir(&path).map_err(|e| interp.os_error(&e, &path))?;
-            Ok(Value::None)
+            let path = one_path(interp, args, name)?;
+            fs_change(interp, &path, || std::env::set_current_dir(&path))
         }
         _ => unsupported(format!("os.{name}")),
     }
 }
 
-/// os.makedirs without `exist_ok` must fail when the leaf exists.
-pub fn makedirs_check(interp: &Interp, path: &str, exist_ok: bool) -> R<()> {
-    if !exist_ok && fs::symlink_metadata(path).is_ok() {
-        return Err(interp.os_error(&std::io::Error::from_raw_os_error(libc::EEXIST), path));
-    }
-    Ok(())
-}
-
 pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "which" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
-            let cmd = fspath(interp, &args[0])?;
-            if cmd.contains('/') {
-                let ok = fs::metadata(&cmd).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-                return Ok(if ok { Value::string(cmd) } else { Value::None });
-            }
-            let path = match &interp.environ {
-                Value::Dict(d) => d.borrow().map.get(&Key(Value::str("PATH"))).cloned(),
-                _ => None,
-            };
-            let path = match path {
-                Some(Value::Str(p)) => p.to_string(),
-                _ => return unsupported("which without PATH"),
-            };
-            for dir in path.split(':') {
-                let dir = if dir.is_empty() { "." } else { dir };
-                let candidate = os_join(dir, &cmd);
-                if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
-                    return Ok(Value::string(candidate));
-                }
-            }
-            Ok(Value::None)
+            reject_kw(kw, name)?;
+            which(interp, one_path(interp, args, name)?)
         }
-        "copy" | "copy2" | "copyfile" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 2, 2, name)?;
-            let src = fspath(interp, &args[0])?;
-            let mut dst = fspath(interp, &args[1])?;
-            if name != "copyfile" && fs::metadata(&dst).is_ok_and(|m| m.is_dir()) {
-                dst = os_join(&dst, &split(&src).1);
+        "copy" | "copy2" | "copyfile" | "move" => {
+            reject_kw(kw, name)?;
+            let (src, mut dst) = two_paths(interp, args, name)?;
+            if name != "copyfile" && is_dir(&dst) {
+                let file = if name == "move" { src.trim_end_matches('/') } else { &src };
+                dst = os_join(&dst, split(file).1);
             }
-            if fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
-                return Err(interp.os_error(&std::io::Error::from_raw_os_error(libc::EISDIR), &src));
-            }
-            interp.commit()?;
-            fs::copy(&src, &dst).map_err(|e| interp.os_error(&e, &src))?;
-            if name == "copyfile" {
-                // copyfile does not copy permission bits.
-            }
-            if name == "copy2" {
-                let meta = fs::metadata(&src).map_err(|e| interp.os_error(&e, &src))?;
-                if let Ok(modified) = meta.modified() {
-                    let times = fs::FileTimes::new().set_modified(modified);
-                    if let Ok(file) = fs::File::options().write(true).open(&dst) {
-                        let _ = file.set_times(times);
+            if name == "move" {
+                interp.commit()?;
+                match fs::rename(&src, &dst) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => return unsupported("cross-device move"),
+                    Err(e) => return Err(Interp::os_error(&e, &src)),
+                }
+            } else {
+                if is_dir(&src) {
+                    return Err(Interp::os_error(&std::io::Error::from_raw_os_error(libc::EISDIR), &src));
+                }
+                fs_change(interp, &src, || fs::copy(&src, &dst).map(drop))?;
+                if name == "copy2" {
+                    let meta = fs::metadata(&src).map_err(|e| Interp::os_error(&e, &src))?;
+                    if let Ok(modified) = meta.modified()
+                        && let Ok(file) = fs::File::options().write(true).open(&dst)
+                    {
+                        let _ = file.set_times(fs::FileTimes::new().set_modified(modified));
                     }
                 }
             }
             Ok(Value::string(dst))
         }
-        "move" => {
-            no_kw(&kw, name)?;
-            arity(interp, &args, 2, 2, name)?;
-            let src = fspath(interp, &args[0])?;
-            let mut dst = fspath(interp, &args[1])?;
-            if fs::metadata(&dst).is_ok_and(|m| m.is_dir()) {
-                dst = os_join(&dst, &split(src.trim_end_matches('/')).1);
-            }
-            interp.commit()?;
-            match fs::rename(&src, &dst) {
-                Ok(()) => Ok(Value::string(dst)),
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => unsupported("cross-device move"),
-                Err(e) => Err(interp.os_error(&e, &src)),
-            }
-        }
         "rmtree" => {
-            let ignore = take_kw(&mut kw, "ignore_errors").is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
-            let path = fspath(interp, &args[0])?;
-            interp.commit()?;
-            match fs::remove_dir_all(&path) {
-                Ok(()) => Ok(Value::None),
-                Err(_) if ignore => Ok(Value::None),
-                Err(e) => Err(interp.os_error(&e, &path)),
-            }
+            let ignore = flag(&mut kw, "ignore_errors", false);
+            reject_kw(kw, name)?;
+            let path = one_path(interp, args, name)?;
+            fs_change(interp, &path, || {
+                let result = fs::remove_dir_all(&path);
+                if ignore { Ok(()) } else { result }
+            })
         }
         "copytree" => {
-            let dirs_exist_ok = take_kw(&mut kw, "dirs_exist_ok").is_some_and(|v| v.truthy());
-            no_kw(&kw, name)?;
-            arity(interp, &args, 2, 2, name)?;
-            let src = fspath(interp, &args[0])?;
-            let dst = fspath(interp, &args[1])?;
+            let dirs_exist_ok = flag(&mut kw, "dirs_exist_ok", false);
+            reject_kw(kw, name)?;
+            let (src, dst) = two_paths(interp, args, name)?;
             if !dirs_exist_ok && fs::symlink_metadata(&dst).is_ok() {
-                return Err(interp.os_error(&std::io::Error::from_raw_os_error(libc::EEXIST), &dst));
+                return Err(Interp::os_error(&already_exists(), &dst));
             }
             interp.commit()?;
             copy_tree(interp, &src, &dst)?;
@@ -1658,55 +1438,64 @@ pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
     }
 }
 
+fn which(interp: &Interp, cmd: String) -> R<Value> {
+    let executable = |path: &str| fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if cmd.contains('/') {
+        return Ok(if executable(&cmd) { Value::string(cmd) } else { Value::None });
+    }
+    let Value::Dict(env) = &interp.environ else { return unsupported("which without PATH") };
+    let env = env.borrow();
+    let Some(Value::Str(path)) = env.map.get(&Key(Value::str("PATH"))) else {
+        return unsupported("which without PATH");
+    };
+    Ok(path
+        .split(':')
+        .map(|dir| os_join(dot_if_empty(dir), &cmd))
+        .find(|p| executable(p))
+        .map_or(Value::None, Value::string))
+}
+
 fn copy_tree(interp: &Interp, src: &str, dst: &str) -> R<()> {
-    fs::create_dir_all(dst).map_err(|e| interp.os_error(&e, dst))?;
-    for entry in fs::read_dir(src).map_err(|e| interp.os_error(&e, src))? {
-        let entry = entry.map_err(|e| interp.os_error(&e, src))?;
+    fs::create_dir_all(dst).map_err(|e| Interp::os_error(&e, dst))?;
+    for entry in fs::read_dir(src).map_err(|e| Interp::os_error(&e, src))? {
+        let entry = entry.map_err(|e| Interp::os_error(&e, src))?;
         let name = entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 name".into()))?;
         let from = os_join(src, &name);
         let to = os_join(dst, &name);
-        let file_type = entry.file_type().map_err(|e| interp.os_error(&e, &from))?;
+        let file_type = entry.file_type().map_err(|e| Interp::os_error(&e, &from))?;
         if file_type.is_symlink() {
-            let target = fs::read_link(&from).map_err(|e| interp.os_error(&e, &from))?;
-            std::os::unix::fs::symlink(target, &to).map_err(|e| interp.os_error(&e, &to))?;
+            let target = fs::read_link(&from).map_err(|e| Interp::os_error(&e, &from))?;
+            symlink(target, &to).map_err(|e| Interp::os_error(&e, &to))?;
         } else if file_type.is_dir() {
             copy_tree(interp, &from, &to)?;
         } else {
-            fs::copy(&from, &to).map_err(|e| interp.os_error(&e, &from))?;
+            fs::copy(&from, &to).map_err(|e| Interp::os_error(&e, &from))?;
         }
     }
     Ok(())
 }
 
-fn load_stdin(interp: &mut Interp) -> R<()> {
+fn stdin_read(interp: &mut Interp, line: bool) -> R<String> {
     if interp.stdin_buffer.is_none() {
         interp.commit()?;
         interp.stdin_consumed = true;
         let mut data = Vec::new();
-        std::io::stdin().read_to_end(&mut data).map_err(|e| interp.os_error(&e, "<stdin>"))?;
-        let text = decode_text(interp, data, None, true)?;
-        interp.stdin_buffer = Some((text, 0));
+        std::io::stdin().read_to_end(&mut data).map_err(|e| Interp::os_error(&e, "<stdin>"))?;
+        interp.stdin_buffer = Some((decode_text(interp, data, None, true)?, 0));
     }
-    Ok(())
+    let Some((text, pos)) = interp.stdin_buffer.as_mut() else { return unsupported("stdin buffer unavailable") };
+    let rest = text.get(*pos..).ok_or_else(|| Ex::Unsupported("invalid stdin position".into()))?;
+    let length = if line { line_len(rest.as_bytes()) } else { rest.len() };
+    let result = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid stdin read length".into()))?.to_string();
+    *pos = pos.saturating_add(length);
+    Ok(result)
 }
 
 /// Remaining standard input (read fully on first use; universal newlines applied).
 pub fn read_stdin(interp: &mut Interp) -> R<String> {
-    load_stdin(interp)?;
-    let (text, pos) = interp.stdin_buffer.as_mut().unwrap();
-    let rest = text[*pos..].to_string();
-    *pos = text.len();
-    Ok(rest)
+    stdin_read(interp, false)
 }
 
 pub fn stdin_readline(interp: &mut Interp) -> R<String> {
-    load_stdin(interp)?;
-    let (text, pos) = interp.stdin_buffer.as_mut().unwrap();
-    let start = *pos;
-    let end = match text[start..].find('\n') {
-        Some(i) => start + i + 1,
-        None => text.len(),
-    };
-    *pos = end;
-    Ok(text[start..end].to_string())
+    stdin_read(interp, true)
 }

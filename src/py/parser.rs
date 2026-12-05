@@ -88,12 +88,15 @@ impl Parser {
         self.tok() == tok
     }
 
-    fn eat(&mut self, tok: &Tok) -> bool {
-        let found = self.at(tok);
-        if found {
+    const fn consume_if(&mut self, matched: bool) -> bool {
+        if matched {
             self.advance(1);
         }
-        found
+        matched
+    }
+
+    fn eat(&mut self, tok: &Tok) -> bool {
+        self.consume_if(self.at(tok))
     }
 
     fn at_op(&self, op: &str) -> bool {
@@ -101,11 +104,7 @@ impl Parser {
     }
 
     fn eat_op(&mut self, op: &str) -> bool {
-        let found = self.at_op(op);
-        if found {
-            self.advance(1);
-        }
-        found
+        self.consume_if(self.at_op(op))
     }
 
     fn expect_op(&mut self, op: &str) -> ParseResult<()> {
@@ -117,11 +116,7 @@ impl Parser {
     }
 
     fn eat_kw(&mut self, kw: &str) -> bool {
-        let found = self.at_kw(kw);
-        if found {
-            self.advance(1);
-        }
-        found
+        self.consume_if(self.at_kw(kw))
     }
 
     fn expect_kw(&mut self, kw: &str) -> ParseResult<()> {
@@ -152,11 +147,11 @@ impl Parser {
     }
 
     /// Items separated by commas until `close` (consumed), allowing a trailing comma.
-    fn items_until(
+    fn items_until<T>(
         &mut self,
         close: &str,
-        mut item: impl FnMut(&mut Self) -> ParseResult<Expr>,
-    ) -> ParseResult<Vec<Expr>> {
+        mut item: impl FnMut(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<Vec<T>> {
         let mut items = Vec::new();
         while !self.eat_op(close) {
             items.push(item(self)?);
@@ -204,8 +199,8 @@ impl Parser {
                 self.try_rest()?
             }
             "with" => self.with_stmt()?,
-            "def" => self.def_stmt()?,
-            "class" => self.class_stmt()?,
+            "def" => self.def_stmt(Vec::new())?,
+            "class" => self.class_stmt(Vec::new())?,
             "async" | "match" if self.statement_keyword() => {
                 return self.err(format!("'{word}' statements are unsupported"));
             }
@@ -225,20 +220,11 @@ impl Parser {
         }
         let line = self.line();
         let kind = if self.at_kw("def") {
-            self.def_stmt()?
+            self.def_stmt(decorators)?
         } else if self.at_kw("class") {
-            self.class_stmt()?
+            self.class_stmt(decorators)?
         } else {
             return self.err("decorators must precede def or class");
-        };
-        let kind = match kind {
-            StmtKind::Def(name, def, _) => StmtKind::Def(name, def, decorators),
-            StmtKind::Class(name, mut def) => {
-                let Some(inner) = Rc::get_mut(&mut def) else { return self.err("internal decorator error") };
-                inner.decorators = decorators;
-                StmtKind::Class(name, def)
-            }
-            _ => return self.err("decorators must precede def or class"),
         };
         out.push(Stmt { line, kind });
         Ok(())
@@ -264,7 +250,7 @@ impl Parser {
         Ok(StmtKind::With(items, self.block()?))
     }
 
-    fn def_stmt(&mut self) -> ParseResult<StmtKind> {
+    fn def_stmt(&mut self, decorators: Vec<Expr>) -> ParseResult<StmtKind> {
         self.advance(1);
         let name = self.ident()?;
         self.expect_op("(")?;
@@ -274,10 +260,10 @@ impl Parser {
             self.test()?;
         }
         def.body = self.block()?;
-        Ok(StmtKind::Def(Name::new(name), Rc::new(def), Vec::new()))
+        Ok(StmtKind::Def(Name::new(name), Rc::new(def), decorators))
     }
 
-    fn class_stmt(&mut self) -> ParseResult<StmtKind> {
+    fn class_stmt(&mut self, decorators: Vec<Expr>) -> ParseResult<StmtKind> {
         self.advance(1);
         let name = self.ident()?;
         let mut bases = Vec::new();
@@ -305,7 +291,7 @@ impl Parser {
             keywords,
             body,
             scope: ScopeInfo::default(),
-            decorators: Vec::new(),
+            decorators,
             slot_names: RefCell::new(Vec::new()),
             fields,
             nested: Cell::new(false),
@@ -637,13 +623,21 @@ impl Parser {
 
     /// A comma-separated list that may contain starred items; a trailing comma makes a tuple.
     fn star_expressions(&mut self) -> ParseResult<Expr> {
-        let first = self.star_expr_or_test()?;
+        self.comma_tuple(Self::star_expr_or_test, Self::expr_end)
+    }
+
+    fn comma_tuple(
+        &mut self,
+        item: fn(&mut Self) -> ParseResult<Expr>,
+        at_end: impl Fn(&Self) -> bool,
+    ) -> ParseResult<Expr> {
+        let first = item(self)?;
         if !self.at_op(",") {
             return Ok(first);
         }
         let mut items = vec![first];
-        while self.eat_op(",") && !self.expr_end() {
-            items.push(self.star_expr_or_test()?);
+        while self.eat_op(",") && !at_end(self) {
+            items.push(item(self)?);
         }
         Ok(Expr::Tuple(items))
     }
@@ -665,16 +659,7 @@ impl Parser {
 
     /// Assignment and loop target lists, parsed at bitwise-or precedence.
     fn target_list(&mut self) -> ParseResult<Expr> {
-        let first = self.target_item()?;
-        let expr = if self.at_op(",") {
-            let mut items = vec![first];
-            while self.eat_op(",") && !self.at_kw("in") && !self.at_op("=") {
-                items.push(self.target_item()?);
-            }
-            Expr::Tuple(items)
-        } else {
-            first
-        };
+        let expr = self.comma_tuple(Self::target_item, |parser| parser.at_kw("in") || parser.at_op("="))?;
         self.check(&expr, true)?;
         Ok(expr)
     }
@@ -877,38 +862,27 @@ impl Parser {
     }
 
     fn call_args(&mut self) -> ParseResult<Vec<Arg>> {
-        let mut args = Vec::new();
-        while !self.eat_op(")") {
-            if self.eat_op("**") {
-                args.push(Arg::StarStar(self.test()?));
-            } else if self.eat_op("*") {
-                args.push(Arg::Star(self.test()?));
-            } else if let Some(name) = self.name_before("=") {
-                self.advance(2);
-                args.push(Arg::Kw(name, self.test()?));
-            } else {
-                let value = self.named_test()?;
-                let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None)? } else { value };
-                args.push(Arg::Pos(value));
-            }
-            if !self.eat_op(",") {
-                self.expect_op(")")?;
-                break;
-            }
+        self.items_until(")", Self::argument)
+    }
+
+    fn argument(&mut self) -> ParseResult<Arg> {
+        if self.eat_op("**") {
+            return Ok(Arg::StarStar(self.test()?));
         }
-        Ok(args)
+        if self.eat_op("*") {
+            return Ok(Arg::Star(self.test()?));
+        }
+        if let Some(name) = self.name_before("=") {
+            self.advance(2);
+            return Ok(Arg::Kw(name, self.test()?));
+        }
+        let value = self.named_test()?;
+        let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None)? } else { value };
+        Ok(Arg::Pos(value))
     }
 
     fn subscript_list(&mut self) -> ParseResult<Expr> {
-        let first = self.subscript()?;
-        if !self.at_op(",") {
-            return Ok(first);
-        }
-        let mut items = vec![first];
-        while self.eat_op(",") && !self.at_op("]") {
-            items.push(self.subscript()?);
-        }
-        Ok(Expr::Tuple(items))
+        self.comma_tuple(Self::subscript, |parser| parser.at_op("]"))
     }
 
     fn slice_part(&mut self, ends: &[&str]) -> ParseResult<Option<Box<Expr>>> {
@@ -950,7 +924,7 @@ impl Parser {
             }
             Tok::Op("[") => {
                 self.advance(1);
-                return self.display("]", CompKind::List, Expr::List);
+                return self.list();
             }
             Tok::Op("{") => {
                 self.advance(1);
@@ -971,9 +945,7 @@ impl Parser {
         }
         let first = self.star_expr_or_test()?;
         if self.at_kw("for") {
-            let comp = self.comprehension(CompKind::Gen, first, None)?;
-            self.expect_op(")")?;
-            return Ok(comp);
+            return self.closed_comprehension(CompKind::Gen, first, None, ")");
         }
         if self.eat_op(")") {
             return if matches!(first, Expr::Starred(_)) {
@@ -988,16 +960,23 @@ impl Parser {
         Ok(Expr::Tuple(items))
     }
 
-    /// A list or set display after its opening bracket.
-    fn display(&mut self, close: &str, kind: CompKind, build: fn(Vec<Expr>) -> Expr) -> ParseResult<Expr> {
-        if self.eat_op(close) {
-            return Ok(build(Vec::new()));
+    fn list(&mut self) -> ParseResult<Expr> {
+        if self.eat_op("]") {
+            return Ok(Expr::List(Vec::new()));
         }
         let first = self.star_expr_or_test()?;
+        self.display_tail("]", CompKind::List, first, Expr::List)
+    }
+
+    fn display_tail(
+        &mut self,
+        close: &str,
+        kind: CompKind,
+        first: Expr,
+        build: fn(Vec<Expr>) -> Expr,
+    ) -> ParseResult<Expr> {
         if self.at_kw("for") {
-            let comp = self.comprehension(kind, first, None)?;
-            self.expect_op(close)?;
-            return Ok(comp);
+            return self.closed_comprehension(kind, first, None, close);
         }
         let mut items = vec![first];
         if self.eat_op(",") {
@@ -1016,19 +995,27 @@ impl Parser {
             let first = self.bitor()?;
             return self.dict_rest(None, first);
         }
-        let start = self.pos;
         let first = self.star_expr_or_test()?;
         if !self.eat_op(":") {
-            self.pos = start;
-            return self.display("}", CompKind::Set, Expr::Set);
+            return self.display_tail("}", CompKind::Set, first, Expr::Set);
         }
         let value = self.test()?;
         if self.at_kw("for") {
-            let comp = self.comprehension(CompKind::Dict, first, Some(value))?;
-            self.expect_op("}")?;
-            return Ok(comp);
+            return self.closed_comprehension(CompKind::Dict, first, Some(value), "}");
         }
         self.dict_rest(Some(first), value)
+    }
+
+    fn closed_comprehension(
+        &mut self,
+        kind: CompKind,
+        first: Expr,
+        value: Option<Expr>,
+        close: &str,
+    ) -> ParseResult<Expr> {
+        let comp = self.comprehension(kind, first, value)?;
+        self.expect_op(close)?;
+        Ok(comp)
     }
 
     fn dict_rest(&mut self, key: Option<Expr>, value: Expr) -> ParseResult<Expr> {
@@ -1267,12 +1254,13 @@ fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> 
         return Err("f-string: valid expression required".into());
     }
     let expr = parse_expression(&expr_text)?;
-    let mut debug = None;
-    if cur.peek(0) == Some('=') {
+    let debug = if cur.peek(0) == Some('=') {
         cur.bump(1);
         cur.skip_whitespace();
-        debug = Some(Rc::from(cur.text(start, cur.pos)));
-    }
+        Some(Rc::from(cur.text(start, cur.pos)))
+    } else {
+        None
+    };
     let mut conversion = None;
     if cur.peek(0) == Some('!') {
         let kind = cur.peek(1).ok_or("f-string: missing conversion")?;
@@ -1282,8 +1270,7 @@ fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> 
         conversion = Some(kind);
         cur.bump(2);
     }
-    let mut spec = None;
-    if cur.peek(0) == Some(':') {
+    let spec = if cur.peek(0) == Some(':') {
         cur.bump(1);
         let spec_start = cur.pos;
         let mut nested = 0usize;
@@ -1296,8 +1283,10 @@ fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> 
             }
             cur.bump(1);
         }
-        spec = Some(parse_fstring(&cur.text(spec_start, cur.pos), raw, line)?);
-    }
+        Some(parse_fstring(&cur.text(spec_start, cur.pos), raw, line)?)
+    } else {
+        None
+    };
     if cur.peek(0) != Some('}') {
         return Err("f-string: expecting '}'".into());
     }

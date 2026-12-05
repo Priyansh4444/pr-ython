@@ -1,8 +1,10 @@
 //! The format-spec mini-language and printf-style `%` formatting.
 
-use super::builtins::char_len;
-use super::interp::{Interp, R, as_float, unsupported};
+use super::builtins::{ascii_of, byte_offset, char_len};
+use super::interp::{Ex, Interp, R, as_float, as_int, unsupported};
 use super::value::{ExcKind, Value, float_repr};
+use std::cmp::Ordering;
+use std::iter::repeat_n;
 
 struct Spec {
     fill: char,
@@ -16,157 +18,154 @@ struct Spec {
     ty: Option<char>,
 }
 
-fn parse_spec(interp: &Interp, spec: &str) -> R<Spec> {
-    let chars: Vec<char> = spec.chars().collect();
-    let mut i = 0;
-    let mut out = Spec {
-        fill: ' ',
-        align: None,
-        sign: '-',
-        alt: false,
-        zero: false,
-        width: 0,
-        grouping: None,
-        precision: None,
-        ty: None,
+fn take_char(text: &mut &str, choices: &[char]) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    choices.contains(&first).then(|| {
+        *text = chars.as_str();
+        first
+    })
+}
+
+fn take_digits(text: &mut &str) -> R<Option<usize>> {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = text.get(..text.len().saturating_sub(rest.len())).unwrap_or_default();
+    *text = rest;
+    if digits.is_empty() {
+        return Ok(None);
+    }
+    digits.parse().map(Some).map_err(|_| Ex::Unsupported("format size exceeds native limits".into()))
+}
+
+// The opener has already been consumed. Borrow both the contents and the remainder.
+pub(super) fn take_balanced(text: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (index, ch) in text.match_indices([open, close]) {
+        if ch.starts_with(open) {
+            depth = depth.saturating_add(1);
+        } else if depth == 0 {
+            let (field, rest) = text.split_at_checked(index)?;
+            return Some((field, rest.strip_prefix(close)?));
+        } else {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    None
+}
+
+fn parse_spec(interp: &Interp, mut text: &str) -> R<Spec> {
+    const ALIGN: &[char] = &['<', '>', '=', '^'];
+    let mut chars = text.chars();
+    let first = chars.next().unwrap_or(' ');
+    let mut tail = chars.as_str();
+    let (fill, align) = if let Some(align) = take_char(&mut tail, ALIGN) {
+        text = tail;
+        (first, Some(align))
+    } else {
+        (' ', take_char(&mut text, ALIGN))
     };
-    let is_align = |c: char| matches!(c, '<' | '>' | '=' | '^');
-    if chars.len() >= 2 && is_align(chars[1]) {
-        out.fill = chars[0];
-        out.align = Some(chars[1]);
-        i = 2;
-    } else if !chars.is_empty() && is_align(chars[0]) {
-        out.align = Some(chars[0]);
-        i = 1;
-    }
-    if let Some(&c) = chars.get(i)
-        && matches!(c, '+' | '-' | ' ')
-    {
-        out.sign = c;
-        i += 1;
-    }
-    if chars.get(i) == Some(&'z') {
+    let sign = take_char(&mut text, &['+', '-', ' ']).unwrap_or('-');
+    if text.starts_with('z') {
         return unsupported("z format option");
     }
-    if chars.get(i) == Some(&'#') {
-        out.alt = true;
-        i += 1;
+    let alt = take_char(&mut text, &['#']).is_some();
+    let zero = take_char(&mut text, &['0']).is_some();
+    let width = take_digits(&mut text)?.unwrap_or(0);
+    let grouping = take_char(&mut text, &[',', '_']);
+    let precision = if take_char(&mut text, &['.']).is_some() {
+        Some(
+            take_digits(&mut text)?
+                .ok_or_else(|| Interp::exc(ExcKind::ValueError, "Format specifier missing precision"))?,
+        )
+    } else {
+        None
+    };
+    let mut chars = text.chars();
+    let ty = chars.next();
+    if !chars.as_str().is_empty() {
+        return Err(Interp::exc(ExcKind::ValueError, "Invalid format specifier"));
     }
-    if chars.get(i) == Some(&'0') {
-        out.zero = true;
-        i += 1;
-    }
-    let start = i;
-    while chars.get(i).is_some_and(char::is_ascii_digit) {
-        i += 1;
-    }
-    if i > start {
-        out.width = chars[start..i].iter().collect::<String>().parse().unwrap_or(0);
-    }
-    if let Some(&c) = chars.get(i)
-        && matches!(c, ',' | '_')
-    {
-        out.grouping = Some(c);
-        i += 1;
-    }
-    if chars.get(i) == Some(&'.') {
-        i += 1;
-        let start = i;
-        while chars.get(i).is_some_and(char::is_ascii_digit) {
-            i += 1;
-        }
-        if i == start {
-            return Err(interp.exc(ExcKind::ValueError, "Format specifier missing precision"));
-        }
-        out.precision = Some(chars[start..i].iter().collect::<String>().parse().unwrap_or(0));
-    }
-    if i < chars.len() {
-        out.ty = Some(chars[i]);
-        i += 1;
-    }
-    if i != chars.len() {
-        return Err(interp.exc(ExcKind::ValueError, "Invalid format specifier"));
-    }
-    if out.zero && out.align.is_none() {
-        out.fill = '0';
-        out.align = Some('=');
-    }
-    Ok(out)
+    let (fill, align) = if zero && align.is_none() { ('0', Some('=')) } else { (fill, align) };
+    Ok(Spec { fill, align, sign, alt, zero, width, grouping, precision, ty })
 }
 
 pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String> {
     if spec.is_empty() {
-        return interp.to_str(value);
+        return interp.str_value(value);
     }
     let s = parse_spec(interp, spec)?;
     match value {
         Value::Str(text) => format_str(interp, text, &s),
-        Value::Int(_) | Value::Bool(_) => {
-            let i = super::interp::as_int(value);
-            match s.ty {
-                Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(interp, as_float(value)?, &s),
-                Some('s') => Err(interp.exc(
-                    ExcKind::ValueError,
-                    format!("Unknown format code 's' for object of type '{}'", value.type_name()),
-                )),
-                _ => format_int(interp, i, &s),
-            }
-        }
+        Value::Int(_) | Value::Bool(_) => match s.ty {
+            Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(interp, as_float(value)?, &s),
+            Some('s') => Err(format_code(interp, 's', value.type_name())),
+            _ => format_int(interp, as_int(value), &s),
+        },
         Value::Float(f) => format_float(interp, *f, &s),
-        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => Err(interp
-            .exc(ExcKind::TypeError, format!("unsupported format string passed to {}.__format__", value.type_name()))),
+        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => {
+            Err(Interp::type_error(format!("unsupported format string passed to {}.__format__", value.type_name())))
+        }
         Value::Obj(o) if matches!(&**o, super::objects::Obj::Path(_)) => {
-            Err(interp.exc(ExcKind::TypeError, "unsupported format string passed to PosixPath.__format__"))
+            Err(Interp::type_error("unsupported format string passed to PosixPath.__format__"))
         }
         _ => unsupported(format!("format spec for {}", value.type_name())),
     }
 }
 
-fn pad(body: &str, sign: &str, s: &Spec, default_align: char) -> String {
-    let len = char_len(body) + sign.len();
-    let align = s.align.unwrap_or(default_align);
-    if len >= s.width {
-        return format!("{sign}{body}");
+fn format_code(interp: &Interp, ty: char, name: &str) -> Ex {
+    Interp::exc(ExcKind::ValueError, format!("Unknown format code '{ty}' for object of type '{name}'"))
+}
+
+fn pad(body: &str, sign: &str, s: &Spec, default_align: char) -> R<String> {
+    let total = if s.width == 0 { 0 } else { s.width.saturating_sub(char_len(body).saturating_add(sign.len())) };
+    if total == 0 {
+        return Ok(format!("{sign}{body}"));
     }
-    let total = s.width - len;
-    let fill = |n: usize| std::iter::repeat_n(s.fill, n).collect::<String>();
-    match align {
-        '<' => format!("{sign}{body}{}", fill(total)),
-        '>' => format!("{}{sign}{body}", fill(total)),
-        '^' => format!("{}{sign}{body}{}", fill(total / 2), fill(total - total / 2)),
-        _ => format!("{sign}{}{body}", fill(total)),
-    }
+    let padding = match s.align.unwrap_or(default_align) {
+        '<' => [0, 0, total],
+        '>' => [total, 0, 0],
+        '^' => {
+            let half = total.wrapping_div(2);
+            [half, 0, total.saturating_sub(half)]
+        }
+        _ => [0, total, 0],
+    };
+    pad_sections(body, sign, s.fill, padding)
+}
+
+pub(super) fn pad_sections(body: &str, prefix: &str, fill: char, [left, middle, right]: [usize; 3]) -> R<String> {
+    let mut out = String::new();
+    let total = left.saturating_add(middle).saturating_add(right);
+    let size = total.saturating_mul(fill.len_utf8()).saturating_add(prefix.len()).saturating_add(body.len());
+    out.try_reserve_exact(size).map_err(|_| Ex::Unsupported("width exceeds native allocation limits".into()))?;
+    out.extend(repeat_n(fill, left));
+    out.push_str(prefix);
+    out.extend(repeat_n(fill, middle));
+    out.push_str(body);
+    out.extend(repeat_n(fill, right));
+    Ok(out)
+}
+
+fn truncate(body: &str, precision: Option<usize>) -> &str {
+    precision.and_then(|p| body.get(..byte_offset(body, p))).unwrap_or(body)
 }
 
 fn format_str(interp: &Interp, text: &str, s: &Spec) -> R<String> {
-    if !matches!(s.ty, None | Some('s')) {
-        return Err(interp
-            .exc(ExcKind::ValueError, format!("Unknown format code '{}' for object of type 'str'", s.ty.unwrap())));
-    }
-    if s.sign != '-' {
-        return Err(interp.exc(ExcKind::ValueError, "Sign not allowed in string format specifier"));
-    }
-    if s.alt {
-        return Err(interp.exc(ExcKind::ValueError, "Alternate form (#) not allowed in string format specifier"));
-    }
-    if s.align == Some('=') {
-        return Err(interp.exc(ExcKind::ValueError, "'=' alignment not allowed in string format specifier"));
-    }
-    if s.grouping.is_some() {
-        return Err(interp.exc(ExcKind::ValueError, "Cannot specify ',' with 's'."));
-    }
-    let body: String = match s.precision {
-        Some(p) => text.chars().take(p).collect(),
-        None => text.to_string(),
+    let error = match s.ty {
+        Some(t) if t != 's' => return Err(format_code(interp, t, "str")),
+        _ if s.sign != '-' => "Sign not allowed in string format specifier",
+        _ if s.alt => "Alternate form (#) not allowed in string format specifier",
+        _ if s.align == Some('=') => "'=' alignment not allowed in string format specifier",
+        _ if s.grouping.is_some() => "Cannot specify ',' with 's'.",
+        _ => return pad(truncate(text, s.precision), "", s, '<'),
     };
-    Ok(pad(&body, "", s, '<'))
+    Err(Interp::exc(ExcKind::ValueError, error))
 }
 
 fn group(digits: &str, sep: char, every: usize) -> String {
     let mut out = String::new();
-    let n = digits.len();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (n - i).is_multiple_of(every) {
+        if i > 0 && digits.len().saturating_sub(i).is_multiple_of(every) {
             out.push(sep);
         }
         out.push(c);
@@ -174,54 +173,65 @@ fn group(digits: &str, sep: char, every: usize) -> String {
     out
 }
 
-fn sign_text(negative: bool, sign: char) -> &'static str {
-    if negative {
-        "-"
-    } else {
-        match sign {
-            '+' => "+",
-            ' ' => " ",
-            _ => "",
-        }
+const fn sign_text(negative: bool, sign: char) -> &'static str {
+    match (negative, sign) {
+        (true, _) => "-",
+        (false, '+') => "+",
+        (false, ' ') => " ",
+        _ => "",
     }
+}
+
+fn integer_digits(n: u64, ty: char) -> (String, &'static str) {
+    match ty {
+        'b' => (format!("{n:b}"), "0b"),
+        'o' => (format!("{n:o}"), "0o"),
+        'x' => (format!("{n:x}"), "0x"),
+        'X' => (format!("{n:X}"), "0X"),
+        _ => (n.to_string(), ""),
+    }
+}
+
+fn pad_int(digits: &str, n: i64, prefix: &str, s: &Spec) -> R<String> {
+    let sign = sign_text(n < 0, s.sign);
+    if s.alt && !prefix.is_empty() {
+        pad(digits, &format!("{sign}{prefix}"), s, '>')
+    } else {
+        pad(digits, sign, s, '>')
+    }
+}
+
+fn format_char(interp: &Interp, n: i64, s: &Spec, align: char) -> R<String> {
+    let ch = u32::try_from(n)
+        .ok()
+        .and_then(char::from_u32)
+        .ok_or_else(|| Interp::exc(ExcKind::OverflowError, "%c arg not in range(0x110000)"))?;
+    pad(ch.encode_utf8(&mut [0; 4]), "", s, align)
 }
 
 fn format_int(interp: &Interp, i: i64, s: &Spec) -> R<String> {
     if s.precision.is_some() {
-        return Err(interp.exc(ExcKind::ValueError, "Precision not allowed in integer format specifier"));
+        return Err(Interp::exc(ExcKind::ValueError, "Precision not allowed in integer format specifier"));
     }
     if s.grouping.is_some() && s.zero {
         return unsupported("zero padding with grouping");
     }
-    let magnitude = i.unsigned_abs();
-    let (digits, prefix) = match s.ty {
-        None | Some('d' | 'n') => (magnitude.to_string(), ""),
-        Some('b') => (format!("{magnitude:b}"), "0b"),
-        Some('o') => (format!("{magnitude:o}"), "0o"),
-        Some('x') => (format!("{magnitude:x}"), "0x"),
-        Some('X') => (format!("{magnitude:X}"), "0X"),
-        Some('c') => {
-            let c = u32::try_from(i)
-                .ok()
-                .and_then(char::from_u32)
-                .ok_or_else(|| interp.exc(ExcKind::OverflowError, "%c arg not in range(0x110000)"))?;
-            return Ok(pad(&c.to_string(), "", s, '<'));
-        }
-        Some(t) => {
-            return Err(interp.exc(ExcKind::ValueError, format!("Unknown format code '{t}' for object of type 'int'")));
-        }
+    let ty = match s.ty {
+        None => 'd',
+        Some(t @ ('d' | 'n' | 'b' | 'o' | 'x' | 'X')) => t,
+        Some('c') => return format_char(interp, i, s, '<'),
+        Some(t) => return Err(format_code(interp, t, "int")),
     };
-    let digits = match s.grouping {
-        Some(',') if matches!(s.ty, None | Some('d')) => group(&digits, ',', 3),
-        Some('_') if matches!(s.ty, None | Some('d')) => group(&digits, '_', 3),
-        Some('_') => group(&digits, '_', 4),
-        Some(_) => return Err(interp.exc(ExcKind::ValueError, "Cannot specify ',' with this format code.")),
-        None => digits,
-    };
-    let sign = sign_text(i < 0, s.sign);
-    let prefix = if s.alt { prefix } else { "" };
-    let lead = format!("{sign}{prefix}");
-    Ok(pad(&digits, &lead, s, '>'))
+    let (mut digits, prefix) = integer_digits(i.unsigned_abs(), ty);
+    if let Some(sep) = s.grouping {
+        let every = match (sep, ty) {
+            (_, 'd') => 3,
+            ('_', _) => 4,
+            _ => return Err(Interp::exc(ExcKind::ValueError, "Cannot specify ',' with this format code.")),
+        };
+        digits = group(&digits, sep, every);
+    }
+    pad_int(&digits, i, prefix, s)
 }
 
 /// Correctly rounded fixed-point text with `precision` digits after the point.
@@ -229,322 +239,254 @@ pub fn fixed(x: f64, precision: usize) -> String {
     format!("{x:.precision$}")
 }
 
-/// Scientific text with Python's exponent style, e.g. `1.50e+03`.
-fn scientific(x: f64, precision: usize, upper: bool, alt: bool) -> String {
-    let text = format!("{x:.precision$e}");
-    let (mantissa, exponent) = text.split_once('e').unwrap();
-    let exponent: i32 = exponent.parse().unwrap();
-    let mut mantissa = mantissa.to_string();
-    if alt && !mantissa.contains('.') {
-        mantissa.push('.');
+fn float_scientific(x: f64, precision: usize, s: &Spec, upper: bool) -> R<String> {
+    let general = !matches!(s.ty, Some('e' | 'E'));
+    let repr_like = s.ty.is_none();
+    let digits = if general { precision.saturating_sub(1) } else { precision };
+    let rendered = format!("{x:.digits$e}");
+    let (mantissa, exponent) = rendered
+        .split_once('e')
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+        .ok_or_else(|| Ex::Unsupported("invalid float exponent".into()))?;
+    let limit = if repr_like { digits } else { precision.max(1) };
+    let zero = x.partial_cmp(&0.0) == Some(Ordering::Equal);
+    let scientific = !general || (!zero && (exponent < -4 || usize::try_from(exponent).is_ok_and(|e| e >= limit)));
+    if scientific {
+        let marker = if upper { 'E' } else { 'e' };
+        let mantissa = if general && !s.alt { trim_fraction(mantissa) } else { mantissa };
+        let point = if s.alt && !mantissa.contains('.') { "." } else { "" };
+        return Ok(format!("{mantissa}{point}{marker}{exponent:+03}"));
     }
-    let e = if upper { 'E' } else { 'e' };
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}{e}{sign}{:02}", exponent.abs())
-}
-
-fn strip_zeros(text: &str) -> String {
-    if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
-        let marker = if text.contains('E') { 'E' } else { 'e' };
-        let m = if mantissa.contains('.') { mantissa.trim_end_matches('0').trim_end_matches('.') } else { mantissa };
-        return format!("{m}{marker}{exponent}");
+    let shift = usize::try_from(exponent.unsigned_abs()).unwrap_or_default();
+    let decimals = if exponent < 0 { digits.saturating_add(shift) } else { digits.saturating_sub(shift) };
+    let mut body = fixed(x, decimals);
+    if !s.alt {
+        body.truncate(trim_fraction(&body).len());
     }
-    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() }
-}
-
-fn general(x: f64, precision: usize, upper: bool, alt: bool, repr_like: bool) -> String {
-    let p = precision.max(1);
-    if x == 0.0 {
-        let base = if alt { format!("{:.*}", p - 1, 0.0) } else { "0".to_string() };
-        return if repr_like && !base.contains('.') { format!("{base}.0") } else { base };
-    }
-    let sci = format!("{x:.prec$e}", prec = p - 1);
-    let exponent: i32 = sci.split_once('e').unwrap().1.parse().unwrap();
-    let limit = if repr_like { p as i32 - 1 } else { p as i32 };
-    let body = if exponent < -4 || exponent >= limit {
-        scientific(x, p - 1, upper, alt)
-    } else {
-        fixed(x, (p as i32 - 1 - exponent).max(0) as usize)
-    };
-    let mut body = if alt { body } else { strip_zeros(&body) };
-    if repr_like && !body.contains(['.', 'e', 'E']) {
+    if repr_like && !body.contains('.') {
         body.push_str(".0");
     }
-    body
+    Ok(body)
+}
+
+fn trim_fraction(body: &str) -> &str {
+    if body.contains('.') { body.trim_end_matches('0').trim_end_matches('.') } else { body }
+}
+
+fn float_body(interp: &Interp, x: f64, s: &Spec) -> R<String> {
+    let upper = matches!(s.ty, Some('E'..='G'));
+    let percent = s.ty == Some('%');
+    let precision = s.precision.unwrap_or(6);
+    let mut body = if x.is_finite() {
+        match s.ty {
+            Some('f' | 'F' | '%') => {
+                let mut body = fixed(if percent { x * 100.0 } else { x }, precision);
+                if s.alt && !body.contains('.') {
+                    body.push('.');
+                }
+                body
+            }
+            Some('e' | 'E' | 'g' | 'G' | 'n') => return float_scientific(x, precision, s, upper),
+            None if s.precision.is_some() => return float_scientific(x, precision, s, upper),
+            None => {
+                let mut out = String::new();
+                float_repr(x, &mut out);
+                out
+            }
+            Some(t) => return Err(format_code(interp, t, "float")),
+        }
+    } else {
+        String::from(match (x.is_nan(), upper) {
+            (true, true) => "NAN",
+            (true, false) => "nan",
+            (false, true) => "INF",
+            (false, false) => "inf",
+        })
+    };
+    if percent {
+        body.push('%');
+    }
+    Ok(body)
 }
 
 fn format_float(interp: &Interp, x: f64, s: &Spec) -> R<String> {
-    let negative = x.is_sign_negative() && !x.is_nan();
-    let a = x.abs();
-    let upper = matches!(s.ty, Some('E'..='G'));
-    let mut body = if a.is_finite() {
-        match s.ty {
-            Some('f' | 'F') => {
-                let mut t = fixed(a, s.precision.unwrap_or(6));
-                if s.alt && !t.contains('.') {
-                    t.push('.');
-                }
-                t
-            }
-            Some('e' | 'E') => scientific(a, s.precision.unwrap_or(6), upper, s.alt),
-            Some('g' | 'G' | 'n') => general(a, s.precision.unwrap_or(6), upper, s.alt, false),
-            Some('%') => {
-                let mut t = fixed(a * 100.0, s.precision.unwrap_or(6));
-                if s.alt && !t.contains('.') {
-                    t.push('.');
-                }
-                t.push('%');
-                t
-            }
-            None => {
-                if let Some(p) = s.precision {
-                    general(a, p, false, s.alt, true)
-                } else {
-                    let mut t = String::new();
-                    float_repr(a, &mut t);
-                    t
-                }
-            }
-            Some(t) => {
-                return Err(
-                    interp.exc(ExcKind::ValueError, format!("Unknown format code '{t}' for object of type 'float'"))
-                );
-            }
-        }
-    } else {
-        let t = if a.is_nan() { "nan" } else { "inf" };
-        let t = if upper { t.to_uppercase() } else { t.to_string() };
-        if s.ty == Some('%') { format!("{t}%") } else { t }
-    };
+    let mut body = float_body(interp, x.abs(), s)?;
     if let Some(sep) = s.grouping {
         if s.zero {
             return unsupported("zero padding with grouping");
         }
         let split = body.find(|c: char| !c.is_ascii_digit()).unwrap_or(body.len());
-        let (int_part, rest) = body.split_at(split);
-        body = format!("{}{rest}", group(int_part, sep, 3));
+        if let Some((digits, rest)) = body.split_at_checked(split) {
+            body = format!("{}{rest}", group(digits, sep, 3));
+        }
     }
-    let sign = sign_text(negative, s.sign);
-    Ok(pad(&body, sign, s, '>'))
+    pad(&body, sign_text(x.is_sign_negative() && !x.is_nan(), s.sign), s, '>')
 }
 
-// ------------------------------------------------------------------ printf-style
+fn percent_spec(interp: &Interp, text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec> {
+    let (mut left, mut zero, mut sign, mut alt) = (false, false, '-', false);
+    while let Some(flag) = take_char(text, &['-', '0', '+', ' ', '#']) {
+        match flag {
+            '-' => left = true,
+            '0' => zero = true,
+            '+' => sign = '+',
+            ' ' if sign != '+' => sign = ' ',
+            '#' => alt = true,
+            _ => {}
+        }
+    }
+    let mut size = |text: &mut &str| -> R<usize> {
+        if take_char(text, &['*']).is_some() {
+            Ok(usize::try_from(next_arg()?.max(0)).unwrap_or(usize::MAX))
+        } else {
+            Ok(take_digits(text)?.unwrap_or(0))
+        }
+    };
+    let width = size(text)?;
+    let precision = if take_char(text, &['.']).is_some() { Some(size(text)?) } else { None };
+    let mut chars = text.trim_start_matches(['h', 'l', 'L']).chars();
+    let ty = chars.next().ok_or_else(|| Interp::exc(ExcKind::ValueError, "incomplete format"))?;
+    *text = chars.as_str();
+    let zero = zero && !left && !matches!(ty, 's' | 'r' | 'a' | 'c');
+    let align = if left {
+        '<'
+    } else if zero {
+        '='
+    } else {
+        '>'
+    };
+    Ok(Spec {
+        fill: if zero { '0' } else { ' ' },
+        align: Some(align),
+        sign,
+        alt,
+        zero: false,
+        width,
+        grouping: None,
+        precision,
+        ty: Some(ty),
+    })
+}
+
+fn percent_decimal(interp: &Interp, value: &Value, ty: char, spec: &Spec) -> R<String> {
+    let (digits, negative) = match value {
+        Value::Int(_) | Value::Bool(_) => {
+            let n = as_int(value);
+            (n.unsigned_abs().to_string(), n < 0)
+        }
+        Value::Float(f) if f.abs() < 9.2e18 => (fixed(f.abs().trunc(), 0), *f <= -1.0),
+        other => {
+            return Err(Interp::type_error(format!(
+                "%{ty} format: a real number is required, not {}",
+                other.type_name()
+            )));
+        }
+    };
+    let precision = spec.precision.unwrap_or(0);
+    let sign = sign_text(negative, spec.sign);
+    if precision <= digits.len() {
+        return pad(&digits, sign, spec, '>');
+    }
+    let body = pad(&digits, "", &Spec { width: precision, fill: '0', align: Some('>'), ..*spec }, '>')?;
+    pad(&body, sign, spec, '>')
+}
+
+fn percent_value(
+    interp: &mut Interp,
+    value: &Value,
+    spec: &Spec,
+    ty: char,
+    position: impl FnOnce() -> usize,
+) -> R<String> {
+    match ty {
+        's' | 'r' | 'a' => {
+            let text = match ty {
+                's' => interp.str_value(value)?,
+                'r' => interp.repr(value)?,
+                _ => ascii_of(&interp.repr(value)?),
+            };
+            pad(truncate(&text, spec.precision), "", spec, '>')
+        }
+        'd' | 'i' | 'u' => percent_decimal(interp, value, ty, spec),
+        'x' | 'X' | 'o' => {
+            let Value::Int(n) = value else {
+                return Err(Interp::type_error(format!(
+                    "%{ty} format: an integer is required, not {}",
+                    value.type_name()
+                )));
+            };
+            format_int(interp, *n, &Spec { precision: None, ..*spec })
+        }
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+            if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
+                return Err(Interp::type_error(format!("must be real number, not {}", value.type_name())));
+            }
+            format_float(interp, as_float(value)?, spec)
+        }
+        'c' => match value {
+            Value::Str(s) if char_len(s) == 1 => pad(s, "", spec, '>'),
+            Value::Int(n) => format_char(interp, *n, spec, '>'),
+            _ => Err(Interp::exc(
+                ExcKind::TypeError,
+                "%c requires an int or a unicode character, not a string of length 2",
+            )),
+        },
+        _ => Err(Interp::exc(
+            ExcKind::ValueError,
+            format!("unsupported format character '{ty}' (0x{:x}) at index {}", u32::from(ty), position()),
+        )),
+    }
+}
+
+fn next_percent_arg<'a>(interp: &Interp, items: &mut std::slice::Iter<'a, Value>) -> R<&'a Value> {
+    items.next().ok_or_else(|| Interp::exc(ExcKind::TypeError, "not enough arguments for format string"))
+}
 
 pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String> {
-    let (items, mapping) = match args {
-        Value::Tuple(t) => (t.to_vec(), None),
-        Value::Dict(_) => (vec![args.clone()], Some(args.clone())),
-        other => (vec![other.clone()], None),
+    let mut items = match args {
+        Value::Tuple(t) => t.iter(),
+        value => std::slice::from_ref(value).iter(),
     };
-    let mut index = 0;
-    let mut out = String::new();
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    let mut used_mapping = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if c != '%' {
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let mut key = None;
-        if chars.get(i) == Some(&'(') {
-            let start = i + 1;
-            let mut depth = 1;
-            i += 1;
-            while i < chars.len() && depth > 0 {
-                match chars[i] {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            key = Some(chars[start..i - 1].iter().collect::<String>());
-        }
-        let mut left = false;
-        let mut zero = false;
-        let mut sign = '-';
-        let mut alt = false;
-        while let Some(&f) = chars.get(i) {
-            match f {
-                '-' => left = true,
-                '0' => zero = true,
-                '+' => sign = '+',
-                ' ' => {
-                    if sign != '+' {
-                        sign = ' ';
-                    }
-                }
-                '#' => alt = true,
-                _ => break,
-            }
-            i += 1;
-        }
-        let mut next_arg = |interp: &Interp| -> R<Value> {
-            let v = items
-                .get(index)
-                .cloned()
-                .ok_or_else(|| interp.exc(ExcKind::TypeError, "not enough arguments for format string"))?;
-            index += 1;
-            Ok(v)
-        };
-        let mut width = 0usize;
-        if chars.get(i) == Some(&'*') {
-            width = super::interp::as_int(&next_arg(interp)?).max(0) as usize;
-            i += 1;
+    let mapping = matches!(args, Value::Dict(_));
+    let (mut out, mut rest) = (String::new(), fmt);
+    while let Some((literal, field)) = rest.split_once('%') {
+        out.push_str(literal);
+        rest = field;
+        let key = if let Some(field) = rest.strip_prefix('(') {
+            let (key, tail) =
+                take_balanced(field, '(', ')').ok_or_else(|| Interp::exc(ExcKind::ValueError, "incomplete format"))?;
+            rest = tail;
+            Some(key)
         } else {
-            while let Some(d) = chars.get(i).and_then(|c| c.to_digit(10)) {
-                width = width * 10 + d as usize;
-                i += 1;
-            }
-        }
-        let mut precision = None;
-        if chars.get(i) == Some(&'.') {
-            i += 1;
-            if chars.get(i) == Some(&'*') {
-                precision = Some(super::interp::as_int(&next_arg(interp)?).max(0) as usize);
-                i += 1;
-            } else {
-                let mut p = 0;
-                while let Some(d) = chars.get(i).and_then(|c| c.to_digit(10)) {
-                    p = p * 10 + d as usize;
-                    i += 1;
-                }
-                precision = Some(p);
-            }
-        }
-        while matches!(chars.get(i), Some('h' | 'l' | 'L')) {
-            i += 1;
-        }
-        let Some(&ty) = chars.get(i) else {
-            return Err(interp.exc(ExcKind::ValueError, "incomplete format"));
+            None
         };
-        i += 1;
+        let spec = percent_spec(interp, &mut rest, || Ok(as_int(next_percent_arg(interp, &mut items)?)))?;
+        let Some(ty) = spec.ty else {
+            return unsupported("missing percent format type");
+        };
         if ty == '%' {
             out.push('%');
             continue;
         }
-        let value = match &key {
-            Some(k) => {
-                used_mapping = true;
-                let Some(m) = &mapping else {
-                    return Err(interp.exc(ExcKind::TypeError, "format requires a mapping"));
-                };
-                interp.get_item(m, &Value::str(k))?
+        let value;
+        let arg = if let Some(key) = key {
+            if !mapping {
+                return Err(Interp::type_error("format requires a mapping"));
             }
-            None => next_arg(interp)?,
+            value = interp.get_item(args, &Value::str(key))?;
+            &value
+        } else {
+            next_percent_arg(interp, &mut items)?
         };
-        let spec = Spec {
-            fill: if zero && !left && !matches!(ty, 's' | 'r' | 'a' | 'c') { '0' } else { ' ' },
-            align: Some(if left {
-                '<'
-            } else if zero && !matches!(ty, 's' | 'r' | 'a' | 'c') {
-                '='
-            } else {
-                '>'
-            }),
-            sign,
-            alt,
-            zero: false,
-            width,
-            grouping: None,
-            precision,
-            ty: None,
+        let position = || {
+            let end = fmt.len().saturating_sub(rest.len());
+            fmt.get(..end).map_or(0, |head| char_len(head).saturating_sub(1))
         };
-        let text = match ty {
-            's' | 'r' | 'a' => {
-                let t = match ty {
-                    's' => interp.to_str(&value)?,
-                    'r' => interp.repr(&value)?,
-                    _ => super::builtins::ascii_of(&interp.repr(&value)?),
-                };
-                let t: String = match precision {
-                    Some(p) => t.chars().take(p).collect(),
-                    None => t,
-                };
-                pad(&t, "", &spec, '>')
-            }
-            'd' | 'i' | 'u' => {
-                let n = match &value {
-                    Value::Int(_) | Value::Bool(_) => super::interp::as_int(&value),
-                    Value::Float(f) if f.is_finite() && f.abs() < 9.2e18 => f.trunc() as i64,
-                    other => {
-                        return Err(interp.exc(
-                            ExcKind::TypeError,
-                            format!("%{ty} format: a real number is required, not {}", other.type_name()),
-                        ));
-                    }
-                };
-                let body = match precision {
-                    Some(p) => format!("{:0>p$}", n.unsigned_abs()),
-                    None => n.unsigned_abs().to_string(),
-                };
-                pad(&body, sign_text(n < 0, sign), &spec, '>')
-            }
-            'x' | 'X' | 'o' => {
-                let Value::Int(n) = value else {
-                    return Err(interp.exc(
-                        ExcKind::TypeError,
-                        format!("%{ty} format: an integer is required, not {}", value.type_name()),
-                    ));
-                };
-                let digits = match ty {
-                    'x' => format!("{:x}", n.unsigned_abs()),
-                    'X' => format!("{:X}", n.unsigned_abs()),
-                    _ => format!("{:o}", n.unsigned_abs()),
-                };
-                let prefix = if alt {
-                    match ty {
-                        'x' => "0x",
-                        'X' => "0X",
-                        _ => "0o",
-                    }
-                } else {
-                    ""
-                };
-                pad(&digits, &format!("{}{prefix}", sign_text(n < 0, sign)), &spec, '>')
-            }
-            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-                let x = match &value {
-                    Value::Float(f) => *f,
-                    Value::Int(_) | Value::Bool(_) => as_float(&value)?,
-                    other => {
-                        return Err(
-                            interp.exc(ExcKind::TypeError, format!("must be real number, not {}", other.type_name()))
-                        );
-                    }
-                };
-                let s2 = Spec { ty: Some(ty), precision: Some(precision.unwrap_or(6)), ..spec };
-                format_float(interp, x, &s2)?
-            }
-            'c' => match &value {
-                Value::Str(s) if char_len(s) == 1 => pad(s, "", &spec, '>'),
-                Value::Int(n) => match u32::try_from(*n).ok().and_then(char::from_u32) {
-                    Some(c) => pad(&c.to_string(), "", &spec, '>'),
-                    None => return Err(interp.exc(ExcKind::OverflowError, "%c arg not in range(0x110000)")),
-                },
-                _ => {
-                    return Err(interp.exc(
-                        ExcKind::TypeError,
-                        "%c requires an int or a unicode character, not a string of length 2",
-                    ));
-                }
-            },
-            other => {
-                return Err(interp.exc(
-                    ExcKind::ValueError,
-                    format!("unsupported format character '{other}' (0x{:x}) at index {}", other as u32, i - 1),
-                ));
-            }
-        };
-        out.push_str(&text);
+        out.push_str(&percent_value(interp, arg, &spec, ty, position)?);
     }
-    if mapping.is_none() && index < items.len() {
-        return Err(interp.exc(ExcKind::TypeError, "not all arguments converted during string formatting"));
+    if !mapping && items.len() > 0 {
+        return Err(Interp::type_error("not all arguments converted during string formatting"));
     }
-    let _ = used_mapping;
+    out.push_str(rest);
     Ok(out)
 }

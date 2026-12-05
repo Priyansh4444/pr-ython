@@ -10,7 +10,9 @@ use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeySet, Map, Value, py_eq, range_contains, range_len,
     range_value, set_order_checked,
 };
+use num_traits::AsPrimitive;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
@@ -21,6 +23,21 @@ pub enum Ex {
 }
 
 pub type R<T> = Result<T, Ex>;
+type Keywords = Vec<(Rc<str>, Value)>;
+type Slice = (Option<i64>, Option<i64>, Option<i64>);
+
+enum Subscript {
+    Index(Value),
+    Slice(Slice),
+}
+
+fn py_error(kind: ExcKind, args: Vec<Value>, exact: bool) -> Ex {
+    Ex::Py(Rc::new(ExcObj::new(kind, args, exact)))
+}
+
+fn integer_overflow() -> Ex {
+    Ex::Unsupported("integer overflow".into())
+}
 
 pub fn unsupported<T>(message: impl Into<String>) -> R<T> {
     Err(Ex::Unsupported(message.into()))
@@ -57,6 +74,7 @@ pub enum Iter {
     Gen(Box<GenState>),
     Zip(Vec<Value>, bool),
     Enumerate(Value, i64),
+    EnumerateOverflow(Value),
     Map(Value, Vec<Value>),
     Filter(Value, Value),
     Reversed(Rc<RefCell<Vec<Value>>>, usize),
@@ -64,6 +82,7 @@ pub enum Iter {
     Count(i64, i64),
     Islice(Value, i64, i64, i64, i64),
     Lines(Rc<Obj>),
+    StdinLines(String, usize),
     Walk(Box<super::modules::WalkState>),
     /// A user object implementing `__next__`.
     User(Value),
@@ -80,14 +99,18 @@ pub struct GenState {
 // ------------------------------------------------------------------ output
 
 pub struct Output {
-    pub committed: bool,
     pub strict: bool,
     pub overflowed: bool,
-    log: Vec<(u8, Vec<u8>)>,
+    log: Option<Vec<(u8, Vec<u8>)>>,
     log_size: usize,
     stdout: Vec<u8>,
-    stdout_tty: bool,
+    stdout_mode: StdoutMode,
     pub broken_pipe: bool,
+}
+
+enum StdoutMode {
+    Line,
+    Block,
 }
 
 const STDOUT_BUFFER: usize = 8192;
@@ -96,24 +119,23 @@ const LOG_LIMIT: usize = 64 << 20;
 impl Output {
     pub fn new() -> Self {
         Self {
-            committed: false,
             strict: false,
             overflowed: false,
-            log: Vec::new(),
+            log: Some(Vec::new()),
             log_size: 0,
             stdout: Vec::new(),
-            stdout_tty: unsafe { libc::isatty(1) } == 1,
+            stdout_mode: if unsafe { libc::isatty(1) } == 1 { StdoutMode::Line } else { StdoutMode::Block },
             broken_pipe: false,
         }
     }
 
     pub fn stdout(&mut self, bytes: &[u8]) {
         self.stdout.extend_from_slice(bytes);
-        if self.stdout_tty {
-            if bytes.contains(&b'\n') {
-                self.flush_stdout();
-            }
-        } else if self.stdout.len() >= STDOUT_BUFFER {
+        let flush = match self.stdout_mode {
+            StdoutMode::Line => bytes.contains(&b'\n'),
+            StdoutMode::Block => self.stdout.len() >= STDOUT_BUFFER,
+        };
+        if flush {
             self.flush_stdout();
         }
     }
@@ -137,25 +159,27 @@ impl Output {
             self.overflowed = true;
             return;
         }
-        if self.committed {
-            write_fd(fd, &data, &mut self.broken_pipe);
-        } else {
-            self.log_size += data.len();
-            self.log.push((fd, data));
+        if let Some(log) = &mut self.log {
+            self.log_size = self.log_size.saturating_add(data.len());
+            log.push((fd, data));
             if self.log_size > LOG_LIMIT {
                 self.commit();
             }
+        } else {
+            write_fd(fd, &data, &mut self.broken_pipe);
         }
+    }
+
+    pub const fn committed(&self) -> bool {
+        self.log.is_none()
     }
 
     /// Emit everything logged so far; after this the run can no longer fall back.
     pub fn commit(&mut self) {
-        if self.committed {
-            return;
-        }
-        self.committed = true;
-        for (fd, data) in std::mem::take(&mut self.log) {
-            write_fd(fd, &data, &mut self.broken_pipe);
+        if let Some(log) = self.log.take() {
+            for (fd, data) in log {
+                write_fd(fd, &data, &mut self.broken_pipe);
+            }
         }
     }
 
@@ -197,7 +221,12 @@ pub struct Interp {
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
-    pub native_effects: bool,
+    effects: Effects,
+}
+
+enum Effects {
+    Native,
+    Cpython,
 }
 
 const MAX_DEPTH: usize = 900;
@@ -224,13 +253,17 @@ impl Interp {
             script_dir: None,
             stdin_consumed: false,
             stdin_buffer: None,
-            native_effects: std::env::var_os("PR_YTHON_EFFECTS").is_none_or(|v| v != "cpython"),
+            effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
+                Effects::Cpython
+            } else {
+                Effects::Native
+            },
         }
     }
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
     pub fn commit(&mut self) -> R<()> {
-        if !self.strict && !self.native_effects {
+        if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
         self.out.commit();
@@ -239,23 +272,23 @@ impl Interp {
 
     // -------------------------------------------------------------- errors
 
-    pub fn exc(&self, kind: ExcKind, message: impl Into<String>) -> Ex {
-        Ex::Py(Rc::new(ExcObj::new(kind, vec![Value::string(message.into())], true)))
+    pub fn exc(kind: ExcKind, message: impl Into<String>) -> Ex {
+        py_error(kind, vec![Value::string(message.into())], true)
     }
 
-    pub fn exc_inexact(&self, kind: ExcKind, message: impl Into<String>) -> Ex {
-        Ex::Py(Rc::new(ExcObj::new(kind, vec![Value::string(message.into())], false)))
+    pub fn exc_inexact(kind: ExcKind, message: impl Into<String>) -> Ex {
+        py_error(kind, vec![Value::string(message.into())], false)
     }
 
-    pub fn type_error(&self, message: impl Into<String>) -> Ex {
-        self.exc(ExcKind::TypeError, message)
+    pub fn type_error(message: impl Into<String>) -> Ex {
+        Self::exc(ExcKind::TypeError, message)
     }
 
-    pub fn os_error(&self, error: &std::io::Error, path: &str) -> Ex {
-        self.os_error2(error, path, None)
+    pub fn os_error(error: &std::io::Error, path: &str) -> Ex {
+        Self::os_error2(error, path, None)
     }
 
-    pub fn os_error2(&self, error: &std::io::Error, path: &str, path2: Option<&str>) -> Ex {
+    pub fn os_error2(error: &std::io::Error, path: &str, path2: Option<&str>) -> Ex {
         let Some(code) = error.raw_os_error() else {
             return Ex::Unsupported(format!("I/O error without errno: {error}"));
         };
@@ -271,7 +304,8 @@ impl Interp {
         let strerror = text.rsplit_once(" (os error").map(|(head, _)| head.to_string()).unwrap_or(text);
         let mut message = format!("[Errno {code}] {strerror}: {}", Value::str(path).repr_string());
         if let Some(other) = path2 {
-            message.push_str(&format!(" -> {}", Value::str(other).repr_string()));
+            message.push_str(" -> ");
+            message.push_str(&Value::str(other).repr_string());
         }
         let mut obj = ExcObj::new(kind, vec![Value::Int(i64::from(code)), Value::string(strerror.clone())], true);
         obj.attrs = vec![
@@ -286,35 +320,39 @@ impl Interp {
 
     // -------------------------------------------------------------- variables
 
-    pub fn load(&mut self, name: &Name, f: &Frame) -> R<Value> {
+    pub fn load(&self, name: &Name, f: &Frame) -> R<Value> {
         let value = match name.var.get() {
-            Var::Local(slot) => match &f.slots[slot as usize] {
-                Value::Cell(cell) => cell.borrow().clone(),
-                other => other.clone(),
+            Var::Local(slot) => match f.slots.get(slot_index(slot)) {
+                Some(Value::Cell(cell)) => cell.borrow().clone(),
+                Some(other) => other.clone(),
+                None => return unsupported("invalid local slot"),
             },
-            Var::Free(index) => f.closure[index as usize].borrow().clone(),
-            Var::Global(slot) => {
-                let value = self.globals[slot as usize].clone();
-                if matches!(value, Value::Undef) {
-                    if let Some(builtin) = super::builtins::builtin_value(&name.id) {
-                        return Ok(builtin);
-                    }
-                    return Err(self.exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)));
+            Var::Free(index) => f
+                .closure
+                .get(slot_index(index))
+                .ok_or_else(|| Ex::Unsupported("invalid free slot".into()))?
+                .borrow()
+                .clone(),
+            Var::Global(slot) => match self.globals.get(slot_index(slot)) {
+                Some(Value::Undef) => {
+                    return super::builtins::builtin_value(&name.id)
+                        .ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)));
                 }
-                value
-            }
+                Some(other) => return Ok(other.clone()),
+                None => return unsupported("invalid global slot"),
+            },
             Var::Unresolved => return unsupported("unresolved name"),
         };
         if matches!(value, Value::Undef) {
             return Err(match name.var.get() {
-                Var::Free(_) => self.exc(
+                Var::Free(_) => Self::exc(
                     ExcKind::NameError,
                     format!(
                         "cannot access free variable '{}' where it is not associated with a value in enclosing scope",
                         name.id
                     ),
                 ),
-                _ => self.exc(
+                _ => Self::exc(
                     ExcKind::UnboundLocalError,
                     format!("cannot access local variable '{}' where it is not associated with a value", name.id),
                 ),
@@ -325,12 +363,17 @@ impl Interp {
 
     pub fn store(&mut self, name: &Name, value: Value, f: &mut Frame) {
         match name.var.get() {
-            Var::Local(slot) => match &f.slots[slot as usize] {
-                Value::Cell(cell) => *cell.borrow_mut() = value,
-                _ => f.slots[slot as usize] = value,
-            },
-            Var::Free(index) => *f.closure[index as usize].borrow_mut() = value,
-            Var::Global(slot) => self.globals[slot as usize] = value,
+            Var::Local(slot) => put_slot(f, slot_index(slot), value),
+            Var::Free(index) => {
+                if let Some(cell) = f.closure.get(slot_index(index)) {
+                    *cell.borrow_mut() = value;
+                }
+            }
+            Var::Global(slot) => {
+                if let Some(target) = self.globals.get_mut(slot_index(slot)) {
+                    *target = value;
+                }
+            }
             Var::Unresolved => {}
         }
     }
@@ -342,8 +385,10 @@ impl Interp {
     }
 
     pub fn set_global(&mut self, name: &str, value: Value) {
-        if let Some(index) = self.global_names.iter().position(|n| &**n == name) {
-            self.globals[index] = value;
+        if let Some(index) = self.global_names.iter().position(|n| &**n == name)
+            && let Some(global) = self.globals.get_mut(index)
+        {
+            *global = value;
         }
     }
 
@@ -368,7 +413,7 @@ impl Interp {
                 Ok(flow) => return Ok(flow),
                 Err(Ex::Py(exc)) => {
                     if exc.traceback.borrow().is_empty() {
-                        *exc.traceback.borrow_mut() = self.stack.clone();
+                        exc.traceback.borrow_mut().clone_from(&self.stack);
                     }
                     return Err(Ex::Py(exc));
                 }
@@ -393,61 +438,26 @@ impl Interp {
                 }
             }
             StmtKind::AugAssign(target, op, value) => self.aug_assign(target, *op, value, f)?,
-            StmtKind::AnnAssign(target, value, _) => {
-                if let Some(value) = value {
-                    let value = self.eval(value, f)?;
-                    self.assign(target, value, f)?;
-                }
+            StmtKind::AnnAssign(target, Some(value), _) => {
+                let value = self.eval(value, f)?;
+                self.assign(target, value, f)?;
             }
             StmtKind::If(cond, body, orelse) => {
                 let test = self.eval(cond, f)?;
                 return if self.truthy(&test)? { self.block(body, f) } else { self.block(orelse, f) };
             }
-            StmtKind::While(cond, body, orelse) => loop {
-                let test = self.eval(cond, f)?;
-                if !self.truthy(&test)? {
-                    return self.block(orelse, f);
-                }
-                match self.block(body, f)? {
-                    Flow::Break => break,
-                    Flow::Return(v) => return Ok(Flow::Return(v)),
-                    _ => {}
-                }
-            },
+            StmtKind::While(cond, body, orelse) => {
+                return self.run_loop(body, orelse, f, |this, frame| {
+                    let test = this.eval(cond, frame)?;
+                    this.truthy(&test)
+                });
+            }
             StmtKind::For(target, iter, body, orelse) => {
                 let iterable = self.eval(iter, f)?;
-                // Fast path for ranges.
-                if let Value::Range(r) = &iterable {
-                    let (start, stop, step) = **r;
-                    let mut i = start;
-                    while (step > 0 && i < stop) || (step < 0 && i > stop) {
-                        self.assign(target, Value::Int(i), f)?;
-                        match self.block(body, f)? {
-                            Flow::Break => return Ok(Flow::Normal),
-                            Flow::Return(v) => return Ok(Flow::Return(v)),
-                            _ => {}
-                        }
-                        i = match i.checked_add(step) {
-                            Some(next) => next,
-                            None => break,
-                        };
-                    }
-                    return self.block(orelse, f);
-                }
-                let it = self.iter(&iterable)?;
-                while let Some(item) = self.next(&it)? {
-                    self.assign(target, item, f)?;
-                    match self.block(body, f)? {
-                        Flow::Break => return Ok(Flow::Normal),
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                        _ => {}
-                    }
-                }
-                return self.block(orelse, f);
+                return self.for_stmt(target, iterable, body, orelse, f);
             }
             StmtKind::Break => return Ok(Flow::Break),
             StmtKind::Continue => return Ok(Flow::Continue),
-            StmtKind::Pass | StmtKind::Global(_) | StmtKind::Nonlocal(_) => {}
             StmtKind::Return(value) => {
                 let value = match value {
                     Some(e) => self.eval(e, f)?,
@@ -461,14 +471,7 @@ impl Interp {
             }
             StmtKind::With(items, body) => return self.with_stmt(items, body, f),
             StmtKind::Def(name, def, decorators) => {
-                let mut decos = Vec::with_capacity(decorators.len());
-                for d in decorators {
-                    decos.push(self.eval(d, f)?);
-                }
-                let mut func = self.make_function(def, f)?;
-                for d in decos.into_iter().rev() {
-                    func = self.call(d, vec![func], Vec::new())?;
-                }
+                let func = self.decorated_function(def, decorators, f)?;
                 self.store(name, func, f);
             }
             StmtKind::Class(name, def) => {
@@ -478,8 +481,14 @@ impl Interp {
             StmtKind::Import(names) => {
                 for (module, bound, full) in names {
                     let value = super::modules::import(self, module)?;
-                    let value =
-                        if *full { value } else { super::modules::import(self, module.split('.').next().unwrap())? };
+                    let value = if *full {
+                        value
+                    } else {
+                        super::modules::import(
+                            self,
+                            module.split_once('.').map_or_else(|| module.as_ref(), |(head, _)| head),
+                        )?
+                    };
                     self.store(bound, value, f);
                 }
             }
@@ -495,36 +504,82 @@ impl Interp {
                     self.del_target(target, f)?;
                 }
             }
-            StmtKind::Assert(test, msg) => {
-                if !self.optimize {
-                    let value = self.eval(test, f)?;
-                    if !self.truthy(&value)? {
-                        let args = match msg {
-                            Some(m) => vec![self.eval(m, f)?],
-                            None => Vec::new(),
-                        };
-                        return Err(Ex::Py(Rc::new(ExcObj::new(ExcKind::AssertionError, args, true))));
-                    }
+            StmtKind::Assert(test, msg) if !self.optimize => {
+                let value = self.eval(test, f)?;
+                if !self.truthy(&value)? {
+                    let args = match msg {
+                        Some(m) => vec![self.eval(m, f)?],
+                        None => Vec::new(),
+                    };
+                    return Err(py_error(ExcKind::AssertionError, args, true));
                 }
             }
+            StmtKind::Pass
+            | StmtKind::Global(_)
+            | StmtKind::Nonlocal(_)
+            | StmtKind::AnnAssign(_, None, _)
+            | StmtKind::Assert(..) => {}
         }
         Ok(Flow::Normal)
     }
 
+    fn for_stmt(&mut self, target: &Expr, iterable: Value, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
+        if let Value::Range(range) = iterable {
+            let mut items = range_iter(range.0, range.1, range.2);
+            return self.for_items(target, |_| Ok(items.next().map(Value::Int)), body, orelse, f);
+        }
+        let it = self.iter_value(&iterable)?;
+        self.for_items(target, |this| this.next(&it), body, orelse, f)
+    }
+
+    fn for_items(
+        &mut self,
+        target: &Expr,
+        mut next: impl FnMut(&mut Self) -> R<Option<Value>>,
+        body: &[Stmt],
+        orelse: &[Stmt],
+        f: &mut Frame,
+    ) -> R<Flow> {
+        self.run_loop(body, orelse, f, |this, frame| {
+            let Some(item) = next(this)? else {
+                return Ok(false);
+            };
+            this.assign(target, item, frame)?;
+            Ok(true)
+        })
+    }
+
+    fn run_loop(
+        &mut self,
+        body: &[Stmt],
+        orelse: &[Stmt],
+        f: &mut Frame,
+        mut prepare: impl FnMut(&mut Self, &mut Frame) -> R<bool>,
+    ) -> R<Flow> {
+        while prepare(self, f)? {
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
+        }
+        self.block(orelse, f)
+    }
+
     fn raise(&mut self, exc: Option<&Expr>, cause: Option<&Expr>, f: &mut Frame) -> R<Ex> {
         let Some(exc) = exc else {
-            return match self.handling.last() {
-                Some(current) => Ok(Ex::Py(current.clone())),
-                None => Ok(self.exc(ExcKind::RuntimeError, "No active exception to reraise")),
-            };
+            return Ok(self.handling.last().map_or_else(
+                || Self::exc(ExcKind::RuntimeError, "No active exception to reraise"),
+                |current| Ex::Py(current.clone()),
+            ));
         };
         let value = self.eval(exc, f)?;
-        let obj = self.to_exception(value)?;
+        let obj = self.normalize_exception(value)?;
         if let Some(cause) = cause {
             let cause = self.eval(cause, f)?;
             let cause = match cause {
                 Value::None => None,
-                other => Some(self.to_exception(other)?),
+                other => Some(self.normalize_exception(other)?),
             };
             *obj.cause.borrow_mut() = cause;
             obj.suppress_context.set(true);
@@ -538,17 +593,17 @@ impl Interp {
         Ok(Ex::Py(obj))
     }
 
-    fn to_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
+    fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
         match value {
             Value::Exc(e) => Ok(e),
             Value::ExcType(kind) => Ok(Rc::new(ExcObj::new(kind, Vec::new(), true))),
             Value::Class(c) if c.exc_base.is_some() => {
                 match super::classes::instantiate(self, &c, Vec::new(), Vec::new())? {
                     Value::Exc(e) => Ok(e),
-                    _ => unreachable!(),
+                    _ => unsupported("invalid exception constructor result"),
                 }
             }
-            _ => Err(self.type_error("exceptions must derive from BaseException")),
+            _ => Err(Self::type_error("exceptions must derive from BaseException")),
         }
     }
 
@@ -568,7 +623,7 @@ impl Interp {
                     None => true,
                     Some(kind) => {
                         let kind = self.eval(kind, f)?;
-                        self.exception_matches(&exc, &kind)?
+                        Self::exception_matches(&exc, &kind)?
                     }
                 };
                 if !matched {
@@ -587,7 +642,7 @@ impl Interp {
                     && !Rc::ptr_eq(new, &exc)
                     && new.context.borrow().is_none()
                 {
-                    *new.context.borrow_mut() = Some(exc.clone());
+                    *new.context.borrow_mut() = Some(exc);
                 }
                 result = outcome;
                 break;
@@ -615,13 +670,13 @@ impl Interp {
         }
     }
 
-    fn exception_matches(&mut self, exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
+    fn exception_matches(exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
         match kind {
             Value::ExcType(k) => Ok(exc.kind.is_subclass(*k)),
             Value::Class(c) if c.exc_base.is_some() => Ok(super::classes::exception_class_matches(exc, c)),
             Value::Tuple(items) => {
                 for item in items.iter() {
-                    if self.exception_matches(exc, item)? {
+                    if Self::exception_matches(exc, item)? {
                         return Ok(true);
                     }
                 }
@@ -637,16 +692,15 @@ impl Interp {
         };
         let manager = self.eval(context, f)?;
         let entered = match &manager {
-            Value::Obj(obj) if matches!(&**obj, Obj::File(_)) => manager.clone(),
-            Value::Obj(obj) if matches!(&**obj, Obj::Stream(_)) => manager.clone(),
+            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => manager.clone(),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(&manager, "__enter__")
                     && super::classes::has_special(&manager, "__exit__") =>
             {
-                return self.user_with(manager, target.as_ref(), rest, body, f);
+                return self.user_with(&manager, target.as_ref(), rest, body, f);
             }
             Value::Instance(_) => {
-                return Err(self.type_error(format!(
+                return Err(Self::type_error(format!(
                     "'{}' object does not support the context manager protocol",
                     manager.type_name()
                 )));
@@ -656,7 +710,7 @@ impl Interp {
         if let Some(target) = target {
             self.assign(target, entered, f)?;
         }
-        let result = if rest.is_empty() { self.block(body, f) } else { self.with_stmt(rest, body, f) };
+        let result = self.with_stmt(rest, body, f);
         if let Value::Obj(obj) = &manager
             && let Obj::File(file) = &**obj
         {
@@ -664,7 +718,7 @@ impl Interp {
             if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
                 && result.is_ok()
             {
-                return Err(self.os_error(&error, &path));
+                return Err(Self::os_error(&error, &path));
             }
         }
         result
@@ -672,30 +726,21 @@ impl Interp {
 
     fn user_with(
         &mut self,
-        manager: Value,
+        manager: &Value,
         target: Option<&Expr>,
         rest: &[(Expr, Option<Expr>)],
         body: &[Stmt],
         f: &mut Frame,
     ) -> R<Flow> {
-        let entered = super::classes::call_special(self, &manager, "__enter__", Vec::new())?.unwrap_or(Value::None);
-        let mut result = match target {
-            Some(t) => self.assign(t, entered, f).map(|()| Flow::Normal),
-            None => Ok(Flow::Normal),
-        };
-        if result.is_ok() {
-            result = if rest.is_empty() { self.block(body, f) } else { self.with_stmt(rest, body, f) };
-        }
+        let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?.unwrap_or(Value::None);
+        let result = target.map_or(Ok(()), |t| self.assign(t, entered, f)).and_then(|()| self.with_stmt(rest, body, f));
         match result {
             Err(Ex::Py(exc)) => {
-                let kind = match &exc.class {
-                    Some(c) => Value::Class(c.clone()),
-                    None => Value::ExcType(exc.kind),
-                };
+                let kind = exc.class.as_ref().map_or(Value::ExcType(exc.kind), |class| Value::Class(class.clone()));
                 self.handling.push(exc.clone());
                 let suppress = super::classes::call_special(
                     self,
-                    &manager,
+                    manager,
                     "__exit__",
                     vec![kind, Value::Exc(exc.clone()), Value::None],
                 );
@@ -705,21 +750,25 @@ impl Interp {
             }
             Err(other) => Err(other),
             Ok(flow) => {
-                super::classes::call_special(self, &manager, "__exit__", vec![Value::None, Value::None, Value::None])?;
+                super::classes::call_special(self, manager, "__exit__", vec![Value::None, Value::None, Value::None])?;
                 Ok(flow)
             }
         }
     }
 
+    fn decorated_function(&mut self, def: &Rc<FuncDef>, decorators: &[Expr], f: &mut Frame) -> R<Value> {
+        let decorators = decorators.iter().map(|deco| self.eval(deco, f)).collect::<R<Vec<_>>>()?;
+        let func = self.make_function(def, f)?;
+        decorators.into_iter().rev().try_fold(func, |func, deco| self.call(deco, vec![func], Vec::new()))
+    }
+
     pub fn make_function(&mut self, def: &Rc<FuncDef>, f: &mut Frame) -> R<Value> {
-        let mut defaults = Vec::with_capacity(def.params.len());
-        for param in &def.params {
-            defaults.push(match &param.default {
-                Some(e) => Some(self.eval(e, f)?),
-                None => None,
-            });
-        }
-        let closure = self.capture(&def.scope, f);
+        let defaults = def
+            .params
+            .iter()
+            .map(|param| param.default.as_ref().map(|expr| self.eval(expr, f)).transpose())
+            .collect::<R<Vec<_>>>()?;
+        let closure = Self::capture(&def.scope, f);
         Ok(Value::Func(Rc::new(Function {
             def: def.clone(),
             defaults,
@@ -729,97 +778,59 @@ impl Interp {
         })))
     }
 
-    pub fn capture(&self, scope: &ScopeInfo, f: &Frame) -> Rc<[Rc<RefCell<Value>>]> {
-        let captures = scope.captures.borrow();
-        let mut cells = Vec::with_capacity(captures.len());
-        for source in captures.iter() {
-            cells.push(match source {
-                Var::Local(slot) => match &f.slots[*slot as usize] {
-                    Value::Cell(cell) => cell.clone(),
-                    _ => Rc::new(RefCell::new(Value::Undef)),
-                },
-                Var::Free(index) => f.closure[*index as usize].clone(),
-                _ => Rc::new(RefCell::new(Value::Undef)),
-            });
-        }
-        Rc::from(cells)
+    pub fn capture(scope: &ScopeInfo, f: &Frame) -> Rc<[Rc<RefCell<Value>>]> {
+        scope
+            .captures
+            .borrow()
+            .iter()
+            .map(|source| {
+                match *source {
+                    Var::Local(slot) => match f.slots.get(slot_index(slot)) {
+                        Some(Value::Cell(cell)) => Some(cell),
+                        _ => None,
+                    },
+                    Var::Free(index) => f.closure.get(slot_index(index)),
+                    _ => None,
+                }
+                .cloned()
+                .unwrap_or_else(|| Rc::new(RefCell::new(Value::Undef)))
+            })
+            .collect()
     }
 
-    pub fn new_frame(&self, scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
-        let mut slots = vec![Value::Undef; scope.slots.get() as usize];
+    pub fn new_frame(scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
+        let mut slots = vec![Value::Undef; slot_index(scope.slots.get())];
         for &cell in scope.cells.borrow().iter() {
-            slots[cell as usize] = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
+            if let Some(slot) = slots.get_mut(slot_index(cell)) {
+                *slot = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
+            }
         }
         Frame { slots, closure, owner: None }
     }
 
-    pub fn call_function(&mut self, func: &Rc<Function>, args: Vec<Value>, kwargs: Vec<(Rc<str>, Value)>) -> R<Value> {
+    pub fn call_function(&mut self, func: &Rc<Function>, args: Vec<Value>, kwargs: Keywords) -> R<Value> {
+        self.invoke(func, None, args, kwargs)
+    }
+
+    fn invoke(&mut self, func: &Function, receiver: Option<Value>, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
         let def = &func.def;
-        let mut frame = self.new_frame(&def.scope, func.closure.clone());
-        if let Some(owner) = &*func.owner.borrow() {
-            frame.owner = owner.upgrade();
-        }
-        let nparams = def.params.len();
-        let mut set = vec![false; nparams];
-        let mut extra = Vec::new();
-        for (i, arg) in args.into_iter().enumerate() {
-            if i < def.positional {
-                put_slot(&mut frame, i, arg);
-                set[i] = true;
-            } else {
-                extra.push(arg);
+        let mut frame = Self::new_frame(&def.scope, func.closure.clone());
+        frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        let count = args.len().saturating_add(usize::from(receiver.is_some()));
+        if count == def.positional
+            && count == def.params.len()
+            && kwargs.is_empty()
+            && def.vararg.is_none()
+            && def.kwarg.is_none()
+        {
+            for (slot, arg) in frame.slots.iter_mut().zip(receiver.into_iter().chain(args)) {
+                write_slot(slot, arg);
             }
-        }
-        if !extra.is_empty() && def.vararg.is_none() {
-            return Err(self.exc_inexact(
-                ExcKind::TypeError,
-                format!("{}() takes {} positional arguments but more were given", def.name, def.positional),
-            ));
-        }
-        let mut extra_kw = Map::default();
-        for (name, value) in kwargs {
-            match def.params.iter().position(|p| p.name.id == name) {
-                Some(index) => {
-                    if set[index] {
-                        return Err(self.exc_inexact(
-                            ExcKind::TypeError,
-                            format!("{}() got multiple values for argument '{name}'", def.name),
-                        ));
-                    }
-                    put_slot(&mut frame, index, value);
-                    set[index] = true;
-                }
-                None if def.kwarg.is_some() => {
-                    extra_kw.insert(Key(Value::Str(name)), value);
-                }
-                None => {
-                    return Err(self.exc_inexact(
-                        ExcKind::TypeError,
-                        format!("{}() got an unexpected keyword argument '{name}'", def.name),
-                    ));
-                }
+        } else {
+            if let Some(receiver) = receiver {
+                args.insert(0, receiver);
             }
-        }
-        for i in 0..nparams {
-            if !set[i] {
-                match &func.defaults[i] {
-                    Some(value) => put_slot(&mut frame, i, value.clone()),
-                    None => {
-                        return Err(self.exc_inexact(
-                            ExcKind::TypeError,
-                            format!("{}() missing required argument: '{}'", def.name, def.params[i].name.id),
-                        ));
-                    }
-                }
-            }
-        }
-        let mut next = nparams;
-        if def.vararg.is_some() {
-            put_slot(&mut frame, next, Value::tuple(extra));
-            next += 1;
-        }
-        if def.kwarg.is_some() {
-            put_slot(&mut frame, next, Value::dict(extra_kw));
+            Self::bind_arguments(func, args, kwargs, &mut frame)?;
         }
         if self.stack.len() >= MAX_DEPTH {
             return unsupported("recursion depth beyond the native limit");
@@ -833,6 +844,62 @@ impl Interp {
         }
     }
 
+    fn bind_arguments(func: &Function, mut args: Vec<Value>, kwargs: Keywords, frame: &mut Frame) -> R<()> {
+        let def = &func.def;
+        let params = def.params.len();
+        let provided = args.len().min(def.positional);
+        let extra = args.split_off(provided);
+        if !extra.is_empty() && def.vararg.is_none() {
+            return Err(Self::exc_inexact(
+                ExcKind::TypeError,
+                format!("{}() takes {} positional arguments but more were given", def.name, def.positional),
+            ));
+        }
+        for (slot, arg) in frame.slots.iter_mut().zip(args) {
+            write_slot(slot, arg);
+        }
+        let mut extra_kw = Map::default();
+        for (name, value) in kwargs {
+            if let Some(index) = def.params.iter().position(|param| param.name.id == name) {
+                let slot =
+                    frame.slots.get_mut(index).ok_or_else(|| Ex::Unsupported("invalid parameter slot".into()))?;
+                if slot_is_bound(slot) {
+                    return Err(Self::exc_inexact(
+                        ExcKind::TypeError,
+                        format!("{}() got multiple values for argument '{name}'", def.name),
+                    ));
+                }
+                write_slot(slot, value);
+            } else if def.kwarg.is_some() {
+                extra_kw.insert(Key(Value::Str(name)), value);
+            } else {
+                return Err(Self::exc_inexact(
+                    ExcKind::TypeError,
+                    format!("{}() got an unexpected keyword argument '{name}'", def.name),
+                ));
+            }
+        }
+        for (slot, (param, default)) in frame.slots.iter_mut().zip(def.params.iter().zip(&func.defaults)).skip(provided)
+        {
+            if !slot_is_bound(slot) {
+                let Some(value) = default else {
+                    return Err(Self::exc_inexact(
+                        ExcKind::TypeError,
+                        format!("{}() missing required argument: '{}'", def.name, param.name.id),
+                    ));
+                };
+                write_slot(slot, value.clone());
+            }
+        }
+        if def.vararg.is_some() {
+            put_slot(frame, params, Value::tuple(extra));
+        }
+        if def.kwarg.is_some() {
+            put_slot(frame, params.saturating_add(usize::from(def.vararg.is_some())), Value::dict(extra_kw));
+        }
+        Ok(())
+    }
+
     // -------------------------------------------------------------- assignment
 
     pub fn assign(&mut self, target: &Expr, value: Value, f: &mut Frame) -> R<()> {
@@ -841,15 +908,13 @@ impl Interp {
                 self.store(name, value, f);
                 Ok(())
             }
-            Expr::Tuple(items) | Expr::List(items) => self.unpack(items, value, f),
+            Expr::Tuple(items) | Expr::List(items) => self.unpack(items, &value, f),
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
-                if let Expr::Slice(lo, hi, step) = &**index {
-                    let (lo, hi, step) = self.slice_parts(lo, hi, step, f)?;
-                    return self.set_slice(&obj, lo, hi, step, value);
+                match self.eval_subscript(index, f)? {
+                    Subscript::Index(index) => self.set_item(&obj, index, value),
+                    Subscript::Slice((lo, hi, step)) => self.set_slice(&obj, lo, hi, step, &value),
                 }
-                let index = self.eval(index, f)?;
-                self.set_item(&obj, index, value)
             }
             Expr::Attr(obj, name) => {
                 let obj = self.eval(obj, f)?;
@@ -859,54 +924,36 @@ impl Interp {
         }
     }
 
-    fn unpack(&mut self, targets: &[Expr], value: Value, f: &mut Frame) -> R<()> {
-        let items = match &value {
-            Value::Tuple(t) => t.to_vec(),
-            Value::List(l) => l.borrow().clone(),
-            _ => self.to_vec(&value)?,
+    fn unpack(&mut self, targets: &[Expr], value: &Value, f: &mut Frame) -> R<()> {
+        let mut items = self.collect_values(value)?;
+        let star = targets.iter().position(|target| matches!(target, Expr::Starred(_)));
+        let Some(star) = star else {
+            if items.len() != targets.len() {
+                let amount = if items.len() > targets.len() { "too many" } else { "not enough" };
+                return Err(Self::exc(
+                    ExcKind::ValueError,
+                    format!("{amount} values to unpack (expected {}, got {})", targets.len(), items.len()),
+                ));
+            }
+            return targets.iter().zip(items).try_for_each(|(target, item)| self.assign(target, item, f));
         };
-        let star = targets.iter().position(|t| matches!(t, Expr::Starred(_)));
-        match star {
-            None => {
-                if items.len() != targets.len() {
-                    let message = if items.len() > targets.len() {
-                        format!("too many values to unpack (expected {}, got {})", targets.len(), items.len())
-                    } else {
-                        format!("not enough values to unpack (expected {}, got {})", targets.len(), items.len())
-                    };
-                    return Err(self.exc(ExcKind::ValueError, message));
-                }
-                for (target, item) in targets.iter().zip(items) {
-                    self.assign(target, item, f)?;
-                }
-            }
-            Some(position) => {
-                let after = targets.len() - position - 1;
-                if items.len() < targets.len() - 1 {
-                    return Err(self.exc(
-                        ExcKind::ValueError,
-                        format!(
-                            "not enough values to unpack (expected at least {}, got {})",
-                            targets.len() - 1,
-                            items.len()
-                        ),
-                    ));
-                }
-                let mut items = items;
-                let tail = items.split_off(items.len() - after);
-                let middle = items.split_off(position);
-                for (target, item) in targets[..position].iter().zip(items) {
-                    self.assign(target, item, f)?;
-                }
-                if let Expr::Starred(inner) = &targets[position] {
-                    self.assign(inner, Value::list(middle), f)?;
-                }
-                for (target, item) in targets[position + 1..].iter().zip(tail) {
-                    self.assign(target, item, f)?;
-                }
-            }
+        let required = targets.len().saturating_sub(1);
+        if items.len() < required {
+            return Err(Self::exc(
+                ExcKind::ValueError,
+                format!("not enough values to unpack (expected at least {required}, got {})", items.len()),
+            ));
         }
-        Ok(())
+        let Some((head, [Expr::Starred(inner), tail @ ..])) = targets.split_at_checked(star) else {
+            return unsupported("invalid starred assignment");
+        };
+        let suffix = items.split_off(items.len().saturating_sub(tail.len()));
+        let middle = items.split_off(head.len());
+        for (target, item) in head.iter().zip(items) {
+            self.assign(target, item, f)?;
+        }
+        self.assign(inner, Value::list(middle), f)?;
+        tail.iter().zip(suffix).try_for_each(|(target, item)| self.assign(target, item, f))
     }
 
     fn aug_assign(&mut self, target: &Expr, op: BinOp, value: &Expr, f: &mut Frame) -> R<()> {
@@ -943,44 +990,29 @@ impl Interp {
     fn inplace(&mut self, op: BinOp, current: Value, rhs: Value) -> R<Value> {
         match (&current, op) {
             (Value::List(list), BinOp::Add) => {
-                let items = self.to_vec(&rhs)?;
+                let items = self.collect_values(&rhs)?;
                 list.borrow_mut().extend(items);
-                Ok(current)
             }
-            (Value::List(list), BinOp::Mul) => {
-                let Value::Int(n) = rhs else {
-                    return self.binop(op, current, rhs);
-                };
-                let mut l = list.borrow_mut();
-                let copy = l.clone();
-                l.clear();
-                for _ in 0..n.max(0) {
-                    l.extend(copy.iter().cloned());
-                }
-                drop(l);
-                Ok(current)
+            (Value::List(list), BinOp::Mul) if let Value::Int(n) = rhs => {
+                let count = usize::try_from(n.max(0)).map_err(|_| integer_overflow())?;
+                let items = repeat_items(&list.borrow(), count)?;
+                *list.borrow_mut() = items;
             }
             (Value::Set(set), BinOp::BitOr | BinOp::BitAnd | BinOp::Sub | BinOp::BitXor)
                 if matches!(rhs, Value::Set(_) | Value::FrozenSet(_)) =>
             {
-                let result = self.binop(op, current.clone(), rhs)?;
-                if let Value::Set(new) = result {
-                    let new = new.borrow().clone();
-                    *set.borrow_mut() = new;
+                if let Value::Set(new) = self.binop(op, current.clone(), rhs)? {
+                    let result = std::mem::take(&mut *new.borrow_mut());
+                    *set.borrow_mut() = result;
                 }
-                Ok(current)
             }
             (Value::Dict(dict), BinOp::BitOr) => {
                 let pairs = self.mapping_items(&rhs)?;
-                let mut d = dict.borrow_mut();
-                for (k, v) in pairs {
-                    d.map.insert(k, v);
-                }
-                drop(d);
-                Ok(current)
+                dict.borrow_mut().map.extend(pairs);
             }
-            _ => self.binop(op, current, rhs),
+            _ => return self.binop(op, current, rhs),
         }
+        Ok(current)
     }
 
     fn del_target(&mut self, target: &Expr, f: &mut Frame) -> R<()> {
@@ -994,12 +1026,10 @@ impl Interp {
             }
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
-                if let Expr::Slice(lo, hi, step) = &**index {
-                    let (lo, hi, step) = self.slice_parts(lo, hi, step, f)?;
-                    return self.del_slice(&obj, lo, hi, step);
+                match self.eval_subscript(index, f)? {
+                    Subscript::Index(index) => Self::del_item(&obj, &index),
+                    Subscript::Slice((lo, hi, step)) => Self::del_slice(&obj, lo, hi, step),
                 }
-                let index = self.eval(index, f)?;
-                self.del_item(&obj, &index)
             }
             _ => unsupported("del target"),
         }
@@ -1014,9 +1044,10 @@ impl Interp {
                 if let Some(v) = super::classes::call_special(self, value, "__bool__", Vec::new())? {
                     return match v {
                         Value::Bool(b) => Ok(b),
-                        other => {
-                            Err(self.type_error(format!("__bool__ should return bool, returned {}", other.type_name())))
-                        }
+                        other => Err(Self::type_error(format!(
+                            "__bool__ should return bool, returned {}",
+                            other.type_name()
+                        ))),
                     };
                 }
                 if super::classes::has_special(value, "__len__") {
@@ -1038,12 +1069,10 @@ impl Interp {
             }
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
-                if let Expr::Slice(lo, hi, step) = &**index {
-                    let (lo, hi, step) = self.slice_parts(lo, hi, step, f)?;
-                    return self.get_slice(&obj, lo, hi, step);
+                match self.eval_subscript(index, f)? {
+                    Subscript::Index(index) => self.get_item(&obj, &index),
+                    Subscript::Slice((lo, hi, step)) => Self::get_slice(&obj, lo, hi, step),
                 }
-                let index = self.eval(index, f)?;
-                self.get_item(&obj, &index)
             }
             Expr::Slice(..) => unsupported("slice objects"),
             Expr::Call(func, args) => self.eval_call(func, args, f),
@@ -1053,42 +1082,12 @@ impl Interp {
                 self.binop(*op, a, b)
             }
             Expr::Unary(op, operand) => {
-                let v = self.eval(operand, f)?;
-                match op {
-                    UnaryOp::Not => Ok(Value::Bool(!self.truthy(&v)?)),
-                    UnaryOp::Neg => match v {
-                        Value::Int(i) => {
-                            i.checked_neg().map(Value::Int).ok_or_else(|| Ex::Unsupported("integer overflow".into()))
-                        }
-                        Value::Bool(b) => Ok(Value::Int(-i64::from(b))),
-                        Value::Float(x) => Ok(Value::Float(-x)),
-                        other => Err(self.type_error(format!("bad operand type for unary -: '{}'", other.type_name()))),
-                    },
-                    UnaryOp::Pos => match v {
-                        Value::Int(_) | Value::Float(_) => Ok(v),
-                        Value::Bool(b) => Ok(Value::Int(i64::from(b))),
-                        other => Err(self.type_error(format!("bad operand type for unary +: '{}'", other.type_name()))),
-                    },
-                    UnaryOp::Invert => match v {
-                        Value::Int(i) => Ok(Value::Int(!i)),
-                        Value::Bool(b) => Ok(Value::Int(!i64::from(b))),
-                        other => Err(self.type_error(format!("bad operand type for unary ~: '{}'", other.type_name()))),
-                    },
-                }
+                let value = self.eval(operand, f)?;
+                self.unary(*op, value)
             }
-            Expr::And(a, b) => {
+            Expr::And(a, b) | Expr::Or(a, b) => {
                 let left = self.eval(a, f)?;
-                if !self.truthy(&left)? {
-                    return Ok(left);
-                }
-                self.eval(b, f)
-            }
-            Expr::Or(a, b) => {
-                let left = self.eval(a, f)?;
-                if self.truthy(&left)? {
-                    return Ok(left);
-                }
-                self.eval(b, f)
+                if self.truthy(&left)? == matches!(e, Expr::And(..)) { self.eval(b, f) } else { Ok(left) }
             }
             Expr::Compare(first, rest) => {
                 let mut left = self.eval(first, f)?;
@@ -1112,27 +1111,11 @@ impl Interp {
                 let values = self.eval_items(items, f)?;
                 let mut set = KeySet::default();
                 for v in values {
-                    set.insert(self.key(v)?);
+                    set.insert(Self::key(v)?);
                 }
                 Ok(Value::set(set))
             }
-            Expr::Dict(items) => {
-                let mut map = Map::default();
-                for (k, v) in items {
-                    if let Some(k) = k {
-                        let k = self.eval(k, f)?;
-                        let v = self.eval(v, f)?;
-                        let key = self.key(k)?;
-                        map.insert(key, v);
-                    } else {
-                        let other = self.eval(v, f)?;
-                        for (k, v) in self.mapping_items(&other)? {
-                            map.insert(k, v);
-                        }
-                    }
-                }
-                Ok(Value::dict(map))
-            }
+            Expr::Dict(items) => self.eval_dict(items, f),
             Expr::Starred(_) => unsupported("starred expression"),
             Expr::Comp(comp) => self.eval_comp(comp, f),
             Expr::FStr(parts) => {
@@ -1148,6 +1131,45 @@ impl Interp {
         }
     }
 
+    fn unary(&mut self, op: UnaryOp, value: Value) -> R<Value> {
+        use UnaryOp::{Invert, Neg, Not, Pos};
+        use Value::{Bool, Float, Int};
+        match (op, value) {
+            (Not, value) => Ok(Bool(!self.truthy(&value)?)),
+            (Neg, Int(n)) => n.checked_neg().map(Int).ok_or_else(integer_overflow),
+            (Neg, Bool(b)) => Ok(Int(if b { -1 } else { 0 })),
+            (Neg, Float(n)) => Ok(Float(-n)),
+            (Pos, value @ (Int(_) | Float(_))) => Ok(value),
+            (Pos, Bool(b)) => Ok(Int(i64::from(b))),
+            (Invert, Int(n)) => Ok(Int(!n)),
+            (Invert, Bool(b)) => Ok(Int(!i64::from(b))),
+            (op, other) => {
+                let symbol = match op {
+                    Neg => "-",
+                    Pos => "+",
+                    Invert => "~",
+                    Not => return unsupported("invalid unary operation"),
+                };
+                Err(Self::type_error(format!("bad operand type for unary {symbol}: '{}'", other.type_name())))
+            }
+        }
+    }
+
+    fn eval_dict(&mut self, items: &[(Option<Expr>, Expr)], f: &mut Frame) -> R<Value> {
+        let mut map = Map::default();
+        for (key, value) in items {
+            if let Some(key) = key {
+                let key = self.eval(key, f)?;
+                let value = self.eval(value, f)?;
+                map.insert(Self::key(key)?, value);
+            } else {
+                let other = self.eval(value, f)?;
+                map.extend(self.mapping_items(&other)?);
+            }
+        }
+        Ok(Value::dict(map))
+    }
+
     fn fstring(&mut self, parts: &[FPart], f: &mut Frame, out: &mut String) -> R<()> {
         for part in parts {
             match part {
@@ -1159,7 +1181,7 @@ impl Interp {
                     let value = self.eval(expr, f)?;
                     let value = match conversion {
                         Some('r') => Value::string(self.repr(&value)?),
-                        Some('s') => Value::string(self.to_str(&value)?),
+                        Some('s') => Value::string(self.str_value(&value)?),
                         Some('a') => Value::string(super::builtins::ascii_of(&self.repr(&value)?)),
                         _ => value,
                     };
@@ -1169,7 +1191,7 @@ impl Interp {
                             self.fstring(spec_parts, f, &mut spec_text)?;
                             out.push_str(&super::format::format_value(self, &value, &spec_text)?);
                         }
-                        None => out.push_str(&self.to_str(&value)?),
+                        None => out.push_str(&self.str_value(&value)?),
                     }
                 }
             }
@@ -1182,7 +1204,7 @@ impl Interp {
         for item in items {
             if let Expr::Starred(inner) = item {
                 let v = self.eval(inner, f)?;
-                out.extend(self.to_vec(&v)?);
+                out.extend(self.collect_values(&v)?);
             } else {
                 out.push(self.eval(item, f)?);
             }
@@ -1190,28 +1212,23 @@ impl Interp {
         Ok(out)
     }
 
-    fn slice_parts(
-        &mut self,
-        lo: &Option<Box<Expr>>,
-        hi: &Option<Box<Expr>>,
-        step: &Option<Box<Expr>>,
-        f: &mut Frame,
-    ) -> R<(Option<i64>, Option<i64>, Option<i64>)> {
-        let mut part = |this: &mut Self, e: &Option<Box<Expr>>| -> R<Option<i64>> {
-            match e {
-                None => Ok(None),
-                Some(e) => match this.eval(e, f)? {
-                    Value::None => Ok(None),
-                    Value::Int(i) => Ok(Some(i)),
-                    Value::Bool(b) => Ok(Some(i64::from(b))),
-                    _ => Err(this.type_error("slice indices must be integers or None or have an __index__ method")),
-                },
+    fn eval_subscript(&mut self, index: &Expr, f: &mut Frame) -> R<Subscript> {
+        match index {
+            Expr::Slice(lo, hi, step) => {
+                self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f).map(Subscript::Slice)
             }
+            index => self.eval(index, f).map(Subscript::Index),
+        }
+    }
+
+    fn slice_parts(&mut self, lo: Option<&Expr>, hi: Option<&Expr>, step: Option<&Expr>, f: &mut Frame) -> R<Slice> {
+        let mut part = |expr: Option<&Expr>| match expr.map(|e| self.eval(e, f)).transpose()? {
+            None | Some(Value::None) => Ok(None),
+            Some(value) => int_like(&value)
+                .map(Some)
+                .ok_or_else(|| Self::type_error("slice indices must be integers or None or have an __index__ method")),
         };
-        let lo = part(self, lo)?;
-        let hi = part(self, hi)?;
-        let step = part(self, step)?;
-        Ok((lo, hi, step))
+        Ok((part(lo)?, part(hi)?, part(step)?))
     }
 
     fn eval_call(&mut self, func: &Expr, args: &[Arg], f: &mut Frame) -> R<Value> {
@@ -1228,10 +1245,7 @@ impl Interp {
             {
                 // Plain method call: skip creating a bound method.
                 let (pos, kw) = self.eval_args(args, f)?;
-                let mut all = Vec::with_capacity(pos.len() + 1);
-                all.push(receiver);
-                all.extend(pos);
-                return self.call_function(&method, all, kw);
+                return self.invoke(&method, Some(receiver), pos, kw);
             }
             let (pos, kw) = self.eval_args(args, f)?;
             return super::builtins::call_method(self, receiver, name, pos, kw);
@@ -1239,7 +1253,7 @@ impl Interp {
         if args.is_empty()
             && let Expr::Name(n) = func
             && &*n.id == "super"
-            && matches!(n.var.get(), Var::Global(slot) if matches!(self.globals[slot as usize], Value::Undef))
+            && matches!(n.var.get(), Var::Global(slot) if matches!(self.globals.get(slot_index(slot)), Some(Value::Undef)))
         {
             let first = match f.slots.first() {
                 Some(Value::Cell(c)) => Some(c.borrow().clone()),
@@ -1253,7 +1267,7 @@ impl Interp {
         self.call(callee, pos, kw)
     }
 
-    fn eval_args(&mut self, args: &[Arg], f: &mut Frame) -> R<(Vec<Value>, Vec<(Rc<str>, Value)>)> {
+    fn eval_args(&mut self, args: &[Arg], f: &mut Frame) -> R<(Vec<Value>, Keywords)> {
         let mut pos = Vec::with_capacity(args.len());
         let mut kw = Vec::new();
         for arg in args {
@@ -1261,7 +1275,7 @@ impl Interp {
                 Arg::Pos(e) => pos.push(self.eval(e, f)?),
                 Arg::Star(e) => {
                     let v = self.eval(e, f)?;
-                    pos.extend(self.to_vec(&v)?);
+                    pos.extend(self.collect_values(&v)?);
                 }
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
@@ -1269,7 +1283,7 @@ impl Interp {
                     for (k, v) in self.mapping_items(&v)? {
                         match k.0 {
                             Value::Str(s) => kw.push((s, v)),
-                            _ => return Err(self.type_error("keywords must be strings")),
+                            _ => return Err(Self::type_error("keywords must be strings")),
                         }
                     }
                 }
@@ -1278,7 +1292,7 @@ impl Interp {
         Ok((pos, kw))
     }
 
-    pub fn call(&mut self, callee: Value, args: Vec<Value>, kwargs: Vec<(Rc<str>, Value)>) -> R<Value> {
+    pub fn call(&mut self, callee: Value, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
         match callee {
             Value::Func(func) => self.call_function(&func, args, kwargs),
             Value::Builtin(name) => super::builtins::call_builtin(self, name, args, kwargs),
@@ -1312,413 +1326,353 @@ impl Interp {
             Value::Class(class) => super::classes::instantiate(self, &class, args, kwargs),
             Value::Bound(bound) => {
                 let (receiver, func) = (bound.0.clone(), bound.1.clone());
-                let mut all = Vec::with_capacity(args.len() + 1);
-                all.push(receiver);
-                all.extend(args);
+                if let Value::Func(method) = func {
+                    return self.invoke(&method, Some(receiver), args, kwargs);
+                }
+                args.insert(0, receiver);
                 match func {
                     Value::Builtin(name) if name.starts_with("BaseException.") || name.starts_with("object.") => {
-                        super::classes::call_base_method(self, name, all, kwargs)
+                        super::classes::call_base_method(self, name, args, kwargs)
                     }
-                    other => self.call(other, all, kwargs),
+                    other => self.call(other, args, kwargs),
                 }
             }
-            Value::Instance(_) if super::classes::has_special(&callee, "__call__") => {
-                let class = match &callee {
-                    Value::Instance(i) => i.class.clone(),
-                    _ => unreachable!(),
-                };
-                let method = class.lookup("__call__").unwrap();
-                let mut all = Vec::with_capacity(args.len() + 1);
-                all.push(callee.clone());
-                all.extend(args);
-                self.call(method, all, kwargs)
+            Value::Instance(ref inst) if let Some(method) = inst.class.lookup("__call__") => {
+                if let Value::Func(method) = method {
+                    return self.invoke(&method, Some(callee), args, kwargs);
+                }
+                args.insert(0, callee);
+                self.call(method, args, kwargs)
             }
-            other => Err(self.type_error(format!("'{}' object is not callable", other.type_name()))),
+            other => Err(Self::type_error(format!("'{}' object is not callable", other.type_name()))),
         }
     }
 
     // -------------------------------------------------------------- comprehension & iteration
 
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
-        let first = self.eval(&comp.fors[0].iter, f)?;
-        let first = self.iter(&first)?;
-        let closure = self.capture(&comp.scope, f);
-        let frame = self.new_frame(&comp.scope, closure);
+        let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
+        let first = self.eval(&first.iter, f)?;
+        let first = self.iter_value(&first)?;
+        let closure = Self::capture(&comp.scope, f);
+        let frame = Self::new_frame(&comp.scope, closure);
         let mut state = GenState { comp: comp.clone(), frame, stack: vec![first] };
         match comp.kind {
-            CompKind::Gen => Ok(Value::Iter(Rc::new(RefCell::new(Iter::Gen(Box::new(state)))))),
+            CompKind::Gen => Ok(Self::make_iter(Iter::Gen(Box::new(state)))),
             CompKind::List => {
                 let mut out = Vec::new();
-                while self.gen_advance(&mut state)? {
-                    out.push(self.eval(&comp.elt, &mut state.frame)?);
+                while let Some(value) = self.gen_next(&mut state)? {
+                    out.push(value);
                 }
                 Ok(Value::list(out))
             }
             CompKind::Set => {
                 let mut out = KeySet::default();
-                while self.gen_advance(&mut state)? {
-                    let v = self.eval(&comp.elt, &mut state.frame)?;
-                    out.insert(self.key(v)?);
+                while let Some(value) = self.gen_next(&mut state)? {
+                    out.insert(Self::key(value)?);
                 }
                 Ok(Value::set(out))
             }
             CompKind::Dict => {
                 let mut out = Map::default();
-                let value_expr = comp.value.as_ref().unwrap();
-                while self.gen_advance(&mut state)? {
-                    let k = self.eval(&comp.elt, &mut state.frame)?;
-                    let v = self.eval(value_expr, &mut state.frame)?;
-                    out.insert(self.key(k)?, v);
+                let value_expr =
+                    comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
+                while let Some(key) = self.gen_next(&mut state)? {
+                    let value = self.eval(value_expr, &mut state.frame)?;
+                    out.insert(Self::key(key)?, value);
                 }
                 Ok(Value::dict(out))
             }
         }
     }
 
-    fn gen_advance(&mut self, g: &mut GenState) -> R<bool> {
-        let comp = g.comp.clone();
-        loop {
-            let Some(it) = g.stack.last().cloned() else {
-                return Ok(false);
+    fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
+        'advance: while let Some(it) = g.stack.last() {
+            let Some(item) = self.next(it)? else {
+                g.stack.pop();
+                continue;
             };
-            let level = g.stack.len() - 1;
-            match self.next(&it)? {
-                None => {
-                    g.stack.pop();
-                }
-                Some(item) => {
-                    let clause = &comp.fors[level];
-                    self.assign(&clause.target, item, &mut g.frame)?;
-                    let mut keep = true;
-                    for cond in &clause.ifs {
-                        let test = self.eval(cond, &mut g.frame)?;
-                        if !self.truthy(&test)? {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if !keep {
-                        continue;
-                    }
-                    if level + 1 < comp.fors.len() {
-                        let v = self.eval(&comp.fors[level + 1].iter, &mut g.frame)?;
-                        let it = self.iter(&v)?;
-                        g.stack.push(it);
-                        continue;
-                    }
-                    return Ok(true);
+            let level = g.stack.len().saturating_sub(1);
+            let Some([clause, rest @ ..]) = g.comp.fors.get(level..) else {
+                return unsupported("invalid comprehension level");
+            };
+            self.assign(&clause.target, item, &mut g.frame)?;
+            for cond in &clause.ifs {
+                let test = self.eval(cond, &mut g.frame)?;
+                if !self.truthy(&test)? {
+                    continue 'advance;
                 }
             }
+            let Some(next) = rest.first() else {
+                return self.eval(&g.comp.elt, &mut g.frame).map(Some);
+            };
+            let iterable = self.eval(&next.iter, &mut g.frame)?;
+            g.stack.push(self.iter_value(&iterable)?);
         }
+        Ok(None)
     }
 
-    pub fn make_iter(&self, iter: Iter) -> Value {
+    pub fn make_iter(iter: Iter) -> Value {
         Value::Iter(Rc::new(RefCell::new(iter)))
     }
 
     /// Return an iterator value for any iterable.
-    pub fn iter(&mut self, value: &Value) -> R<Value> {
-        let iter =
-            match value {
-                Value::Iter(_) => return Ok(value.clone()),
-                Value::List(l) => Iter::List(l.clone(), 0),
-                Value::Tuple(t) => Iter::Tuple(t.clone(), 0),
-                Value::Str(s) => Iter::Str(s.clone(), 0),
-                Value::Bytes(b) => Iter::Bytes(b.clone(), 0),
-                Value::Range(r) => Iter::Range(r.0, r.1, r.2),
-                Value::Dict(d) => {
-                    let len = d.borrow().map.len();
-                    Iter::Dict(d.clone(), 0, len, ViewKind::Keys)
+    pub fn iter_value(&mut self, value: &Value) -> R<Value> {
+        let iter = match value {
+            Value::Iter(_) => return Ok(value.clone()),
+            Value::List(list) => Iter::List(list.clone(), 0),
+            Value::Tuple(items) => Iter::Tuple(items.clone(), 0),
+            Value::Str(text) => Iter::Str(text.clone(), 0),
+            Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
+            Value::Range(range) => Iter::Range(range.0, range.1, range.2),
+            Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
+            Value::Set(set) => set_iter(&set.borrow())?,
+            Value::FrozenSet(set) => set_iter(set)?,
+            Value::Obj(obj) => match &**obj {
+                Obj::DictView(kind, dict) => dict_iter(dict, *kind),
+                Obj::File(_) => Iter::Lines(obj.clone()),
+                Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
+                Obj::Match(_) | Obj::Completed(_) | Obj::Stat(_) => {
+                    return Err(Self::type_error(format!("'{}' object is not iterable", obj.type_name())));
                 }
-                Value::Set(s) => {
-                    let items =
-                        set_order_checked(&s.borrow()).ok_or_else(|| Ex::Unsupported("set iteration order".into()))?;
-                    Iter::Values(items.into_iter())
-                }
-                Value::FrozenSet(s) => {
-                    let items = set_order_checked(s).ok_or_else(|| Ex::Unsupported("set iteration order".into()))?;
-                    Iter::Values(items.into_iter())
-                }
-                Value::Obj(obj) => match &**obj {
-                    Obj::DictView(kind, d) => {
-                        let len = d.borrow().map.len();
-                        Iter::Dict(d.clone(), 0, len, *kind)
-                    }
-                    Obj::File(_) => Iter::Lines(obj.clone()),
-                    Obj::Stream(0) => {
-                        let text = super::modules::read_stdin(self)?;
-                        let lines: Vec<Value> = split_lines_keep(&text).into_iter().map(Value::string).collect();
-                        Iter::Values(lines.into_iter())
-                    }
-                    Obj::Match(_) | Obj::Completed(_) | Obj::Stat(_) => {
-                        return Err(self.type_error(format!("'{}' object is not iterable", obj.type_name())));
-                    }
-                    _ => return unsupported(format!("iterating {}", obj.type_name())),
-                },
-                Value::Instance(_) => {
-                    return match super::classes::call_special(self, value, "__iter__", Vec::new())? {
-                        Some(Value::Instance(i)) if i.class.lookup("__next__").is_some() => {
-                            Ok(self.make_iter(Iter::User(Value::Instance(i))))
-                        }
-                        Some(it @ Value::Iter(_)) => Ok(it),
-                        Some(other) => match self.iter(&other) {
-                            Ok(_) if !matches!(other, Value::Iter(_)) => Err(self
-                                .type_error(format!("iter() returned non-iterator of type '{}'", other.type_name()))),
-                            r => r,
-                        },
-                        None if super::classes::has_special(value, "__getitem__") => {
-                            unsupported("iteration through __getitem__")
-                        }
-                        None => Err(self.type_error(format!("'{}' object is not iterable", value.type_name()))),
-                    };
-                }
-                other => {
-                    return Err(self.type_error(format!("'{}' object is not iterable", other.type_name())));
-                }
-            };
-        Ok(self.make_iter(iter))
+                _ => return unsupported(format!("iterating {}", obj.type_name())),
+            },
+            Value::Instance(_) => return self.user_iter(value),
+            other => return Err(Self::type_error(format!("'{}' object is not iterable", other.type_name()))),
+        };
+        Ok(Self::make_iter(iter))
+    }
+
+    fn user_iter(&mut self, value: &Value) -> R<Value> {
+        match super::classes::call_special(self, value, "__iter__", Vec::new())? {
+            Some(Value::Instance(instance)) if instance.class.lookup("__next__").is_some() => {
+                Ok(Self::make_iter(Iter::User(Value::Instance(instance))))
+            }
+            Some(it @ Value::Iter(_)) => Ok(it),
+            Some(other) => {
+                self.iter_value(&other)?;
+                Err(Self::type_error(format!("iter() returned non-iterator of type '{}'", other.type_name())))
+            }
+            None if super::classes::has_special(value, "__getitem__") => unsupported("iteration through __getitem__"),
+            None => Err(Self::type_error(format!("'{}' object is not iterable", value.type_name()))),
+        }
     }
 
     pub fn next(&mut self, it: &Value) -> R<Option<Value>> {
         let Value::Iter(cell) = it else {
-            return Err(self.type_error(format!("'{}' object is not an iterator", it.type_name())));
+            return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
         };
-        // Simple iterators advance in place.
-        {
+        let mut state = 'simple: {
             let mut state = cell.borrow_mut();
-            match &mut *state {
+            let value = match &mut *state {
                 Iter::List(list, index) => {
-                    let list = list.borrow();
-                    return Ok(if let Some(v) = list.get(*index) {
-                        *index += 1;
-                        Some(v.clone())
-                    } else {
-                        *index = usize::MAX;
-                        None
-                    });
+                    let value = list.borrow().get(*index).cloned();
+                    *index = if value.is_some() { index.saturating_add(1) } else { usize::MAX };
+                    value
                 }
-                Iter::Tuple(items, index) => {
-                    let v = items.get(*index).cloned();
-                    *index += 1;
-                    return Ok(v);
-                }
-                Iter::Values(items) => return Ok(items.next()),
-                Iter::Range(next, stop, step) => {
-                    if (*step > 0 && *next < *stop) || (*step < 0 && *next > *stop) {
-                        let v = *next;
-                        match next.checked_add(*step) {
-                            Some(n) => *next = n,
-                            None => *next = *stop,
-                        }
-                        return Ok(Some(Value::Int(v)));
+                Iter::Tuple(items, index) => indexed_next(items, index).cloned(),
+                Iter::Values(items) => items.next(),
+                Iter::Range(current, end, step) => {
+                    if !range_active(*current, *end, *step) {
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    let value = *current;
+                    *current = current.checked_add(*step).unwrap_or(*end);
+                    Some(Value::Int(value))
                 }
-                Iter::Str(s, pos) => {
-                    let Some(c) = s[*pos..].chars().next() else {
+                Iter::Str(text, pos) => {
+                    let Some(suffix) = text.get(*pos..) else {
+                        return unsupported("invalid string iterator position");
+                    };
+                    let Some(first) = suffix.chars().next() else {
                         return Ok(None);
                     };
-                    let start = *pos;
-                    *pos += c.len_utf8();
-                    return Ok(Some(Value::str(&s[start..*pos])));
+                    let width = first.len_utf8();
+                    *pos = pos.saturating_add(width);
+                    suffix.get(..width).map(Value::str)
                 }
-                Iter::Bytes(b, pos) => {
-                    let v = b.get(*pos).map(|&x| Value::Int(i64::from(x)));
-                    *pos += 1;
-                    return Ok(v);
+                Iter::StdinLines(text, pos) => {
+                    let line = text.get(*pos..).and_then(|text| text.split_inclusive('\n').next());
+                    line.map(|line| {
+                        *pos = pos.saturating_add(line.len());
+                        Value::str(line)
+                    })
                 }
-                Iter::Dict(d, index, len, kind) => {
-                    let d = d.borrow();
-                    if d.map.len() != *len {
+                Iter::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
+                Iter::Dict(dict, index, len, kind) => {
+                    let dict = dict.borrow();
+                    if dict.map.len() != *len {
                         *len = usize::MAX;
-                        drop(d);
-                        return Err(self.exc(ExcKind::RuntimeError, "dictionary changed size during iteration"));
+                        return Err(Self::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"));
                     }
-                    let Some((k, v)) = d.map.get_index(*index) else {
+                    let Some((key, value)) = dict.map.get_index(*index) else {
                         return Ok(None);
                     };
-                    *index += 1;
-                    return Ok(Some(match kind {
-                        ViewKind::Keys => k.0.clone(),
-                        ViewKind::Values => v.clone(),
-                        ViewKind::Items => Value::tuple(vec![k.0.clone(), v.clone()]),
-                    }));
+                    *index = index.saturating_add(1);
+                    Some(match kind {
+                        ViewKind::Keys => key.0.clone(),
+                        ViewKind::Values => value.clone(),
+                        ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
+                    })
                 }
                 Iter::Reversed(list, index) => {
-                    if *index == 0 {
+                    let Some(previous) = index.checked_sub(1) else {
                         return Ok(None);
-                    }
-                    *index -= 1;
-                    return Ok(list.borrow().get(*index).cloned());
+                    };
+                    *index = previous;
+                    list.borrow().get(previous).cloned()
                 }
-                Iter::Count(next, step) => {
-                    let v = *next;
-                    *next = next.checked_add(*step).ok_or_else(|| Ex::Unsupported("overflow".into()))?;
-                    return Ok(Some(Value::Int(v)));
+                Iter::Count(current, step) => {
+                    let value = *current;
+                    *current = current.checked_add(*step).ok_or_else(|| Ex::Unsupported("overflow".into()))?;
+                    Some(Value::Int(value))
                 }
-                Iter::Done => return Ok(None),
-                Iter::Running => {
-                    drop(state);
-                    return Err(self.exc(ExcKind::ValueError, "generator already executing"));
-                }
-                _ => {}
-            }
-        }
-        // Iterators that call back into the interpreter are taken out while they run.
-        let state = std::mem::replace(&mut *cell.borrow_mut(), Iter::Running);
-        let (result, state) = self.advance(state);
-        *cell.borrow_mut() = match (&result, state) {
-            (Ok(Some(_)), s) => s,
-            _ => Iter::Done,
+                Iter::Done => None,
+                Iter::Running => return Err(Self::exc(ExcKind::ValueError, "generator already executing")),
+                _ => break 'simple std::mem::replace(&mut *state, Iter::Running),
+            };
+            return Ok(value);
         };
+        // A Python callback may try to resume this iterator while it is running.
+        let result = match state {
+            Iter::Walk(walk) => {
+                let (result, next) = super::modules::walk_next(self, walk);
+                state = next;
+                result
+            }
+            _ => self.advance(&mut state),
+        };
+        *cell.borrow_mut() = if matches!(result, Ok(Some(_))) { state } else { Iter::Done };
         result
     }
 
-    fn advance(&mut self, state: Iter) -> (R<Option<Value>>, Iter) {
+    fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
-            Iter::Gen(mut g) => {
-                let result = match self.gen_advance(&mut g) {
-                    Ok(true) => {
-                        let comp = g.comp.clone();
-                        self.eval(&comp.elt, &mut g.frame).map(Some)
-                    }
-                    Ok(false) => Ok(None),
-                    Err(e) => Err(e),
-                };
-                (result, Iter::Gen(g))
-            }
+            Iter::Gen(g) => self.gen_next(g),
             Iter::Zip(iters, strict) => {
-                let mut items = Vec::with_capacity(iters.len());
-                for (i, it) in iters.iter().enumerate() {
-                    match self.next(it) {
-                        Ok(Some(v)) => items.push(v),
-                        Ok(None) => {
-                            if strict && i > 0 {
-                                return (unsupported("zip strict length mismatch"), Iter::Done);
-                            }
-                            if strict {
-                                for other in &iters[1..] {
-                                    match self.next(other) {
-                                        Ok(None) => {}
-                                        Ok(Some(_)) => return (unsupported("zip strict length mismatch"), Iter::Done),
-                                        Err(e) => return (Err(e), Iter::Done),
-                                    }
-                                }
-                            }
-                            return (Ok(None), Iter::Done);
-                        }
-                        Err(e) => return (Err(e), Iter::Done),
-                    }
-                }
                 if iters.is_empty() {
-                    return (Ok(None), Iter::Done);
+                    return Ok(None);
                 }
-                (Ok(Some(Value::tuple(items))), Iter::Zip(iters, strict))
+                Ok(self.next_many(iters, *strict)?.map(Value::tuple))
             }
-            Iter::Enumerate(inner, count) => match self.next(&inner) {
-                Ok(Some(v)) => (Ok(Some(Value::tuple(vec![Value::Int(count), v]))), Iter::Enumerate(inner, count + 1)),
-                other => (other, Iter::Done),
-            },
+            Iter::Enumerate(inner, count) => {
+                let Some(value) = self.next(inner)? else {
+                    return Ok(None);
+                };
+                let item = Value::tuple(vec![Value::Int(*count), value]);
+                if let Some(next) = count.checked_add(1) {
+                    *count = next;
+                } else {
+                    *state = Iter::EnumerateOverflow(inner.clone());
+                }
+                Ok(Some(item))
+            }
+            Iter::EnumerateOverflow(inner) => {
+                if self.next(inner)?.is_some() {
+                    Err(integer_overflow())
+                } else {
+                    Ok(None)
+                }
+            }
             Iter::Map(func, iters) => {
-                let mut args = Vec::with_capacity(iters.len());
-                for it in &iters {
-                    match self.next(it) {
-                        Ok(Some(v)) => args.push(v),
-                        Ok(None) => return (Ok(None), Iter::Done),
-                        Err(e) => return (Err(e), Iter::Done),
-                    }
-                }
-                let result = self.call(func.clone(), args, Vec::new()).map(Some);
-                (result, Iter::Map(func, iters))
+                let Some(args) = self.next_many(iters, false)? else {
+                    return Ok(None);
+                };
+                self.call(func.clone(), args, Vec::new()).map(Some)
             }
-            Iter::Filter(func, inner) => loop {
-                match self.next(&inner) {
-                    Ok(Some(v)) => {
-                        let keep = if matches!(func, Value::None) {
-                            self.truthy(&v)
-                        } else {
-                            match self.call(func.clone(), vec![v.clone()], Vec::new()) {
-                                Ok(r) => self.truthy(&r),
-                                Err(e) => Err(e),
-                            }
-                        };
-                        match keep {
-                            Ok(true) => return (Ok(Some(v)), Iter::Filter(func, inner)),
-                            Ok(false) => continue,
-                            Err(e) => return (Err(e), Iter::Done),
-                        }
+            Iter::Filter(func, inner) => {
+                while let Some(value) = self.next(inner)? {
+                    let keep = if matches!(func, Value::None) {
+                        self.truthy(&value)?
+                    } else {
+                        let test = self.call(func.clone(), vec![value.clone()], Vec::new())?;
+                        self.truthy(&test)?
+                    };
+                    if keep {
+                        return Ok(Some(value));
                     }
-                    other => return (other, Iter::Done),
                 }
-            },
-            Iter::Chain(iters, mut index) => loop {
-                let Some(source) = iters.get(index) else {
-                    return (Ok(None), Iter::Done);
-                };
-                let it = match self.iter(source) {
-                    Ok(it) => it,
-                    Err(e) => return (Err(e), Iter::Done),
-                };
-                match self.next(&it) {
-                    Ok(Some(v)) => {
-                        let mut iters = iters;
-                        iters[index] = it;
-                        return (Ok(Some(v)), Iter::Chain(iters, index));
+                Ok(None)
+            }
+            Iter::Chain(iters, index) => {
+                while let Some(source) = iters.get_mut(*index) {
+                    let it = self.iter_value(source)?;
+                    if let Some(value) = self.next(&it)? {
+                        *source = it;
+                        return Ok(Some(value));
                     }
-                    Ok(None) => index += 1,
-                    Err(e) => return (Err(e), Iter::Done),
+                    *index = index.saturating_add(1);
                 }
-            },
-            Iter::Islice(inner, mut position, next, stop, step) => loop {
-                if stop >= 0 && next >= stop {
-                    return (Ok(None), Iter::Done);
-                }
-                match self.next(&inner) {
-                    Ok(Some(v)) => {
-                        position += 1;
-                        if position - 1 == next {
-                            return (Ok(Some(v)), Iter::Islice(inner, position, next + step, stop, step));
-                        }
+                Ok(None)
+            }
+            Iter::Islice(inner, position, next, end, step) => {
+                while *end < 0 || *next < *end {
+                    let Some(value) = self.next(inner)? else {
+                        break;
+                    };
+                    let emit = *position == *next;
+                    *position = position.saturating_add(1);
+                    if emit {
+                        *next = next.checked_add(*step).ok_or_else(integer_overflow)?;
+                        return Ok(Some(value));
                     }
-                    other => return (other, Iter::Done),
                 }
-            },
+                Ok(None)
+            }
             Iter::Lines(obj) => {
-                let result = super::modules::file_readline(self, &obj);
-                match result {
-                    Ok(line) if line.is_empty() => (Ok(None), Iter::Done),
-                    Ok(line) => (Ok(Some(line_value(&obj, line))), Iter::Lines(obj)),
-                    Err(e) => (Err(e), Iter::Done),
-                }
+                let line = super::modules::file_readline(self, obj)?;
+                Ok((!line.is_empty()).then(|| line_value(obj, line)))
             }
-            Iter::Walk(state) => super::modules::walk_next(self, state),
-            Iter::User(obj) => match super::classes::call_special(self, &obj, "__next__", Vec::new()) {
-                Ok(Some(v)) => (Ok(Some(v)), Iter::User(obj)),
-                Ok(None) => {
-                    (Err(self.type_error(format!("'{}' object is not an iterator", obj.type_name()))), Iter::Done)
-                }
-                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => (Ok(None), Iter::Done),
-                Err(e) => (Err(e), Iter::User(obj)),
+            Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
+                Ok(Some(value)) => Ok(Some(value)),
+                Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
+                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => Ok(None),
+                Err(e) => Err(e),
             },
-            other => (unsupported("iterator state"), other),
+            _ => unsupported("iterator state"),
         }
     }
 
+    fn next_many(&mut self, iters: &[Value], strict: bool) -> R<Option<Vec<Value>>> {
+        let mut values = Vec::with_capacity(iters.len());
+        let mut iters = iters.iter();
+        while let Some(it) = iters.next() {
+            if let Some(value) = self.next(it)? {
+                values.push(value);
+                continue;
+            }
+            if strict {
+                if !values.is_empty() {
+                    return unsupported("zip strict length mismatch");
+                }
+                for other in iters {
+                    if self.next(other)?.is_some() {
+                        return unsupported("zip strict length mismatch");
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(values))
+    }
+
     /// Collect an iterable into a vector.
-    pub fn to_vec(&mut self, value: &Value) -> R<Vec<Value>> {
+    pub fn collect_values(&mut self, value: &Value) -> R<Vec<Value>> {
         match value {
             Value::List(l) => Ok(l.borrow().clone()),
             Value::Tuple(t) => Ok(t.to_vec()),
             Value::Range(r) => {
-                let (start, stop, step) = **r;
-                let n = range_len(start, stop, step);
+                let (start, end, step) = **r;
+                let n = range_len(start, end, step);
                 if n > 50_000_000 {
                     return unsupported("range too large to materialize");
                 }
-                Ok((0..n).map(|i| Value::Int(range_value(start, step, i) as i64)).collect())
+                let mut values = Vec::with_capacity(usize::try_from(n).map_err(|_| integer_overflow())?);
+                values.extend(range_iter(start, end, step).map(Value::Int));
+                Ok(values)
             }
             _ => {
-                let it = self.iter(value)?;
+                let it = self.iter_value(value)?;
                 let mut out = Vec::new();
                 while let Some(v) = self.next(&it)? {
                     out.push(v);
@@ -1729,74 +1683,52 @@ impl Interp {
     }
 
     /// Collect an iterable whose order the caller does not observe.
-    pub fn to_vec_unordered(&mut self, value: &Value) -> R<Vec<Value>> {
+    pub fn collect_unordered(&mut self, value: &Value) -> R<Vec<Value>> {
         match value {
             Value::Set(s) => Ok(s.borrow().iter().map(|k| k.0.clone()).collect()),
             Value::FrozenSet(s) => Ok(s.iter().map(|k| k.0.clone()).collect()),
-            _ => self.to_vec(value),
+            _ => self.collect_values(value),
         }
     }
 
-    pub fn key(&self, value: Value) -> R<Key> {
-        Key::new(value).map_err(|t| self.type_error(format!("unhashable type: '{t}'")))
+    pub fn key(value: Value) -> R<Key> {
+        Key::new(value).map_err(|t| Self::type_error(format!("unhashable type: '{t}'")))
     }
 
     pub fn mapping_items(&mut self, value: &Value) -> R<Vec<(Key, Value)>> {
-        if let Value::Dict(d) = value {
-            Ok(d.borrow().map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        } else {
-            let mut out = Vec::new();
-            for item in self.to_vec(value)? {
-                let pair = self.to_vec(&item)?;
-                if pair.len() != 2 {
-                    return Err(
-                        self.exc_inexact(ExcKind::ValueError, "dictionary update sequence element has wrong length")
-                    );
-                }
-                let mut pair = pair.into_iter();
-                let k = pair.next().unwrap();
-                let v = pair.next().unwrap();
-                out.push((self.key(k)?, v));
-            }
-            Ok(out)
+        if let Value::Dict(dict) = value {
+            return Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect());
         }
+        self.collect_values(value)?
+            .into_iter()
+            .map(|item| {
+                let Ok([key, value]) = <[Value; 2]>::try_from(self.collect_values(&item)?) else {
+                    return Err(Self::exc_inexact(
+                        ExcKind::ValueError,
+                        "dictionary update sequence element has wrong length",
+                    ));
+                };
+                Ok((Self::key(key)?, value))
+            })
+            .collect()
     }
 
     // -------------------------------------------------------------- conversions
 
-    pub fn to_str(&mut self, value: &Value) -> R<String> {
+    pub fn str_value(&mut self, value: &Value) -> R<String> {
         match value {
             Value::Str(s) => Ok(s.to_string()),
             Value::Exc(e) if !e.exact => unsupported("message of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() => match super::classes::to_str(self, value)? {
-                Some(s) => Ok(s),
-                None => Ok(e.text()),
-            },
+            Value::Exc(e) if e.class.is_some() => Ok(super::classes::to_str(self, value)?.unwrap_or_else(|| e.text())),
             Value::Exc(e) => Ok(e.text()),
-            Value::Instance(_) | Value::Class(_) | Value::Bound(_) => match super::classes::to_str(self, value)? {
-                Some(s) => Ok(s),
-                None => super::classes::repr(self, value),
-            },
+            Value::Instance(_) | Value::Class(_) | Value::Bound(_) => {
+                super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
+            }
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) if super::classes::contains_user_objects(value, 0) => {
                 self.repr(value)
             }
             Value::Bytes(_) => unsupported("str() of bytes emits BytesWarning-sensitive text"),
-            Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => {
-                unsupported("str() of an object with an address")
-            }
-            Value::Obj(o)
-                if matches!(
-                    &**o,
-                    Obj::File(_)
-                        | Obj::Hash(_)
-                        | Obj::Partial(..)
-                        | Obj::ItemGetter(_)
-                        | Obj::AttrGetter(_)
-                        | Obj::CsvWriter(_)
-                ) =>
-            {
-                unsupported("str() of an object with an address")
-            }
+            other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
         }
     }
@@ -1807,22 +1739,7 @@ impl Interp {
             Value::Exc(e) if e.class.is_some() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
             Value::Builtin("NotImplemented") => Ok("NotImplemented".into()),
-            Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => {
-                unsupported("repr() of an object with an address")
-            }
-            Value::Obj(o)
-                if matches!(
-                    &**o,
-                    Obj::File(_)
-                        | Obj::Hash(_)
-                        | Obj::Partial(..)
-                        | Obj::ItemGetter(_)
-                        | Obj::AttrGetter(_)
-                        | Obj::CsvWriter(_)
-                ) =>
-            {
-                unsupported("repr() of an object with an address")
-            }
+            other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) => {
@@ -1840,10 +1757,6 @@ impl Interp {
         }
     }
 
-    pub fn print_value(&mut self, value: &Value) -> R<String> {
-        self.to_str(value)
-    }
-
     pub fn write_stdout(&mut self, text: &str) {
         self.out.stdout(text.as_bytes());
     }
@@ -1854,236 +1767,154 @@ impl Interp {
 
     // -------------------------------------------------------------- operators
 
-    pub fn binop(&mut self, op: BinOp, a: Value, b: Value) -> R<Value> {
-        use Value::{Bool, Bytes, Dict, Float, FrozenSet, Int, List, Obj, Set, Str, Tuple};
-        let overflow = || Ex::Unsupported("integer overflow".into());
-        match (&a, &b) {
-            (Int(_) | Bool(_), Int(_) | Bool(_)) => {
-                let x = as_int(&a);
-                let y = as_int(&b);
-                return match op {
-                    BinOp::Add => x.checked_add(y).map(Int).ok_or_else(overflow),
-                    BinOp::Sub => x.checked_sub(y).map(Int).ok_or_else(overflow),
-                    BinOp::Mul => x.checked_mul(y).map(Int).ok_or_else(overflow),
-                    BinOp::FloorDiv | BinOp::Mod => {
-                        if y == 0 {
-                            return Err(self.exc(ExcKind::ZeroDivisionError, "division by zero"));
-                        }
-                        let (q, r) = floor_divmod(x, y).ok_or_else(overflow)?;
-                        Ok(Int(if op == BinOp::FloorDiv { q } else { r }))
-                    }
-                    BinOp::Div => {
-                        if y == 0 {
-                            return Err(self.exc(ExcKind::ZeroDivisionError, "division by zero"));
-                        }
-                        if x.unsigned_abs() > (1 << 53) || y.unsigned_abs() > (1 << 53) {
-                            return unsupported("inexact integer true division");
-                        }
-                        Ok(Float(x as f64 / y as f64))
-                    }
-                    BinOp::Pow => {
-                        if y < 0 {
-                            if x == 0 {
-                                return Err(self.exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
-                            }
-                            if x.unsigned_abs() > (1 << 53) {
-                                return unsupported("inexact power");
-                            }
-                            return Ok(Float((x as f64).powf(y as f64)));
-                        }
-                        let exp = u32::try_from(y).map_err(|_| overflow())?;
-                        x.checked_pow(exp).map(Int).ok_or_else(overflow)
-                    }
-                    BinOp::LShift => {
-                        if y < 0 {
-                            return Err(self.exc(ExcKind::ValueError, "negative shift count"));
-                        }
-                        if y >= 63 {
-                            return if x == 0 { Ok(Int(0)) } else { Err(overflow()) };
-                        }
-                        let r = x << y;
-                        if r >> y != x {
-                            return Err(overflow());
-                        }
-                        Ok(Int(r))
-                    }
-                    BinOp::RShift => {
-                        if y < 0 {
-                            return Err(self.exc(ExcKind::ValueError, "negative shift count"));
-                        }
-                        Ok(Int(x >> y.min(63)))
-                    }
-                    BinOp::BitAnd => {
-                        if let (Bool(p), Bool(q)) = (&a, &b) {
-                            return Ok(Bool(*p && *q));
-                        }
-                        Ok(Int(x & y))
-                    }
-                    BinOp::BitOr => {
-                        if let (Bool(p), Bool(q)) = (&a, &b) {
-                            return Ok(Bool(*p || *q));
-                        }
-                        Ok(Int(x | y))
-                    }
-                    BinOp::BitXor => {
-                        if let (Bool(p), Bool(q)) = (&a, &b) {
-                            return Ok(Bool(*p ^ *q));
-                        }
-                        Ok(Int(x ^ y))
-                    }
-                    BinOp::MatMul => Err(self.binop_type_error("@", &a, &b)),
-                };
+    pub fn binop(&mut self, op: BinOp, left: Value, right: Value) -> R<Value> {
+        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, Mod, Mul, Sub};
+        use Value::{Bool, Bytes, Dict, Float, FrozenSet, Int, List, Set, Str, Tuple};
+        if let (Some(lhs), Some(rhs)) = (int_like(&left), int_like(&right)) {
+            if matches!((&left, &right), (Bool(_), Bool(_))) && matches!(op, BitAnd | BitOr | BitXor) {
+                return Self::int_binop(op, lhs, rhs).map(|value| Bool(as_int(&value) != 0));
             }
-            (Int(_) | Bool(_) | Float(_), Int(_) | Bool(_) | Float(_)) => {
-                let x = as_float(&a)?;
-                let y = as_float(&b)?;
-                return match op {
-                    BinOp::Add => Ok(Float(x + y)),
-                    BinOp::Sub => Ok(Float(x - y)),
-                    BinOp::Mul => Ok(Float(x * y)),
-                    BinOp::Div => {
-                        if y == 0.0 {
-                            return Err(self.exc(ExcKind::ZeroDivisionError, "division by zero"));
-                        }
-                        Ok(Float(x / y))
-                    }
-                    BinOp::FloorDiv | BinOp::Mod => {
-                        if y == 0.0 {
-                            return Err(self.exc(ExcKind::ZeroDivisionError, "division by zero"));
-                        }
-                        let (q, r) = float_divmod(x, y);
-                        Ok(Float(if op == BinOp::FloorDiv { q } else { r }))
-                    }
-                    BinOp::Pow => {
-                        if x == 0.0 && y < 0.0 {
-                            return Err(self.exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
-                        }
-                        if x < 0.0 && y.fract() != 0.0 {
-                            return unsupported("complex result");
-                        }
-                        let r = x.powf(y);
-                        if r.is_infinite() && x.is_finite() && y.is_finite() {
-                            return Err(self.exc(ExcKind::OverflowError, "(34, 'Numerical result out of range')"));
-                        }
-                        Ok(Float(r))
-                    }
-                    _ => {
-                        let symbol = binop_symbol(op);
-                        Err(self.binop_type_error(symbol, &a, &b))
-                    }
-                };
-            }
-            _ => {}
+            return if op == BinOp::MatMul {
+                Err(Self::binop_type_error("@", &left, &right))
+            } else {
+                Self::int_binop(op, lhs, rhs)
+            };
         }
-        match (op, &a, &b) {
-            (BinOp::Add, Str(x), Str(y)) => {
-                let mut s = String::with_capacity(x.len() + y.len());
-                s.push_str(x);
-                s.push_str(y);
-                Ok(Value::string(s))
+        if matches!(left, Int(_) | Bool(_) | Float(_)) && matches!(right, Int(_) | Bool(_) | Float(_)) {
+            return Self::float_binop(op, &left, &right);
+        }
+        match (op, &left, &right) {
+            (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
+            (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
+            (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
+            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Rc::from([lhs.as_ref(), rhs.as_ref()].concat()))),
+            (Add, seq @ (Str(_) | List(_) | Tuple(_)), other) => {
+                let name = seq.type_name();
+                Err(Self::type_error(format!("can only concatenate {name} (not \"{}\") to {name}", other.type_name())))
             }
-            (BinOp::Add, Str(_), other) => {
-                Err(self.type_error(format!("can only concatenate str (not \"{}\") to str", other.type_name())))
+            (Mul, seq @ (Str(_) | List(_) | Tuple(_) | Bytes(_)), n @ (Int(_) | Bool(_)))
+            | (Mul, n @ (Int(_) | Bool(_)), seq @ (Str(_) | List(_) | Tuple(_) | Bytes(_)))
+                if !matches!((seq, n), (Bytes(_), Bool(_))) =>
+            {
+                repeat_sequence(seq, as_int(n))
             }
-            (BinOp::Add, List(x), List(y)) => {
-                let mut v = x.borrow().clone();
-                v.extend(y.borrow().iter().cloned());
-                Ok(Value::list(v))
+            (Mul, Str(_) | List(_) | Tuple(_), other) => {
+                Err(Self::type_error(format!("can't multiply sequence by non-int of type '{}'", other.type_name())))
             }
-            (BinOp::Add, List(_), other) => {
-                Err(self.type_error(format!("can only concatenate list (not \"{}\") to list", other.type_name())))
+            (Mod, Str(fmt), _) => super::format::percent_format(self, fmt, &right).map(Value::string),
+            (Div, _, _) if is_path(&left) || matches!(left, Str(_)) && is_path(&right) => {
+                super::modules::path_join(self, &left, &right)
             }
-            (BinOp::Add, Tuple(x), Tuple(y)) => {
-                let mut v = x.to_vec();
-                v.extend(y.iter().cloned());
-                Ok(Value::tuple(v))
-            }
-            (BinOp::Add, Tuple(_), other) => {
-                Err(self.type_error(format!("can only concatenate tuple (not \"{}\") to tuple", other.type_name())))
-            }
-            (BinOp::Add, Bytes(x), Bytes(y)) => {
-                let mut v = x.to_vec();
-                v.extend_from_slice(y);
-                Ok(Bytes(Rc::from(v)))
-            }
-            (BinOp::Mul, Str(s), Int(_) | Bool(_)) | (BinOp::Mul, Int(_) | Bool(_), Str(s)) => {
-                let n = if let Str(_) = &a { as_int(&b) } else { as_int(&a) };
-                let n = n.max(0) as usize;
-                if s.len().saturating_mul(n) > 1 << 30 {
-                    return unsupported("huge string");
-                }
-                Ok(Value::string(s.repeat(n)))
-            }
-            (BinOp::Mul, List(l), Int(_) | Bool(_)) | (BinOp::Mul, Int(_) | Bool(_), List(l)) => {
-                let n = if let List(_) = &a { as_int(&b) } else { as_int(&a) };
-                let items = l.borrow();
-                let mut out = Vec::with_capacity(items.len() * n.max(0) as usize);
-                for _ in 0..n.max(0) {
-                    out.extend(items.iter().cloned());
-                }
-                Ok(Value::list(out))
-            }
-            (BinOp::Mul, Tuple(t), Int(_) | Bool(_)) | (BinOp::Mul, Int(_) | Bool(_), Tuple(t)) => {
-                let n = if let Tuple(_) = &a { as_int(&b) } else { as_int(&a) };
-                let mut out = Vec::new();
-                for _ in 0..n.max(0) {
-                    out.extend(t.iter().cloned());
-                }
-                Ok(Value::tuple(out))
-            }
-            (BinOp::Mul, Bytes(s), Int(n)) | (BinOp::Mul, Int(n), Bytes(s)) => {
-                Ok(Bytes(Rc::from(s.repeat((*n).max(0) as usize))))
-            }
-            (BinOp::Mul, Str(_) | List(_) | Tuple(_), other) => {
-                Err(self.type_error(format!("can't multiply sequence by non-int of type '{}'", other.type_name())))
-            }
-            (BinOp::Mod, Str(fmt), _) => super::format::percent_format(self, fmt, &b).map(Value::string),
-            (BinOp::Div, Obj(o), _) if matches!(&**o, super::objects::Obj::Path(_)) => {
-                super::modules::path_join(self, &a, &b)
-            }
-            (BinOp::Div, Str(_), Obj(o)) if matches!(&**o, super::objects::Obj::Path(_)) => {
-                super::modules::path_join(self, &a, &b)
-            }
-            (
-                BinOp::BitOr | BinOp::BitAnd | BinOp::Sub | BinOp::BitXor,
-                Set(_) | FrozenSet(_),
-                Set(_) | FrozenSet(_),
-            ) => {
-                let x: KeySet = match &a {
-                    Set(s) => s.borrow().clone(),
-                    FrozenSet(s) => (**s).clone(),
-                    _ => unreachable!(),
+            (BitOr | BitAnd | Sub | BitXor, Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
+                let lhs = copy_set(&left)?;
+                let rhs = copy_set(&right)?;
+                let result = match op {
+                    BitOr => lhs.union(&rhs).cloned().collect(),
+                    BitAnd => lhs.intersection(&rhs).cloned().collect(),
+                    Sub => lhs.difference(&rhs).cloned().collect(),
+                    _ => lhs.symmetric_difference(&rhs).cloned().collect(),
                 };
-                let y: KeySet = match &b {
-                    Set(s) => s.borrow().clone(),
-                    FrozenSet(s) => (**s).clone(),
-                    _ => unreachable!(),
-                };
-                let result: KeySet = match op {
-                    BinOp::BitOr => x.union(&y).cloned().collect(),
-                    BinOp::BitAnd => x.intersection(&y).cloned().collect(),
-                    BinOp::Sub => x.difference(&y).cloned().collect(),
-                    _ => x.symmetric_difference(&y).cloned().collect(),
-                };
-                if let FrozenSet(_) = &a { Ok(FrozenSet(Rc::new(result))) } else { Ok(Value::set(result)) }
+                Ok(if matches!(left, FrozenSet(_)) { FrozenSet(Rc::new(result)) } else { Value::set(result) })
             }
-            (BinOp::BitOr, Dict(x), Dict(y)) => {
-                let mut map = x.borrow().map.clone();
-                for (k, v) in &y.borrow().map {
-                    map.insert(k.clone(), v.clone());
-                }
+            (BitOr, Dict(lhs), Dict(rhs)) => {
+                let mut map = lhs.borrow().map.clone();
+                map.extend(rhs.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())));
                 Ok(Value::dict(map))
             }
-            _ if super::classes::is_user(&a) || super::classes::is_user(&b) => super::classes::binop(self, op, a, b),
-            _ => Err(self.binop_type_error(binop_symbol(op), &a, &b)),
+            _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
+                super::classes::binop(self, op, left, right)
+            }
+            _ => Err(Self::binop_type_error(binop_symbol(op), &left, &right)),
         }
     }
 
-    fn binop_type_error(&self, symbol: &str, a: &Value, b: &Value) -> Ex {
+    fn int_binop(op: BinOp, lhs: i64, rhs: i64) -> R<Value> {
+        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, LShift, MatMul, Mod, Mul, Pow, RShift, Sub};
+        let value = match op {
+            Add => lhs.checked_add(rhs),
+            Sub => lhs.checked_sub(rhs),
+            Mul => lhs.checked_mul(rhs),
+            FloorDiv | Mod | Div if rhs == 0 => return Err(Self::exc(ExcKind::ZeroDivisionError, "division by zero")),
+            FloorDiv | Mod => floor_divmod(lhs, rhs).map(|(q, r)| if op == FloorDiv { q } else { r }),
+            Div => {
+                if !exact_float_int(lhs) || !exact_float_int(rhs) {
+                    return unsupported("inexact integer true division");
+                }
+                let lhs: f64 = lhs.as_();
+                let rhs: f64 = rhs.as_();
+                return Ok(Value::Float(lhs / rhs));
+            }
+            Pow if rhs < 0 => {
+                if lhs == 0 {
+                    return Err(Self::exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
+                }
+                if !exact_float_int(lhs) {
+                    return unsupported("inexact power");
+                }
+                let base: f64 = lhs.as_();
+                return Ok(Value::Float(base.powf(rhs.as_())));
+            }
+            Pow => u32::try_from(rhs).ok().and_then(|exponent| lhs.checked_pow(exponent)),
+            LShift | RShift => {
+                if rhs < 0 {
+                    return Err(Self::exc(ExcKind::ValueError, "negative shift count"));
+                }
+                if op == RShift {
+                    u32::try_from(rhs.min(63)).ok().and_then(|bits| lhs.checked_shr(bits))
+                } else if rhs >= 63 {
+                    (lhs == 0).then_some(0)
+                } else {
+                    let bits = u32::try_from(rhs).map_err(|_| integer_overflow())?;
+                    lhs.checked_shl(bits).filter(|shifted| shifted.checked_shr(bits) == Some(lhs))
+                }
+            }
+            BitAnd => Some(lhs & rhs),
+            BitOr => Some(lhs | rhs),
+            BitXor => Some(lhs ^ rhs),
+            MatMul => return unsupported("invalid integer operation"),
+        };
+        value.map(Value::Int).ok_or_else(integer_overflow)
+    }
+
+    fn float_binop(op: BinOp, left: &Value, right: &Value) -> R<Value> {
+        use BinOp::{Add, Div, FloorDiv, Mod, Mul, Pow, Sub};
+        let lhs = as_float(left)?;
+        let rhs = as_float(right)?;
+        let value = match op {
+            Add => lhs + rhs,
+            Sub => lhs - rhs,
+            Mul => lhs * rhs,
+            Div | FloorDiv | Mod if float_zero(rhs) => {
+                return Err(Self::exc(ExcKind::ZeroDivisionError, "division by zero"));
+            }
+            Div => lhs / rhs,
+            FloorDiv | Mod => {
+                let (quotient, remainder) = float_divmod(lhs, rhs);
+                if op == FloorDiv { quotient } else { remainder }
+            }
+            Pow => {
+                if float_zero(lhs) && rhs < 0.0 {
+                    return Err(Self::exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
+                }
+                if lhs < 0.0 && !float_zero(rhs.fract()) {
+                    return unsupported("complex result");
+                }
+                let power = lhs.powf(rhs);
+                if power.is_infinite() && lhs.is_finite() && rhs.is_finite() {
+                    return Err(Self::exc(ExcKind::OverflowError, "(34, 'Numerical result out of range')"));
+                }
+                power
+            }
+            _ => return Err(Self::binop_type_error(binop_symbol(op), left, right)),
+        };
+        Ok(Value::Float(value))
+    }
+
+    fn binop_type_error(symbol: &str, a: &Value, b: &Value) -> Ex {
         if matches!(a, Value::Obj(_)) || matches!(b, Value::Obj(_)) {
             return Ex::Unsupported(format!("operator {symbol} on library objects"));
         }
-        self.type_error(format!(
+        Self::type_error(format!(
             "unsupported operand type(s) for {symbol}: '{}' and '{}'",
             a.type_name(),
             b.type_name()
@@ -2107,24 +1938,19 @@ impl Interp {
                 if super::classes::is_user(a) || super::classes::is_user(b) {
                     return super::classes::rich_compare(self, op, a, b);
                 }
-                let ordering = self.order(a, b, op)?;
-                Ok(match ordering {
-                    None => false,
-                    Some(o) => match op {
-                        CmpOp::Lt => o.is_lt(),
-                        CmpOp::Le => o.is_le(),
-                        CmpOp::Gt => o.is_gt(),
-                        _ => o.is_ge(),
-                    },
-                })
+                Ok(self.order(a, b, op)?.is_some_and(|order| match op {
+                    CmpOp::Lt => order.is_lt(),
+                    CmpOp::Le => order.is_le(),
+                    CmpOp::Gt => order.is_gt(),
+                    _ => order.is_ge(),
+                }))
             }
         }
     }
 
     /// Total or partial ordering used by `<` and sorting. `None` for NaN comparisons.
-    pub fn order(&mut self, a: &Value, b: &Value, op: CmpOp) -> R<Option<std::cmp::Ordering>> {
+    pub fn order(&mut self, a: &Value, b: &Value, op: CmpOp) -> R<Option<Ordering>> {
         use Value::{Bool, Bytes, Float, FrozenSet, Func, Int, Iter, List, Obj, Set, Str, Tuple};
-        use std::cmp::Ordering;
         if super::classes::is_user(a) || super::classes::is_user(b) {
             return Ok(Some(if super::classes::rich_compare(self, CmpOp::Lt, a, b)? {
                 Ordering::Less
@@ -2135,63 +1961,42 @@ impl Interp {
             }));
         }
         match (a, b) {
-            (Int(x), Int(y)) => Ok(Some(x.cmp(y))),
+            (Int(lhs), Int(rhs)) => Ok(Some(lhs.cmp(rhs))),
             (Int(_) | Bool(_) | Float(_), Int(_) | Bool(_) | Float(_)) => {
-                if let (Some(x), Some(y)) = (int_like(a), int_like(b)) {
-                    return Ok(Some(x.cmp(&y)));
+                if let (Some(lhs), Some(rhs)) = (int_like(a), int_like(b)) {
+                    return Ok(Some(lhs.cmp(&rhs)));
                 }
-                let x = as_float(a)?;
-                let y = as_float(b)?;
-                Ok(x.partial_cmp(&y))
+                Ok(as_float(a)?.partial_cmp(&as_float(b)?))
             }
-            (Str(x), Str(y)) => Ok(Some(x.as_ref().cmp(y.as_ref()))),
-            (Bytes(x), Bytes(y)) => Ok(Some(x.as_ref().cmp(y.as_ref()))),
-            (List(_), List(_)) | (Tuple(_), Tuple(_)) => {
-                let x = match a {
-                    List(l) => l.borrow().clone(),
-                    Tuple(t) => t.to_vec(),
-                    _ => unreachable!(),
-                };
-                let y = match b {
-                    List(l) => l.borrow().clone(),
-                    Tuple(t) => t.to_vec(),
-                    _ => unreachable!(),
-                };
-                for (p, q) in x.iter().zip(y.iter()) {
-                    if p.is(q) || py_eq(p, q) {
-                        continue;
-                    }
-                    return self.order(p, q, op);
-                }
-                Ok(Some(x.len().cmp(&y.len())))
+            (Str(lhs), Str(rhs)) => Ok(Some(lhs.cmp(rhs))),
+            (Bytes(lhs), Bytes(rhs)) => Ok(Some(lhs.cmp(rhs))),
+            (List(lhs), List(rhs)) => {
+                let lhs = lhs.borrow().clone();
+                let rhs = rhs.borrow().clone();
+                self.order_sequence(&lhs, &rhs, op)
             }
+            (Tuple(lhs), Tuple(rhs)) => self.order_sequence(lhs, rhs, op),
             (Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
-                let x: Vec<Key> = match a {
-                    Set(s) => s.borrow().iter().cloned().collect(),
-                    FrozenSet(s) => s.iter().cloned().collect(),
-                    _ => unreachable!(),
-                };
-                let y: KeySet = match b {
-                    Set(s) => s.borrow().clone(),
-                    FrozenSet(s) => (**s).clone(),
-                    _ => unreachable!(),
-                };
-                let subset = x.iter().all(|k| y.contains(k));
-                let xs: KeySet = x.into_iter().collect();
-                let superset = y.iter().all(|k| xs.contains(k));
+                let lhs = copy_set(a)?;
+                let rhs = copy_set(b)?;
+                let subset = lhs.iter().all(|key| rhs.contains(key));
+                let superset = rhs.iter().all(|key| lhs.contains(key));
                 Ok(match op {
-                    CmpOp::Lt => (subset && xs.len() < y.len()).then_some(Ordering::Less),
+                    CmpOp::Lt => (subset && lhs.len() < rhs.len()).then_some(Ordering::Less),
                     CmpOp::Le => subset.then_some(Ordering::Less),
-                    CmpOp::Gt => (superset && xs.len() > y.len()).then_some(Ordering::Greater),
+                    CmpOp::Gt => (superset && lhs.len() > rhs.len()).then_some(Ordering::Greater),
                     _ => superset.then_some(Ordering::Greater),
                 })
             }
-            (Obj(x), Obj(y)) => match (&**x, &**y) {
-                (super::objects::Obj::Path(p), super::objects::Obj::Path(q)) => {
-                    Ok(Some(super::modules::path_parts(p).cmp(&super::modules::path_parts(q))))
+            (Obj(lhs), Obj(rhs)) => match (&**lhs, &**rhs) {
+                (super::objects::Obj::Path(lhs), super::objects::Obj::Path(rhs)) => {
+                    Ok(Some(super::modules::path_parts(lhs).cmp(&super::modules::path_parts(rhs))))
                 }
                 _ => unsupported("ordering library objects"),
             },
+            _ if matches!(a, Obj(_) | Iter(_) | Func(_)) || matches!(b, Obj(_) | Iter(_) | Func(_)) => {
+                unsupported("ordering library objects")
+            }
             _ => {
                 let symbol = match op {
                     CmpOp::Lt => "<",
@@ -2199,10 +2004,7 @@ impl Interp {
                     CmpOp::Gt => ">",
                     _ => ">=",
                 };
-                if matches!(a, Obj(_) | Iter(_) | Func(_)) || matches!(b, Obj(_) | Iter(_) | Func(_)) {
-                    return unsupported("ordering library objects");
-                }
-                Err(self.type_error(format!(
+                Err(Self::type_error(format!(
                     "'{symbol}' not supported between instances of '{}' and '{}'",
                     a.type_name(),
                     b.type_name()
@@ -2211,23 +2013,27 @@ impl Interp {
         }
     }
 
+    fn order_sequence(&mut self, lhs: &[Value], rhs: &[Value], op: CmpOp) -> R<Option<Ordering>> {
+        for (left, right) in lhs.iter().zip(rhs) {
+            if !(left.is(right) || py_eq(left, right)) {
+                return self.order(left, right, op);
+            }
+        }
+        Ok(Some(lhs.len().cmp(&rhs.len())))
+    }
+
     pub fn contains(&mut self, container: &Value, item: &Value) -> R<bool> {
         if let Value::Instance(_) = container {
             if let Some(r) = super::classes::call_special(self, container, "__contains__", vec![item.clone()])? {
                 return self.truthy(&r);
             }
-            let it = self.iter(container)?;
-            while let Some(v) = self.next(&it)? {
-                if v.is(item) || super::classes::rich_compare(self, CmpOp::Eq, &v, item)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+            let it = self.iter_value(container)?;
+            return self.iter_contains(&it, item, true);
         }
         if let Value::List(_) | Value::Tuple(_) = container
             && super::classes::is_user(item)
         {
-            let items = self.to_vec(container)?;
+            let items = self.collect_values(container)?;
             for v in &items {
                 if v.is(item) || super::classes::rich_compare(self, CmpOp::Eq, v, item)? {
                     return Ok(true);
@@ -2242,66 +2048,80 @@ impl Interp {
         Ok(found)
     }
 
+    fn iter_contains(&mut self, iter: &Value, item: &Value, user_equality: bool) -> R<bool> {
+        while let Some(value) = self.next(iter)? {
+            if value.is(item)
+                || if user_equality {
+                    super::classes::rich_compare(self, CmpOp::Eq, &value, item)?
+                } else {
+                    py_eq(&value, item)
+                }
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn contains_builtin(&mut self, container: &Value, item: &Value) -> R<bool> {
         match container {
             Value::Str(s) => match item {
                 Value::Str(sub) => Ok(s.contains(&**sub)),
-                other => Err(self
-                    .type_error(format!("'in <string>' requires string as left operand, not {}", other.type_name()))),
+                other => Err(Self::type_error(format!(
+                    "'in <string>' requires string as left operand, not {}",
+                    other.type_name()
+                ))),
             },
             Value::List(l) => Ok(l.borrow().iter().any(|v| v.is(item) || py_eq(v, item))),
             Value::Tuple(t) => Ok(t.iter().any(|v| v.is(item) || py_eq(v, item))),
             Value::Dict(d) => {
-                let key = self.key(item.clone())?;
+                let key = Self::key(item.clone())?;
                 Ok(d.borrow().map.contains_key(&key))
             }
             Value::Set(s) => {
-                let key = self.key(item.clone())?;
+                let key = Self::key(item.clone())?;
                 Ok(s.borrow().contains(&key))
             }
             Value::FrozenSet(s) => {
-                let key = self.key(item.clone())?;
+                let key = Self::key(item.clone())?;
                 Ok(s.contains(&key))
             }
             Value::Range(r) => {
-                let Some(x) = int_like(item) else {
+                let Some(needle) = int_like(item) else {
                     return Ok(false);
                 };
-                let (start, stop, step) = **r;
-                Ok(range_contains(start, stop, step, x))
+                let (start, end, step) = **r;
+                Ok(range_contains(start, end, step, needle))
             }
             Value::Bytes(b) => match item {
-                Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == &sub[..])),
-                Value::Int(x) => Ok(b.contains(&(*x as u8))),
-                _ => Err(self.type_error("a bytes-like object is required")),
+                Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_ref())),
+                Value::Int(needle) => {
+                    let byte = u8::try_from(*needle)
+                        .map_err(|_| Self::exc(ExcKind::ValueError, "byte must be in range(0, 256)"))?;
+                    Ok(b.contains(&byte))
+                }
+                _ => Err(Self::type_error("a bytes-like object is required")),
             },
             Value::Obj(o) => match &**o {
                 Obj::DictView(ViewKind::Keys, d) => {
-                    let key = self.key(item.clone())?;
+                    let key = Self::key(item.clone())?;
                     Ok(d.borrow().map.contains_key(&key))
                 }
                 Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| v.is(item) || py_eq(v, item))),
                 Obj::DictView(ViewKind::Items, d) => {
-                    let pair = self.to_vec(item)?;
-                    if pair.len() != 2 {
+                    let Ok([key, value]) = <[Value; 2]>::try_from(self.collect_values(item)?) else {
                         return Ok(false);
-                    }
-                    let key = self.key(pair[0].clone())?;
-                    Ok(d.borrow().map.get(&key).is_some_and(|v| py_eq(v, &pair[1])))
+                    };
+                    let key = Self::key(key)?;
+                    Ok(d.borrow().map.get(&key).is_some_and(|item| py_eq(item, &value)))
                 }
                 _ => unsupported("membership test on library object"),
             },
-            Value::Iter(_) => {
-                while let Some(v) = self.next(container)? {
-                    if v.is(item) || py_eq(&v, item) {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            other => {
-                Err(self.type_error(format!("argument of type '{}' is not a container or iterable", other.type_name())))
-            }
+            Value::Iter(_) => self.iter_contains(container, item, false),
+            other => Err(Self::type_error(format!(
+                "argument of type '{}' is not a container or iterable",
+                other.type_name()
+            ))),
         }
     }
 
@@ -2309,46 +2129,34 @@ impl Interp {
 
     pub fn get_item(&mut self, obj: &Value, index: &Value) -> R<Value> {
         if let Value::Instance(_) = obj {
-            return match super::classes::call_special(self, obj, "__getitem__", vec![index.clone()])? {
-                Some(v) => Ok(v),
-                None => Err(self.type_error(format!("'{}' object is not subscriptable", obj.type_name()))),
-            };
+            return super::classes::call_special(self, obj, "__getitem__", vec![index.clone()])?
+                .ok_or_else(|| Self::type_error(format!("'{}' object is not subscriptable", obj.type_name())));
         }
         if let Value::Class(_) = obj {
             return unsupported("class subscription");
         }
         match obj {
-            Value::List(l) => {
-                let l = l.borrow();
-                let i = self.seq_index(index, l.len(), "list")?;
-                Ok(l[i].clone())
+            Value::List(list) => Self::sequence_item(&list.borrow(), index, "list").cloned(),
+            Value::Tuple(tuple) => Self::sequence_item(tuple, index, "tuple").cloned(),
+            Value::Str(text) if text.is_ascii() => {
+                let pos = Self::seq_index(index, text.len(), "string")?;
+                text.get(pos..=pos).map(Value::str).ok_or_else(|| Ex::Unsupported("invalid string index".into()))
             }
-            Value::Tuple(t) => {
-                let i = self.seq_index(index, t.len(), "tuple")?;
-                Ok(t[i].clone())
+            Value::Str(text) => {
+                let chars: Vec<_> = text.chars().collect();
+                Self::sequence_item(&chars, index, "string").map(|character| Value::string(character.to_string()))
             }
-            Value::Str(s) => {
-                if s.is_ascii() {
-                    let i = self.seq_index(index, s.len(), "string")?;
-                    return Ok(Value::str(&s[i..=i]));
-                }
-                let chars: Vec<char> = s.chars().collect();
-                let i = self.seq_index(index, chars.len(), "string")?;
-                Ok(Value::string(chars[i].to_string()))
-            }
-            Value::Bytes(b) => {
-                let i = self.seq_index(index, b.len(), "index")?;
-                Ok(Value::Int(i64::from(b[i])))
-            }
-            Value::Range(r) => {
-                let (start, stop, step) = **r;
-                let n = usize::try_from(range_len(start, stop, step))
+            Value::Bytes(bytes) => Self::sequence_item(bytes, index, "index").map(|&byte| Value::Int(i64::from(byte))),
+            Value::Range(range) => {
+                let (start, end, step) = **range;
+                let len = usize::try_from(range_len(start, end, step))
                     .map_err(|_| Ex::Unsupported("range length exceeds native indexing".into()))?;
-                let i = self.seq_index(index, n, "range object")?;
-                Ok(Value::Int(range_value(start, step, i as i128) as i64))
+                let pos = Self::seq_index(index, len, "range object")?;
+                let pos = i128::try_from(pos).map_err(|_| integer_overflow())?;
+                i64::try_from(range_value(start, step, pos)).map(Value::Int).map_err(|_| integer_overflow())
             }
             Value::Dict(d) => {
-                let key = self.key(index.clone())?;
+                let key = Self::key(index.clone())?;
                 if let Some(v) = d.borrow().map.get(&key) {
                     return Ok(v.clone());
                 }
@@ -2360,7 +2168,7 @@ impl Interp {
                         Ok(v)
                     }
                     DictKind::Counter => Ok(Value::Int(0)),
-                    _ => Err(Ex::Py(Rc::new(ExcObj::new(ExcKind::KeyError, vec![index.clone()], true)))),
+                    _ => Err(py_error(ExcKind::KeyError, vec![index.clone()], true)),
                 }
             }
             Value::Obj(o) => match &**o {
@@ -2368,169 +2176,164 @@ impl Interp {
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
             Value::Type(_) | Value::Builtin(_) => unsupported("generic alias subscript"),
-            other => Err(self.type_error(format!("'{}' object is not subscriptable", other.type_name()))),
+            other => Err(Self::type_error(format!("'{}' object is not subscriptable", other.type_name()))),
         }
     }
 
-    fn seq_index(&self, index: &Value, len: usize, what: &str) -> R<usize> {
-        let i = match index {
-            Value::Int(i) => *i,
-            Value::Bool(b) => i64::from(*b),
-            other => {
-                return Err(self.type_error(format!(
-                    "{} indices must be integers or slices, not {}",
-                    if what == "string" { "string" } else { what },
-                    other.type_name()
-                )));
-            }
+    fn sequence_item<'a, T>(items: &'a [T], index: &Value, what: &str) -> R<&'a T> {
+        let pos = Self::seq_index(index, items.len(), what)?;
+        items.get(pos).ok_or_else(|| Ex::Unsupported("invalid sequence index".into()))
+    }
+
+    fn seq_index(index: &Value, len: usize, what: &str) -> R<usize> {
+        let Some(index) = int_like(index) else {
+            return Err(Self::type_error(format!(
+                "{what} indices must be integers or slices, not {}",
+                index.type_name()
+            )));
         };
-        let i = i128::from(i);
-        let adjusted = if i < 0 { i + len as i128 } else { i };
-        if adjusted < 0 || adjusted >= len as i128 {
-            return Err(self.exc(ExcKind::IndexError, format!("{what} index out of range")));
-        }
-        Ok(adjusted as usize)
+        usize::try_from(index.unsigned_abs())
+            .ok()
+            .and_then(|offset| if index < 0 { len.checked_sub(offset) } else { Some(offset) })
+            .filter(|&pos| pos < len)
+            .ok_or_else(|| Self::exc(ExcKind::IndexError, format!("{what} index out of range")))
     }
 
-    pub fn get_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
-        let step = step.unwrap_or(1);
-        if step == 0 {
-            return Err(self.exc(ExcKind::ValueError, "slice step cannot be zero"));
-        }
+    pub fn get_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
+        let step = Self::slice_step(step)?;
         match obj {
-            Value::List(l) => {
-                let l = l.borrow();
-                Ok(Value::list(slice_items(&l, lo, hi, step)))
+            Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
+            Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
+            Value::Bytes(bytes) => Ok(Value::Bytes(Rc::from(slice_items(bytes, lo, hi, step)))),
+            Value::Str(text) if text.is_ascii() && step == 1 => {
+                let (start, end, _) = slice_indices(text.len(), lo, hi, step);
+                text.get(contiguous_slice(start, end)?)
+                    .map(Value::str)
+                    .ok_or_else(|| Ex::Unsupported("invalid string slice".into()))
             }
-            Value::Tuple(t) => Ok(Value::tuple(slice_items(t, lo, hi, step))),
-            Value::Str(s) => {
-                if s.is_ascii() {
-                    let indices = slice_indices(s.len(), lo, hi, step);
-                    if step == 1 {
-                        let (a, b) = (indices.0 as usize, indices.1.max(indices.0) as usize);
-                        return Ok(Value::str(&s[a..b]));
-                    }
-                    let bytes = s.as_bytes();
-                    let out: String = slice_positions(indices, step).map(|i| bytes[i] as char).collect();
-                    return Ok(Value::string(out));
-                }
-                let chars: Vec<char> = s.chars().collect();
-                let indices = slice_indices(chars.len(), lo, hi, step);
-                let out: String = slice_positions(indices, step).map(|i| chars[i]).collect();
-                Ok(Value::string(out))
+            Value::Str(text) if text.is_ascii() => {
+                let bytes = slice_items(text.as_bytes(), lo, hi, step);
+                String::from_utf8(bytes).map(Value::string).map_err(|_| Ex::Unsupported("invalid ASCII slice".into()))
             }
-            Value::Bytes(b) => {
-                let indices = slice_indices(b.len(), lo, hi, step);
-                let out: Vec<u8> = slice_positions(indices, step).map(|i| b[i]).collect();
-                Ok(Value::Bytes(Rc::from(out)))
+            Value::Str(text) => {
+                let chars: Vec<_> = text.chars().collect();
+                Ok(Value::string(slice_items(&chars, lo, hi, step).into_iter().collect()))
             }
-            Value::Range(r) => {
-                let (start, stop, rstep) = **r;
-                let n = isize::try_from(range_len(start, stop, rstep))
-                    .map_err(|_| Ex::Unsupported("range length exceeds native slicing".into()))?
-                    as usize;
-                let (a, b, _) = slice_indices(n, lo, hi, step);
-                let overflow = |_| Ex::Unsupported("range slice exceeds native integers".into());
-                let new_start = i64::try_from(range_value(start, rstep, i128::from(a))).map_err(overflow)?;
-                let new_stop = i64::try_from(range_value(start, rstep, i128::from(b))).map_err(overflow)?;
-                let new_step = i64::try_from(i128::from(rstep) * i128::from(step)).map_err(overflow)?;
-                Ok(Value::Range(Rc::new((new_start, new_stop, new_step))))
+            Value::Range(range) => {
+                let (start, end, stride) = **range;
+                let overflow = || Ex::Unsupported("range slice exceeds native integers".into());
+                let len = usize::try_from(range_len(start, end, stride))
+                    .ok()
+                    .filter(|&len| isize::try_from(len).is_ok())
+                    .ok_or_else(|| Ex::Unsupported("range length exceeds native slicing".into()))?;
+                let (first, end, _) = slice_indices(len, lo, hi, step);
+                let first = i64::try_from(range_value(start, stride, i128::from(first))).map_err(|_| overflow())?;
+                let end = i64::try_from(range_value(start, stride, i128::from(end))).map_err(|_| overflow())?;
+                let step = stride.checked_mul(step).ok_or_else(overflow)?;
+                Ok(Value::Range(Rc::new((first, end, step))))
             }
-            Value::Obj(o) => unsupported(format!("slicing {}", o.type_name())),
-            other => Err(self.type_error(format!("'{}' object is not subscriptable", other.type_name()))),
+            Value::Obj(obj) => unsupported(format!("slicing {}", obj.type_name())),
+            other => Err(Self::type_error(format!("'{}' object is not subscriptable", other.type_name()))),
         }
+    }
+
+    fn slice_step(step: Option<i64>) -> R<i64> {
+        match step.unwrap_or(1) {
+            0 => Err(Self::exc(ExcKind::ValueError, "slice step cannot be zero")),
+            step => Ok(step),
+        }
+    }
+
+    fn list_assignment_index(index: &Value, len: usize) -> R<usize> {
+        Self::seq_index(index, len, "list").map_err(|error| match error {
+            Ex::Py(e) if e.kind == ExcKind::IndexError => {
+                Self::exc(ExcKind::IndexError, "list assignment index out of range")
+            }
+            other => other,
+        })
     }
 
     pub fn set_item(&mut self, obj: &Value, index: Value, value: Value) -> R<()> {
         if let Value::Instance(_) = obj {
             return match super::classes::call_special(self, obj, "__setitem__", vec![index, value])? {
                 Some(_) => Ok(()),
-                None => Err(self.type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
+                None => Err(Self::type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
             };
         }
         match obj {
-            Value::List(l) => {
-                let len = l.borrow().len();
-                let i = match self.seq_index(&index, len, "list") {
-                    Ok(i) => i,
-                    Err(Ex::Py(e)) if e.kind == ExcKind::IndexError => {
-                        return Err(self.exc(ExcKind::IndexError, "list assignment index out of range"));
-                    }
-                    Err(e) => return Err(e),
+            Value::List(list) => {
+                let mut list = list.borrow_mut();
+                let pos = Self::list_assignment_index(&index, list.len())?;
+                let Some(slot) = list.get_mut(pos) else {
+                    return unsupported("invalid list assignment index");
                 };
-                l.borrow_mut()[i] = value;
+                *slot = value;
                 Ok(())
             }
             Value::Dict(d) => {
-                let key = self.key(index)?;
+                let key = Self::key(index)?;
                 d.borrow_mut().map.insert(key, value);
                 Ok(())
             }
             Value::Obj(_) => unsupported("item assignment on library object"),
-            other => Err(self.type_error(format!("'{}' object does not support item assignment", other.type_name()))),
+            other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
         }
     }
 
-    fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: Value) -> R<()> {
+    fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
         let Value::List(l) = obj else {
             return match obj {
                 Value::Obj(_) => unsupported("slice assignment on library object"),
                 other => {
-                    Err(self.type_error(format!("'{}' object does not support item assignment", other.type_name())))
+                    Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name())))
                 }
             };
         };
-        let items = self.to_vec(&value)?;
+        let items = self.collect_values(value)?;
         let step = step.unwrap_or(1);
-        let len = l.borrow().len();
         if step != 1 {
             return unsupported("extended slice assignment");
         }
-        let (a, b, _) = slice_indices(len, lo, hi, 1);
-        let (a, b) = (a as usize, (b.max(a)) as usize);
-        l.borrow_mut().splice(a..b, items);
+        let mut list = l.borrow_mut();
+        let (start, end, _) = slice_indices(list.len(), lo, hi, 1);
+        list.splice(contiguous_slice(start, end)?, items);
         Ok(())
     }
 
-    fn del_item(&mut self, obj: &Value, index: &Value) -> R<()> {
+    fn del_item(obj: &Value, index: &Value) -> R<()> {
         match obj {
-            Value::List(l) => {
-                let len = l.borrow().len();
-                let i = match self.seq_index(index, len, "list") {
-                    Ok(i) => i,
-                    Err(Ex::Py(e)) if e.kind == ExcKind::IndexError => {
-                        return Err(self.exc(ExcKind::IndexError, "list assignment index out of range"));
-                    }
-                    Err(e) => return Err(e),
-                };
-                l.borrow_mut().remove(i);
+            Value::List(list) => {
+                let mut list = list.borrow_mut();
+                let pos = Self::list_assignment_index(index, list.len())?;
+                list.remove(pos);
                 Ok(())
             }
             Value::Dict(d) => {
-                let key = self.key(index.clone())?;
+                let key = Self::key(index.clone())?;
                 if d.borrow_mut().map.shift_remove(&key).is_none() {
-                    return Err(Ex::Py(Rc::new(ExcObj::new(ExcKind::KeyError, vec![index.clone()], true))));
+                    return Err(py_error(ExcKind::KeyError, vec![index.clone()], true));
                 }
                 Ok(())
             }
             Value::Obj(_) => unsupported("item deletion on library object"),
-            other => Err(self.type_error(format!("'{}' object doesn't support item deletion", other.type_name()))),
+            other => Err(Self::type_error(format!("'{}' object doesn't support item deletion", other.type_name()))),
         }
     }
 
-    fn del_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
+    fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
         let Value::List(l) = obj else {
             return unsupported("slice deletion");
         };
-        let step = step.unwrap_or(1);
-        if step == 0 {
-            return Err(self.exc(ExcKind::ValueError, "slice step cannot be zero"));
-        }
-        let len = l.borrow().len();
-        let indices = slice_indices(len, lo, hi, step);
-        let mut remove: Vec<usize> = slice_positions(indices, step).collect();
-        remove.sort_unstable();
+        let step = Self::slice_step(step)?;
         let mut list = l.borrow_mut();
+        let indices = slice_indices(list.len(), lo, hi, step);
+        if step == 1 {
+            let (start, end, _) = indices;
+            list.drain(contiguous_slice(start, end)?);
+            return Ok(());
+        }
+        let mut remove: Vec<_> = slice_positions(indices).collect();
+        remove.sort_unstable();
         for i in remove.into_iter().rev() {
             list.remove(i);
         }
@@ -2540,14 +2343,8 @@ impl Interp {
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {
         match obj {
             Value::Module(m) => super::modules::module_attr(self, m, name),
-            Value::Instance(inst) => {
-                let inst = inst.clone();
-                super::classes::instance_attr(self, obj, &inst, name)
-            }
-            Value::Class(c) => {
-                let c = c.clone();
-                super::classes::class_attr(self, &c, name)
-            }
+            Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),
+            Value::Class(class) => super::classes::class_attr(self, class, name),
             _ => super::builtins::get_attr(self, obj, name),
         }
     }
@@ -2566,6 +2363,16 @@ pub fn take_user_eq() -> bool {
     USER_EQ.with(|f| f.replace(false))
 }
 
+fn address_repr(value: &Value) -> bool {
+    match value {
+        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
+        Value::Obj(obj) => {
+            matches!(&**obj, Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_))
+        }
+        _ => false,
+    }
+}
+
 fn contains_opaque(value: &Value, depth: usize) -> bool {
     if depth > 50 {
         return true;
@@ -2573,31 +2380,68 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
     match value {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
         Value::Exc(e) => !e.exact,
-        Value::Obj(o) => matches!(
-            &**o,
-            Obj::File(_)
-                | Obj::Hash(_)
-                | Obj::Partial(..)
-                | Obj::ItemGetter(_)
-                | Obj::AttrGetter(_)
-                | Obj::CsvWriter(_)
-        ),
-        Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth + 1)),
-        Value::Tuple(t) => t.iter().any(|v| contains_opaque(v, depth + 1)),
-        Value::Dict(d) => {
-            d.borrow().map.iter().any(|(k, v)| contains_opaque(&k.0, depth + 1) || contains_opaque(v, depth + 1))
+        Value::Obj(o) => {
+            matches!(&**o, Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_))
         }
+        Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
+        Value::Tuple(t) => t.iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
+        Value::Dict(d) => d.borrow().map.iter().any(|(k, v)| {
+            contains_opaque(&k.0, depth.saturating_add(1)) || contains_opaque(v, depth.saturating_add(1))
+        }),
         Value::Set(s) => set_order_checked(&s.borrow()).is_none(),
         Value::FrozenSet(s) => set_order_checked(s).is_none(),
         _ => false,
     }
 }
 
+fn dict_iter(dict: &Rc<RefCell<Dict>>, kind: ViewKind) -> Iter {
+    Iter::Dict(dict.clone(), 0, dict.borrow().map.len(), kind)
+}
+
+fn set_iter(set: &KeySet) -> R<Iter> {
+    set_order_checked(set)
+        .map(|items| Iter::Values(items.into_iter()))
+        .ok_or_else(|| Ex::Unsupported("set iteration order".into()))
+}
+
+fn indexed_next<'a, T>(items: &'a [T], index: &mut usize) -> Option<&'a T> {
+    let value = items.get(*index);
+    *index = index.saturating_add(1);
+    value
+}
+
+fn slot_index(index: u32) -> usize {
+    usize::try_from(index).unwrap_or(usize::MAX)
+}
+
 fn put_slot(frame: &mut Frame, index: usize, value: Value) {
-    match &frame.slots[index] {
-        Value::Cell(cell) => *cell.borrow_mut() = value,
-        _ => frame.slots[index] = value,
+    if let Some(slot) = frame.slots.get_mut(index) {
+        write_slot(slot, value);
     }
+}
+
+fn slot_is_bound(slot: &Value) -> bool {
+    match slot {
+        Value::Cell(cell) => !matches!(*cell.borrow(), Value::Undef),
+        other => !matches!(other, Value::Undef),
+    }
+}
+
+fn write_slot(slot: &mut Value, value: Value) {
+    if let Value::Cell(cell) = slot {
+        *cell.borrow_mut() = value;
+    } else {
+        *slot = value;
+    }
+}
+
+fn range_iter(start: i64, end: i64, step: i64) -> impl Iterator<Item = i64> {
+    std::iter::successors(Some(start), move |current| current.checked_add(step))
+        .take_while(move |current| range_active(*current, end, step))
+}
+
+const fn range_active(current: i64, end: i64, step: i64) -> bool {
+    (step > 0 && current < end) || (step < 0 && current > end)
 }
 
 fn identity(a: &Value, b: &Value) -> R<bool> {
@@ -2619,11 +2463,7 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
 }
 
 pub fn as_int(v: &Value) -> i64 {
-    match v {
-        Value::Int(i) => *i,
-        Value::Bool(b) => i64::from(*b),
-        _ => 0,
-    }
+    int_like(v).unwrap_or_default()
 }
 
 fn int_like(v: &Value) -> Option<i64> {
@@ -2636,34 +2476,38 @@ fn int_like(v: &Value) -> Option<i64> {
 
 pub fn as_float(v: &Value) -> R<f64> {
     match v {
-        Value::Float(f) => Ok(*f),
-        Value::Int(i) => {
-            if i.unsigned_abs() > (1 << 53) {
-                return unsupported("inexact int to float conversion");
-            }
-            Ok(*i as f64)
-        }
-        Value::Bool(b) => Ok(i64::from(*b) as f64),
+        Value::Float(value) => Ok(*value),
+        Value::Int(value) if exact_float_int(*value) => Ok(value.as_()),
+        Value::Int(_) => unsupported("inexact int to float conversion"),
+        Value::Bool(value) => Ok(f64::from(u8::from(*value))),
         _ => unsupported("float conversion"),
     }
 }
 
+const fn exact_float_int(value: i64) -> bool {
+    value.unsigned_abs() <= (1 << 53)
+}
+
+fn float_zero(value: f64) -> bool {
+    value.classify() == std::num::FpCategory::Zero
+}
+
 pub fn floor_divmod(x: i64, y: i64) -> Option<(i64, i64)> {
     let q = x.checked_div(y)?;
-    let r = x % y;
-    if r != 0 && ((r < 0) != (y < 0)) { Some((q - 1, r + y)) } else { Some((q, r)) }
+    let r = x.checked_rem(y)?;
+    if r != 0 && (r < 0) != (y < 0) { Some((q.checked_sub(1)?, r.checked_add(y)?)) } else { Some((q, r)) }
 }
 
 pub fn float_divmod(x: f64, y: f64) -> (f64, f64) {
     let mut m = x % y;
     let mut div = (x - m) / y;
-    if m == 0.0 {
+    if float_zero(m) {
         m = 0.0_f64.copysign(y);
     } else if (y < 0.0) != (m < 0.0) {
         m += y;
         div -= 1.0;
     }
-    let floordiv = if div == 0.0 {
+    let floordiv = if float_zero(div) {
         0.0_f64.copysign(x / y)
     } else {
         let mut f = div.floor();
@@ -2675,7 +2519,45 @@ pub fn float_divmod(x: f64, y: f64) -> (f64, f64) {
     (floordiv, m)
 }
 
-fn binop_symbol(op: BinOp) -> &'static str {
+fn is_path(value: &Value) -> bool {
+    matches!(value, Value::Obj(obj) if matches!(&**obj, Obj::Path(_)))
+}
+
+fn copy_set(value: &Value) -> R<KeySet> {
+    match value {
+        Value::Set(set) => Ok(set.borrow().clone()),
+        Value::FrozenSet(set) => Ok((**set).clone()),
+        _ => unsupported("expected set operand"),
+    }
+}
+
+fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {
+    let count = usize::try_from(count.max(0)).map_err(|_| integer_overflow())?;
+    match seq {
+        Value::Str(text) => {
+            if text.len().saturating_mul(count) > 1 << 30 {
+                return unsupported("huge string");
+            }
+            Ok(Value::string(text.repeat(count)))
+        }
+        Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Rc::from(bytes))),
+        Value::List(list) => repeat_items(&list.borrow(), count).map(Value::list),
+        Value::Tuple(tuple) => repeat_items(tuple, count).map(Value::tuple),
+        _ => unsupported("invalid sequence repetition"),
+    }
+}
+
+fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {
+    let mut result = Vec::new();
+    if !items.is_empty() {
+        let size = items.len().checked_mul(count).ok_or_else(integer_overflow)?;
+        result.try_reserve_exact(size).map_err(|_| Ex::Unsupported("sequence repetition too large".into()))?;
+        result.extend(std::iter::repeat_n(items.iter().cloned(), count).flatten());
+    }
+    Ok(result)
+}
+
+const fn binop_symbol(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
@@ -2695,54 +2577,43 @@ fn binop_symbol(op: BinOp) -> &'static str {
 
 /// Normalize slice bounds like `CPython`'s `PySlice_AdjustIndices`.
 pub fn slice_indices(len: usize, lo: Option<i64>, hi: Option<i64>, step: i64) -> (i64, i64, i64) {
-    let len = len as i64;
-    let adjust = |v: i64, low: i64, high: i64| {
-        if v < 0 { (v + len).max(low) } else { v.min(high) }
-    };
-    let (start, stop) = if step > 0 {
-        (lo.map_or(0, |v| adjust(v, 0, len)), hi.map_or(len, |v| adjust(v, 0, len)))
+    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    let (lower, upper, first, last) = if step > 0 {
+        (0, len, 0, len)
     } else {
-        (lo.map_or(len - 1, |v| adjust(v, -1, len - 1)), hi.map_or(-1, |v| adjust(v, -1, len - 1)))
+        let end = len.saturating_sub(1);
+        (-1, end, end, -1)
     };
-    (start, stop, step)
+    let adjust = |value: i64| {
+        if value < 0 { value.saturating_add(len).max(lower) } else { value.min(upper) }
+    };
+    (lo.map_or(first, adjust), hi.map_or(last, adjust), step)
 }
 
-fn slice_positions((start, stop, _): (i64, i64, i64), step: i64) -> impl Iterator<Item = usize> {
-    let mut i = start;
-    std::iter::from_fn(move || {
-        if (step > 0 && i < stop) || (step < 0 && i > stop) {
-            let v = i as usize;
-            i += step;
-            Some(v)
-        } else {
-            None
-        }
-    })
+fn slice_positions((start, end, step): (i64, i64, i64)) -> impl Iterator<Item = usize> {
+    range_iter(start, end, step).filter_map(|pos| usize::try_from(pos).ok())
 }
 
-fn slice_items(items: &[Value], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<Value> {
+fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
+    let span = || Ex::Unsupported("invalid slice bounds".into());
+    let end = usize::try_from(end.max(start)).map_err(|_| span())?;
+    let start = usize::try_from(start).map_err(|_| span())?;
+    Ok(start..end)
+}
+
+fn slice_items<T: Clone>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
     let indices = slice_indices(items.len(), lo, hi, step);
-    if step == 1 {
-        let (a, b) = (indices.0 as usize, indices.1.max(indices.0) as usize);
-        return items[a..b].to_vec();
+    if step == 1
+        && let Ok(range) = contiguous_slice(indices.0, indices.1)
+        && let Some(slice) = items.get(range)
+    {
+        return slice.to_vec();
     }
-    slice_positions(indices, step).map(|i| items[i].clone()).collect()
+    slice_positions(indices).filter_map(|pos| items.get(pos).cloned()).collect()
 }
 
 pub fn split_lines_keep(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            out.push(text[start..=i].to_string());
-            start = i + 1;
-        }
-    }
-    if start < text.len() {
-        out.push(text[start..].to_string());
-    }
-    out
+    text.split_inclusive('\n').map(str::to_owned).collect()
 }
 
 fn line_value(obj: &Rc<Obj>, line: Vec<u8>) -> Value {

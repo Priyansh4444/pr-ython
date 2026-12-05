@@ -1,295 +1,265 @@
-//! json.loads / json.dumps with `CPython`'s exact output and error messages.
+//! json.loads / json.dumps with CPython-compatible output and errors.
 
-use super::builtins::{Kw, no_kw, take_kw};
+use super::builtins::{Kw, call_method, no_kw, sort_values, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::rc::Rc;
 
-// ------------------------------------------------------------------ decoding
-
 struct Decoder<'a> {
-    bytes: &'a [u8],
-    text: &'a str,
-    depth: usize,
+    doc: &'a str,
+    tail: &'a [u8],
     keys: HashSet<Rc<str>, foldhash::fast::RandomState>,
 }
 
-enum DErr {
-    /// JSONDecodeError(message, char position)
-    At(&'static str, usize),
-    Unsupported(String),
-}
-
-type DR<T> = Result<T, DErr>;
-
-fn is_ws(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+fn skip_ascii(mut text: &[u8], matches: impl Fn(u8) -> bool) -> &[u8] {
+    while let Some((&byte, tail)) = text.split_first() {
+        if !matches(byte) {
+            break;
+        }
+        text = tail;
+    }
+    text
 }
 
 impl<'a> Decoder<'a> {
-    fn skip_ws(&self, mut i: usize) -> usize {
-        while i < self.bytes.len() && is_ws(self.bytes[i]) {
-            i += 1;
+    const fn offset(&self, tail: &[u8]) -> usize {
+        self.doc.len().saturating_sub(tail.len())
+    }
+
+    fn text(&self, start: &[u8], end: &[u8]) -> R<&'a str> {
+        self.doc
+            .get(self.offset(start)..self.offset(end))
+            .ok_or_else(|| Ex::Unsupported("invalid JSON scan boundary".into()))
+    }
+
+    #[cold]
+    fn error_at(&self, message: &str, tail: &[u8]) -> Ex {
+        decode_error(self.doc, message, self.offset(tail))
+    }
+
+    fn error(&self, message: &str) -> Ex {
+        self.error_at(message, self.tail)
+    }
+
+    fn skip_space(&mut self) {
+        self.tail = skip_ascii(self.tail, |byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+    }
+
+    fn consume(&mut self, byte: u8) -> bool {
+        if let Some(tail) = self.tail.strip_prefix(&[byte]) {
+            self.tail = tail;
+            true
+        } else {
+            false
         }
-        i
     }
 
-    fn starts(&self, i: usize, word: &str) -> bool {
-        self.bytes[i..].starts_with(word.as_bytes())
-    }
-
-    /// Scan a value starting exactly at `i` (no leading whitespace skipping).
-    fn value(&mut self, i: usize) -> DR<(Value, usize)> {
-        let Some(&c) = self.bytes.get(i) else {
-            return Err(DErr::At("Expecting value", i));
+    fn value(&mut self, depth: usize) -> R<Value> {
+        let (literal, value) = match self.tail.first() {
+            Some(b'"') => return self.string().map(|text| Value::str(&text)),
+            Some(b'{' | b'[') if depth >= 400 => return unsupported("deeply nested JSON"),
+            Some(b'{') => {
+                return self
+                    .collection::<b'}', _>(Map::default(), |decoder, map| {
+                        let key = decoder.property()?;
+                        map.insert(key, decoder.value(depth.saturating_add(1))?);
+                        Ok(())
+                    })
+                    .map(Value::dict);
+            }
+            Some(b'[') => {
+                return self
+                    .collection::<b']', _>(Vec::new(), |decoder, array| {
+                        array.push(decoder.value(depth.saturating_add(1))?);
+                        Ok(())
+                    })
+                    .map(Value::list);
+            }
+            Some(b'n') => ("null", Value::None),
+            Some(b't') => ("true", Value::Bool(true)),
+            Some(b'f') => ("false", Value::Bool(false)),
+            Some(b'N') => ("NaN", Value::Float(f64::NAN)),
+            Some(b'I') => ("Infinity", Value::Float(f64::INFINITY)),
+            Some(b'-') if self.tail.starts_with(b"-Infinity") => ("-Infinity", Value::Float(f64::NEG_INFINITY)),
+            Some(b'-' | b'0'..=b'9') => return self.number(),
+            _ => return Err(self.error("Expecting value")),
         };
-        match c {
-            b'"' => {
-                let (s, end) = self.string(i + 1)?;
-                Ok((Value::str(&s), end))
-            }
-            b'{' => {
-                self.enter()?;
-                let r = self.object(i + 1);
-                self.depth -= 1;
-                r
-            }
-            b'[' => {
-                self.enter()?;
-                let r = self.array(i + 1);
-                self.depth -= 1;
-                r
-            }
-            b'n' if self.starts(i, "null") => Ok((Value::None, i + 4)),
-            b't' if self.starts(i, "true") => Ok((Value::Bool(true), i + 4)),
-            b'f' if self.starts(i, "false") => Ok((Value::Bool(false), i + 5)),
-            b'N' if self.starts(i, "NaN") => Ok((Value::Float(f64::NAN), i + 3)),
-            b'I' if self.starts(i, "Infinity") => Ok((Value::Float(f64::INFINITY), i + 8)),
-            b'-' if self.starts(i, "-Infinity") => Ok((Value::Float(f64::NEG_INFINITY), i + 9)),
-            b'-' | b'0'..=b'9' => self.number(i),
-            _ => Err(DErr::At("Expecting value", i)),
-        }
+        self.tail = self.tail.strip_prefix(literal.as_bytes()).ok_or_else(|| self.error("Expecting value"))?;
+        Ok(value)
     }
 
-    fn enter(&mut self) -> DR<()> {
-        self.depth += 1;
-        if self.depth > 400 {
-            return Err(DErr::Unsupported("deeply nested JSON".into()));
+    fn number(&mut self) -> R<Value> {
+        let text = self.tail;
+        let digits = text.strip_prefix(b"-").unwrap_or(text);
+        let integral = digits.strip_prefix(b"0").unwrap_or_else(|| skip_ascii(digits, |b| b.is_ascii_digit()));
+        if integral.len() == digits.len() {
+            return Err(self.error_at("Expecting value", text));
         }
-        Ok(())
-    }
-
-    fn number(&self, start: usize) -> DR<(Value, usize)> {
-        let ch = &self.bytes;
-        let digit = |i: usize| ch.get(i).is_some_and(u8::is_ascii_digit);
-        let mut i = start;
-        if ch[i] == b'-' {
-            i += 1;
+        let mut end = integral;
+        if let [b'.', first, ..] = end
+            && first.is_ascii_digit()
+        {
+            end = skip_ascii(end.get(1..).unwrap_or_default(), |b| b.is_ascii_digit());
         }
-        if ch.get(i) == Some(&b'0') {
-            i += 1;
-        } else if ch.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) {
-            while digit(i) {
-                i += 1;
-            }
-        } else {
-            return Err(DErr::At("Expecting value", start));
-        }
-        let mut is_float = false;
-        if ch.get(i) == Some(&b'.') && digit(i + 1) {
-            is_float = true;
-            i += 1;
-            while digit(i) {
-                i += 1;
-            }
-        }
-        if matches!(ch.get(i), Some(b'e' | b'E')) {
-            let mut j = i + 1;
-            if matches!(ch.get(j), Some(b'+' | b'-')) {
-                j += 1;
-            }
-            if digit(j) {
-                while digit(j) {
-                    j += 1;
-                }
-                is_float = true;
-                i = j;
-            }
-        }
-        let text = &self.text[start..i];
-        if is_float {
-            let f: f64 = text.parse().map_err(|_| DErr::Unsupported("float literal".into()))?;
-            Ok((Value::Float(f), i))
-        } else {
-            match text.parse::<i64>() {
-                Ok(n) => Ok((Value::Int(n), i)),
-                Err(_) => Err(DErr::Unsupported("integer beyond 64 bits".into())),
-            }
-        }
-    }
-
-    /// Scan UTF-8 spans directly. Only escaped strings need a temporary allocation.
-    fn string(&self, i: usize) -> DR<(Cow<'a, str>, usize)> {
-        let mut out = None::<String>;
-        let mut start = i;
-        loop {
-            let tail = &self.bytes[start..];
-            let delimiter = memchr::memchr2(b'"', b'\\', tail);
-            let span = &tail[..delimiter.unwrap_or(tail.len())];
-            if let Some(control) = span.iter().position(|&b| b < 0x20) {
-                return Err(DErr::At("Invalid control character at", start + control));
-            }
-            let Some(offset) = delimiter else {
-                return Err(DErr::At("Unterminated string starting at", i - 1));
+        if let [b'e' | b'E', exp @ ..] = end {
+            let exp = match exp {
+                [b'+' | b'-', digits @ ..] => digits,
+                _ => exp,
             };
-            let delim = start + offset;
-            let text = &self.text[start..delim];
-            if self.bytes[delim] == b'"' {
-                return Ok(match out {
-                    Some(mut decoded) => {
-                        decoded.push_str(text);
-                        (Cow::Owned(decoded), delim + 1)
-                    }
-                    None => (Cow::Borrowed(text), delim + 1),
-                });
+            let tail = skip_ascii(exp, |b| b.is_ascii_digit());
+            if tail.len() != exp.len() {
+                end = tail;
             }
-            let Some(&escaped) = self.bytes.get(delim + 1) else {
-                return Err(DErr::At("Unterminated string starting at", i - 1));
+        }
+        self.tail = end;
+        let token = self.text(text, end)?;
+        if integral.len() == end.len() {
+            token.parse::<i64>().map(Value::Int).map_err(|_| Ex::Unsupported("integer beyond 64 bits".into()))
+        } else {
+            token.parse::<f64>().map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
+        }
+    }
+
+    /// Borrow unescaped strings. Scan UTF-8 spans between ASCII delimiters.
+    fn string(&mut self) -> R<Cow<'a, str>> {
+        let quoted = self.tail;
+        self.consume(b'"');
+        let mut out = None::<String>;
+        loop {
+            let text = self.tail;
+            let end = memchr::memchr2(b'"', b'\\', text).unwrap_or(text.len());
+            let (span, tail) =
+                text.split_at_checked(end).ok_or_else(|| Ex::Unsupported("invalid JSON string boundary".into()))?;
+            if let Some(control) = span.iter().position(|&b| b < 0x20) {
+                let byte = self.offset(text).saturating_add(control);
+                return Err(decode_error(self.doc, "Invalid control character at", byte));
+            }
+            let span = self.text(text, tail)?;
+            self.tail = tail;
+            if self.consume(b'"') {
+                return Ok(out.map_or(Cow::Borrowed(span), |mut decoded| {
+                    decoded.push_str(span);
+                    Cow::Owned(decoded)
+                }));
+            }
+            let [b'\\', escape, ..] = tail else {
+                return Err(self.error_at("Unterminated string starting at", quoted));
+            };
+            self.tail = tail.get(1..).unwrap_or_default();
+            let escaped = if *escape == b'u' {
+                self.unicode_escape()?
+            } else {
+                let index = b"\"\\/bfnrt".iter().position(|code| code == escape);
+                let value = index
+                    .and_then(|index| b"\"\\/\x08\x0c\n\r\t".get(index))
+                    .ok_or_else(|| self.error_at("Invalid \\escape", tail))?;
+                self.tail = tail.get(2..).unwrap_or_default();
+                char::from(*value)
             };
             let decoded = out.get_or_insert_with(String::new);
-            decoded.push_str(text);
-            start = delim + 2;
-            let character = match escaped {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'/' => '/',
-                b'b' => '\u{8}',
-                b'f' => '\u{c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let mut code = self.hex4(delim + 1)?;
-                    start = delim + 6;
-                    if (0xd800..0xdc00).contains(&code) && self.bytes[start..].starts_with(b"\\u") {
-                        let low = self.hex4(start + 1)?;
-                        if (0xdc00..0xe000).contains(&low) {
-                            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                            start += 6;
-                        }
-                    }
-                    char::from_u32(code).ok_or_else(|| DErr::Unsupported("lone surrogate in JSON string".into()))?
-                }
-                _ => return Err(DErr::At("Invalid \\escape", delim)),
-            };
-            decoded.push(character);
+            decoded.push_str(span);
+            decoded.push(escaped);
         }
     }
 
-    /// `u` is the index of the 'u' in a \uXXXX escape.
-    fn hex4(&self, u: usize) -> DR<u32> {
-        if u + 4 >= self.bytes.len() {
-            return Err(DErr::At("Invalid \\uXXXX escape", u));
-        }
-        let mut code = 0;
-        for k in 1..=4 {
-            let Some(d) = char::from(self.bytes[u + k]).to_digit(16) else {
-                return Err(DErr::At("Invalid \\uXXXX escape", u));
-            };
-            code = code * 16 + d;
-        }
-        Ok(code)
+    fn unicode_escape(&mut self) -> R<char> {
+        let high = self.hex4()?;
+        let low = if (0xd800..0xdc00).contains(&high) && self.tail.starts_with(b"\\u") {
+            self.consume(b'\\');
+            Some(self.hex4()?)
+        } else {
+            None
+        };
+        char::decode_utf16(std::iter::once(high).chain(low))
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| Ex::Unsupported("lone surrogate in JSON string".into()))
     }
 
-    fn object(&mut self, i: usize) -> DR<(Value, usize)> {
-        let mut map = Map::default();
-        let mut j = self.skip_ws(i);
-        if self.bytes.get(j) == Some(&b'}') {
-            return Ok((Value::dict(map), j + 1));
+    fn hex4(&mut self) -> R<u16> {
+        let invalid = || self.error("Invalid \\uXXXX escape");
+        let (prefix, tail) = self.tail.split_at_checked(5).ok_or_else(invalid)?;
+        let [_, digits @ ..] = prefix else { return Err(invalid()) };
+        let value = digits
+            .iter()
+            .try_fold(0_u16, |value, &b| {
+                let digit = u16::try_from(char::from(b).to_digit(16)?).ok()?;
+                Some(value.wrapping_shl(4) | digit)
+            })
+            .ok_or_else(invalid)?;
+        self.tail = tail;
+        Ok(value)
+    }
+
+    fn collection<const CLOSE: u8, T>(
+        &mut self,
+        mut items: T,
+        mut add: impl FnMut(&mut Self, &mut T) -> R<()>,
+    ) -> R<T> {
+        self.tail = self.tail.get(1..).unwrap_or_default();
+        self.skip_space();
+        if self.consume(CLOSE) {
+            return Ok(items);
         }
         loop {
-            if self.bytes.get(j) != Some(&b'"') {
-                return Err(DErr::At("Expecting property name enclosed in double quotes", j));
+            add(self, &mut items)?;
+            self.skip_space();
+            if self.consume(CLOSE) {
+                return Ok(items);
             }
-            let (key, after) = self.string(j + 1)?;
-            let key = if let Some(interned) = self.keys.get(key.as_ref()) {
-                Rc::clone(interned)
-            } else {
-                let key = Rc::<str>::from(key.as_ref());
-                self.keys.insert(Rc::clone(&key));
-                key
-            };
-            j = self.skip_ws(after);
-            if self.bytes.get(j) != Some(&b':') {
-                return Err(DErr::At("Expecting ':' delimiter", j));
+            let comma = self.tail;
+            if !self.consume(b',') {
+                return Err(self.error("Expecting ',' delimiter"));
             }
-            j = self.skip_ws(j + 1);
-            let (value, after) = self.value(j)?;
-            map.insert(Key(Value::Str(key)), value);
-            j = self.skip_ws(after);
-            match self.bytes.get(j) {
-                Some(b'}') => return Ok((Value::dict(map), j + 1)),
-                Some(b',') => {
-                    let comma = j;
-                    j = self.skip_ws(j + 1);
-                    if self.bytes.get(j) == Some(&b'}') {
-                        return Err(DErr::At("Illegal trailing comma before end of object", comma));
-                    }
-                }
-                _ => return Err(DErr::At("Expecting ',' delimiter", j)),
+            self.skip_space();
+            if self.tail.first() == Some(&CLOSE) {
+                let message = if CLOSE == b'}' {
+                    "Illegal trailing comma before end of object"
+                } else {
+                    "Illegal trailing comma before end of array"
+                };
+                return Err(self.error_at(message, comma));
             }
         }
     }
 
-    fn array(&mut self, i: usize) -> DR<(Value, usize)> {
-        let mut items = Vec::new();
-        let mut j = self.skip_ws(i);
-        if self.bytes.get(j) == Some(&b']') {
-            return Ok((Value::list(items), j + 1));
+    fn property(&mut self) -> R<Key> {
+        if !self.tail.starts_with(b"\"") {
+            return Err(self.error("Expecting property name enclosed in double quotes"));
         }
-        loop {
-            let (value, after) = self.value(j)?;
-            items.push(value);
-            j = self.skip_ws(after);
-            match self.bytes.get(j) {
-                Some(b']') => return Ok((Value::list(items), j + 1)),
-                Some(b',') => {
-                    let comma = j;
-                    j = self.skip_ws(j + 1);
-                    if self.bytes.get(j) == Some(&b']') {
-                        return Err(DErr::At("Illegal trailing comma before end of array", comma));
-                    }
-                }
-                _ => return Err(DErr::At("Expecting ',' delimiter", j)),
-            }
+        let (name, keys) = (self.string()?, &mut self.keys);
+        let name = keys.get(name.as_ref()).cloned().unwrap_or_else(|| {
+            let name = Rc::<str>::from(name.as_ref());
+            keys.insert(name.clone());
+            name
+        });
+        self.skip_space();
+        if !self.consume(b':') {
+            return Err(self.error("Expecting ':' delimiter"));
         }
+        self.skip_space();
+        Ok(Key(Value::Str(name)))
     }
 }
 
 fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
-    let mut pos = 0;
-    let mut lineno = 1;
-    let mut colno = 1;
-    for (_, ch) in text.char_indices().take_while(|(index, _)| *index < byte) {
-        pos += 1;
-        if ch == '\n' {
-            lineno += 1;
-            colno = 1;
-        } else {
-            colno += 1;
-        }
-    }
+    let prefix = text.get(..byte).unwrap_or_default();
+    let pos = prefix.chars().count();
+    let lineno = memchr::memchr_iter(b'\n', prefix.as_bytes()).count().saturating_add(1);
+    let colno = prefix.rsplit('\n').next().unwrap_or_default().chars().count().saturating_add(1);
     let full = format!("{message}: line {lineno} column {colno} (char {pos})");
     let mut obj = ExcObj::new(ExcKind::JSONDecodeError, vec![Value::string(full)], true);
+    let int = |n| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
     obj.attrs = vec![
         ("msg", Value::str(message)),
         ("doc", Value::str(text)),
-        ("pos", Value::Int(i64::from(pos))),
-        ("lineno", Value::Int(i64::from(lineno))),
-        ("colno", Value::Int(i64::from(colno))),
+        ("pos", int(pos)),
+        ("lineno", int(lineno)),
+        ("colno", int(colno)),
     ];
     Ex::Py(Rc::new(obj))
 }
@@ -298,20 +268,14 @@ pub fn loads_str(text: &str) -> R<Value> {
     if text.starts_with('\u{feff}') {
         return Err(decode_error(text, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
     }
-    let mut d = Decoder { bytes: text.as_bytes(), text, depth: 0, keys: HashSet::default() };
-    let start = d.skip_ws(0);
-    let result = d.value(start).and_then(|(v, end)| {
-        let end = d.skip_ws(end);
-        if end == d.bytes.len() { Ok(v) } else { Err(DErr::At("Extra data", end)) }
-    });
-    match result {
-        Ok(v) => Ok(v),
-        Err(DErr::At(message, pos)) => Err(decode_error(d.text, message, pos)),
-        Err(DErr::Unsupported(m)) => Err(Ex::Unsupported(m)),
-    }
+    let mut decoder = Decoder { doc: text, tail: text.as_bytes(), keys: HashSet::default() };
+    decoder.skip_space();
+    let value = decoder.value(0)?;
+    decoder.skip_space();
+    if decoder.tail.is_empty() { Ok(value) } else { Err(decoder.error("Extra data")) }
 }
 
-pub fn loads(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn loads(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if args.len() > 1 {
         return unsupported("extra positional arguments for json.loads");
     }
@@ -328,136 +292,149 @@ pub fn loads(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match s {
         Some(Value::Str(s)) => loads_str(&s),
         Some(Value::Bytes(b)) => match std::str::from_utf8(&b) {
-            Ok(s) if !s.starts_with('\u{feff}') && (b.len() < 2 || (b[0] != 0 && b[1] != 0)) => loads_str(s),
+            Ok(s) if !s.starts_with('\u{feff}') && !matches!(&*b, [0, _, ..] | [_, 0, ..]) => loads_str(s),
             _ => unsupported("json.loads of non-UTF-8 bytes"),
         },
-        Some(other) => Err(interp.exc(
+        Some(other) => Err(Interp::exc(
             ExcKind::TypeError,
             format!("the JSON object must be str, bytes or bytearray, not {}", other.type_name()),
         )),
-        None => Err(interp.exc_inexact(ExcKind::TypeError, "loads() missing 1 required positional argument: 's'")),
+        None => Err(Interp::exc_inexact(ExcKind::TypeError, "loads() missing 1 required positional argument: 's'")),
     }
 }
 
-// ------------------------------------------------------------------ encoding
+enum InvalidKeys {
+    Skip,
+    Error,
+}
 
 pub struct Options {
     indent: Option<String>,
-    item_sep: String,
-    key_sep: String,
+    item_sep: Rc<str>,
+    key_sep: Rc<str>,
     sort_keys: bool,
     ensure_ascii: bool,
     allow_nan: bool,
-    skipkeys: bool,
+    invalid_keys: InvalidKeys,
     default: Option<Value>,
 }
 
 pub fn options(interp: &mut Interp, kw: &mut Kw) -> R<Options> {
     let indent = match take_kw(kw, "indent") {
         None | Some(Value::None) => None,
-        Some(Value::Int(n)) if n <= 1024 => Some(" ".repeat(n.max(0) as usize)),
+        Some(Value::Int(n)) if n <= 1024 => Some(" ".repeat(usize::try_from(n.max(0)).unwrap_or(0))),
         Some(Value::Str(s)) => Some(s.to_string()),
         Some(_) => return unsupported("json indent type"),
     };
-    let (mut item_sep, mut key_sep) = if indent.is_some() { (",", ": ") } else { (", ", ": ") };
-    let separators = take_kw(kw, "separators");
-    let seps;
-    if let Some(sep) = &separators
-        && !matches!(sep, Value::None)
-    {
-        seps = interp.to_vec(sep)?;
-        match seps.as_slice() {
-            [Value::Str(a), Value::Str(b)] => {
-                item_sep = a;
-                key_sep = b;
-            }
-            _ => return unsupported("json separators"),
-        }
-    }
+    let present = |value: &Value| !matches!(value, Value::None);
+    let (item_sep, key_sep) = if let Some(sep) = take_kw(kw, "separators").filter(present) {
+        let values = interp.collect_values(&sep)?;
+        let [Value::Str(item), Value::Str(key)] = values.as_slice() else { return unsupported("json separators") };
+        (item.clone(), key.clone())
+    } else {
+        (Rc::from(if indent.is_some() { "," } else { ", " }), Rc::from(": "))
+    };
     let flag = |kw: &mut Kw, name: &str, default: bool| take_kw(kw, name).map_or(default, |v| v.truthy());
     let sort_keys = flag(kw, "sort_keys", false);
     let ensure_ascii = flag(kw, "ensure_ascii", true);
     let allow_nan = flag(kw, "allow_nan", true);
-    let skipkeys = flag(kw, "skipkeys", false);
+    let invalid_keys = if flag(kw, "skipkeys", false) { InvalidKeys::Skip } else { InvalidKeys::Error };
     if !flag(kw, "check_circular", true) {
         return unsupported("check_circular=False");
     }
-    let default = take_kw(kw, "default").filter(|v| !matches!(v, Value::None));
-    if take_kw(kw, "cls").is_some_and(|v| !matches!(v, Value::None)) {
+    let default = take_kw(kw, "default").filter(present);
+    if take_kw(kw, "cls").as_ref().is_some_and(present) {
         return unsupported("json cls");
     }
-    Ok(Options {
-        indent,
-        item_sep: item_sep.to_string(),
-        key_sep: key_sep.to_string(),
-        sort_keys,
-        ensure_ascii,
-        allow_nan,
-        skipkeys,
-        default,
-    })
+    Ok(Options { indent, item_sep, key_sep, sort_keys, ensure_ascii, allow_nan, invalid_keys, default })
 }
 
 pub fn encode_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if ensure_ascii && (c as u32) > 0x7e => {
-                let mut buf = [0u16; 2];
-                for unit in c.encode_utf16(&mut buf) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        let escape = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\u{8}' => "\\b",
+            '\u{c}' => "\\f",
+            '\0'..='\u{1f}' => "",
+            c if ensure_ascii && c > '\u{7e}' => "",
+            _ => continue,
+        };
+        out.push_str(s.get(start..i).unwrap_or_default());
+        if escape.is_empty() {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
             }
-            c => out.push(c),
+        } else {
+            out.push_str(escape);
         }
+        start = i.saturating_add(c.len_utf8());
     }
+    out.push_str(s.get(start..).unwrap_or_default());
     out.push('"');
 }
 
-fn float_text(interp: &Interp, f: f64, allow_nan: bool) -> R<String> {
-    let text = if f.is_nan() {
-        "NaN".to_string()
-    } else if f.is_infinite() {
-        if f > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
-    } else {
-        let mut s = String::new();
-        float_repr(f, &mut s);
-        return Ok(s);
-    };
-    if !allow_nan {
-        let mut r = String::new();
-        float_repr(f, &mut r);
-        return Err(interp.exc(ExcKind::ValueError, format!("Out of range float values are not JSON compliant: {r}")));
+fn literal(interp: &Interp, value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
+    match value {
+        Value::None => out.push_str("null"),
+        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Value::Int(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::Float(value) if value.is_finite() => float_repr(*value, out),
+        Value::Float(value) if allow_nan => {
+            out.push_str(if value.is_nan() {
+                "NaN"
+            } else if value.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            });
+        }
+        Value::Float(value) => {
+            let mut repr = String::new();
+            float_repr(*value, &mut repr);
+            return Err(Interp::exc(
+                ExcKind::ValueError,
+                format!("Out of range float values are not JSON compliant: {repr}"),
+            ));
+        }
+        _ => return Ok(false),
     }
-    Ok(text)
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum Entries<'a> {
+    Array(&'a [Value]),
+    Object(&'a Map),
 }
 
 struct Encoder<'a> {
+    interp: &'a mut Interp,
     opts: &'a Options,
-    stack: Vec<usize>,
+    stack: Vec<*const ()>,
+    out: String,
 }
 
 impl Encoder<'_> {
-    fn newline(&self, out: &mut String, level: usize) {
+    fn newline(&mut self, level: usize) {
         if let Some(indent) = &self.opts.indent {
-            out.push('\n');
+            self.out.push('\n');
             for _ in 0..level {
-                out.push_str(indent);
+                self.out.push_str(indent);
             }
         }
     }
 
-    fn enter(&mut self, interp: &Interp, id: usize) -> R<()> {
+    fn enter(&mut self, id: *const ()) -> R<()> {
         if self.stack.contains(&id) {
-            return Err(interp.exc(ExcKind::ValueError, "Circular reference detected"));
+            return Err(Interp::exc(ExcKind::ValueError, "Circular reference detected"));
         }
         if self.stack.len() > 400 {
             return unsupported("deeply nested structure");
@@ -466,171 +443,198 @@ impl Encoder<'_> {
         Ok(())
     }
 
-    fn encode(&mut self, interp: &mut Interp, v: &Value, out: &mut String, level: usize, nested: bool) -> R<()> {
-        match v {
-            Value::None => out.push_str("null"),
-            Value::Bool(true) => out.push_str("true"),
-            Value::Bool(false) => out.push_str("false"),
-            Value::Int(i) => out.push_str(&i.to_string()),
-            Value::Float(f) => out.push_str(&float_text(interp, *f, self.opts.allow_nan)?),
-            Value::Str(s) => encode_string(s, self.opts.ensure_ascii, out),
-            Value::List(l) => {
-                let items = l.borrow().clone();
-                self.sequence(interp, Rc::as_ptr(l).cast::<u8>() as usize, &items, out, level)?;
+    fn value(&mut self, value: &Value, level: usize) -> R<()> {
+        match value {
+            Value::Str(value) => encode_string(value, self.opts.ensure_ascii, &mut self.out),
+            Value::Tuple(values) => self.collection(Rc::as_ptr(values).cast(), Entries::Array(values), level)?,
+            Value::List(values) => {
+                let id = Rc::as_ptr(values).cast();
+                // A default callback can mutate a container while it is being encoded.
+                if self.opts.default.is_some() {
+                    let snapshot = values.borrow().clone();
+                    self.collection(id, Entries::Array(&snapshot), level)?;
+                } else {
+                    self.collection(id, Entries::Array(&values.borrow()), level)?;
+                }
             }
-            Value::Tuple(t) => {
-                let items = t.to_vec();
-                self.sequence(interp, Rc::as_ptr(t).cast::<u8>() as usize, &items, out, level)?;
+            Value::Dict(dict) => {
+                let id = Rc::as_ptr(dict).cast();
+                if self.opts.default.is_some() {
+                    let snapshot = dict.borrow().map.clone();
+                    self.collection(id, Entries::Object(&snapshot), level)?;
+                } else {
+                    self.collection(id, Entries::Object(&dict.borrow().map), level)?;
+                }
             }
-            Value::Dict(d) => {
-                let id = Rc::as_ptr(d).cast::<u8>() as usize;
-                let items: Vec<(Value, Value)> = d.borrow().map.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect();
-                if items.is_empty() {
-                    out.push_str("{}");
-                    return Ok(());
-                }
-                self.enter(interp, id)?;
-                let mut pairs = Vec::with_capacity(items.len());
-                for (k, val) in items {
-                    let key = match &k {
-                        Value::Str(s) => s.to_string(),
-                        Value::Bool(true) => "true".into(),
-                        Value::Bool(false) => "false".into(),
-                        Value::None => "null".into(),
-                        Value::Int(i) => i.to_string(),
-                        Value::Float(f) => float_text(interp, *f, self.opts.allow_nan)?,
-                        other => {
-                            if self.opts.skipkeys {
-                                continue;
-                            }
-                            return Err(interp.exc(
-                                ExcKind::TypeError,
-                                format!("keys must be str, int, float, bool or None, not {}", other.type_name()),
-                            ));
-                        }
-                    };
-                    pairs.push((k, key, val));
-                }
-                if self.opts.sort_keys {
-                    let keys: Vec<Value> = pairs.iter().map(|(k, _, _)| k.clone()).collect();
-                    let order = super::builtins::sort_values(
-                        interp,
-                        (0..keys.len()).map(|i| Value::tuple(vec![keys[i].clone(), Value::Int(i as i64)])).collect(),
-                        None,
-                        false,
-                        false,
-                    )?;
-                    let mut sorted = Vec::with_capacity(pairs.len());
-                    let mut slots: Vec<Option<(Value, String, Value)>> = pairs.into_iter().map(Some).collect();
-                    for item in order {
-                        let Value::Tuple(t) = item else { unreachable!() };
-                        let Value::Int(i) = t[1] else { unreachable!() };
-                        sorted.push(slots[i as usize].take().unwrap());
-                    }
-                    pairs = sorted;
-                }
-                out.push('{');
-                for (index, (_, key, val)) in pairs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(&self.opts.item_sep);
-                    }
-                    self.newline(out, level + 1);
-                    encode_string(key, self.opts.ensure_ascii, out);
-                    out.push_str(&self.opts.key_sep);
-                    self.encode(interp, val, out, level + 1, true)?;
-                }
-                self.newline(out, level);
-                out.push('}');
-                self.stack.pop();
-            }
-            other => {
-                if let Some(default) = self.opts.default.clone() {
-                    let id = match other {
-                        Value::Obj(o) => Rc::as_ptr(o).cast::<u8>() as usize,
-                        _ => 0,
-                    };
-                    if id != 0 {
-                        self.enter(interp, id)?;
-                    }
-                    let converted = interp.call(default, vec![other.clone()], Vec::new())?;
-                    self.encode(interp, &converted, out, level, nested)?;
-                    if id != 0 {
-                        self.stack.pop();
-                    }
-                    return Ok(());
-                }
-                if nested {
-                    // CPython attaches "when serializing ..." notes to the error.
-                    return unsupported("unserializable nested JSON value");
-                }
-                let type_name = match other {
-                    Value::Obj(o) if matches!(&**o, Obj::Path(_)) => "PosixPath".to_string(),
-                    _ => other.type_name().rsplit('.').next().unwrap_or("object").to_string(),
-                };
-                return Err(
-                    interp.exc(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable"))
-                );
-            }
+            other if !literal(self.interp, other, self.opts.allow_nan, &mut self.out)? => self.custom(other, level)?,
+            _ => {}
         }
         Ok(())
     }
 
-    fn sequence(&mut self, interp: &mut Interp, id: usize, items: &[Value], out: &mut String, level: usize) -> R<()> {
-        if items.is_empty() {
-            out.push_str("[]");
+    fn custom(&mut self, value: &Value, level: usize) -> R<()> {
+        if let Some(default) = &self.opts.default {
+            let id = if let Value::Obj(obj) = value { Some(Rc::as_ptr(obj).cast()) } else { None };
+            if let Some(id) = id {
+                self.enter(id)?;
+            }
+            let converted = self.interp.call(default.clone(), vec![value.clone()], Vec::new())?;
+            self.value(&converted, level)?;
+            if id.is_some() {
+                self.stack.pop();
+            }
             return Ok(());
         }
-        self.enter(interp, id)?;
-        out.push('[');
-        for (index, item) in items.iter().enumerate() {
-            if index > 0 {
-                out.push_str(&self.opts.item_sep);
-            }
-            self.newline(out, level + 1);
-            self.encode(interp, item, out, level + 1, true)?;
+        if level > 0 {
+            // CPython attaches notes to nested serialization errors.
+            return unsupported("unserializable nested JSON value");
         }
-        self.newline(out, level);
-        out.push(']');
-        self.stack.pop();
+        let type_name = if matches!(value, Value::Obj(obj) if matches!(&**obj, Obj::Path(_))) {
+            "PosixPath"
+        } else {
+            value.type_name().rsplit('.').next().unwrap_or("object")
+        };
+        Err(Interp::exc(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable")))
+    }
+
+    fn collection(&mut self, id: *const (), entries: Entries<'_>, level: usize) -> R<()> {
+        let (open, close, empty) = match entries {
+            Entries::Array(values) => ('[', ']', values.is_empty()),
+            Entries::Object(map) => ('{', '}', map.is_empty()),
+        };
+        self.out.push(open);
+        if !empty {
+            self.enter(id)?;
+            let inner = level.saturating_add(1);
+            match entries {
+                Entries::Array(values) => self.items(values.iter().map(|value| (None::<&str>, value)), inner)?,
+                Entries::Object(map) => self.object(map, inner)?,
+            }
+            self.newline(level);
+            self.stack.pop();
+        }
+        self.out.push(close);
         Ok(())
     }
+
+    fn items<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = (Option<impl AsRef<str>>, &'a Value)>,
+        level: usize,
+    ) -> R<()> {
+        for (index, (key, value)) in entries.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(&self.opts.item_sep);
+            }
+            self.newline(level);
+            if let Some(key) = key {
+                encode_string(key.as_ref(), self.opts.ensure_ascii, &mut self.out);
+                self.out.push_str(&self.opts.key_sep);
+            }
+            self.value(value, level)?;
+        }
+        Ok(())
+    }
+
+    fn object(&mut self, map: &Map, level: usize) -> R<()> {
+        let strings = || {
+            map.iter().filter_map(|(key, value)| match &key.0 {
+                Value::Str(text) => Some((Some(text.as_ref()), value)),
+                _ => None,
+            })
+        };
+        if map.keys().all(|key| matches!(key.0, Value::Str(_))) {
+            if !self.opts.sort_keys {
+                return self.items(strings(), level);
+            }
+            let mut entries: Vec<_> = strings().collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            return self.items(entries, level);
+        }
+
+        let mut keys = Vec::with_capacity(map.len());
+        let mut encoded = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            let text = self.key(&key.0)?;
+            if self.opts.sort_keys && text.is_some() {
+                keys.push(key.0.clone());
+            }
+            encoded.push((text, value));
+        }
+
+        if !self.opts.sort_keys {
+            return self.items(encoded.into_iter().filter(|(key, _)| key.is_some()), level);
+        }
+        let sorted = sort_values(self.interp, keys, None, false, false)?;
+        let mut entries = Vec::with_capacity(sorted.len());
+        for key in sorted {
+            let index = map.get_index_of(&Key(key)).ok_or_else(invalid_key_order)?;
+            entries
+                .push(encoded.get_mut(index).map(|(key, value)| (key.take(), *value)).ok_or_else(invalid_key_order)?);
+        }
+        self.items(entries, level)
+    }
+
+    fn key<'a>(&self, key: &'a Value) -> R<Option<Cow<'a, str>>> {
+        if let Value::Str(text) = key {
+            return Ok(Some(Cow::Borrowed(text)));
+        }
+        let mut text = String::new();
+        if literal(self.interp, key, self.opts.allow_nan, &mut text)? {
+            return Ok(Some(Cow::Owned(text)));
+        }
+        if matches!(self.opts.invalid_keys, InvalidKeys::Skip) {
+            return Ok(None);
+        }
+        Err(Interp::exc(
+            ExcKind::TypeError,
+            format!("keys must be str, int, float, bool or None, not {}", key.type_name()),
+        ))
+    }
+}
+
+fn invalid_key_order() -> Ex {
+    Ex::Unsupported("invalid JSON key order".into())
 }
 
 pub fn dumps_value(interp: &mut Interp, value: &Value, opts: &Options) -> R<String> {
-    let mut out = String::new();
-    let mut enc = Encoder { opts, stack: Vec::new() };
-    enc.encode(interp, value, &mut out, 0, false)?;
-    Ok(out)
+    let mut encoder = Encoder { interp, opts, stack: Vec::new(), out: String::new() };
+    encoder.value(value, 0)?;
+    Ok(encoder.out)
 }
 
-pub fn dumps(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    if args.len() > 1 {
-        return unsupported("extra positional arguments for json.dumps");
-    }
-    let obj = args.into_iter().next().or_else(|| take_kw(&mut kw, "obj"));
-    let opts = options(interp, &mut kw)?;
-    no_kw(&kw, "dumps")?;
-    let Some(obj) = obj else {
-        return Err(interp.exc_inexact(ExcKind::TypeError, "dumps() missing 1 required positional argument: 'obj'"));
+pub fn dumps(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
+    dump_impl(interp, args, kw, false)
+}
+
+pub fn dump(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
+    dump_impl(interp, args, kw, true)
+}
+
+fn dump_impl(interp: &mut Interp, args: Vec<Value>, mut kw: Kw, file: bool) -> R<Value> {
+    let (name, max, missing) = if file {
+        ("dump", 2, "dump() missing required argument")
+    } else {
+        ("dumps", 1, "dumps() missing 1 required positional argument: 'obj'")
     };
-    Ok(Value::string(dumps_value(interp, &obj, &opts)?))
-}
-
-pub fn dump(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    if args.len() > 2 {
-        return unsupported("extra positional arguments for json.dump");
+    if args.len() > max {
+        return unsupported(format!("extra positional arguments for json.{name}"));
     }
     let mut args = args.into_iter();
     let obj = args.next().or_else(|| take_kw(&mut kw, "obj"));
-    let fp = args.next().or_else(|| take_kw(&mut kw, "fp"));
+    let fp = file.then(|| args.next().or_else(|| take_kw(&mut kw, "fp"))).flatten();
     let opts = options(interp, &mut kw)?;
-    no_kw(&kw, "dump")?;
-    let (Some(obj), Some(fp)) = (obj, fp) else {
-        return Err(interp.exc_inexact(ExcKind::TypeError, "dump() missing required argument"));
+    no_kw(&kw, name)?;
+    let Some(obj) = obj.filter(|_| !file || fp.is_some()) else {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, missing));
     };
-    let text = dumps_value(interp, &obj, &opts)?;
-    super::builtins::call_method(interp, fp, "write", vec![Value::string(text)], Vec::new())?;
-    Ok(Value::None)
+    let text = Value::string(dumps_value(interp, &obj, &opts)?);
+    if let Some(fp) = fp {
+        call_method(interp, fp, "write", vec![text], Vec::new())?;
+        Ok(Value::None)
+    } else {
+        Ok(text)
+    }
 }
 
 pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -639,8 +643,8 @@ pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     }
     let fp = args.into_iter().next().or_else(|| take_kw(&mut kw, "fp"));
     let Some(fp) = fp else {
-        return Err(interp.exc_inexact(ExcKind::TypeError, "load() missing 1 required positional argument: 'fp'"));
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "load() missing 1 required positional argument: 'fp'"));
     };
-    let text = super::builtins::call_method(interp, fp, "read", Vec::new(), Vec::new())?;
+    let text = call_method(interp, fp, "read", Vec::new(), Vec::new())?;
     loads(interp, vec![text], kw)
 }

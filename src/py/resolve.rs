@@ -28,8 +28,21 @@ struct Scope<'a> {
     free: HashMap<Rc<str>, u32>,
     globals: HashSet<Rc<str>>,
     nonlocals: HashSet<Rc<str>>,
-    is_comp: bool,
-    is_class: bool,
+    kind: ScopeKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Function,
+    Class,
+    Comprehension,
+}
+
+#[derive(Default)]
+struct Bindings {
+    names: HashSet<Rc<str>>,
+    globals: HashSet<Rc<str>>,
+    nonlocals: HashSet<Rc<str>>,
 }
 
 struct Resolver<'a> {
@@ -46,11 +59,8 @@ struct Resolver<'a> {
 }
 
 pub fn resolve(module: &Module) -> Result<Resolved, String> {
-    let mut module_bound = HashSet::new();
-    collect_bindings(&module.body, &mut module_bound, &mut HashSet::new(), &mut HashSet::new())?;
-    for name in ["__name__", "__file__", "__doc__"] {
-        module_bound.insert(Rc::from(name));
-    }
+    let module_bound = Bindings::collect(&module.body)?.names;
+    let module_names = ["__name__", "__file__", "__doc__"];
     let mut resolver = Resolver {
         scopes: Vec::new(),
         globals: HashMap::new(),
@@ -63,8 +73,9 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         loads: Vec::new(),
         loop_depth: 0,
     };
-    for name in ["__name__", "__file__", "__doc__"] {
-        resolver.global(&Rc::from(name));
+    for name in module_names.map(Rc::from) {
+        resolver.global(&name)?;
+        resolver.module_bound.insert(name);
     }
     resolver.block(&module.body)?;
     let unbound = resolver
@@ -83,94 +94,100 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
     })
 }
 
-fn collect_bindings(
-    body: &[Stmt],
-    out: &mut HashSet<Rc<str>>,
-    globals: &mut HashSet<Rc<str>>,
-    nonlocals: &mut HashSet<Rc<str>>,
-) -> Result<(), String> {
-    for stmt in body {
-        match &stmt.kind {
-            StmtKind::Expr(e) => walrus_bindings(e, out)?,
-            StmtKind::Assign(targets, value) => {
-                for t in targets {
-                    target_bindings(t, out);
-                }
-                walrus_bindings(value, out)?;
-            }
-            StmtKind::AugAssign(t, _, value) => {
-                target_bindings(t, out);
-                walrus_bindings(value, out)?;
-            }
-            StmtKind::AnnAssign(t, value, _) => {
-                target_bindings(t, out);
-                if let Some(v) = value {
-                    walrus_bindings(v, out)?;
-                }
-            }
-            StmtKind::If(cond, a, b) | StmtKind::While(cond, a, b) => {
-                walrus_bindings(cond, out)?;
-                collect_bindings(a, out, globals, nonlocals)?;
-                collect_bindings(b, out, globals, nonlocals)?;
-            }
-            StmtKind::For(t, iter, a, b) => {
-                target_bindings(t, out);
-                walrus_bindings(iter, out)?;
-                collect_bindings(a, out, globals, nonlocals)?;
-                collect_bindings(b, out, globals, nonlocals)?;
-            }
-            StmtKind::Try { body, handlers, orelse, finally } => {
-                collect_bindings(body, out, globals, nonlocals)?;
-                for h in handlers {
-                    if let Some(n) = &h.name {
-                        out.insert(n.id.clone());
-                    }
-                    collect_bindings(&h.body, out, globals, nonlocals)?;
-                }
-                collect_bindings(orelse, out, globals, nonlocals)?;
-                collect_bindings(finally, out, globals, nonlocals)?;
-            }
-            StmtKind::With(items, body) => {
-                for (ctx, t) in items {
-                    walrus_bindings(ctx, out)?;
-                    if let Some(t) = t {
-                        target_bindings(t, out);
-                    }
-                }
-                collect_bindings(body, out, globals, nonlocals)?;
-            }
-            StmtKind::Def(name, _, decorators) => {
-                for d in decorators {
-                    walrus_bindings(d, out)?;
-                }
-                out.insert(name.id.clone());
-            }
-            StmtKind::Class(name, _) => {
-                out.insert(name.id.clone());
-            }
-            StmtKind::Import(names) => {
-                for (_, bound, _) in names {
-                    out.insert(bound.id.clone());
-                }
-            }
-            StmtKind::ImportFrom(_, names) => {
-                for (_, bound) in names {
-                    out.insert(bound.id.clone());
-                }
-            }
-            StmtKind::Global(names) => globals.extend(names.iter().cloned()),
-            StmtKind::Nonlocal(names) => nonlocals.extend(names.iter().cloned()),
-            StmtKind::Del(targets) => {
-                for t in targets {
-                    target_bindings(t, out);
-                }
-            }
-            StmtKind::Return(Some(e)) | StmtKind::Raise(Some(e), _) => walrus_bindings(e, out)?,
-            StmtKind::Assert(e, _) => walrus_bindings(e, out)?,
-            _ => {}
-        }
+impl Bindings {
+    fn collect(body: &[Stmt]) -> Result<Self, String> {
+        let mut bindings = Self::default();
+        bindings.block(body)?;
+        Ok(bindings)
     }
-    Ok(())
+
+    fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
+        for stmt in body {
+            match &stmt.kind {
+                StmtKind::Assign(targets, value) => {
+                    for t in targets {
+                        target_bindings(t, &mut self.names);
+                    }
+                    walrus_bindings(value, &mut self.names)?;
+                }
+                StmtKind::AugAssign(t, _, value) => {
+                    target_bindings(t, &mut self.names);
+                    walrus_bindings(value, &mut self.names)?;
+                }
+                StmtKind::AnnAssign(t, value, _) => {
+                    target_bindings(t, &mut self.names);
+                    if let Some(v) = value {
+                        walrus_bindings(v, &mut self.names)?;
+                    }
+                }
+                StmtKind::If(cond, a, b) | StmtKind::While(cond, a, b) => {
+                    walrus_bindings(cond, &mut self.names)?;
+                    self.block(a)?;
+                    self.block(b)?;
+                }
+                StmtKind::For(t, iter, a, b) => {
+                    target_bindings(t, &mut self.names);
+                    walrus_bindings(iter, &mut self.names)?;
+                    self.block(a)?;
+                    self.block(b)?;
+                }
+                StmtKind::Try { body, handlers, orelse, finally } => {
+                    self.block(body)?;
+                    for h in handlers {
+                        if let Some(n) = &h.name {
+                            self.names.insert(n.id.clone());
+                        }
+                        self.block(&h.body)?;
+                    }
+                    self.block(orelse)?;
+                    self.block(finally)?;
+                }
+                StmtKind::With(items, body) => {
+                    for (ctx, t) in items {
+                        walrus_bindings(ctx, &mut self.names)?;
+                        if let Some(t) = t {
+                            target_bindings(t, &mut self.names);
+                        }
+                    }
+                    self.block(body)?;
+                }
+                StmtKind::Def(name, _, decorators) => {
+                    for d in decorators {
+                        walrus_bindings(d, &mut self.names)?;
+                    }
+                    self.names.insert(name.id.clone());
+                }
+                StmtKind::Class(name, _) => {
+                    self.names.insert(name.id.clone());
+                }
+                StmtKind::Import(names) => {
+                    for (_, bound, _) in names {
+                        self.names.insert(bound.id.clone());
+                    }
+                }
+                StmtKind::ImportFrom(_, names) => {
+                    for (_, bound) in names {
+                        self.names.insert(bound.id.clone());
+                    }
+                }
+                StmtKind::Global(names) => self.globals.extend(names.iter().cloned()),
+                StmtKind::Nonlocal(names) => self.nonlocals.extend(names.iter().cloned()),
+                StmtKind::Del(targets) => {
+                    for t in targets {
+                        target_bindings(t, &mut self.names);
+                    }
+                }
+                StmtKind::Expr(e)
+                | StmtKind::Return(Some(e))
+                | StmtKind::Raise(Some(e), _)
+                | StmtKind::Assert(e, _) => {
+                    walrus_bindings(e, &mut self.names)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 fn target_bindings(target: &Expr, out: &mut HashSet<Rc<str>>) {
@@ -190,236 +207,224 @@ fn target_bindings(target: &Expr, out: &mut HashSet<Rc<str>>) {
 
 /// Walrus targets bind in the enclosing function scope.
 fn walrus_bindings(expr: &Expr, out: &mut HashSet<Rc<str>>) -> Result<(), String> {
-    let mut result = Ok(());
-    visit_expr(expr, &mut |e| {
-        if let Expr::Walrus(name, _) = e {
+    match expr {
+        Expr::Walrus(name, _) => {
             out.insert(name.id.clone());
         }
-        if let Expr::Comp(comp) = e {
-            let mut found = false;
-            visit_comp_inner(comp, &mut |inner| {
-                if matches!(inner, Expr::Walrus(..)) {
-                    found = true;
+        Expr::Comp(comp) => {
+            let reject = &mut reject_walrus;
+            for part in std::iter::once(&comp.elt).chain(comp.value.iter()) {
+                reject(part)?;
+            }
+            for (index, clause) in comp.fors.iter().enumerate() {
+                if index != 0 {
+                    reject(&clause.iter)?;
                 }
-            });
-            if found {
-                result = Err("assignment expressions inside comprehensions are unsupported".into());
+                clause.ifs.iter().try_for_each(&mut *reject)?;
             }
         }
-    });
-    result
+        _ => {}
+    }
+    visit_children(expr, &mut |child| walrus_bindings(child, out))
 }
 
-/// Visit an expression tree without descending into nested scopes' bodies.
-fn visit_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
-    f(expr);
+fn reject_walrus(expr: &Expr) -> Result<(), String> {
+    if matches!(expr, Expr::Walrus(..)) {
+        return Err("assignment expressions inside comprehensions are unsupported".into());
+    }
+    visit_children(expr, &mut reject_walrus)
+}
+
+/// Visit the direct children evaluated in the current scope, in evaluation order.
+fn visit_children<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> Result<(), String>) -> Result<(), String> {
     match expr {
         Expr::Const(_) | Expr::Name(_) => {}
-        Expr::Attr(e, _) | Expr::Starred(e) | Expr::Unary(_, e) | Expr::Walrus(_, e) => visit_expr(e, f),
+        Expr::Attr(e, _) | Expr::Starred(e) | Expr::Unary(_, e) | Expr::Walrus(_, e) => visit(e)?,
         Expr::Sub(a, b) | Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-            visit_expr(a, f);
-            visit_expr(b, f);
+            visit(a)?;
+            visit(b)?;
         }
         Expr::Slice(a, b, c) => {
             for e in [a, b, c].into_iter().flatten() {
-                visit_expr(e, f);
+                visit(e)?;
             }
         }
         Expr::Call(func, args) => {
-            visit_expr(func, f);
+            visit(func)?;
             for arg in args {
                 match arg {
-                    Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => visit_expr(e, f),
+                    Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => visit(e)?,
                 }
             }
         }
         Expr::Compare(first, rest) => {
-            visit_expr(first, f);
-            for (_, e) in rest {
-                visit_expr(e, f);
+            visit(first)?;
+            for (_, expr) in rest {
+                visit(expr)?;
             }
         }
         Expr::IfExp(a, b, c) => {
-            visit_expr(a, f);
-            visit_expr(b, f);
-            visit_expr(c, f);
-        }
-        Expr::Lambda(def) => {
-            for p in &def.params {
-                if let Some(d) = &p.default {
-                    visit_expr(d, f);
-                }
+            for expr in [a, b, c] {
+                visit(expr)?;
             }
         }
-        Expr::Tuple(items) | Expr::List(items) | Expr::Set(items) => {
-            for e in items {
-                visit_expr(e, f);
-            }
-        }
+        Expr::Lambda(def) => visit_defaults(def, visit)?,
+        Expr::Tuple(items) | Expr::List(items) | Expr::Set(items) => items.iter().try_for_each(visit)?,
         Expr::Dict(items) => {
-            for (k, v) in items {
-                if let Some(k) = k {
-                    visit_expr(k, f);
+            for (key, value) in items {
+                if let Some(key) = key {
+                    visit(key)?;
                 }
-                visit_expr(v, f);
+                visit(value)?;
             }
         }
-        Expr::Comp(comp) => visit_expr(&comp.fors[0].iter, f),
-        Expr::FStr(parts) => visit_fparts(parts, f),
+        Expr::Comp(comp) => visit(&first_clause(comp)?.iter)?,
+        Expr::FStr(parts) => visit_fparts(parts, visit)?,
     }
+    Ok(())
 }
 
-fn visit_fparts(parts: &[FPart], f: &mut dyn FnMut(&Expr)) {
+fn visit_defaults<'a>(def: &'a FuncDef, visit: &mut impl FnMut(&'a Expr) -> Result<(), String>) -> Result<(), String> {
+    def.params.iter().filter_map(|param| param.default.as_ref()).try_for_each(visit)
+}
+
+fn visit_fparts<'a>(parts: &'a [FPart], visit: &mut impl FnMut(&'a Expr) -> Result<(), String>) -> Result<(), String> {
     for part in parts {
         if let FPart::Field { expr, spec, .. } = part {
-            visit_expr(expr, f);
+            visit(expr)?;
             if let Some(spec) = spec {
-                visit_fparts(spec, f);
+                visit_fparts(spec, visit)?;
             }
         }
     }
+    Ok(())
 }
 
-fn visit_comp_inner(comp: &Comp, f: &mut dyn FnMut(&Expr)) {
-    visit_expr(&comp.elt, f);
-    if let Some(v) = &comp.value {
-        visit_expr(v, f);
-    }
-    for (i, clause) in comp.fors.iter().enumerate() {
-        if i > 0 {
-            visit_expr(&clause.iter, f);
-        }
-        for cond in &clause.ifs {
-            visit_expr(cond, f);
-        }
-    }
+fn first_clause(comp: &Comp) -> Result<&super::ast::CompFor, String> {
+    comp.fors.first().ok_or_else(|| "missing comprehension clause".into())
+}
+
+fn slot_index(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| "too many scope slots".into())
 }
 
 impl<'a> Resolver<'a> {
-    fn global(&mut self, name: &Rc<str>) -> Var {
+    fn global(&mut self, name: &Rc<str>) -> Result<Var, String> {
         if let Some(slot) = self.globals.get(name) {
-            return Var::Global(*slot);
+            return Ok(Var::Global(*slot));
         }
-        let slot = self.global_order.len() as u32;
+        let slot = slot_index(self.global_order.len())?;
         self.globals.insert(name.clone(), slot);
         self.global_order.push(name.clone());
-        Var::Global(slot)
+        Ok(Var::Global(slot))
     }
 
-    fn lookup(&mut self, name: &Rc<str>) -> Var {
-        let Some(current) = self.scopes.len().checked_sub(1) else {
+    fn lookup(&mut self, name: &Rc<str>) -> Result<Var, String> {
+        let Some((scope, enclosing)) = self.scopes.split_last() else {
             return self.global(name);
         };
-        let scope = &self.scopes[current];
         if scope.globals.contains(name) {
             return self.global(name);
         }
         if !scope.nonlocals.contains(name)
             && let Some(slot) = scope.names.get(name)
         {
-            return Var::Local(*slot);
+            return Ok(Var::Local(*slot));
         }
         if let Some(index) = scope.free.get(name) {
-            return Var::Free(*index);
+            return Ok(Var::Free(*index));
         }
-        // Search enclosing function scopes.
-        let mut found = None;
-        for j in (0..current).rev() {
-            let outer = &self.scopes[j];
-            if outer.is_class {
-                continue;
-            }
-            if outer.globals.contains(name) {
-                break;
-            }
-            if !outer.nonlocals.contains(name) && outer.names.contains_key(name) {
-                found = Some(j);
-                break;
-            }
-        }
-        let Some(j) = found else {
+        // A global declaration in an enclosing function ends the search.
+        let found = enclosing
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, scope)| scope.kind != ScopeKind::Class)
+            .take_while(|(_, scope)| !scope.globals.contains(name))
+            .find_map(|(index, scope)| {
+                if scope.nonlocals.contains(name) {
+                    return None;
+                }
+                Some((index, scope, *scope.names.get(name)?))
+            });
+        let Some((index, scope, slot)) = found else {
             return self.global(name);
         };
-        let slot = self.scopes[j].names[name];
-        {
-            let mut cells = self.scopes[j].info.cells.borrow_mut();
-            if !cells.contains(&slot) {
-                cells.push(slot);
-            }
+        let mut cells = scope.info.cells.borrow_mut();
+        if !cells.contains(&slot) {
+            cells.push(slot);
         }
+        drop(cells);
+
         let mut source = Var::Local(slot);
-        for k in j + 1..=current {
-            let scope = &mut self.scopes[k];
-            if let Some(index) = scope.free.get(name) {
-                source = Var::Free(*index);
-                continue;
-            }
-            let mut captures = scope.info.captures.borrow_mut();
-            let index = captures.len() as u32;
-            captures.push(source);
-            scope.free.insert(name.clone(), index);
+        for scope in self.scopes.iter_mut().skip(index.saturating_add(1)) {
+            let index = if let Some(index) = scope.free.get(name) {
+                *index
+            } else {
+                let mut captures = scope.info.captures.borrow_mut();
+                let index = slot_index(captures.len())?;
+                captures.push(source);
+                scope.free.insert(name.clone(), index);
+                index
+            };
             source = Var::Free(index);
         }
-        source
+        Ok(source)
     }
 
-    fn bind_name(&mut self, name: &Name) {
-        let var = self.lookup(&name.id);
-        name.var.set(var);
+    fn bind_name(&mut self, name: &Name) -> Result<(), String> {
+        name.var.set(self.lookup(&name.id)?);
+        Ok(())
     }
 
-    fn load_name(&mut self, name: &Name) {
-        let var = self.lookup(&name.id);
-        if matches!(var, Var::Global(_)) {
+    fn load_name(&mut self, name: &Name) -> Result<(), String> {
+        self.bind_name(name)?;
+        if matches!(name.var.get(), Var::Global(_)) {
             self.loads.push(name.id.clone());
         }
-        name.var.set(var);
+        Ok(())
     }
 
     fn push_scope(
         &mut self,
         info: &'a ScopeInfo,
-        names: Vec<Rc<str>>,
-        globals: HashSet<Rc<str>>,
-        nonlocals: HashSet<Rc<str>>,
-        is_comp: bool,
+        mut names: Vec<Rc<str>>,
+        bindings: Bindings,
+        kind: ScopeKind,
     ) -> Result<(), String> {
-        self.push_scope_kind(info, names, globals, nonlocals, is_comp, false)
-    }
+        let Bindings { names: bound, globals, nonlocals } = bindings;
+        let mut remaining: Vec<_> = bound.into_iter().filter(|name| !names.contains(name)).collect();
+        remaining.sort();
+        names.extend(remaining);
 
-    #[allow(clippy::too_many_arguments)]
-    fn push_scope_kind(
-        &mut self,
-        info: &'a ScopeInfo,
-        names: Vec<Rc<str>>,
-        globals: HashSet<Rc<str>>,
-        nonlocals: HashSet<Rc<str>>,
-        is_comp: bool,
-        is_class: bool,
-    ) -> Result<(), String> {
         let mut map = HashMap::new();
         for name in names {
-            if globals.contains(&name) || nonlocals.contains(&name) {
-                continue;
+            if !globals.contains(&name) && !nonlocals.contains(&name) {
+                let next = slot_index(map.len())?;
+                map.entry(name).or_insert(next);
             }
-            let next = map.len() as u32;
-            map.entry(name).or_insert(next);
         }
-        if !nonlocals.is_empty() {
-            for name in &nonlocals {
-                let exists = self.scopes.iter().any(|s| s.names.contains_key(name));
-                if !exists {
-                    return Err(format!("no binding for nonlocal '{name}' found"));
-                }
+        for name in &nonlocals {
+            if !self.scopes.iter().any(|scope| scope.names.contains_key(name)) {
+                return Err(format!("no binding for nonlocal '{name}' found"));
             }
         }
         for name in &globals {
-            self.global(name);
+            self.global(name)?;
             self.module_bound.insert(name.clone());
         }
-        info.slots.set(map.len() as u32);
-        self.scopes.push(Scope { names: map, info, free: HashMap::new(), globals, nonlocals, is_comp, is_class });
+        info.slots.set(slot_index(map.len())?);
+        self.scopes.push(Scope { names: map, info, free: HashMap::new(), globals, nonlocals, kind });
         Ok(())
+    }
+
+    fn scoped_block(&mut self, body: &'a [Stmt]) -> Result<Scope<'a>, String> {
+        let saved_depth = std::mem::take(&mut self.loop_depth);
+        let result = self.block(body);
+        self.loop_depth = saved_depth;
+        let scope = self.scopes.pop();
+        result?;
+        scope.ok_or_else(|| "missing resolver scope".into())
     }
 
     fn class(&mut self, def: &'a ClassDef) -> Result<(), String> {
@@ -431,64 +436,28 @@ impl<'a> Resolver<'a> {
             self.expr(k)?;
         }
         def.nested.set(!self.scopes.is_empty());
-        let mut bound = HashSet::new();
-        let mut globals = HashSet::new();
-        let mut nonlocals = HashSet::new();
-        collect_bindings(&def.body, &mut bound, &mut globals, &mut nonlocals)?;
-        let mut names: Vec<Rc<str>> = bound.into_iter().collect();
-        names.sort();
-        self.user_attrs.extend(names.iter().cloned());
-        self.push_scope_kind(&def.scope, names, globals, nonlocals, false, true)?;
-        let saved = self.loop_depth;
-        self.loop_depth = 0;
-        self.block(&def.body)?;
-        self.loop_depth = saved;
-        let scope = self.scopes.pop().unwrap();
+        let bindings = Bindings::collect(&def.body)?;
+        self.user_attrs.extend(bindings.names.iter().cloned());
+        self.push_scope(&def.scope, Vec::new(), bindings, ScopeKind::Class)?;
+        let scope = self.scoped_block(&def.body)?;
         let mut slot_names = vec![Rc::<str>::from(""); scope.names.len()];
-        for (name, slot) in &scope.names {
-            slot_names[*slot as usize] = name.clone();
+        for (name, slot) in scope.names {
+            let index = usize::try_from(slot).map_err(|_| "invalid class slot")?;
+            *slot_names.get_mut(index).ok_or("invalid class slot")? = name;
         }
         *def.slot_names.borrow_mut() = slot_names;
-        scope.info.slots.set(scope.names.len() as u32);
         Ok(())
     }
 
     fn function(&mut self, def: &'a FuncDef) -> Result<(), String> {
-        for p in &def.params {
-            if let Some(d) = &p.default {
-                self.expr(d)?;
-            }
+        visit_defaults(def, &mut |expr| self.expr(expr))?;
+        let params = || def.params.iter().map(|param| &param.name).chain(def.vararg.iter()).chain(def.kwarg.iter());
+        let names = params().map(|name| name.id.clone()).collect();
+        self.push_scope(&def.scope, names, Bindings::collect(&def.body)?, ScopeKind::Function)?;
+        for name in params() {
+            self.bind_name(name)?;
         }
-        let mut names: Vec<Rc<str>> = def.params.iter().map(|p| p.name.id.clone()).collect();
-        if let Some(v) = &def.vararg {
-            names.push(v.id.clone());
-        }
-        if let Some(k) = &def.kwarg {
-            names.push(k.id.clone());
-        }
-        let mut bound = HashSet::new();
-        let mut globals = HashSet::new();
-        let mut nonlocals = HashSet::new();
-        collect_bindings(&def.body, &mut bound, &mut globals, &mut nonlocals)?;
-        let mut bound: Vec<_> = bound.into_iter().filter(|n| !names.contains(n)).collect();
-        bound.sort();
-        names.extend(bound);
-        self.push_scope(&def.scope, names, globals, nonlocals, false)?;
-        for p in &def.params {
-            self.bind_name(&p.name);
-        }
-        if let Some(v) = &def.vararg {
-            self.bind_name(v);
-        }
-        if let Some(k) = &def.kwarg {
-            self.bind_name(k);
-        }
-        let saved = self.loop_depth;
-        self.loop_depth = 0;
-        self.block(&def.body)?;
-        self.loop_depth = saved;
-        let scope = self.scopes.pop().unwrap();
-        scope.info.slots.set(scope.names.len() as u32);
+        self.scoped_block(&def.body)?;
         Ok(())
     }
 
@@ -501,23 +470,15 @@ impl<'a> Resolver<'a> {
 
     fn stmt(&mut self, stmt: &'a Stmt) -> Result<(), String> {
         let line = stmt.line;
-        let in_function = self.scopes.iter().rev().find(|s| !s.is_comp).is_some_and(|s| !s.is_class);
         match &stmt.kind {
-            StmtKind::Expr(e) => self.expr(e)?,
+            StmtKind::Expr(e) => return self.expr(e),
             StmtKind::Assign(targets, value) => {
                 self.expr(value)?;
-                for t in targets {
-                    self.target(t)?;
-                }
+                return targets.iter().try_for_each(|target| self.target(target));
             }
             StmtKind::AugAssign(t, _, value) => {
                 self.expr(value)?;
-                match t {
-                    Expr::Name(n) => {
-                        self.load_name(n);
-                    }
-                    other => self.expr(other)?,
-                }
+                self.expr(t)?;
             }
             StmtKind::AnnAssign(t, value, _) => {
                 if let Some(v) = value {
@@ -534,60 +495,35 @@ impl<'a> Resolver<'a> {
             }
             StmtKind::While(cond, a, b) => {
                 self.expr(cond)?;
-                self.loop_depth += 1;
-                self.block(a)?;
-                self.loop_depth -= 1;
-                self.block(b)?;
+                self.loop_blocks(a, b)?;
             }
             StmtKind::For(t, iter, a, b) => {
                 self.expr(iter)?;
                 self.target(t)?;
-                self.loop_depth += 1;
-                self.block(a)?;
-                self.loop_depth -= 1;
-                self.block(b)?;
+                self.loop_blocks(a, b)?;
             }
-            StmtKind::Break | StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    return Err(format!("line {line}: 'break' or 'continue' outside loop"));
-                }
+            StmtKind::Break | StmtKind::Continue if self.loop_depth == 0 => {
+                return Err(format!("line {line}: 'break' or 'continue' outside loop"));
             }
-            StmtKind::Pass | StmtKind::Global(_) => {}
-            StmtKind::Nonlocal(_) => {
-                if !in_function {
-                    return Err("nonlocal declaration not allowed at module level".into());
-                }
+            StmtKind::Nonlocal(_) if !self.in_function() => {
+                return Err("nonlocal declaration not allowed at module level".into());
             }
-            StmtKind::Return(value) => {
-                if !in_function {
-                    return Err(format!("line {line}: 'return' outside function"));
-                }
-                if let Some(v) = value {
-                    self.expr(v)?;
-                }
+            StmtKind::Return(_) if !self.in_function() => {
+                return Err(format!("line {line}: 'return' outside function"));
             }
+            StmtKind::Return(Some(value)) => self.expr(value)?,
+            StmtKind::Pass
+            | StmtKind::Global(_)
+            | StmtKind::Nonlocal(_)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return(None) => {}
             StmtKind::Raise(exc, cause) => {
-                if let Some(e) = exc {
-                    self.expr(e)?;
-                }
-                if let Some(c) = cause {
-                    self.expr(c)?;
+                for expr in [exc, cause].into_iter().flatten() {
+                    self.expr(expr)?;
                 }
             }
-            StmtKind::Try { body, handlers, orelse, finally } => {
-                self.block(body)?;
-                for h in handlers {
-                    if let Some(k) = &h.kind {
-                        self.expr(k)?;
-                    }
-                    if let Some(n) = &h.name {
-                        self.bind_name(n);
-                    }
-                    self.block(&h.body)?;
-                }
-                self.block(orelse)?;
-                self.block(finally)?;
-            }
+            StmtKind::Try { body, handlers, orelse, finally } => self.try_blocks(body, handlers, orelse, finally)?,
             StmtKind::With(items, body) => {
                 for (ctx, t) in items {
                     self.expr(ctx)?;
@@ -602,32 +538,28 @@ impl<'a> Resolver<'a> {
                     self.expr(d)?;
                 }
                 self.function(def)?;
-                self.bind_name(name);
+                self.bind_name(name)?;
             }
             StmtKind::Class(name, def) => {
                 for d in &def.decorators {
                     self.expr(d)?;
                 }
                 self.class(def)?;
-                self.bind_name(name);
+                self.bind_name(name)?;
             }
             StmtKind::Import(names) => {
                 for (module, bound, _) in names {
                     self.imports.push(Import { module: module.clone(), member: None });
-                    self.bind_name(bound);
+                    self.bind_name(bound)?;
                 }
             }
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
                     self.imports.push(Import { module: module.clone(), member: Some(attr.clone()) });
-                    self.bind_name(bound);
+                    self.bind_name(bound)?;
                 }
             }
-            StmtKind::Del(targets) => {
-                for t in targets {
-                    self.target(t)?;
-                }
-            }
+            StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),
             StmtKind::Assert(test, msg) => {
                 self.expr(test)?;
                 if let Some(m) = msg {
@@ -638,12 +570,47 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    fn in_function(&self) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind != ScopeKind::Comprehension)
+            .is_some_and(|scope| scope.kind == ScopeKind::Function)
+    }
+
+    fn loop_blocks(&mut self, body: &'a [Stmt], otherwise: &'a [Stmt]) -> Result<(), String> {
+        let depth = self.loop_depth;
+        self.loop_depth = depth.saturating_add(1);
+        let result = self.block(body);
+        self.loop_depth = depth;
+        result?;
+        self.block(otherwise)
+    }
+
+    fn try_blocks(
+        &mut self,
+        body: &'a [Stmt],
+        handlers: &'a [super::ast::ExceptClause],
+        otherwise: &'a [Stmt],
+        finally: &'a [Stmt],
+    ) -> Result<(), String> {
+        self.block(body)?;
+        for handler in handlers {
+            if let Some(kind) = &handler.kind {
+                self.expr(kind)?;
+            }
+            if let Some(name) = &handler.name {
+                self.bind_name(name)?;
+            }
+            self.block(&handler.body)?;
+        }
+        self.block(otherwise)?;
+        self.block(finally)
+    }
+
     fn target(&mut self, target: &'a Expr) -> Result<(), String> {
         match target {
-            Expr::Name(n) => {
-                self.bind_name(n);
-                Ok(())
-            }
+            Expr::Name(n) => self.bind_name(n),
             Expr::Tuple(items) | Expr::List(items) => {
                 for item in items {
                     self.target(item)?;
@@ -666,86 +633,28 @@ impl<'a> Resolver<'a> {
 
     fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
         match expr {
-            Expr::Const(_) => {}
-            Expr::Name(n) => self.load_name(n),
-            Expr::Attr(e, attr) => {
+            Expr::Name(name) => return self.load_name(name),
+            Expr::Attr(_, attr) => {
                 self.attrs.insert(attr.clone());
-                self.expr(e)?;
             }
-            Expr::Starred(e) | Expr::Unary(_, e) => self.expr(e)?,
             Expr::Walrus(name, value) => {
                 self.expr(value)?;
-                self.bind_name(name);
+                return self.bind_name(name);
             }
-            Expr::Sub(a, b) | Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-                self.expr(a)?;
-                self.expr(b)?;
-            }
-            Expr::Slice(a, b, c) => {
-                for e in [a, b, c].into_iter().flatten() {
-                    self.expr(e)?;
-                }
-            }
-            Expr::Call(func, args) => {
-                self.expr(func)?;
-                for arg in args {
-                    match arg {
-                        Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => self.expr(e)?,
-                    }
-                }
-            }
-            Expr::Compare(first, rest) => {
-                self.expr(first)?;
-                for (_, e) in rest {
-                    self.expr(e)?;
-                }
-            }
-            Expr::IfExp(a, b, c) => {
-                self.expr(a)?;
-                self.expr(b)?;
-                self.expr(c)?;
-            }
-            Expr::Lambda(def) => self.function(def)?,
-            Expr::Tuple(items) | Expr::List(items) | Expr::Set(items) => {
-                for e in items {
-                    self.expr(e)?;
-                }
-            }
-            Expr::Dict(items) => {
-                for (k, v) in items {
-                    if let Some(k) = k {
-                        self.expr(k)?;
-                    }
-                    self.expr(v)?;
-                }
-            }
-            Expr::Comp(comp) => self.comprehension(comp)?,
-            Expr::FStr(parts) => self.fparts(parts)?,
+            Expr::Lambda(def) => return self.function(def),
+            Expr::Comp(comp) => return self.comprehension(comp),
+            _ => {}
         }
-        Ok(())
-    }
-
-    fn fparts(&mut self, parts: &'a [FPart]) -> Result<(), String> {
-        for part in parts {
-            if let FPart::Field { expr, spec, .. } = part {
-                self.expr(expr)?;
-                if let Some(spec) = spec {
-                    self.fparts(spec)?;
-                }
-            }
-        }
-        Ok(())
+        visit_children(expr, &mut |child| self.expr(child))
     }
 
     fn comprehension(&mut self, comp: &'a Comp) -> Result<(), String> {
-        self.expr(&comp.fors[0].iter)?;
-        let mut bound = HashSet::new();
+        self.expr(&first_clause(comp)?.iter)?;
+        let mut bindings = Bindings::default();
         for clause in &comp.fors {
-            target_bindings(&clause.target, &mut bound);
+            target_bindings(&clause.target, &mut bindings.names);
         }
-        let mut names: Vec<_> = bound.into_iter().collect();
-        names.sort();
-        self.push_scope(&comp.scope, names, HashSet::new(), HashSet::new(), true)?;
+        self.push_scope(&comp.scope, Vec::new(), bindings, ScopeKind::Comprehension)?;
         for (i, clause) in comp.fors.iter().enumerate() {
             if i > 0 {
                 self.expr(&clause.iter)?;

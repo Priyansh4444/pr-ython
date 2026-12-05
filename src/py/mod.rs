@@ -19,6 +19,7 @@ mod strings;
 mod value;
 
 use interp::{Ex, Interp};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use value::{ExcKind, ExcObj, Value};
@@ -62,7 +63,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
         }
         let rest = rest.trim_start_matches(space);
         let end = rest.find([',', ';', '#', ' ', '\t', '\u{c}']).unwrap_or(rest.len());
-        let (module, tail) = rest.split_at(end);
+        let (module, tail) = rest.split_at_checked(end)?;
         if module.is_empty()
             || !module.split('.').all(|part| {
                 let mut bytes = part.bytes();
@@ -84,236 +85,34 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 }
 
 /// Attribute and method names the runtime implements on any object.
+#[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    // str
-    "replace",
-    "strip",
-    "lstrip",
-    "rstrip",
-    "split",
-    "rsplit",
-    "splitlines",
-    "join",
-    "startswith",
-    "endswith",
-    "find",
-    "rfind",
-    "index",
-    "rindex",
-    "count",
-    "lower",
-    "upper",
-    "title",
-    "capitalize",
-    "casefold",
-    "swapcase",
-    "isdigit",
-    "isalpha",
-    "isalnum",
-    "isspace",
-    "isupper",
-    "islower",
-    "isnumeric",
-    "isdecimal",
-    "isidentifier",
-    "istitle",
-    "isascii",
-    "isprintable",
-    "zfill",
-    "ljust",
-    "rjust",
-    "center",
-    "partition",
-    "rpartition",
-    "removeprefix",
-    "removesuffix",
-    "encode",
-    "decode",
-    "expandtabs",
-    "format",
-    "translate",
-    "maketrans",
-    "hex",
-    "fromhex",
-    // list / dict / set / tuple
-    "append",
-    "extend",
-    "insert",
-    "pop",
-    "remove",
-    "clear",
-    "copy",
-    "sort",
-    "reverse",
-    "keys",
-    "values",
-    "items",
-    "get",
-    "setdefault",
-    "update",
-    "popitem",
-    "fromkeys",
-    "add",
-    "discard",
-    "union",
-    "intersection",
-    "difference",
-    "symmetric_difference",
-    "issubset",
-    "issuperset",
-    "isdisjoint",
-    "intersection_update",
-    "difference_update",
-    "symmetric_difference_update",
-    "most_common",
-    "elements",
-    "subtract",
-    "total",
-    "move_to_end",
-    "default_factory",
-    // numbers
-    "is_integer",
-    "bit_length",
-    "bit_count",
-    "real",
-    "imag",
-    "numerator",
-    "denominator",
-    "conjugate",
-    "as_integer_ratio",
-    "to_bytes",
-    // files & streams
-    "read",
-    "readline",
-    "readlines",
-    "write",
-    "writelines",
-    "close",
-    "flush",
-    "readable",
-    "writable",
-    "name",
-    "mode",
-    "closed",
-    "isatty",
-    "fileno",
-    "encoding",
-    // pathlib
-    "suffix",
-    "suffixes",
-    "stem",
-    "parent",
-    "parents",
-    "parts",
-    "anchor",
-    "root",
-    "drive",
-    "read_text",
-    "read_bytes",
-    "write_text",
-    "write_bytes",
-    "open",
-    "exists",
-    "is_file",
-    "is_dir",
-    "is_symlink",
-    "mkdir",
-    "touch",
-    "unlink",
-    "rmdir",
-    "rename",
-    "iterdir",
-    "glob",
-    "rglob",
-    "resolve",
-    "absolute",
-    "expanduser",
-    "is_absolute",
-    "as_posix",
-    "joinpath",
-    "with_name",
-    "with_stem",
-    "with_suffix",
-    "relative_to",
-    "is_relative_to",
-    "stat",
-    "lstat",
-    "samefile",
-    "symlink_to",
-    "hardlink_to",
-    "chmod",
-    "home",
-    "cwd",
-    "st_size",
-    "st_mtime",
-    "st_mode",
-    // re
-    "group",
-    "groups",
-    "groupdict",
-    "start",
-    "end",
-    "span",
-    "string",
-    "pattern",
-    "flags",
-    "search",
-    "match",
-    "fullmatch",
-    "findall",
-    "finditer",
-    "sub",
-    "subn",
-    "re",
-    "pos",
-    "endpos",
-    // subprocess
-    "args",
-    "returncode",
-    "stdout",
-    "stderr",
-    "check_returncode",
-    "cmd",
-    "output",
-    // exceptions
-    "errno",
-    "strerror",
-    "filename",
-    "filename2",
-    "msg",
-    "doc",
-    "lineno",
-    "colno",
-    "code",
-    "with_traceback",
-    "__class__",
-    "__name__",
-    "__cause__",
-    "__context__",
-    "timeout",
-    // hashing
-    "hexdigest",
-    "digest",
-    // iterators
-    "__next__",
-    // classes
-    "__init__",
-    "__str__",
-    "__repr__",
-    "__self__",
-    "__func__",
-    "__wrapped__",
-    "__qualname__",
-    "__module__",
-    "setter",
-    "getter",
-    "fget",
-    "cache_clear",
-    "add_note",
+    "__cause__", "__class__", "__context__", "__func__", "__init__", "__module__", "__name__", "__next__",
+    "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append",
+    "args", "as_integer_ratio", "as_posix", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold",
+    "center", "check_returncode", "chmod", "clear", "close", "closed", "cmd", "code", "colno", "conjugate", "copy",
+    "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard",
+    "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs",
+    "expanduser", "extend", "fget", "filename", "filename2", "fileno", "find", "findall", "finditer", "flags", "flush",
+    "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group", "groupdict", "groups",
+    "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection", "intersection_update",
+    "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii",
+    "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isprintable", "isspace",
+    "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "lineno", "ljust",
+    "lower", "lstat", "lstrip", "maketrans", "match", "mkdir", "mode", "most_common", "move_to_end", "msg", "name",
+    "numerator", "open", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "pos", "re",
+    "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove",
+    "removeprefix", "removesuffix", "rename", "replace", "resolve", "returncode", "reverse", "rfind", "rglob", "rindex",
+    "rjust", "rmdir", "root", "rpartition", "rsplit", "rstrip", "samefile", "search", "setdefault", "setter", "sort",
+    "span", "split", "splitlines", "st_mode", "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout",
+    "stem", "strerror", "string", "strip", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to",
+    "symmetric_difference", "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch",
+    "translate", "union", "unlink", "update", "upper", "values", "with_name", "with_stem", "with_suffix",
+    "with_traceback", "writable", "write", "write_bytes", "write_text", "writelines", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {
-    ATTRS.contains(&name) || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
+    ATTRS.binary_search(&name).is_ok() || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
 
 fn shadowed(dir: &Path, module: &str) -> bool {
@@ -339,31 +138,21 @@ fn absolute(path: &Path) -> PathBuf {
 
 pub fn run(request: Request) -> Outcome {
     // The tree-walker recurses deeply for nested Python calls; give it a large stack.
-    let handle = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run_inner(request));
-    match handle {
+    std::thread::Builder::new().stack_size(512 << 20).spawn(move || run_inner(request)).map_or_else(
+        |_| Outcome::Fallback("could not start interpreter thread".into()),
         // A runtime panic may have happened after I/O. Never replay that run.
-        Ok(h) => h.join().unwrap_or(Outcome::Exit(1)),
-        Err(_) => Outcome::Fallback("could not start interpreter thread".into()),
-    }
+        |handle| handle.join().unwrap_or(Outcome::Exit(1)),
+    )
 }
 
-fn run_inner(request: Request) -> Outcome {
-    let module = match parser::parse_module(&request.source) {
-        Ok(m) => m,
-        Err((line, message)) => return Outcome::Fallback(format!("line {line}: {message}")),
-    };
-    let warnings = lexer::take_warnings();
-    let resolved = match resolve::resolve(&module) {
-        Ok(r) => r,
-        Err(message) => return Outcome::Fallback(message),
-    };
+fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, String> {
     if let Some(name) = resolved.unbound.first() {
-        return Outcome::Fallback(format!("name '{name}' is not provided natively"));
+        return Err(format!("name '{name}' is not provided natively"));
     }
     let search_dir = if resolved.imports.is_empty() {
         None
     } else {
-        match &request.mode {
+        match mode {
             Mode::File(path) => {
                 std::fs::canonicalize(path).unwrap_or_else(|_| absolute(path)).parent().map(Path::to_path_buf)
             }
@@ -373,32 +162,46 @@ fn run_inner(request: Request) -> Outcome {
     for import in &resolved.imports {
         let module = &*import.module;
         if module != "__future__" && search_dir.as_deref().is_some_and(|d| shadowed(d, module)) {
-            return Outcome::Fallback(format!("module {module} is shadowed by a local file"));
+            return Err(format!("module {module} is shadowed by a local file"));
         }
         if modules::module_static(module).is_none() {
-            return Outcome::Fallback(format!("module {module} is not provided natively"));
+            return Err(format!("module {module} is not provided natively"));
         }
         if let Some(member) = &import.member
             && !modules::has_attr(module, member)
         {
-            return Outcome::Fallback(format!("{module}.{member} is not provided natively"));
+            return Err(format!("{module}.{member} is not provided natively"));
         }
     }
-    if !resolved.has_classes {
-        let mut attrs: Vec<&Rc<str>> = resolved.attrs.iter().collect();
-        attrs.sort();
-        for attr in attrs {
-            if !attr_supported(attr) && !resolved.user_attrs.contains(attr) {
-                return Outcome::Fallback(format!("attribute .{attr} is not provided natively"));
-            }
-        }
+    if !resolved.has_classes
+        && let Some(attr) =
+            resolved.attrs.iter().filter(|attr| !attr_supported(attr) && !resolved.user_attrs.contains(*attr)).min()
+    {
+        return Err(format!("attribute .{attr} is not provided natively"));
     }
+    Ok(search_dir)
+}
+
+fn run_inner(request: Request) -> Outcome {
+    let module = match parser::parse_module(&request.source) {
+        Ok(module) => module,
+        Err((line, message)) => return Outcome::Fallback(format!("line {line}: {message}")),
+    };
+    let warnings = lexer::take_warnings();
+    let resolved = match resolve::resolve(&module) {
+        Ok(resolved) => resolved,
+        Err(message) => return Outcome::Fallback(message),
+    };
+    let search_dir = match check(&resolved, &request.mode) {
+        Ok(directory) => directory,
+        Err(message) => return Outcome::Fallback(message),
+    };
     if request.check_only {
         return Outcome::Exit(0);
     }
 
     let file = display_file(&request.mode);
-    let mut interp = Interp::new(resolved.globals, request.argv.clone());
+    let mut interp = Interp::new(resolved.globals, request.argv);
     interp.strict = request.strict;
     interp.out.strict = request.strict;
     interp.optimize = request.optimize;
@@ -409,7 +212,7 @@ fn run_inner(request: Request) -> Outcome {
             "{file}:{line}: SyntaxWarning: \"\\{ch}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{ch}\"? A raw string is also an option.\n"
         );
         if let Mode::File(_) = request.mode
-            && let Some(src) = request.source.lines().nth(line as usize - 1)
+            && let Some(src) = source_line(&request.source, line)
         {
             text.push_str("  ");
             text.push_str(src.trim_start());
@@ -435,7 +238,7 @@ fn run_inner(request: Request) -> Outcome {
     let code = match result {
         Ok(()) => 0,
         Err(Ex::Unsupported(reason)) => {
-            if !interp.out.committed {
+            if !interp.out.committed() {
                 return Outcome::Fallback(reason);
             }
             interp.out.flush_stdout();
@@ -448,7 +251,7 @@ fn run_inner(request: Request) -> Outcome {
         Err(Ex::Py(exc)) => {
             if exc.kind == ExcKind::SystemExit {
                 system_exit(&mut interp, &exc)
-            } else if !interp.out.committed {
+            } else if !interp.out.committed() {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             } else {
                 let mut text = String::new();
@@ -471,7 +274,7 @@ fn run_inner(request: Request) -> Outcome {
     // Automatic mode cannot acquire writable resources or launch children. Its
     // output is finished, so process teardown can reclaim the interpreter heap.
     if !request.strict {
-        std::process::exit(code);
+        std::mem::forget((interp, module));
     }
     Outcome::Exit(code)
 }
@@ -480,17 +283,21 @@ fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
     let code = exc.args.borrow().first().cloned().unwrap_or(Value::None);
     match code {
         Value::None => 0,
-        Value::Int(i) => i as i32,
+        Value::Int(status) => {
+            let [low, mid_low, mid_high, high, ..] = status.to_le_bytes();
+            i32::from_le_bytes([low, mid_low, mid_high, high])
+        }
         Value::Bool(b) => i32::from(b),
         other => {
-            let text = match interp.to_str(&other) {
-                Ok(t) => t,
-                Err(_) => other.str_string(),
-            };
+            let text = interp.str_value(&other).unwrap_or_else(|_| other.str_string());
             interp.write_stderr(&format!("{text}\n"));
             1
         }
     }
+}
+
+fn source_line(source: &str, line: u32) -> Option<&str> {
+    source.lines().nth(usize::try_from(line.checked_sub(1)?).ok()?)
 }
 
 fn format_exception(
@@ -518,39 +325,26 @@ fn format_exception(
     if !frames.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
         for (function, line) in frames.iter() {
-            out.push_str(&format!("  File \"{file}\", line {line}, in {function}\n"));
+            let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
             if file != "<stdin>"
-                && let Some(text) = source.lines().nth(*line as usize - 1)
+                && let Some(text) = source_line(source, *line)
             {
                 let text = text.trim();
                 if !text.is_empty() {
-                    out.push_str(&format!("    {text}\n"));
+                    let _ = writeln!(out, "    {text}");
                 }
             }
         }
     }
     let message = if exc.class.is_some() {
-        match interp.to_str(&Value::Exc(exc.clone())) {
-            Ok(text) => text,
-            Err(_) => "<exception str() failed>".to_string(),
-        }
+        interp.str_value(&Value::Exc(exc.clone())).unwrap_or_else(|_| "<exception str() failed>".to_string())
     } else {
         exc.text()
     };
     let name = exc.display_name();
     if message.is_empty() {
-        out.push_str(&format!("{name}\n"));
+        let _ = writeln!(out, "{name}");
     } else {
-        out.push_str(&format!("{name}: {message}\n"));
+        let _ = writeln!(out, "{name}: {message}");
     }
-}
-
-/// Exposed for the `--check` path and tests.
-pub fn is_runtime_error(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::Exit(code) if *code != 0)
-}
-
-#[allow(dead_code)]
-fn _unused(_: Ex) -> Option<ExcObj> {
-    None
 }

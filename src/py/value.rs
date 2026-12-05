@@ -2,7 +2,9 @@
 
 use super::ast::FuncDef;
 use indexmap::{IndexMap, IndexSet};
+use num_traits::ToPrimitive;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -70,7 +72,7 @@ pub enum TypeKind {
 }
 
 impl TypeKind {
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Int => "int",
             Self::Float => "float",
@@ -114,10 +116,10 @@ pub struct ClassObj {
     pub type_name: &'static str,
     /// Qualified name, unknown for classes defined inside functions.
     pub qualname: Option<Rc<str>>,
-    pub bases: Vec<Rc<Self>>,
     /// Method resolution order without the class itself.
     pub mro: Vec<Rc<Self>>,
     pub dict: RefCell<AttrMap>,
+    pub(super) annotations: Vec<(Rc<str>, bool)>,
     /// Nearest builtin exception base, for exception subclasses.
     pub exc_base: Option<ExcKind>,
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
@@ -126,15 +128,9 @@ pub struct ClassObj {
 impl ClassObj {
     /// Look up a name in the class and its bases.
     pub fn lookup(&self, name: &str) -> Option<Value> {
-        if let Some(v) = self.dict.borrow().get(name) {
-            return Some(v.clone());
-        }
-        for base in &self.mro {
-            if let Some(v) = base.dict.borrow().get(name) {
-                return Some(v.clone());
-            }
-        }
-        None
+        std::iter::once(self)
+            .chain(self.mro.iter().map(Rc::as_ref))
+            .find_map(|class| class.dict.borrow().get(name).cloned())
     }
 
     pub fn is_subclass(self: &Rc<Self>, other: &Rc<Self>) -> bool {
@@ -146,13 +142,34 @@ impl ClassObj {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DataclassMethod {
+    Init,
+    Repr,
+    Eq,
+    Order,
+}
+
 #[derive(Debug)]
 pub struct DataclassInfo {
     pub fields: Vec<DataclassField>,
-    pub init: bool,
-    pub repr: bool,
-    pub eq: bool,
-    pub order: bool,
+    generated: (bool, bool, bool, bool),
+}
+
+impl DataclassInfo {
+    pub(super) const fn new(fields: Vec<DataclassField>, generated: (bool, bool, bool, bool)) -> Self {
+        Self { fields, generated }
+    }
+
+    pub(super) const fn generates(&self, method: DataclassMethod) -> bool {
+        let (init, repr, eq, order) = self.generated;
+        match method {
+            DataclassMethod::Init => init,
+            DataclassMethod::Repr => repr,
+            DataclassMethod::Eq => eq,
+            DataclassMethod::Order => order,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,21 +212,13 @@ pub struct Dict {
     pub kind: DictKind,
 }
 
-impl Dict {
-    pub fn new() -> Self {
-        Self { map: Map::default(), kind: DictKind::Plain }
-    }
-}
-
-// ------------------------------------------------------------------ exceptions
-
 macro_rules! exc_kinds {
     ($($kind:ident => $name:literal, $parent:expr;)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum ExcKind { $($kind),* }
         impl ExcKind {
-            pub fn name(self) -> &'static str { match self { $(ExcKind::$kind => $name),* } }
-            pub fn parent(self) -> Option<ExcKind> { match self { $(ExcKind::$kind => $parent),* } }
+            pub const fn name(self) -> &'static str { match self { $(ExcKind::$kind => $name),* } }
+            pub const fn parent(self) -> Option<ExcKind> { match self { $(ExcKind::$kind => $parent),* } }
             pub fn from_name(name: &str) -> Option<ExcKind> {
                 match name { $($name => Some(ExcKind::$kind),)* _ => None }
             }
@@ -269,7 +278,7 @@ impl ExcKind {
     }
 
     /// Name as shown in a traceback's final line.
-    pub fn display_name(self) -> &'static str {
+    pub const fn display_name(self) -> &'static str {
         self.name()
     }
 
@@ -303,28 +312,22 @@ pub struct ExcObj {
 impl ExcObj {
     /// `type(e).__name__`.
     pub fn short_name(&self) -> &'static str {
-        match &self.class {
-            Some(c) => c.type_name,
-            None => self.kind.short_name(),
-        }
+        self.class.as_ref().map_or_else(|| self.kind.short_name(), |class| class.type_name)
     }
 
     /// Name on a traceback's final line.
     pub fn display_name(&self) -> String {
-        match &self.class {
-            Some(c) => match &c.qualname {
-                Some(q) => q.to_string(),
-                None => c.name.to_string(),
-            },
-            None => self.kind.display_name().to_string(),
-        }
+        self.class.as_ref().map_or_else(
+            || self.kind.display_name().to_string(),
+            |class| class.qualname.as_ref().unwrap_or(&class.name).to_string(),
+        )
     }
 
     pub fn user_attr(&self, name: &str) -> Option<Value> {
         self.dict.borrow().iter().find(|(k, _)| &**k == name).map(|(_, v)| v.clone())
     }
 
-    pub fn new(kind: ExcKind, args: Vec<Value>, exact: bool) -> Self {
+    pub const fn new(kind: ExcKind, args: Vec<Value>, exact: bool) -> Self {
         Self {
             kind,
             args: RefCell::new(args),
@@ -408,14 +411,12 @@ impl Value {
             Self::Func(_) => "function",
             Self::Builtin("NotImplemented") => "NotImplementedType",
             Self::Builtin(_) => "builtin_function_or_method",
-            Self::Method(_) => "method",
+            Self::Method(_) | Self::Bound(_) => "method",
             Self::Module(_) => "module",
-            Self::Type(_) | Self::ExcType(_) => "type",
+            Self::Type(_) | Self::ExcType(_) | Self::Class(_) => "type",
             Self::Exc(e) => e.short_name(),
             Self::Iter(_) => "iterator",
-            Self::Class(_) => "type",
             Self::Instance(i) => i.class.type_name,
-            Self::Bound(_) => "method",
             Self::Obj(o) => o.type_name(),
             Self::Cell(_) | Self::Undef => "<internal>",
         }
@@ -454,8 +455,7 @@ impl Value {
             (Self::Func(a), Self::Func(b)) => Rc::ptr_eq(a, b),
             (Self::Type(a), Self::Type(b)) => a == b,
             (Self::ExcType(a), Self::ExcType(b)) => a == b,
-            (Self::Module(a), Self::Module(b)) => a == b,
-            (Self::Builtin(a), Self::Builtin(b)) => a == b,
+            (Self::Module(a), Self::Module(b)) | (Self::Builtin(a), Self::Builtin(b)) => a == b,
             (Self::Exc(a), Self::Exc(b)) => Rc::ptr_eq(a, b),
             (Self::Obj(a), Self::Obj(b)) => Rc::ptr_eq(a, b),
             (Self::Iter(a), Self::Iter(b)) => Rc::ptr_eq(a, b),
@@ -488,143 +488,142 @@ impl Value {
         match self {
             Self::None => out.push_str("None"),
             Self::Ellipsis => out.push_str("Ellipsis"),
-            Self::Bool(true) => out.push_str("True"),
-            Self::Bool(false) => out.push_str("False"),
+            Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
             Self::Int(i) => {
-                write!(out, "{i}").unwrap();
+                let _ = write!(out, "{i}");
             }
             Self::Float(f) => float_repr(*f, out),
             Self::Str(s) => str_repr(s, out),
             Self::Bytes(b) => bytes_repr(b, out),
             Self::List(items) => {
                 out.push('[');
-                for (i, item) in items.borrow().iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    item.repr_into(out, depth + 1);
-                }
+                repr_items(&items.borrow(), out, depth);
                 out.push(']');
             }
             Self::Tuple(items) => {
                 out.push('(');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    item.repr_into(out, depth + 1);
-                }
+                repr_items(items, out, depth);
                 if items.len() == 1 {
                     out.push(',');
                 }
                 out.push(')');
             }
-            Self::Dict(d) => {
-                let d = d.borrow();
-                let close = match &d.kind {
-                    DictKind::Plain => "",
-                    DictKind::Default(factory) => {
-                        out.push_str("defaultdict(");
-                        match factory {
-                            Self::None => out.push_str("None"),
-                            Self::Type(t) => {
-                                write!(out, "<class '{}'>", t.name()).unwrap();
-                            }
-                            other => other.repr_into(out, depth + 1),
-                        }
-                        out.push_str(", ");
-                        ")"
-                    }
-                    DictKind::Counter => {
-                        out.push_str("Counter(");
-                        if d.map.is_empty() {
-                            out.push(')');
-                            return;
-                        }
-                        ")"
-                    }
-                    DictKind::Ordered => {
-                        out.push_str("OrderedDict(");
-                        if d.map.is_empty() {
-                            out.push(')');
-                            return;
-                        }
-                        ")"
-                    }
-                };
-                out.push('{');
-                let entries: Vec<(&Key, &Self)> = if matches!(d.kind, DictKind::Counter) {
-                    let mut entries: Vec<_> = d.map.iter().collect();
-                    // Counter displays most_common() order: a stable sort by descending count.
-                    entries.sort_by(|a, b| counter_cmp(b.1, a.1));
-                    entries
-                } else {
-                    d.map.iter().collect()
-                };
-                for (i, (k, v)) in entries.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    k.0.repr_into(out, depth + 1);
-                    out.push_str(": ");
-                    v.repr_into(out, depth + 1);
-                }
-                out.push('}');
-                out.push_str(close);
-            }
+            Self::Dict(dict) => dict.borrow().repr_into(out, depth),
             Self::Set(s) => set_repr(&s.borrow(), out, depth, false),
             Self::FrozenSet(s) => set_repr(s, out, depth, true),
             Self::Range(r) => {
                 if r.2 == 1 {
-                    write!(out, "range({}, {})", r.0, r.1).unwrap();
+                    let _ = write!(out, "range({}, {})", r.0, r.1);
                 } else {
-                    write!(out, "range({}, {}, {})", r.0, r.1, r.2).unwrap();
+                    let _ = write!(out, "range({}, {}, {})", r.0, r.1, r.2);
                 }
             }
             Self::Func(f) => {
-                write!(out, "<function {} at 0x7f0000000000>", f.def.name).unwrap();
+                let _ = write!(out, "<function {} at 0x7f0000000000>", f.def.name);
             }
             Self::Builtin(name) => {
-                write!(out, "<built-in function {name}>").unwrap();
+                let _ = write!(out, "<built-in function {name}>");
             }
             Self::Method(m) => {
-                write!(out, "<built-in method {} of {} object>", m.1, m.0.type_name()).unwrap();
+                let _ = write!(out, "<built-in method {} of {} object>", m.1, m.0.type_name());
             }
             Self::Module(name) => {
-                write!(out, "<module '{name}'>").unwrap();
+                let _ = write!(out, "<module '{name}'>");
             }
             Self::Type(t) => {
-                write!(out, "<class '{}'>", t.name()).unwrap();
+                let _ = write!(out, "<class '{}'>", t.name());
             }
-            Self::ExcType(k) => {
-                let name = k.name();
-                if name.contains('.') {
-                    write!(out, "<class '{name}'>").unwrap();
-                } else {
-                    write!(out, "<class '{name}'>").unwrap();
-                }
+            Self::ExcType(kind) => {
+                let _ = write!(out, "<class '{}'>", kind.name());
             }
-            Self::Exc(e) => {
-                out.push_str(e.short_name());
+            Self::Exc(exc) => {
+                out.push_str(exc.short_name());
                 out.push('(');
-                for (i, arg) in e.args.borrow().iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    arg.repr_into(out, depth + 1);
-                }
+                repr_items(&exc.args.borrow(), out, depth);
                 out.push(')');
             }
             Self::Iter(_) => out.push_str("<iterator object>"),
             Self::Obj(o) => o.repr_into(out),
-            Self::Class(c) => match &c.qualname {
-                Some(q) => write!(out, "<class '__main__.{q}'>").unwrap(),
-                None => write!(out, "<class '{}'>", c.name).unwrap(),
-            },
-            Self::Instance(i) => write!(out, "<{} object>", i.class.name).unwrap(),
+            Self::Class(c) => {
+                let _ = match &c.qualname {
+                    Some(q) => write!(out, "<class '__main__.{q}'>"),
+                    None => write!(out, "<class '{}'>", c.name),
+                };
+            }
+            Self::Instance(i) => {
+                let _ = write!(out, "<{} object>", i.class.name);
+            }
             Self::Bound(_) => out.push_str("<bound method>"),
             Self::Cell(c) => c.borrow().repr_into(out, depth),
             Self::Undef => out.push_str("<unbound>"),
+        }
+    }
+}
+
+fn repr_items(items: &[Value], out: &mut String, depth: usize) {
+    let depth = depth.saturating_add(1);
+    for (index, item) in items.iter().enumerate() {
+        repr_separator(index, out);
+        item.repr_into(out, depth);
+    }
+}
+
+pub(super) fn repr_separator(index: usize, out: &mut String) {
+    if index != 0 {
+        out.push_str(", ");
+    }
+}
+
+impl Dict {
+    fn repr_into(&self, out: &mut String, depth: usize) {
+        let depth = depth.saturating_add(1);
+        let mut sorted = Vec::new();
+        match &self.kind {
+            DictKind::Plain => {}
+            DictKind::Default(factory) => {
+                out.push_str("defaultdict(");
+                match factory {
+                    Value::None => out.push_str("None"),
+                    Value::Type(kind) => {
+                        let _ = write!(out, "<class '{}'>", kind.name());
+                    }
+                    other => other.repr_into(out, depth),
+                }
+                out.push_str(", ");
+            }
+            DictKind::Counter | DictKind::Ordered => {
+                if matches!(self.kind, DictKind::Counter) {
+                    out.push_str("Counter(");
+                    // Counter displays most_common() order, sorted stably by descending count.
+                    sorted.extend(self.map.iter());
+                    sorted.sort_by(|a, b| counter_cmp(b.1, a.1));
+                } else {
+                    out.push_str("OrderedDict(");
+                }
+                if self.map.is_empty() {
+                    out.push(')');
+                    return;
+                }
+            }
+        }
+        out.push('{');
+        if matches!(self.kind, DictKind::Counter) {
+            Self::repr_entries(sorted.into_iter(), out, depth);
+        } else {
+            Self::repr_entries(self.map.iter(), out, depth);
+        }
+        out.push('}');
+        if !matches!(self.kind, DictKind::Plain) {
+            out.push(')');
+        }
+    }
+
+    fn repr_entries<'a>(entries: impl Iterator<Item = (&'a Key, &'a Value)>, out: &mut String, depth: usize) {
+        for (index, (key, value)) in entries.enumerate() {
+            repr_separator(index, out);
+            key.0.repr_into(out, depth);
+            out.push_str(": ");
+            value.repr_into(out, depth);
         }
     }
 }
@@ -645,12 +644,7 @@ fn set_repr(set: &KeySet, out: &mut String, depth: usize, frozen: bool) {
         out.push_str("frozenset(");
     }
     out.push('{');
-    for (i, item) in set_order(set).iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        item.repr_into(out, depth + 1);
-    }
+    repr_items(&set_order(set), out, depth);
     out.push('}');
     if frozen {
         out.push(')');
@@ -667,21 +661,14 @@ pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
     if items.iter().any(|v| matches!(v, Value::Str(_) | Value::Bytes(_))) {
         return Some(items);
     }
-    let small_ints: Option<Vec<i64>> = items
-        .iter()
-        .map(|v| match v {
-            Value::Int(i) if (0..8).contains(i) => Some(*i),
-            Value::Bool(b) => Some(i64::from(*b)),
-            _ => None,
-        })
-        .collect();
-    if small_ints.is_some() {
+    let small_int = |value: &Value| match value {
+        Value::Int(i) if (0..8).contains(i) => Some(*i),
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    };
+    if items.iter().all(|value| small_int(value).is_some()) {
         let mut sorted = items;
-        sorted.sort_by_key(|v| match v {
-            Value::Int(i) => *i,
-            Value::Bool(b) => i64::from(*b),
-            _ => 0,
-        });
+        sorted.sort_by_key(small_int);
         return Some(sorted);
     }
     None
@@ -691,26 +678,26 @@ fn set_order(set: &KeySet) -> Vec<Value> {
     set_order_checked(set).unwrap_or_else(|| set.iter().map(|k| k.0.clone()).collect())
 }
 
-pub fn range_nonempty(start: i64, stop: i64, step: i64) -> bool {
-    (step > 0 && start < stop) || (step < 0 && start > stop)
+pub const fn range_nonempty(start: i64, stop: i64, stride: i64) -> bool {
+    (stride > 0 && start < stop) || (stride < 0 && start > stop)
 }
 
-pub fn range_len(start: i64, stop: i64, step: i64) -> i128 {
-    if range_nonempty(start, stop, step) {
-        let distance = start.abs_diff(stop);
-        i128::from((distance - 1) / step.unsigned_abs() + 1)
-    } else {
-        0
+pub fn range_len(start: i64, stop: i64, stride: i64) -> i128 {
+    if !range_nonempty(start, stop, stride) {
+        return 0;
     }
+    let steps = start.abs_diff(stop).saturating_sub(1).checked_div(stride.unsigned_abs()).unwrap_or_default();
+    i128::from(steps.saturating_add(1))
 }
 
-pub fn range_value(start: i64, step: i64, index: i128) -> i128 {
-    i128::from(start) + index * i128::from(step)
+pub fn range_value(start: i64, stride: i64, index: i128) -> i128 {
+    // Python's i64 endpoints and strides bound any valid range offset to i128.
+    i128::from(start).wrapping_add(index.wrapping_mul(i128::from(stride)))
 }
 
-pub fn range_contains(start: i64, stop: i64, step: i64, item: i64) -> bool {
-    let inside = if step > 0 { start <= item && item < stop } else { stop < item && item <= start };
-    inside && item.abs_diff(start).is_multiple_of(step.unsigned_abs())
+pub const fn range_contains(start: i64, stop: i64, stride: i64, item: i64) -> bool {
+    let inside = if stride > 0 { start <= item && item < stop } else { stop < item && item <= start };
+    inside && item.abs_diff(start).is_multiple_of(stride.unsigned_abs())
 }
 
 pub fn float_repr(f: f64, out: &mut String) {
@@ -718,50 +705,45 @@ pub fn float_repr(f: f64, out: &mut String) {
         out.push_str("nan");
         return;
     }
-    if f.is_infinite() {
-        out.push_str(if f > 0.0 { "inf" } else { "-inf" });
+    let sci = format!("{f:e}");
+    let Some((mantissa, exponent)) = sci.split_once('e') else {
+        out.push_str(&sci);
+        return;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        out.push_str(&sci);
+        return;
+    };
+    if !(-4..16).contains(&exponent) {
+        let _ = write!(out, "{mantissa}e{exponent:+03}");
         return;
     }
-    let sci = format!("{f:e}");
-    let (mantissa, exponent) = sci.split_once('e').unwrap();
-    let exponent: i32 = exponent.parse().unwrap();
-    let (negative, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa),
-    };
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if negative {
+    let digits = mantissa.strip_prefix('-').map_or(mantissa, |digits| {
         out.push('-');
-    }
-    if (-4..16).contains(&exponent) {
-        if exponent >= 0 {
-            let int_len = exponent as usize + 1;
-            if digits.len() <= int_len {
-                out.push_str(&digits);
-                for _ in digits.len()..int_len {
-                    out.push('0');
-                }
-                out.push_str(".0");
-            } else {
-                out.push_str(&digits[..int_len]);
-                out.push('.');
-                out.push_str(&digits[int_len..]);
-            }
+        digits
+    });
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if exponent < 0 {
+        out.push_str("0.");
+        for _ in 1..exponent.unsigned_abs() {
+            out.push('0');
+        }
+        out.push_str(whole);
+        out.push_str(fraction);
+    } else {
+        out.push_str(whole);
+        let shift = usize::try_from(exponent).unwrap_or_default();
+        if let Some((moved, remaining)) = fraction.split_at_checked(shift) {
+            out.push_str(moved);
+            out.push('.');
+            out.push_str(if remaining.is_empty() { "0" } else { remaining });
         } else {
-            out.push_str("0.");
-            for _ in 0..(-exponent - 1) {
+            out.push_str(fraction);
+            for _ in fraction.len()..shift {
                 out.push('0');
             }
-            out.push_str(&digits);
+            out.push_str(".0");
         }
-    } else {
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        let sign = if exponent < 0 { '-' } else { '+' };
-        write!(out, "e{sign}{:02}", exponent.abs()).unwrap();
     }
 }
 
@@ -769,22 +751,32 @@ pub fn is_printable(c: char) -> bool {
     if c.is_ascii() {
         return (' '..='~').contains(&c);
     }
-    let code = c as u32;
+    let code = u32::from(c);
     !(c.is_control()
         || (c.is_whitespace())
         || matches!(code,
             0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
             | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
-            | 0xE000..=0xF8FF | 0xF0000..=0x10FFFF | 0xD800..=0xDFFF | 0xFFFE | 0xFFFF
+            | 0xE000..=0xF8FF | 0xF0000..=0x0010_FFFF | 0xD800..=0xDFFF | 0xFFFE | 0xFFFF
             | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
             | 0xE0001 | 0xE0020..=0xE007F))
 }
 
-pub fn str_repr(s: &str, out: &mut String) {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+pub fn str_repr(text: &str, out: &mut String) {
+    let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    quoted_repr(text.chars(), quote, is_printable, out);
+}
+
+pub fn bytes_repr(bytes: &[u8], out: &mut String) {
+    let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') { '"' } else { '\'' };
+    out.push('b');
+    quoted_repr(bytes.iter().copied().map(char::from), quote, |c| (' '..='~').contains(&c), out);
+}
+
+fn quoted_repr(chars: impl Iterator<Item = char>, quote: char, printable: impl Fn(char) -> bool, out: &mut String) {
     out.push(quote);
-    for c in s.chars() {
-        match c {
+    for ch in chars {
+        match ch {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
@@ -793,56 +785,29 @@ pub fn str_repr(s: &str, out: &mut String) {
                 out.push('\\');
                 out.push(c);
             }
-            c if is_printable(c) => out.push(c),
+            c if printable(c) => out.push(c),
             c => {
-                let code = c as u32;
-                if code < 0x100 {
-                    write!(out, "\\x{code:02x}").unwrap();
-                } else if code < 0x10000 {
-                    write!(out, "\\u{code:04x}").unwrap();
-                } else {
-                    write!(out, "\\U{code:08x}").unwrap();
-                }
+                let code = u32::from(c);
+                let _ = match code {
+                    0..=0xff => write!(out, "\\x{code:02x}"),
+                    0x100..=0xffff => write!(out, "\\u{code:04x}"),
+                    _ => write!(out, "\\U{code:08x}"),
+                };
             }
         }
     }
     out.push(quote);
 }
 
-pub fn bytes_repr(b: &[u8], out: &mut String) {
-    let quote = if b.contains(&b'\'') && !b.contains(&b'"') { b'"' } else { b'\'' };
-    out.push('b');
-    out.push(quote as char);
-    for &c in b {
-        match c {
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c as char);
-            }
-            0x20..=0x7e => out.push(c as char),
-            c => {
-                write!(out, "\\x{c:02x}").unwrap();
-            }
-        }
-    }
-    out.push(quote as char);
-}
-
-// ------------------------------------------------------------------ equality & hashing
-
 pub fn py_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::None, Value::None) | (Value::Ellipsis, Value::Ellipsis) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
-        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y) == Some(Ordering::Equal),
         (Value::Bool(x), Value::Int(y)) | (Value::Int(y), Value::Bool(x)) => i64::from(*x) == *y,
         (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => int_float_eq(*x, *y),
-        (Value::Bool(x), Value::Float(y)) | (Value::Float(y), Value::Bool(x)) => (i64::from(*x) as f64) == *y,
+        (Value::Bool(x), Value::Float(y)) | (Value::Float(y), Value::Bool(x)) => int_float_eq(i64::from(*x), *y),
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y) || seq_eq(&x.borrow(), &y.borrow()),
@@ -874,7 +839,10 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
 
 fn defines_eq(v: &Value) -> bool {
     match v {
-        Value::Instance(i) => i.class.lookup("__eq__").is_some() || i.class.dataclass_info().is_some_and(|d| d.eq),
+        Value::Instance(i) => {
+            i.class.lookup("__eq__").is_some()
+                || i.class.dataclass_info().is_some_and(|d| d.generates(DataclassMethod::Eq))
+        }
         _ => false,
     }
 }
@@ -884,7 +852,7 @@ fn set_eq(x: &KeySet, y: &KeySet) -> bool {
 }
 
 fn int_float_eq(i: i64, f: f64) -> bool {
-    f.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f) && f as i64 == i
+    f.fract().partial_cmp(&0.0) == Some(Ordering::Equal) && f.to_i64() == Some(i)
 }
 
 fn seq_eq(x: &[Value], y: &[Value]) -> bool {
@@ -904,11 +872,13 @@ impl Key {
 
 pub fn is_hashable(value: &Value) -> bool {
     match value {
-        Value::List(_) | Value::Dict(_) | Value::Set(_) => false,
+        Value::List(_) | Value::Dict(_) | Value::Set(_) | Value::Iter(_) | Value::Cell(_) | Value::Undef => false,
         Value::Tuple(items) => items.iter().all(is_hashable),
         Value::Obj(o) => o.hashable(),
-        Value::Iter(_) | Value::Cell(_) | Value::Undef => false,
-        Value::Instance(i) => i.class.lookup("__eq__").is_none() && i.class.dataclass_info().is_none_or(|d| !d.eq),
+        Value::Instance(i) => {
+            i.class.lookup("__eq__").is_none()
+                && i.class.dataclass_info().is_none_or(|d| !d.generates(DataclassMethod::Eq))
+        }
         _ => true,
     }
 }
@@ -931,18 +901,21 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
     match value {
         Value::Instance(i) => {
             state.write_u8(20);
-            state.write_usize(Rc::as_ptr(i) as usize);
+            state.write_usize(Rc::as_ptr(i).addr());
         }
         Value::Class(c) => {
             state.write_u8(21);
-            state.write_usize(Rc::as_ptr(c) as usize);
+            state.write_usize(Rc::as_ptr(c).addr());
         }
         Value::None => state.write_u8(0),
         Value::Bool(b) => state.write_i64(i64::from(*b)),
         Value::Int(i) => state.write_i64(*i),
         Value::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 9.2e18 {
-                state.write_i64(*f as i64);
+            if f.fract().partial_cmp(&0.0) == Some(Ordering::Equal)
+                && f.abs() < 9.2e18
+                && let Some(int) = f.to_i64()
+            {
+                state.write_i64(int);
             } else {
                 state.write_u64(f.to_bits());
             }
@@ -979,10 +952,9 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
             state.write_u8(7);
             state.write(k.name().as_bytes());
         }
-        Value::Module(m) => state.write(m.as_bytes()),
-        Value::Builtin(m) => state.write(m.as_bytes()),
-        Value::Func(f) => state.write_usize(Rc::as_ptr(f).cast::<u8>() as usize),
-        Value::Exc(e) => state.write_usize(Rc::as_ptr(e).cast::<u8>() as usize),
+        Value::Module(m) | Value::Builtin(m) => state.write(m.as_bytes()),
+        Value::Func(f) => state.write_usize(Rc::as_ptr(f).addr()),
+        Value::Exc(e) => state.write_usize(Rc::as_ptr(e).addr()),
         _ => state.write_u8(9),
     }
 }

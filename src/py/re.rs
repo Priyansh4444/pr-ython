@@ -5,6 +5,7 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::value::{ExcKind, Key, Map, Value};
 use std::rc::Rc;
+use std::str::Chars;
 
 pub const IGNORECASE: i64 = 2;
 pub const MULTILINE: i64 = 8;
@@ -15,292 +16,256 @@ pub const ASCII: i64 = 256;
 
 /// Translate Python regex syntax to fancy-regex syntax, or report it as unsupported.
 pub fn translate(src: &str, flags: i64) -> Result<String, String> {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = String::with_capacity(src.len() + 16);
+    let mut out = String::with_capacity(src.len().saturating_add(16));
     let mut prefix = String::new();
-    if flags & IGNORECASE != 0 {
-        prefix.push('i');
-    }
-    if flags & MULTILINE != 0 {
-        prefix.push('m');
-    }
-    if flags & DOTALL != 0 {
-        prefix.push('s');
-    }
-    let mut multiline = flags & MULTILINE != 0;
-    let mut i = 0;
-    // Leading global inline flags such as (?i) or (?ms).
-    while i + 2 < chars.len() && chars[i] == '(' && chars[i + 1] == '?' && chars[i + 2].is_ascii_lowercase() {
-        let mut j = i + 2;
-        let mut local = String::new();
-        while j < chars.len() && chars[j].is_ascii_alphabetic() {
-            local.push(chars[j]);
-            j += 1;
+    for (flag, letter) in [(IGNORECASE, 'i'), (MULTILINE, 'm'), (DOTALL, 's')] {
+        if flags & flag != 0 {
+            prefix.push(letter);
         }
-        if chars.get(j) != Some(&')') {
-            break;
-        }
-        for f in local.chars() {
-            match f {
-                'i' | 's' => prefix.push(f),
-                'm' => {
-                    prefix.push('m');
-                    multiline = true;
-                }
+    }
+    let mut chars = src.chars();
+    while let Some(inner) = chars.as_str().strip_prefix("(?")
+        && inner.starts_with(|c: char| c.is_ascii_lowercase())
+    {
+        let suffix = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let Some(rest) = suffix.strip_prefix(')') else { break };
+        for letter in inner.get(..inner.len().saturating_sub(suffix.len())).unwrap_or_default().chars() {
+            match letter {
+                'i' | 'm' | 's' => prefix.push(letter),
                 'u' => {}
-                _ => return Err(format!("inline flag {f}")),
+                _ => return Err(format!("inline flag {letter}")),
             }
         }
-        i = j + 1;
+        chars = rest.chars();
     }
+    let multiline = prefix.contains('m');
     if !prefix.is_empty() {
-        out.push_str(&format!("(?{prefix})"));
+        out.push_str("(?");
+        out.push_str(&prefix);
+        out.push(')');
     }
-    let mut depth_class = false;
-    let mut class_start = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if depth_class {
-            match c {
-                ']' if i > class_start => {
-                    depth_class = false;
-                    out.push(']');
-                }
-                '\\' => {
-                    let Some(&n) = chars.get(i + 1) else {
-                        return Err("trailing backslash".into());
-                    };
-                    i += 1;
-                    match n {
-                        'd' | 'w' | 'D' | 'W' => {
-                            out.push('\\');
-                            out.push(n);
-                        }
-                        's' => out.push_str("\\s\\x1c-\\x1f"),
-                        'S' => return Err("\\S inside a class".into()),
-                        'n' | 't' | 'r' | 'f' | 'v' | 'a' => out.push_str(&escape_char(n)),
-                        'b' => out.push_str("\\x08"),
-                        'x' | 'u' | 'U' | '0'..='9' | 'N' => return Err(format!("escape \\{n} in class")),
-                        c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
-                        other => out.push_str(&class_literal(other)),
-                    }
-                }
-                '[' | '&' | '~' | '-' if c != '-' || chars.get(i + 1) == Some(&'-') => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                other => out.push(other),
-            }
-            i += 1;
-            continue;
-        }
+    while let Some(c) = chars.next() {
         match c {
-            '[' => {
-                depth_class = true;
-                out.push('[');
-                i += 1;
-                if chars.get(i) == Some(&'^') {
-                    out.push('^');
-                    i += 1;
-                }
-                if chars.get(i) == Some(&']') {
-                    out.push_str("\\]");
-                    i += 1;
-                }
-                class_start = i;
-                continue;
-            }
-            '$' => {
-                if multiline {
-                    out.push_str("(?:$)");
-                } else {
-                    out.push_str("(?=\\n?\\z)");
-                }
-            }
+            '[' => character_class(&mut chars, &mut out)?,
+            '\\' => pattern_escape(&mut chars, &mut out, false)?,
+            '$' => out.push_str(if multiline { "(?:$)" } else { "(?=\\n?\\z)" }),
             '{' => {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
+                let rest = chars.as_str();
+                if let Some((bounds, tail)) = repeat_bounds(rest) {
+                    out.push_str(if bounds.starts_with(',') { "{0" } else { "{" });
+                    out.push_str(bounds);
+                    out.push('}');
+                    chars = tail.chars();
+                } else {
+                    out.push_str("\\{");
                 }
-                if chars.get(j) == Some(&',') {
-                    j += 1;
-                    while j < chars.len() && chars[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                }
-                if chars.get(j) == Some(&'}') && j > i + 1 && !(j == i + 2 && chars[i + 1] == ',') {
-                    let inner: String = chars[i..=j].iter().collect();
-                    let inner = if inner.starts_with("{,") { inner.replacen("{,", "{0,", 1) } else { inner };
-                    out.push_str(&inner);
-                    i = j + 1;
-                    continue;
-                }
-                out.push_str("\\{");
             }
             '}' => out.push_str("\\}"),
             '(' => {
-                if chars.get(i + 1) == Some(&'?') {
-                    match chars.get(i + 2) {
-                        Some('P') if chars.get(i + 3) == Some(&'<') => {
-                            out.push_str("(?P<");
-                            i += 4;
-                            continue;
-                        }
-                        Some('P') if chars.get(i + 3) == Some(&'=') => {
-                            let mut j = i + 4;
-                            let mut name = String::new();
-                            while j < chars.len() && chars[j] != ')' {
-                                name.push(chars[j]);
-                                j += 1;
-                            }
-                            out.push_str(&format!("\\k<{name}>"));
-                            i = j + 1;
-                            continue;
-                        }
-                        Some(':' | '=' | '!' | '>') => {}
-                        Some('<') if matches!(chars.get(i + 3), Some('=' | '!')) => {}
-                        Some('<') => {}
-                        Some('#') => return Err("comment group".into()),
-                        Some('(') => return Err("conditional group".into()),
-                        _ => return Err("inline flag group".into()),
+                let rest = chars.as_str();
+                if let Some(name) = rest.strip_prefix("?P=") {
+                    let (name, tail) = name.split_once(')').unwrap_or((name, ""));
+                    out.push_str("\\k<");
+                    out.push_str(name);
+                    out.push('>');
+                    chars = tail.chars();
+                } else {
+                    if let Some(rest) = rest.strip_prefix("?P<") {
+                        out.push_str("(?P<");
+                        chars = rest.chars();
+                        continue;
                     }
-                }
-                out.push('(');
-            }
-            '\\' => {
-                let Some(&n) = chars.get(i + 1) else {
-                    return Err("trailing backslash".into());
-                };
-                i += 1;
-                match n {
-                    'd' | 'w' | 'D' | 'W' | 'b' | 'B' | 'A' => {
-                        out.push('\\');
-                        out.push(n);
-                    }
-                    'Z' => out.push_str("\\z"),
-                    's' => out.push_str("[\\s\\x1c-\\x1f]"),
-                    'S' => out.push_str("[^\\s\\x1c-\\x1f]"),
-                    'n' | 't' | 'r' | 'f' | 'v' | 'a' => out.push_str(&escape_char(n)),
-                    '1'..='9' => {
-                        if chars.get(i + 1).is_some_and(char::is_ascii_digit) {
-                            return Err("multi-digit backreference".into());
+                    if let Some(group) = rest.strip_prefix('?') {
+                        match group.chars().next() {
+                            Some(':' | '=' | '!' | '>' | '<') => {}
+                            Some('#') => return Err("comment group".into()),
+                            Some('(') => return Err("conditional group".into()),
+                            _ => return Err("inline flag group".into()),
                         }
-                        out.push('\\');
-                        out.push(n);
                     }
-                    'x' | 'u' | 'U' | '0' | 'N' => return Err(format!("escape \\{n}")),
-                    c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
-                    other => out.push_str(&regex::escape(&other.to_string())),
+                    out.push('(');
                 }
             }
             other => out.push(other),
         }
-        i += 1;
-    }
-    if depth_class {
-        return Err("unterminated character set".into());
     }
     Ok(out)
 }
 
-fn escape_char(c: char) -> String {
-    match c {
-        'n' => "\\n".into(),
-        't' => "\\t".into(),
-        'r' => "\\r".into(),
-        'f' => "\\x0c".into(),
-        'v' => "\\x0b".into(),
-        _ => "\\x07".into(),
-    }
+fn repeat_bounds(rest: &str) -> Option<(&str, &str)> {
+    let digits = |c: char| c.is_ascii_digit();
+    let after_min = rest.trim_start_matches(digits);
+    let after_max = after_min.strip_prefix(',').map_or(after_min, |s| s.trim_start_matches(digits));
+    let tail = after_max.strip_prefix('}')?;
+    let bounds = rest.get(..rest.len().saturating_sub(after_max.len()))?;
+    (!matches!(bounds, "" | ",")).then_some((bounds, tail))
 }
 
-fn class_literal(c: char) -> String {
-    if c.is_ascii_punctuation() { format!("\\{c}") } else { c.to_string() }
+fn character_class(chars: &mut Chars<'_>, out: &mut String) -> Result<(), String> {
+    out.push('[');
+    if chars.as_str().starts_with('^') {
+        chars.next();
+        out.push('^');
+    }
+    if chars.as_str().starts_with(']') {
+        chars.next();
+        out.push_str("\\]");
+    }
+    let mut first = true;
+    while let Some(c) = chars.next() {
+        match c {
+            ']' if !first => {
+                out.push(']');
+                return Ok(());
+            }
+            '\\' => pattern_escape(chars, out, true)?,
+            '[' | '&' | '~' => push_escape(out, c),
+            '-' if chars.as_str().starts_with('-') => push_escape(out, c),
+            other => out.push(other),
+        }
+        first = false;
+    }
+    Err("unterminated character set".into())
+}
+
+fn push_escape(out: &mut String, c: char) {
+    out.push('\\');
+    out.push(c);
+}
+
+fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool) -> Result<(), String> {
+    let c = chars.next().ok_or("trailing backslash")?;
+    match c {
+        'f' => out.push_str("\\x0c"),
+        'v' => out.push_str("\\x0b"),
+        'a' => out.push_str("\\x07"),
+        's' => out.push_str(if in_class { "\\s\\x1c-\\x1f" } else { "[\\s\\x1c-\\x1f]" }),
+        'S' if in_class => return Err("\\S inside a class".into()),
+        'b' if in_class => out.push_str("\\x08"),
+        'x' | 'u' | 'U' | '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
+        'Z' if !in_class => out.push_str("\\z"),
+        'S' => out.push_str("[^\\s\\x1c-\\x1f]"),
+        '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
+            return Err("multi-digit backreference".into());
+        }
+        'd' | 'w' | 'D' | 'W' | 'n' | 't' | 'r' => push_escape(out, c),
+        'b' | 'B' | 'A' | '1'..='9' if !in_class => push_escape(out, c),
+        'x' | 'u' | 'U' | '0' | 'N' => return Err(format!("escape \\{c}")),
+        c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
+        c if in_class => {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        c => out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+    }
+    Ok(())
 }
 
 pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64) -> R<Rc<Pattern>> {
-    if let Value::Obj(o) = pattern
-        && let Obj::Pattern(p) = &**o
-    {
-        if flags != 0 {
-            return Err(interp.exc(ExcKind::ValueError, "cannot process flags argument with a compiled pattern"));
+    match pattern {
+        Value::Str(source) => cached_pattern(interp, source, flags, None),
+        Value::Obj(obj) if let Obj::Pattern(p) = &**obj => {
+            if flags != 0 {
+                return Err(Interp::exc(ExcKind::ValueError, "cannot process flags argument with a compiled pattern"));
+            }
+            Ok(p.clone())
         }
-        return Ok(p.clone());
+        Value::Bytes(_) => unsupported("bytes regular expressions"),
+        _ => Err(Interp::exc(ExcKind::TypeError, "first argument must be string or compiled pattern")),
     }
-    let Value::Str(source) = pattern else {
-        if let Value::Bytes(_) = pattern {
-            return unsupported("bytes regular expressions");
-        }
-        return Err(interp.exc(ExcKind::TypeError, "first argument must be string or compiled pattern".to_string()));
-    };
-    let key = (source.clone(), flags);
-    if let Some(p) = interp.regex_cache.get(&key) {
-        return Ok(p.clone());
+}
+
+fn cached_pattern(interp: &mut Interp, source: &Rc<str>, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
+    let cache_flags = anchor.map_or(flags, |full| flags | if full { 1 << 41 } else { 1 << 40 });
+    let key = (source.clone(), cache_flags);
+    if let Some(pattern) = interp.regex_cache.get(&key) {
+        return Ok(pattern.clone());
     }
-    if flags & (VERBOSE | ASCII) != 0 || flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE | VERBOSE | ASCII) != 0 {
+    if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE) != 0 {
         return unsupported("regex flags");
     }
     if flags & IGNORECASE != 0 && !source.is_ascii() {
         return unsupported("case-insensitive non-ASCII pattern");
     }
-    let translated = translate(source, flags).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
+
+    let mut translated = translate(source, flags).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
+    if let Some(full) = anchor {
+        let (prefix, body) = split_flag_prefix(&translated);
+        let end = if full { "\\z" } else { "" };
+        translated = format!("{prefix}\\A(?:{body}){end}");
+    }
     let regex = fancy_regex::RegexBuilder::new(&translated)
         .backtrack_limit(10_000_000)
         .build()
-        .map_err(|e| Ex::Unsupported(format!("regex compile: {e}")))?;
+        .map_err(|error| Ex::Unsupported(format!("regex compile: {error}")))?;
     let group_names = regex.capture_names().map(|n| n.map(Rc::from)).collect();
-    let p = Rc::new(Pattern { source: pattern.clone(), flags: flags | UNICODE, regex, group_names });
-    interp.regex_cache.insert(key, p.clone());
-    Ok(p)
+    let pattern = Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, regex, group_names });
+    interp.regex_cache.insert(key, pattern.clone());
+    Ok(pattern)
 }
 
-fn lazy_or_alternation(p: &Pattern) -> bool {
-    let Value::Str(s) = &p.source else { return true };
-    s.contains('|') || s.contains("*?") || s.contains("+?") || s.contains("??") || s.contains("}?")
+fn capture_match(
+    regex: &fancy_regex::Regex,
+    pattern: &Rc<Pattern>,
+    text: &Rc<str>,
+    start: usize,
+) -> R<Option<MatchObj>> {
+    let captures = regex.captures_from_pos(text, start).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
+    Ok(captures.map(|caps| MatchObj {
+        text: text.clone(),
+        groups: caps.iter().map(|capture| capture.map(|m| (m.start(), m.end()))).collect(),
+        pattern: pattern.clone(),
+    }))
 }
 
-/// Search from byte `pos`; `must_advance` rejects an empty match exactly at `pos` (`CPython` 3.7+).
-fn search_at(p: &Rc<Pattern>, text: &Rc<str>, pos: usize, must_advance: bool) -> R<Option<MatchObj>> {
-    let mut start = pos;
-    loop {
-        if start > text.len() {
-            return Ok(None);
-        }
-        let caps =
-            p.regex.captures_from_pos(text, start).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
-        let Some(caps) = caps else { return Ok(None) };
-        let whole = caps.get(0).unwrap();
-        if must_advance && whole.start() == pos && whole.end() == pos {
-            if lazy_or_alternation(p) {
-                return unsupported("empty match retry with alternation");
-            }
-            match text[pos..].chars().next() {
-                Some(c) => {
-                    start = pos + c.len_utf8();
-                    continue;
-                }
-                None => return Ok(None),
-            }
-        }
-        let groups = (0..caps.len()).map(|i| caps.get(i).map(|m| (m.start(), m.end()))).collect();
-        return Ok(Some(MatchObj { text: text.clone(), groups, pattern: p.clone() }));
+fn whole_match(m: &MatchObj) -> R<(usize, usize)> {
+    m.groups.first().copied().flatten().ok_or_else(|| Ex::Unsupported("missing whole regex match".into()))
+}
+
+fn split_flag_prefix(text: &str) -> (&str, &str) {
+    if let Some((head, body)) = text.split_once(')')
+        && let Some(flags) = head.strip_prefix("(?")
+        && !flags.is_empty()
+        && flags.chars().all(|c| matches!(c, 'i' | 'm' | 's'))
+    {
+        return text.split_at_checked(text.len().saturating_sub(body.len())).unwrap_or(("", text));
     }
+    ("", text)
 }
 
-fn make_match(m: MatchObj, pattern: &Rc<Pattern>) -> Value {
-    Value::Obj(Rc::new(Obj::Match(MatchObj { text: m.text, groups: m.groups, pattern: pattern.clone() })))
+fn make_match(m: MatchObj) -> Value {
+    Value::Obj(Rc::new(Obj::Match(m)))
 }
 
-fn all_matches(p: &Rc<Pattern>, text: &Rc<str>, limit: usize) -> R<Vec<MatchObj>> {
+fn all_matches<T>(
+    pattern: &Rc<Pattern>,
+    text: &Rc<str>,
+    limit: usize,
+    mut map: impl FnMut(MatchObj) -> T,
+) -> R<Vec<T>> {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut must_advance = false;
-    while pos <= text.len() && (limit == 0 || out.len() < limit) {
-        let Some(m) = search_at(p, text, pos, must_advance)? else { break };
-        let (s, e) = m.groups[0].unwrap();
-        must_advance = s == e;
-        pos = e;
-        out.push(m);
+    while limit == 0 || out.len() < limit {
+        let Some(m) = capture_match(&pattern.regex, pattern, text, pos)? else { break };
+        let (start, end) = whole_match(&m)?;
+        if must_advance && start == pos && end == pos {
+            // CPython may retry a nonempty branch at the same position.
+            if !matches!(&pattern.source, Value::Str(s) if !s.contains('|')
+                && !["*?", "+?", "??", "}?"].iter().any(|marker| s.contains(marker)))
+            {
+                return unsupported("empty match retry with alternation");
+            }
+            let Some(c) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
+            pos = pos.saturating_add(c.len_utf8());
+            must_advance = false;
+        } else {
+            pos = end;
+            must_advance = start == end;
+            out.push(map(m));
+        }
     }
     Ok(out)
 }
@@ -309,31 +274,34 @@ fn text_arg(interp: &Interp, v: &Value) -> R<Rc<str>> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         Value::Bytes(_) => unsupported("bytes regex subject"),
-        other => Err(interp
-            .exc(ExcKind::TypeError, format!("expected string or bytes-like object, got '{}'", other.type_name()))),
+        other => Err(Interp::exc(
+            ExcKind::TypeError,
+            format!("expected string or bytes-like object, got '{}'", other.type_name()),
+        )),
     }
 }
 
-fn flags_arg(interp: &Interp, v: Option<Value>) -> R<i64> {
-    match v {
-        None => Ok(0),
-        Some(v) => expect_int(interp, &v, "flags"),
-    }
+fn int_arg(interp: &Interp, value: Option<Value>, name: &str) -> R<i64> {
+    value.map_or_else(|| Ok(0), |v| expect_int(interp, &v, name))
+}
+
+fn missing_argument() -> Ex {
+    Ex::Unsupported("missing validated regex argument".into())
 }
 
 /// Module-level function: re.<name>(pattern, ...).
 pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "compile" => {
-            let flags = flags_arg(interp, args.get(1).cloned().or_else(|| take_kw(&mut kw, "flags")))?;
+            let flags = int_arg(interp, args.get(1).cloned().or_else(|| take_kw(&mut kw, "flags")), "flags")?;
             no_kw(&kw, name)?;
             arity(interp, &args, 1, 2, name)?;
-            let p = compile(interp, &args[0], flags)?;
+            let p = compile(interp, args.first().ok_or_else(missing_argument)?, flags)?;
             Ok(Value::Obj(Rc::new(Obj::Pattern(p))))
         }
         "escape" => {
             arity(interp, &args, 1, 1, name)?;
-            let s = text_arg(interp, &args[0])?;
+            let s = text_arg(interp, args.first().ok_or_else(missing_argument)?)?;
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
                 if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
@@ -357,310 +325,238 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             if args.len() > max_positional {
                 return unsupported("re function with positional flags");
             }
-            let flags = flags_arg(interp, take_kw(&mut kw, "flags"))?;
-            if args.is_empty() {
-                return Err(interp.exc_inexact(ExcKind::TypeError, format!("{name}() missing required argument")));
-            }
-            let mut args = args;
-            let pattern = args.remove(0);
+            let flags = int_arg(interp, take_kw(&mut kw, "flags"), "flags")?;
+            let mut args = args.into_iter();
+            let Some(pattern) = args.next() else {
+                return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() missing required argument")));
+            };
             let p = compile(interp, &pattern, flags)?;
-            pattern_method(interp, &p, name, args, kw)
+            pattern_method(interp, &p, name, args.collect(), kw)
         }
     }
 }
 
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let mut args = args.into_iter();
+    if matches!(name, "sub" | "subn") {
+        return substitute(interp, p, name, args, kw);
+    }
+    let string = args.next().or_else(|| take_kw(&mut kw, "string"));
     match name {
         "match" | "search" | "fullmatch" => {
-            let string = args.first().cloned().or_else(|| take_kw(&mut kw, "string"));
-            if args.len() > 1 || take_kw(&mut kw, "pos").is_some() || take_kw(&mut kw, "endpos").is_some() {
+            if args.len() > 0 || take_kw(&mut kw, "pos").is_some() || take_kw(&mut kw, "endpos").is_some() {
                 return unsupported("pos/endpos");
             }
             no_kw(&kw, name)?;
-            let Some(string) = string else {
-                return Err(interp.exc_inexact(ExcKind::TypeError, "missing string"));
-            };
+            let string = string.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "missing string"))?;
             let text = text_arg(interp, &string)?;
-            let m = match name {
-                "search" => search_at(p, &text, 0, false)?,
-                _ => anchored(interp, p, &text, name == "fullmatch")?,
+            let found = if name == "search" {
+                capture_match(&p.regex, p, &text, 0)?
+            } else {
+                let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
+                let cached = cached_pattern(interp, source, p.flags, Some(name == "fullmatch"))?;
+                capture_match(&cached.regex, p, &text, 0)?
             };
-            Ok(m.map_or(Value::None, |m| make_match(m, p)))
+            Ok(found.map_or(Value::None, make_match))
         }
-        "findall" => {
-            let string = args.first().cloned().or_else(|| take_kw(&mut kw, "string"));
+        "findall" | "finditer" => {
             no_kw(&kw, name)?;
-            if args.len() > 1 {
-                return unsupported("findall pos");
+            if args.len() > 0 {
+                return unsupported(format!("{name} pos"));
             }
             let text = text_arg(interp, &string.unwrap_or(Value::None))?;
-            let groups = p.group_names.len() - 1;
-            let mut out = Vec::new();
-            for m in all_matches(p, &text, 0)? {
-                out.push(match groups {
-                    0 => m.group(0),
-                    1 => group_or_empty(&m, 1),
-                    n => Value::tuple((1..=n).map(|g| group_or_empty(&m, g)).collect()),
-                });
+            if name == "finditer" {
+                let items = all_matches(p, &text, 0, make_match)?;
+                return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter())));
             }
-            Ok(Value::list(out))
-        }
-        "finditer" => {
-            let string = args.first().cloned().or_else(|| take_kw(&mut kw, "string"));
-            no_kw(&kw, name)?;
-            if args.len() > 1 {
-                return unsupported("finditer pos");
-            }
-            let text = text_arg(interp, &string.unwrap_or(Value::None))?;
-            let items: Vec<Value> = all_matches(p, &text, 0)?.into_iter().map(|m| make_match(m, p)).collect();
-            Ok(interp.make_iter(super::interp::Iter::Values(items.into_iter())))
-        }
-        "sub" | "subn" => {
-            let mut args = args.into_iter();
-            let repl = args.next().or_else(|| take_kw(&mut kw, "repl"));
-            let string = args.next().or_else(|| take_kw(&mut kw, "string"));
-            let count = args.next().or_else(|| take_kw(&mut kw, "count"));
-            no_kw(&kw, name)?;
-            let (Some(repl), Some(string)) = (repl, string) else {
-                return Err(interp.exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
-            };
-            let count = match count {
-                Some(c) => expect_int(interp, &c, "count")?.max(0) as usize,
-                None => 0,
-            };
-            let text = text_arg(interp, &string)?;
-            let template = match &repl {
-                Value::Str(r) => Some(parse_template(interp, p, r)?),
-                Value::Bytes(_) => return unsupported("bytes replacement"),
-                _ => None,
-            };
-            let matches = all_matches(p, &text, count)?;
-            let n = matches.len();
-            let mut out = String::with_capacity(text.len());
-            let mut last = 0;
-            for m in matches {
-                let (s, e) = m.groups[0].unwrap();
-                out.push_str(&text[last..s]);
-                if let Some(parts) = &template {
-                    expand(parts, &m, &mut out);
-                } else {
-                    let value = interp.call(repl.clone(), vec![make_match(m, p)], Vec::new())?;
-                    match value {
-                        Value::Str(s) => out.push_str(&s),
-                        other => {
-                            return Err(interp.exc_inexact(
-                                ExcKind::TypeError,
-                                format!("expected str instance, {} found", other.type_name()),
-                            ));
-                        }
-                    }
-                }
-                last = e;
-            }
-            out.push_str(&text[last..]);
-            let result = Value::string(out);
-            Ok(if name == "subn" { Value::tuple(vec![result, Value::Int(n as i64)]) } else { result })
+            let groups = p.group_names.len().saturating_sub(1);
+            let empty = Value::str("");
+            let items = all_matches(p, &text, 0, |m| match groups {
+                0 => m.group(0),
+                1 => group_or(&m, 1, &empty),
+                n => Value::tuple((1..=n).map(|g| group_or(&m, g, &empty)).collect()),
+            })?;
+            Ok(Value::list(items))
         }
         "split" => {
-            let mut args = args.into_iter();
-            let string = args.next().or_else(|| take_kw(&mut kw, "string"));
-            let maxsplit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
+            let limit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
             no_kw(&kw, name)?;
             let text = text_arg(interp, &string.unwrap_or(Value::None))?;
-            let maxsplit = match maxsplit {
-                Some(v) => expect_int(interp, &v, "maxsplit")?,
-                None => 0,
-            };
-            if maxsplit < 0 {
+            let limit = int_arg(interp, limit, "maxsplit")?;
+            if limit < 0 {
                 return Ok(Value::list(vec![Value::Str(text)]));
             }
-            let mut out = Vec::new();
+            let mut values = Vec::new();
             let mut last = 0;
-            for m in all_matches(p, &text, maxsplit as usize)? {
-                let (s, e) = m.groups[0].unwrap();
-                out.push(Value::str(&text[last..s]));
-                for g in 1..m.groups.len() {
-                    out.push(m.group(g));
-                }
-                last = e;
+            for m in all_matches(p, &text, usize::try_from(limit).unwrap_or(usize::MAX), std::convert::identity)? {
+                let (start, end) = whole_match(&m)?;
+                values.push(Value::str(text_span(&text, last..start)?));
+                values.extend((1..m.groups.len()).map(|g| m.group(g)));
+                last = end;
             }
-            out.push(Value::str(&text[last..]));
-            Ok(Value::list(out))
+            values.push(Value::str(text_span(&text, last..)?));
+            Ok(Value::list(values))
         }
         _ => super::builtins::no_method(interp, &Value::Obj(Rc::new(Obj::Pattern(p.clone()))), name),
     }
 }
 
-fn group_or_empty(m: &MatchObj, g: usize) -> Value {
-    match m.group(g) {
-        Value::None => Value::str(""),
-        v => v,
-    }
+fn text_span(text: &str, range: impl std::slice::SliceIndex<str, Output = str>) -> R<&str> {
+    text.get(range).ok_or_else(|| Ex::Unsupported("invalid regex match boundaries".into()))
 }
 
-fn anchored(interp: &mut Interp, p: &Rc<Pattern>, text: &Rc<str>, full: bool) -> R<Option<MatchObj>> {
-    let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
-    let key = (source.clone(), p.flags | if full { 1 << 41 } else { 1 << 40 });
-    let anchored = if let Some(a) = interp.regex_cache.get(&key) {
-        a.clone()
-    } else {
-        let translated = translate(source, p.flags & !UNICODE).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
-        let (flag_prefix, body) = split_flag_prefix(&translated);
-        let text = if full { format!("{flag_prefix}\\A(?:{body})\\z") } else { format!("{flag_prefix}\\A(?:{body})") };
-        let regex = fancy_regex::RegexBuilder::new(&text)
-            .backtrack_limit(10_000_000)
-            .build()
-            .map_err(|e| Ex::Unsupported(format!("regex compile: {e}")))?;
-        let a =
-            Rc::new(Pattern { source: p.source.clone(), flags: p.flags, regex, group_names: p.group_names.clone() });
-        interp.regex_cache.insert(key, a.clone());
-        a
+fn substitute(
+    interp: &mut Interp,
+    p: &Rc<Pattern>,
+    name: &str,
+    mut args: std::vec::IntoIter<Value>,
+    mut kw: Kw,
+) -> R<Value> {
+    let repl = args.next().or_else(|| take_kw(&mut kw, "repl"));
+    let string = args.next().or_else(|| take_kw(&mut kw, "string"));
+    let count = args.next().or_else(|| take_kw(&mut kw, "count"));
+    no_kw(&kw, name)?;
+    let (Some(repl), Some(string)) = (repl, string) else {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
-    let caps = anchored.regex.captures_from_pos(text, 0).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
-    Ok(caps.map(|caps| MatchObj {
-        text: text.clone(),
-        groups: (0..caps.len()).map(|i| caps.get(i).map(|m| (m.start(), m.end()))).collect(),
-        pattern: p.clone(),
-    }))
-}
-
-fn split_flag_prefix(t: &str) -> (&str, &str) {
-    if t.starts_with("(?")
-        && let Some(end) = t.find(')')
-    {
-        let inner = &t[2..end];
-        if !inner.is_empty() && inner.chars().all(|c| matches!(c, 'i' | 'm' | 's')) {
-            return (&t[..=end], &t[end + 1..]);
+    let limit = usize::try_from(int_arg(interp, count, "count")?.max(0)).unwrap_or(usize::MAX);
+    let text = text_arg(interp, &string)?;
+    let template = match &repl {
+        Value::Str(r) => Some(parse_template(interp, p, r)?),
+        Value::Bytes(_) => return unsupported("bytes replacement"),
+        _ => None,
+    };
+    let matches = all_matches(p, &text, limit, std::convert::identity)?;
+    let count = matches.len();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in matches {
+        let (start, end) = whole_match(&m)?;
+        out.push_str(text_span(&text, last..start)?);
+        if let Some(parts) = &template {
+            for part in parts {
+                match part {
+                    Part::Literal(s) => out.push_str(s),
+                    Part::Group(index) => {
+                        if let Some((start, end)) = m.groups.get(*index).copied().flatten() {
+                            out.push_str(text_span(&text, start..end)?);
+                        }
+                    }
+                }
+            }
+        } else {
+            let value = interp.call(repl.clone(), vec![make_match(m)], Vec::new())?;
+            let Value::Str(s) = value else {
+                return Err(Interp::exc_inexact(
+                    ExcKind::TypeError,
+                    format!("expected str instance, {} found", value.type_name()),
+                ));
+            };
+            out.push_str(&s);
         }
+        last = end;
     }
-    ("", t)
+    out.push_str(text_span(&text, last..)?);
+    let result = Value::string(out);
+    Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result })
 }
 
-enum TPart {
-    Lit(String),
+enum Part<'a> {
+    Literal(&'a str),
     Group(usize),
 }
 
-fn parse_template(interp: &Interp, p: &Pattern, repl: &str) -> R<Vec<TPart>> {
+fn parse_template<'a>(interp: &Interp, p: &Pattern, mut template: &'a str) -> R<Vec<Part<'a>>> {
     let mut parts = Vec::new();
-    let mut lit = String::new();
-    let chars: Vec<char> = repl.chars().collect();
-    let ngroups = p.group_names.len();
-    let mut i = 0;
-    let group = |parts: &mut Vec<TPart>, lit: &mut String, g: usize| -> R<()> {
-        if g >= ngroups {
-            return Err(interp.exc_inexact(ExcKind::ReError, "invalid group reference"));
+    while let Some((literal, escaped)) = template.split_once('\\') {
+        if !literal.is_empty() {
+            parts.push(Part::Literal(literal));
         }
-        if !lit.is_empty() {
-            parts.push(TPart::Lit(std::mem::take(lit)));
-        }
-        parts.push(TPart::Group(g));
-        Ok(())
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        if c != '\\' {
-            lit.push(c);
-            i += 1;
-            continue;
-        }
-        let Some(&n) = chars.get(i + 1) else {
-            return unsupported("bad template escape");
-        };
-        i += 2;
-        match n {
-            'n' => lit.push('\n'),
-            't' => lit.push('\t'),
-            'r' => lit.push('\r'),
-            'f' => lit.push('\x0c'),
-            'v' => lit.push('\x0b'),
-            'a' => lit.push('\x07'),
-            'b' => lit.push('\x08'),
-            '\\' => lit.push('\\'),
+        let mut chars = escaped.chars();
+        let letter = chars.next().ok_or_else(|| Ex::Unsupported("bad template escape".into()))?;
+        template = chars.as_str();
+        let replacement = match letter {
+            'n' => "\n",
+            't' => "\t",
+            'r' => "\r",
+            'f' => "\x0c",
+            'v' => "\x0b",
+            'a' => "\x07",
+            'b' => "\x08",
+            '\\' => "\\",
             '0' => return unsupported("octal template escape"),
-            '1'..='9' => {
-                let mut g = n.to_digit(10).unwrap() as usize;
-                if let Some(d) = chars.get(i).and_then(|c| c.to_digit(10)) {
-                    if chars.get(i + 1).is_some_and(char::is_ascii_digit) {
-                        return unsupported("octal template escape");
-                    }
-                    g = g * 10 + d as usize;
-                    i += 1;
+            '1'..='9' | 'g' => {
+                let index = template_group(p, letter, &mut template)?;
+                if index >= p.group_names.len() {
+                    return Err(Interp::exc_inexact(ExcKind::ReError, "invalid group reference"));
                 }
-                group(&mut parts, &mut lit, g)?;
+                parts.push(Part::Group(index));
+                continue;
             }
-            'g' => {
-                if chars.get(i) != Some(&'<') {
-                    return unsupported("bad \\g template");
-                }
-                let mut j = i + 1;
-                let mut name = String::new();
-                while j < chars.len() && chars[j] != '>' {
-                    name.push(chars[j]);
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    return unsupported("bad \\g template");
-                }
-                i = j + 1;
-                let g = if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
-                    name.parse::<usize>().map_err(|_| Ex::Unsupported("group index".into()))?
-                } else {
-                    match p.group_names.iter().position(|n| n.as_deref() == Some(name.as_str())) {
-                        Some(g) => g,
-                        None => return unsupported("unknown group name"),
-                    }
-                };
-                group(&mut parts, &mut lit, g)?;
+            letter if letter.is_ascii_alphabetic() => return unsupported("bad template escape"),
+            _ => {
+                parts.push(Part::Literal("\\"));
+                escaped.get(..letter.len_utf8()).unwrap_or_default()
             }
-            c if c.is_ascii_alphabetic() => return unsupported("bad template escape"),
-            other => {
-                lit.push('\\');
-                lit.push(other);
-            }
-        }
+        };
+        parts.push(Part::Literal(replacement));
     }
-    if !lit.is_empty() {
-        parts.push(TPart::Lit(lit));
+    if !template.is_empty() {
+        parts.push(Part::Literal(template));
     }
     Ok(parts)
 }
 
-fn expand(parts: &[TPart], m: &MatchObj, out: &mut String) {
-    for part in parts {
-        match part {
-            TPart::Lit(s) => out.push_str(s),
-            TPart::Group(g) => {
-                if let Some((s, e)) = m.groups.get(*g).copied().flatten() {
-                    out.push_str(&m.text[s..e]);
-                }
-            }
-        }
+fn template_group(p: &Pattern, letter: char, rest: &mut &str) -> R<usize> {
+    if letter == 'g' {
+        let Some((name, tail)) = rest.strip_prefix('<').and_then(|value| value.split_once('>')) else {
+            return unsupported("bad \\g template");
+        };
+        *rest = tail;
+        return if !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()) {
+            name.parse().map_err(|_| Ex::Unsupported("group index".into()))
+        } else {
+            p.group_names
+                .iter()
+                .position(|n| n.as_deref() == Some(name))
+                .ok_or_else(|| Ex::Unsupported("unknown group name".into()))
+        };
     }
+    let mut chars = rest.chars();
+    let mut index = letter.to_digit(10).ok_or_else(|| Ex::Unsupported("group index".into()))?;
+    if let Some(digit) = chars.next().and_then(|c| c.to_digit(10)) {
+        if chars.as_str().starts_with(|c: char| c.is_ascii_digit()) {
+            return unsupported("octal template escape");
+        }
+        index = index.saturating_mul(10).saturating_add(digit);
+        *rest = chars.as_str();
+    }
+    usize::try_from(index).map_err(|_| Ex::Unsupported("group index".into()))
 }
-
-// ------------------------------------------------------------------ Match objects
 
 fn group_index(interp: &Interp, m: &MatchObj, g: &Value) -> R<usize> {
-    match g {
-        Value::Int(i) if *i >= 0 && (*i as usize) < m.groups.len() => Ok(*i as usize),
-        Value::Bool(b) => Ok(usize::from(*b)).and_then(|i| {
-            if i < m.groups.len() { Ok(i) } else { Err(interp.exc(ExcKind::IndexError, "no such group")) }
-        }),
-        Value::Str(name) => m
-            .pattern
-            .group_names
-            .iter()
-            .position(|n| n.as_deref() == Some(&**name))
-            .ok_or_else(|| interp.exc(ExcKind::IndexError, "no such group")),
-        Value::Int(_) => Err(interp.exc(ExcKind::IndexError, "no such group")),
-        _ => Err(interp.exc(ExcKind::IndexError, "no such group")),
+    let index = match g {
+        Value::Int(i) => usize::try_from(*i).ok(),
+        Value::Bool(b) => Some(usize::from(*b)),
+        Value::Str(name) => m.pattern.group_names.iter().position(|n| n.as_deref() == Some(name)),
+        _ => None,
+    };
+    index.filter(|&i| i < m.groups.len()).ok_or_else(|| Interp::exc(ExcKind::IndexError, "no such group"))
+}
+
+fn group_or(m: &MatchObj, index: usize, default: &Value) -> Value {
+    match m.group(index) {
+        Value::None => default.clone(),
+        value => value,
     }
 }
 
-pub fn match_group(interp: &mut Interp, m: &MatchObj, index: &Value) -> R<Value> {
-    let g = group_index(interp, m, index)?;
-    Ok(m.group(g))
+fn size_int(n: usize) -> R<Value> {
+    i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
+}
+
+pub fn match_group(interp: &Interp, m: &MatchObj, index: &Value) -> R<Value> {
+    Ok(m.group(group_index(interp, m, index)?))
 }
 
 pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
@@ -668,73 +564,58 @@ pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
         "string" => Value::Str(m.text.clone()),
         "re" => Value::Obj(Rc::new(Obj::Pattern(m.pattern.clone()))),
         "pos" => Value::Int(0),
-        "endpos" => Value::Int(char_len(&m.text) as i64),
+        "endpos" => size_int(char_len(&m.text)).ok()?,
         _ => return None,
     })
 }
 
-pub fn match_method(interp: &mut Interp, m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn match_method(interp: &Interp, m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if name == "__getitem__" {
+        arity(interp, &args, 1, 1, name)?;
+        return match_group(interp, m, args.first().ok_or_else(missing_argument)?);
+    }
+    let mut args = args.into_iter();
+    let arg = args.next();
     match name {
         "group" => {
             no_kw(&kw, name)?;
-            match args.len() {
-                0 => Ok(m.group(0)),
-                1 => match_group(interp, m, &args[0]),
-                _ => {
-                    let mut out = Vec::new();
-                    for a in &args {
-                        out.push(match_group(interp, m, a)?);
-                    }
-                    Ok(Value::tuple(out))
-                }
+            let Some(arg) = arg else { return Ok(m.group(0)) };
+            let first = match_group(interp, m, &arg)?;
+            if args.len() == 0 {
+                return Ok(first);
             }
-        }
-        "groups" => {
-            let default = args.first().cloned().or_else(|| take_kw(&mut kw, "default")).unwrap_or(Value::None);
-            no_kw(&kw, name)?;
-            Ok(Value::tuple(
-                (1..m.groups.len())
-                    .map(|g| match m.group(g) {
-                        Value::None => default.clone(),
-                        v => v,
-                    })
-                    .collect(),
-            ))
-        }
-        "groupdict" => {
-            let default = args.first().cloned().or_else(|| take_kw(&mut kw, "default")).unwrap_or(Value::None);
-            no_kw(&kw, name)?;
-            let mut map = Map::default();
-            for (g, n) in m.pattern.group_names.iter().enumerate() {
-                if let Some(n) = n {
-                    let v = match m.group(g) {
-                        Value::None => default.clone(),
-                        v => v,
-                    };
-                    map.insert(Key(Value::Str(n.clone())), v);
-                }
+            let mut out = vec![first];
+            for arg in args {
+                out.push(match_group(interp, m, &arg)?);
             }
-            Ok(Value::dict(map))
+            Ok(Value::tuple(out))
+        }
+        "groups" | "groupdict" => {
+            let default = arg.or_else(|| take_kw(&mut kw, "default")).unwrap_or(Value::None);
+            no_kw(&kw, name)?;
+            if name == "groups" {
+                return Ok(Value::tuple((1..m.groups.len()).map(|g| group_or(m, g, &default)).collect()));
+            }
+            let items = m.pattern.group_names.iter().enumerate().filter_map(|(g, name)| {
+                name.as_ref().map(|name| (Key(Value::Str(name.clone())), group_or(m, g, &default)))
+            });
+            Ok(Value::dict(items.collect::<Map>()))
         }
         "start" | "end" | "span" => {
             no_kw(&kw, name)?;
-            let g = match args.first() {
-                Some(a) => group_index(interp, m, a)?,
-                None => 0,
-            };
-            let (s, e) = match m.groups[g] {
-                Some((s, e)) => (m.char_pos(s) as i64, m.char_pos(e) as i64),
-                None => (-1, -1),
+            let index = arg.as_ref().map_or(Ok(0), |arg| group_index(interp, m, arg))?;
+            let pair = m.groups.get(index).copied().flatten();
+            let position = |byte| size_int(m.char_pos(byte));
+            let (start, end) = if let Some((start, end)) = pair {
+                (position(start)?, position(end)?)
+            } else {
+                (Value::Int(-1), Value::Int(-1))
             };
             Ok(match name {
-                "start" => Value::Int(s),
-                "end" => Value::Int(e),
-                _ => Value::tuple(vec![Value::Int(s), Value::Int(e)]),
+                "start" => start,
+                "end" => end,
+                _ => Value::tuple(vec![start, end]),
             })
-        }
-        "__getitem__" => {
-            arity(interp, &args, 1, 1, name)?;
-            match_group(interp, m, &args[0])
         }
         _ => unsupported(format!("Match.{name}")),
     }
@@ -744,7 +625,7 @@ pub fn pattern_attr(p: &Pattern, name: &str) -> Option<Value> {
     Some(match name {
         "pattern" => p.source.clone(),
         "flags" => Value::Int(p.flags),
-        "groups" => Value::Int(p.group_names.len() as i64 - 1),
+        "groups" => size_int(p.group_names.len().saturating_sub(1)).ok()?,
         _ => return None,
     })
 }

@@ -1,6 +1,6 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
-use super::value::{DataclassField, Dict, Key, Value, bytes_repr, str_repr};
+use super::value::{DataclassField, Dict, Key, Value, repr_separator, str_repr};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -21,7 +21,6 @@ pub enum Obj {
     ItemGetter(Vec<Value>),
     AttrGetter(Rc<str>),
     Namespace(RefCell<Vec<(Rc<str>, Value)>>),
-    CsvWriter(Value),
     StaticMethod(Value),
     ClassMethod(Value),
     /// getter, setter
@@ -75,14 +74,16 @@ pub struct MatchObj {
 
 impl MatchObj {
     pub fn char_pos(&self, byte: usize) -> usize {
-        if self.text.is_ascii() { byte } else { self.text[..byte].chars().count() }
+        if self.text.is_ascii() { byte } else { self.text.get(..byte).map_or(0, |prefix| prefix.chars().count()) }
     }
 
     pub fn group(&self, index: usize) -> Value {
-        match self.groups.get(index).copied().flatten() {
-            Some((start, end)) => Value::str(&self.text[start..end]),
-            None => Value::None,
-        }
+        self.groups
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|(start, end)| self.text.get(start..end))
+            .map_or(Value::None, Value::str)
     }
 }
 
@@ -124,16 +125,13 @@ impl Obj {
             Self::Match(_) => "re.Match",
             Self::Completed(_) => "CompletedProcess",
             Self::Stat(_) => "os.stat_result",
-            Self::DictView(ViewKind::Keys, _) => "dict_keys",
-            Self::DictView(ViewKind::Values, _) => "dict_values",
-            Self::DictView(ViewKind::Items, _) => "dict_items",
+            Self::DictView(kind, _) => kind.name(),
             Self::Stream(_) => "_io.TextIOWrapper",
             Self::Hash(_) => "_hashlib.HASH",
-            Self::Partial(..) => "functools.partial",
+            Self::Partial(..) | Self::Wraps(_) => "functools.partial",
             Self::ItemGetter(_) => "operator.itemgetter",
             Self::AttrGetter(_) => "operator.attrgetter",
             Self::Namespace(_) => "types.SimpleNamespace",
-            Self::CsvWriter(_) => "_csv.writer",
             Self::StaticMethod(_) => "staticmethod",
             Self::ClassMethod(_) => "classmethod",
             Self::Property(..) => "property",
@@ -141,7 +139,6 @@ impl Obj {
             Self::Cached(..) => "functools._lru_cache_wrapper",
             Self::FieldSpec(_) => "Field",
             Self::DataclassDecorator(..) => "function",
-            Self::Wraps(_) => "functools.partial",
         }
     }
 
@@ -152,7 +149,7 @@ impl Obj {
         }
     }
 
-    pub fn hashable(&self) -> bool {
+    pub const fn hashable(&self) -> bool {
         matches!(self, Self::Path(_) | Self::Pattern(_))
     }
 
@@ -162,14 +159,13 @@ impl Obj {
                 state.write_u8(11);
                 p.hash(state);
             }
-            other => state.write_usize(std::ptr::from_ref::<Self>(other) as usize),
+            other => state.write_usize(std::ptr::from_ref(other).addr()),
         }
     }
 
     pub fn str_string(&self) -> Option<String> {
         match self {
             Self::Path(p) => Some(p.to_string()),
-            Self::Completed(_) => None,
             _ => None,
         }
     }
@@ -198,37 +194,28 @@ impl Obj {
                 out.push(')');
             }
             Self::Match(m) => {
-                let (start, end) = m.groups[0].unwrap_or((0, 0));
+                let (start, end) = m.groups.first().copied().flatten().unwrap_or((0, 0));
                 let _ = write!(out, "<re.Match object; span=({}, {}), match=", m.char_pos(start), m.char_pos(end));
-                str_repr(&m.text[start..end], out);
+                str_repr(m.text.get(start..end).unwrap_or_default(), out);
                 out.push('>');
             }
             Self::Completed(c) => {
                 out.push_str("CompletedProcess(args=");
                 c.args.repr_into(out, 0);
                 let _ = write!(out, ", returncode={}", c.returncode);
-                if !matches!(c.stdout, Value::None) {
-                    out.push_str(", stdout=");
-                    c.stdout.repr_into(out, 0);
-                }
-                if !matches!(c.stderr, Value::None) {
-                    out.push_str(", stderr=");
-                    c.stderr.repr_into(out, 0);
+                for (name, value) in [("stdout", &c.stdout), ("stderr", &c.stderr)] {
+                    if !matches!(value, Value::None) {
+                        let _ = write!(out, ", {name}=");
+                        value.repr_into(out, 0);
+                    }
                 }
                 out.push(')');
             }
             Self::DictView(kind, d) => {
-                let name = match kind {
-                    ViewKind::Keys => "dict_keys",
-                    ViewKind::Values => "dict_values",
-                    ViewKind::Items => "dict_items",
-                };
-                out.push_str(name);
+                out.push_str(kind.name());
                 out.push_str("([");
                 for (i, (k, v)) in d.borrow().map.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
+                    repr_separator(i, out);
                     match kind {
                         ViewKind::Keys => k.0.repr_into(out, 1),
                         ViewKind::Values => v.repr_into(out, 1),
@@ -258,9 +245,7 @@ impl Obj {
             Self::Namespace(fields) => {
                 out.push_str("namespace(");
                 for (i, (k, v)) in fields.borrow().iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
+                    repr_separator(i, out);
                     out.push_str(k);
                     out.push('=');
                     v.repr_into(out, 1);
@@ -277,14 +262,22 @@ impl Obj {
     }
 }
 
-fn flag_names(flags: i64) -> String {
-    let mut names = Vec::new();
-    for (bit, name) in [(2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE")] {
-        if flags & bit != 0 {
-            names.push(name);
+impl ViewKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Keys => "dict_keys",
+            Self::Values => "dict_values",
+            Self::Items => "dict_items",
         }
     }
-    names.join("|re.")
+}
+
+fn flag_names(flags: i64) -> String {
+    [(2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE")]
+        .into_iter()
+        .filter_map(|(bit, name)| (flags & bit != 0).then_some(name))
+        .collect::<Vec<_>>()
+        .join("|re.")
 }
 
 pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
@@ -299,10 +292,4 @@ pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
         }
         _ => false,
     }
-}
-
-pub fn bytes_to_repr(b: &[u8]) -> String {
-    let mut out = String::new();
-    bytes_repr(b, &mut out);
-    out
 }

@@ -7,6 +7,7 @@ description = "Drop-in python/python3 launcher that runs a Python subset nativel
 [dependencies]
 libc = "0.2.191"
 memchr = "2.8.3"
+num-traits = "0.2"
 indexmap = "2.14.2"
 foldhash = "0.2.0"
 fancy-regex = "0.14.0"
