@@ -163,17 +163,31 @@ ensure_rust() {
     fi
 }
 
+# Rust flags for this machine: on Linux, link glibc statically (it starts about twice as fast)
+# when the C library ships its static archive; some distributions package it separately.
+link_flags() {
+    [ "$(uname -s)" = Linux ] || return 0
+    archive=$(cc -print-file-name=libc.a 2> /dev/null || true)
+    if [ -n "$archive" ] && [ "$archive" != libc.a ] && [ -f "$archive" ]; then
+        echo "-C target-feature=+crt-static"
+    else
+        warn "no static C library (libc.a) found; building a dynamically linked pr-ython, which starts slower"
+        echo "-C target-feature=-crt-static"
+    fi
+}
+
 build_from_source() {
     ensure_rust
+    flags=$(link_flags)
     here=$(cd "$(dirname "$0")" 2> /dev/null && pwd || true)
     if [ -n "$here" ] && [ -f "$here/Cargo.toml" ] && grep -q '^name = "pr-ython"' "$here/Cargo.toml"; then
         say "building from $here (a minute or two)"
-        (cd "$here" && $CARGO build --release --locked --quiet)
+        (cd "$here" && RUSTFLAGS="${RUSTFLAGS:-$flags}" $CARGO build --release --locked --quiet)
         install -m 755 "$here/target/release/pr-ython" "$BIN/pr-ython"
     else
         ref="${PR_YTHON_REF:-main}"
         say "building $REPO@$ref from source (a minute or two)"
-        $CARGO install --locked --quiet --git "https://github.com/$REPO" --branch "$ref" --root "$HOME_DIR/build" pr-ython
+        RUSTFLAGS="${RUSTFLAGS:-$flags}" $CARGO install --locked --quiet --git "https://github.com/$REPO" --branch "$ref" --root "$HOME_DIR/build" pr-ython
         install -m 755 "$HOME_DIR/build/bin/pr-ython" "$BIN/pr-ython"
         rm -rf "$HOME_DIR/build"
     fi

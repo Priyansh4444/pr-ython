@@ -1,0 +1,8 @@
+# Linux builds link glibc statically. With no dynamic loader and no shared libraries to map
+# and relocate, the binary starts in about half the time, and startup is most of what a short
+# script costs. install.sh drops the flag where the C library has no static archive.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
