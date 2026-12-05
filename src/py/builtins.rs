@@ -58,30 +58,25 @@ pub fn no_kw(kw: &Kw, function: &str) -> R<()> {
     Ok(())
 }
 
-pub fn arity(interp: &Interp, args: &[Value], min: usize, max: usize, function: &str) -> R<()> {
-    if (min..=max).contains(&args.len()) { Ok(()) } else { Err(arity_error(interp, args.len(), min, max, function)) }
+pub fn arity(args: &[Value], min: usize, max: usize, function: &str) -> R<()> {
+    if (min..=max).contains(&args.len()) { Ok(()) } else { Err(arity_error(args.len(), min, max, function)) }
 }
 
-fn arity_error(interp: &Interp, len: usize, min: usize, max: usize, function: &str) -> Ex {
+fn arity_error(len: usize, min: usize, max: usize, function: &str) -> Ex {
     Interp::exc_inexact(ExcKind::TypeError, format!("{function}() takes from {min} to {max} arguments ({len} given)"))
 }
 
-fn positional<'a, const N: usize>(
-    interp: &Interp,
-    args: &'a [Value],
-    max: usize,
-    name: &str,
-) -> R<(&'a [Value; N], &'a [Value])> {
+fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str) -> R<(&'a [Value; N], &'a [Value])> {
     if args.len() <= max
         && let Some(parts) = args.split_first_chunk()
     {
         return Ok(parts);
     }
-    Err(arity_error(interp, args.len(), N, max, name))
+    Err(arity_error(args.len(), N, max, name))
 }
 
-fn owned_args<const N: usize>(interp: &Interp, args: Vec<Value>, name: &str) -> R<[Value; N]> {
-    args.try_into().map_err(|args: Vec<Value>| arity_error(interp, args.len(), N, N, name))
+fn owned_args<const N: usize>(args: Vec<Value>, name: &str) -> R<[Value; N]> {
+    args.try_into().map_err(|args: Vec<Value>| arity_error(args.len(), N, N, name))
 }
 
 fn missing_argument(name: &str) -> Ex {
@@ -96,14 +91,14 @@ fn py_int(value: impl TryInto<i64>) -> R<Value> {
     value.try_into().map(Value::Int).map_err(|_| integer_overflow())
 }
 
-pub fn expect_str<'a>(interp: &Interp, v: &'a Value, what: &str) -> R<&'a Rc<str>> {
+pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Rc<str>> {
     match v {
         Value::Str(s) => Ok(s),
         other => Err(Interp::exc_inexact(ExcKind::TypeError, format!("{what} must be str, not {}", other.type_name()))),
     }
 }
 
-pub fn expect_int(interp: &Interp, v: &Value, what: &str) -> R<i64> {
+pub fn expect_int(v: &Value, what: &str) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Bool(b) => Ok(i64::from(*b)),
@@ -169,7 +164,7 @@ macro_rules! builtin_functions {
         pub fn call_builtin($interp: &mut Interp, $name: &'static str, $args: Vec<Value>, $kw: Kw) -> R<Value> {
             if $name.contains('.') {
                 return if $name.starts_with("BaseException.") || $name.starts_with("object.") {
-                    super::classes::call_base_method($interp, $name, $args, $kw)
+                    super::classes::call_base_method($name, $args, $kw)
                 } else {
                     super::modules::call_module_function($interp, $name, $args, $kw)
                 };
@@ -185,7 +180,7 @@ macro_rules! builtin_functions {
 builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
-    "super" | "staticmethod" | "classmethod" | "property" => descriptor(interp, name, args, kw),
+    "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
     "getattr" | "hasattr" | "setattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
     "repr" | "ascii" | "format" | "len" | "type" | "callable" | "isinstance" | "issubclass" => {
@@ -209,7 +204,7 @@ builtin_functions! {
     "open" => super::modules::open(interp, args, kw),
 }
 
-fn descriptor(interp: &Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+fn descriptor(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let descriptor = match name {
         "super" => {
             no_kw(&kw, name)?;
@@ -227,7 +222,7 @@ fn descriptor(interp: &Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Va
         }
         "staticmethod" | "classmethod" => {
             no_kw(&kw, name)?;
-            let [function] = owned_args(interp, args, name)?;
+            let [function] = owned_args(args, name)?;
             if name == "staticmethod" { Obj::StaticMethod(function) } else { Obj::ClassMethod(function) }
         }
         "property" => {
@@ -251,13 +246,13 @@ fn descriptor(interp: &Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Va
 
 fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
-    let attribute_name = |interp: &Interp, value: &Value| match value {
+    let attribute_name = |value: &Value| match value {
         Value::Str(attr) => Ok(attr.clone()),
         other => Err(Interp::type_error(format!("attribute name must be string, not '{}'", other.type_name()))),
     };
     if name == "setattr" {
-        let ([target, attr, value], _) = positional(interp, args, 3, name)?;
-        set_attr(interp, target, &attribute_name(interp, attr)?, value.clone())?;
+        let ([target, attr, value], _) = positional(args, 3, name)?;
+        set_attr(interp, target, &attribute_name(attr)?, value.clone())?;
         return Ok(Value::None);
     }
     let getattr = name == "getattr";
@@ -272,7 +267,7 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
             ));
         }
     };
-    let attr = attribute_name(interp, attr)?;
+    let attr = attribute_name(attr)?;
     if !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
         || attr.starts_with("__")
     {
@@ -324,13 +319,13 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
     match name {
         "len" => no_kw(kw, name)?,
         "isinstance" | "issubclass" => {
-            let ([value, class], _) = positional(interp, args, 2, name)?;
-            let check = if name == "isinstance" { isinstance } else { issubclass };
-            return check(interp, value, class).map(Value::Bool);
+            let ([value, class], _) = positional(args, 2, name)?;
+            let result = if name == "isinstance" { isinstance(interp, value, class) } else { issubclass(value, class) };
+            return result.map(Value::Bool);
         }
         _ => {}
     }
-    let ([value], tail) = positional(interp, args, if name == "format" { 2 } else { 1 }, name)?;
+    let ([value], tail) = positional(args, if name == "format" { 2 } else { 1 }, name)?;
     match name {
         "len" => py_int(length(interp, value)?),
         "repr" => interp.repr(value).map(Value::string),
@@ -368,24 +363,24 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 
 fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R<Value> {
     match name {
-        "round" => return round(interp, args, kw),
+        "round" => return round(args, kw),
         "pow" => {
             no_kw(&kw, name)?;
-            let ([base, exponent], tail) = positional(interp, args, 3, name)?;
-            return match tail.first() {
-                Some(modulus) => modular_pow(interp, base, exponent, modulus),
-                None => interp.binop(BinOp::Pow, base.clone(), exponent.clone()),
-            };
+            let ([base, exponent], tail) = positional(args, 3, name)?;
+            return tail.first().map_or_else(
+                || interp.binop(BinOp::Pow, base.clone(), exponent.clone()),
+                |modulus| modular_pow(base, exponent, modulus),
+            );
         }
         "divmod" => {
-            let ([left, right], _) = positional(interp, args, 2, name)?;
+            let ([left, right], _) = positional(args, 2, name)?;
             let quotient = interp.binop(BinOp::FloorDiv, left.clone(), right.clone())?;
             let remainder = interp.binop(BinOp::Mod, left.clone(), right.clone())?;
             return Ok(Value::tuple(vec![quotient, remainder]));
         }
         _ => {}
     }
-    let ([value], _) = positional(interp, args, 1, name)?;
+    let ([value], _) = positional(args, 1, name)?;
     match name {
         "abs" => match value {
             Value::Int(n) => n.checked_abs().map(Value::Int).ok_or_else(integer_overflow),
@@ -410,7 +405,7 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             }
         },
         "chr" => {
-            let code = expect_int(interp, value, "chr() argument")?;
+            let code = expect_int(value, "chr() argument")?;
             match u32::try_from(code).ok().and_then(char::from_u32) {
                 Some(c) => Ok(Value::string(c.to_string())),
                 None if (0xD800..0xE000).contains(&code) => unsupported("surrogate code points"),
@@ -418,7 +413,7 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             }
         }
         "hex" | "oct" | "bin" => {
-            let value = expect_int(interp, value, name)?;
+            let value = expect_int(value, name)?;
             let sign = if value < 0 { "-" } else { "" };
             let magnitude = value.unsigned_abs();
             Ok(Value::string(match name {
@@ -431,10 +426,10 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
     }
 }
 
-fn modular_pow(interp: &Interp, base: &Value, exponent: &Value, modulus: &Value) -> R<Value> {
-    let base = i128::from(expect_int(interp, base, "base")?);
-    let mut exponent = expect_int(interp, exponent, "exp")?;
-    let modulus = i128::from(expect_int(interp, modulus, "mod")?);
+fn modular_pow(base: &Value, exponent: &Value, modulus: &Value) -> R<Value> {
+    let base = i128::from(expect_int(base, "base")?);
+    let mut exponent = expect_int(exponent, "exp")?;
+    let modulus = i128::from(expect_int(modulus, "mod")?);
     if modulus == 0 {
         return Err(Interp::exc(ExcKind::ValueError, "pow() 3rd argument cannot be 0"));
     }
@@ -463,13 +458,13 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
         let key = take_kw(&mut kw, "key");
         let reverse = take_kw(&mut kw, "reverse").is_some_and(|v| v.truthy());
         no_kw(&kw, name)?;
-        let ([source], _) = positional(interp, args, 1, name)?;
+        let ([source], _) = positional(args, 1, name)?;
         let items = interp.collect_unordered(source)?;
         let from_set = matches!(source, Value::Set(_) | Value::FrozenSet(_));
         return sort_values(interp, items, key, reverse, from_set).map(Value::list);
     }
     no_kw(&kw, name)?;
-    let ([source], _) = positional(interp, args, 1, name)?;
+    let ([source], _) = positional(args, 1, name)?;
     let want = name == "any";
     if let Value::Range(range) = source {
         let (start, end, step) = **range;
@@ -491,7 +486,7 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
 fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let iterator = match name {
         "reversed" => {
-            let ([source], _) = positional(interp, &args, 1, name)?;
+            let ([source], _) = positional(&args, 1, name)?;
             match source {
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
                 Value::Dict(dict) => {
@@ -509,8 +504,8 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
         "enumerate" => {
             let start = take_kw(&mut kw, "start");
             no_kw(&kw, name)?;
-            let ([source], tail) = positional(interp, &args, 2, name)?;
-            let start = tail.first().or(start.as_ref()).map_or(Ok(0), |v| expect_int(interp, v, "start"))?;
+            let ([source], tail) = positional(&args, 2, name)?;
+            let start = tail.first().or(start.as_ref()).map_or(Ok(0), |v| expect_int(v, "start"))?;
             Iter::Enumerate(interp.iter_value(source)?, start)
         }
         "zip" => {
@@ -529,15 +524,15 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
         }
         "filter" => {
             no_kw(&kw, name)?;
-            let [function, source] = owned_args(interp, args, name)?;
+            let [function, source] = owned_args(args, name)?;
             Iter::Filter(function, interp.iter_value(&source)?)
         }
         "iter" => {
-            let ([source], _) = positional(interp, &args, 1, name)?;
+            let ([source], _) = positional(&args, 1, name)?;
             return interp.iter_value(source);
         }
         "next" => {
-            let ([source], tail) = positional(interp, &args, 2, name)?;
+            let ([source], tail) = positional(&args, 2, name)?;
             return next_value(interp, source, tail.first());
         }
         _ => return unsupported(format!("builtin {name}")),
@@ -578,7 +573,7 @@ fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
                 interp.write_stderr(text);
                 Ok(())
             }
-            Obj::File(_) => super::modules::file_write(interp, obj, &Value::str(text)).map(|_| ()),
+            Obj::File(_) => super::modules::file_write(obj, &Value::str(text)).map(|_| ()),
             _ => unsupported("print to this file object"),
         },
         Some(_) => unsupported("print to this file object"),
@@ -619,7 +614,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
     })
 }
 
-fn float_to_int(interp: &Interp, value: f64) -> R<Value> {
+fn float_to_int(value: f64) -> R<Value> {
     if value.is_nan() {
         Err(Interp::exc(ExcKind::ValueError, "cannot convert float NaN to integer"))
     } else if value.is_infinite() {
@@ -631,15 +626,15 @@ fn float_to_int(interp: &Interp, value: f64) -> R<Value> {
     }
 }
 
-fn round(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
+fn round(args: &[Value], mut kw: Kw) -> R<Value> {
     let ndigits = take_kw(&mut kw, "ndigits");
     no_kw(&kw, "round")?;
-    let ([value], tail) = positional(interp, args, 2, "round")?;
+    let ([value], tail) = positional(args, 2, "round")?;
     let digits = tail.first().or(ndigits.as_ref()).filter(|v| !matches!(v, Value::None));
     match value {
         Value::Int(_) | Value::Bool(_) => {
             let value = as_int(value);
-            let digits = digits.map_or(Ok(0), |n| expect_int(interp, n, "ndigits"))?;
+            let digits = digits.map_or(Ok(0), |n| expect_int(n, "ndigits"))?;
             if digits >= 0 {
                 return Ok(Value::Int(value));
             }
@@ -656,9 +651,9 @@ fn round(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         }
         Value::Float(value) => {
             let Some(digits) = digits else {
-                return float_to_int(interp, value.round_ties_even());
+                return float_to_int(value.round_ties_even());
             };
-            let digits = expect_int(interp, digits, "ndigits")?;
+            let digits = expect_int(digits, "ndigits")?;
             if !value.is_finite() {
                 return Ok(Value::Float(*value));
             }
@@ -674,7 +669,7 @@ fn round(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
 fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let initial = take_kw(&mut kw, "start");
     no_kw(&kw, "sum")?;
-    let ([source], tail) = positional(interp, args, 2, "sum")?;
+    let ([source], tail) = positional(args, 2, "sum")?;
     let mut result = tail.first().cloned().or(initial).unwrap_or(Value::Int(0));
     if matches!(result, Value::Str(_)) {
         return Err(Interp::type_error("sum() can't sum strings [use ''.join(seq) instead]"));
@@ -742,13 +737,13 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
     let key = take_kw(&mut kw, "key");
     let default = take_kw(&mut kw, "default");
     no_kw(&kw, name)?;
-    let empty = |interp: &Interp| Interp::exc(ExcKind::ValueError, format!("{name}() iterable argument is empty"));
+    let empty = || Interp::exc(ExcKind::ValueError, format!("{name}() iterable argument is empty"));
     if let [Value::Range(range)] = args.as_slice()
         && key.as_ref().is_none_or(|key| matches!(key, Value::None))
     {
         let (start, end, step) = **range;
         if !range_nonempty(start, end, step) {
-            return default.ok_or_else(|| empty(interp));
+            return default.ok_or_else(empty);
         }
         if is_max == (step > 0) {
             return py_int(range_value(start, step, range_len(start, end, step).saturating_sub(1)));
@@ -779,7 +774,7 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
             _ => best = Some((key, item)),
         }
     }
-    best.map(|(_, item)| item).or(default).ok_or_else(|| empty(interp))
+    best.map(|(_, item)| item).or(default).ok_or_else(empty)
 }
 
 fn sort_key(interp: &mut Interp, key: Option<&Value>, item: &Value) -> R<Value> {
@@ -884,10 +879,10 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
     }
 }
 
-pub fn issubclass(interp: &mut Interp, a: &Value, t: &Value) -> R<bool> {
+pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
     if let Value::Tuple(types) = t {
         for t in types.iter() {
-            if issubclass(interp, a, t)? {
+            if issubclass(a, t)? {
                 return Ok(true);
             }
         }
@@ -946,20 +941,20 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
                 let errors = args.get(2).cloned().or_else(|| take_kw(&mut kw, "errors"));
                 no_kw(&kw, "str")?;
                 return match args.first() {
-                    Some(Value::Bytes(bytes)) => decode_bytes(interp, bytes, encoding, errors),
+                    Some(Value::Bytes(bytes)) => decode_bytes(bytes, encoding, errors),
                     _ => unsupported("str() with encoding of non-bytes"),
                 };
             }
             args.first().map_or_else(|| Ok(Value::str("")), |v| interp.str_value(v).map(Value::string))
         }
-        TypeKind::Int => construct_int(interp, &args, kw),
+        TypeKind::Int => construct_int(&args, kw),
         TypeKind::Float => {
             no_kw(&kw, "float")?;
-            arity(interp, &args, 0, 1, "float")?;
+            arity(&args, 0, 1, "float")?;
             match args.first() {
                 None => Ok(Value::Float(0.0)),
                 Some(v @ (Value::Float(_) | Value::Int(_) | Value::Bool(_))) => as_float(v).map(Value::Float),
-                Some(Value::Str(s)) => parse_float(interp, s),
+                Some(Value::Str(s)) => parse_float(s),
                 Some(other) => Err(Interp::type_error(format!(
                     "float() argument must be a string or a real number, not '{}'",
                     other.type_name(),
@@ -967,7 +962,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
             }
         }
         TypeKind::Bool => {
-            arity(interp, &args, 0, 1, "bool")?;
+            arity(&args, 0, 1, "bool")?;
             args.first().map_or(Ok(false), |v| interp.truthy(v)).map(Value::Bool)
         }
         TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet => {
@@ -983,31 +978,32 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
         }
         TypeKind::Range => {
             no_kw(&kw, "range")?;
-            construct_range(interp, &args)
+            construct_range(&args)
         }
-        TypeKind::Path => super::modules::path_new(interp, args, kw),
+        TypeKind::Path => super::modules::path_new(args, kw),
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
 }
 
-fn construct_int(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
+fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
     let base = take_kw(&mut kw, "base");
     no_kw(&kw, "int")?;
-    arity(interp, args, 0, 2, "int")?;
+    arity(args, 0, 2, "int")?;
     let Some(value) = args.first() else { return Ok(Value::Int(0)) };
     if let Some(base) = args.get(1).or(base.as_ref()) {
-        let base = expect_int(interp, base, "base")?;
+        let base = expect_int(base, "base")?;
         let Value::Str(text) = value else {
             return Err(Interp::type_error("int() can't convert non-string with explicit base"));
         };
-        return parse_int(interp, text, base);
+        return parse_int(text, base);
     }
     match value {
         Value::Int(_) | Value::Bool(_) => Ok(Value::Int(as_int(value))),
-        Value::Float(value) => float_to_int(interp, value.trunc()),
-        Value::Str(s) => parse_int(interp, s, 10),
-        Value::Bytes(bytes) => std::str::from_utf8(bytes)
-            .map_or_else(|_| unsupported("int() of non-UTF-8 bytes"), |s| parse_int(interp, s, 10)),
+        Value::Float(value) => float_to_int(value.trunc()),
+        Value::Str(s) => parse_int(s, 10),
+        Value::Bytes(bytes) => {
+            std::str::from_utf8(bytes).map_or_else(|_| unsupported("int() of non-UTF-8 bytes"), |s| parse_int(s, 10))
+        }
         other => Err(Interp::type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{}'",
             other.type_name(),
@@ -1018,7 +1014,7 @@ fn construct_int(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
 fn construct_collection(interp: &mut Interp, kind: TypeKind, args: &[Value], kw: &Kw) -> R<Value> {
     let name = if kind == TypeKind::FrozenSet { "set" } else { kind.name() };
     no_kw(kw, name)?;
-    arity(interp, args, 0, 1, name)?;
+    arity(args, 0, 1, name)?;
     let source = args.first();
     match kind {
         TypeKind::List | TypeKind::Tuple => {
@@ -1049,7 +1045,7 @@ fn collect_set(interp: &mut Interp, value: &Value) -> R<KeySet> {
 fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: Kw) -> R<Value> {
     let dict = |map, kind| Value::Dict(Rc::new(RefCell::new(Dict { map, kind })));
     if kind == TypeKind::Counter {
-        arity(interp, &args, 0, 1, "Counter")?;
+        arity(&args, 0, 1, "Counter")?;
         let counter = dict(Map::default(), DictKind::Counter);
         if let Some(init) = args.first() {
             counter_update(interp, &counter, init, 1)?;
@@ -1068,7 +1064,7 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
             DictKind::Default(args.next().unwrap_or(Value::None))
         }
         TypeKind::Dict | TypeKind::OrderedDict => {
-            arity(interp, args.as_slice(), 0, 1, "dict")?;
+            arity(args.as_slice(), 0, 1, "dict")?;
             if kind == TypeKind::OrderedDict { DictKind::Ordered } else { DictKind::Plain }
         }
         _ => return unsupported("mapping constructor"),
@@ -1111,7 +1107,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
     Ok(Value::Bytes(bytes))
 }
 
-fn construct_range(interp: &Interp, args: &[Value]) -> R<Value> {
+fn construct_range(args: &[Value]) -> R<Value> {
     let bound = |value: &Value| match value {
         Value::Int(_) | Value::Bool(_) => Ok(as_int(value)),
         other => Err(Interp::type_error(format!("'{}' object cannot be interpreted as an integer", other.type_name()))),
@@ -1134,7 +1130,7 @@ fn construct_range(interp: &Interp, args: &[Value]) -> R<Value> {
     Ok(Value::Range(Rc::new((start, end, step))))
 }
 
-pub fn parse_int(interp: &Interp, s: &str, base: i64) -> R<Value> {
+pub fn parse_int(s: &str, base: i64) -> R<Value> {
     let invalid = || {
         Interp::exc(
             ExcKind::ValueError,
@@ -1185,7 +1181,7 @@ pub fn parse_int(interp: &Interp, s: &str, base: i64) -> R<Value> {
     }
 }
 
-pub fn parse_float(interp: &Interp, s: &str) -> R<Value> {
+pub fn parse_float(s: &str) -> R<Value> {
     let t = s.trim_matches(py_isspace);
     let lower = t.to_ascii_lowercase();
     let unsigned = lower.trim_start_matches(['+', '-']);
@@ -1221,7 +1217,7 @@ pub fn parse_float(interp: &Interp, s: &str) -> R<Value> {
     Err(Interp::exc(ExcKind::ValueError, format!("could not convert string to float: {}", Value::str(s).repr_string())))
 }
 
-pub fn decode_bytes(interp: &Interp, b: &[u8], encoding: Option<Value>, errors: Option<Value>) -> R<Value> {
+pub fn decode_bytes(b: &[u8], encoding: Option<Value>, errors: Option<Value>) -> R<Value> {
     let encoding = match encoding {
         None => "utf-8".to_string(),
         Some(Value::Str(s)) => s.to_ascii_lowercase().replace('_', "-"),
@@ -1309,14 +1305,14 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
             interp.call(func.clone(), all, all_kw)
         }
         Obj::ItemGetter(keys) => {
-            let ([target], _) = positional(interp, &args, 1, "itemgetter")?;
+            let ([target], _) = positional(&args, 1, "itemgetter")?;
             if let [key] = keys.as_slice() {
                 return interp.get_item(target, key);
             }
             keys.iter().map(|key| interp.get_item(target, key)).collect::<R<_>>().map(Value::tuple)
         }
         Obj::AttrGetter(name) => {
-            let [target] = owned_args(interp, args, "attrgetter")?;
+            let [target] = owned_args(args, "attrgetter")?;
             name.split('.').try_fold(target, |value, attr| interp.get_attr(&value, attr))
         }
         Obj::StaticMethod(f) => interp.call(f.clone(), args, kw),
@@ -1324,13 +1320,13 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
         Obj::DataclassDecorator(init, repr, eq, order) => {
             no_kw(&kw, "dataclass")?;
             match args.into_iter().next() {
-                Some(Value::Class(c)) => super::classes::apply_dataclass(interp, c, (*init, *repr, *eq, *order)),
+                Some(Value::Class(c)) => super::classes::apply_dataclass(c, (*init, *repr, *eq, *order)),
                 _ => unsupported("dataclass on a non-class"),
             }
         }
         Obj::Wraps(wrapped) => {
             no_kw(&kw, "wraps")?;
-            let [function] = owned_args(interp, args, "wraps")?;
+            let [function] = owned_args(args, "wraps")?;
             let Value::Func(f) = &function else {
                 return unsupported("functools.wraps on a non-function");
             };
@@ -1513,7 +1509,7 @@ pub fn call_method(interp: &mut Interp, receiver: Value, name: &str, args: Vec<V
             Obj::Super(..) => true,
             Obj::Property(get, set) => {
                 no_kw(&kw, name)?;
-                let [function] = owned_args(interp, args, name)?;
+                let [function] = owned_args(args, name)?;
                 return Ok(Value::Obj(Rc::new(match name {
                     "setter" => Obj::Property(get.clone(), Some(function)),
                     "getter" => Obj::Property(function, set.clone()),
@@ -1571,7 +1567,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Tuple(tuple) if matches!(name, "index" | "count") => {
             no_kw(&kw, name)?;
-            sequence_search(interp, tuple, name, &args, "tuple")
+            sequence_search(tuple, name, &args, "tuple")
         }
         Value::Int(n) => match name {
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
@@ -1617,8 +1613,8 @@ fn call_type_method(
             Ok(Value::dict(map))
         }
         (TypeKind::Path, "home") => super::modules::path_home(interp),
-        (TypeKind::Path, "cwd") => super::modules::path_cwd(interp),
-        (TypeKind::Str, "maketrans") => super::strings::maketrans(interp, args),
+        (TypeKind::Path, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             let mut args = args;
             if args.is_empty() {
@@ -1641,15 +1637,15 @@ const fn relative_index(index: i64, len: i64) -> i64 {
     if index < 0 { index.saturating_add(len) } else { index }
 }
 
-fn sequence_search(interp: &Interp, items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
-    let ([needle], bounds) = positional(interp, args, if name == "count" { 1 } else { 3 }, name)?;
+fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
+    let ([needle], bounds) = positional(args, if name == "count" { 1 } else { 3 }, name)?;
     let matches = |value: &Value| value.is(needle) || py_eq(value, needle);
     if name == "count" {
         return py_int(items.iter().filter(|value| matches(value)).count());
     }
     let len = i64::try_from(items.len()).map_err(|_| integer_overflow())?;
     let bound = |arg: Option<&Value>, default, name| {
-        let index = arg.map_or(Ok(default), |value| expect_int(interp, value, name))?;
+        let index = arg.map_or(Ok(default), |value| expect_int(value, name))?;
         usize::try_from(relative_index(index, len).clamp(0, len)).map_err(|_| integer_overflow())
     };
     let start = bound(bounds.first(), 0, "start")?;
@@ -1674,28 +1670,28 @@ fn list_method(
     }
     match name {
         "append" => {
-            let [value] = owned_args(interp, args, name)?;
+            let [value] = owned_args(args, name)?;
             list.borrow_mut().push(value);
         }
         "extend" => {
-            let ([source], _) = positional(interp, &args, 1, name)?;
+            let ([source], _) = positional(&args, 1, name)?;
             let items = interp.collect_values(source)?;
             list.borrow_mut().extend(items);
         }
         "insert" => {
-            let [index, value] = owned_args(interp, args, name)?;
-            let index = expect_int(interp, &index, "index")?;
+            let [index, value] = owned_args(args, name)?;
+            let index = expect_int(&index, "index")?;
             let len = i64::try_from(list.borrow().len()).map_err(|_| integer_overflow())?;
             let index = usize::try_from(relative_index(index, len).clamp(0, len)).map_err(|_| integer_overflow())?;
             list.borrow_mut().insert(index, value);
         }
         "pop" => {
-            arity(interp, &args, 0, 1, name)?;
+            arity(&args, 0, 1, name)?;
             let len = i64::try_from(list.borrow().len()).map_err(|_| integer_overflow())?;
             if len == 0 {
                 return Err(Interp::exc(ExcKind::IndexError, "pop from empty list"));
             }
-            let index = args.first().map_or(Ok(-1), |value| expect_int(interp, value, "index"))?;
+            let index = args.first().map_or(Ok(-1), |value| expect_int(value, "index"))?;
             let index = relative_index(index, len);
             if !(0..len).contains(&index) {
                 return Err(Interp::exc(ExcKind::IndexError, "pop index out of range"));
@@ -1704,12 +1700,12 @@ fn list_method(
             return Ok(list.borrow_mut().remove(index));
         }
         "remove" => {
-            let ([needle], _) = positional(interp, &args, 1, name)?;
+            let ([needle], _) = positional(&args, 1, name)?;
             let pos = list.borrow().iter().position(|value| value.is(needle) || py_eq(value, needle));
             let index = pos.ok_or_else(|| Interp::exc(ExcKind::ValueError, "list.remove(x): x not in list"))?;
             list.borrow_mut().remove(index);
         }
-        "index" | "count" => return sequence_search(interp, &list.borrow(), name, &args, "list"),
+        "index" | "count" => return sequence_search(&list.borrow(), name, &args, "list"),
         "sort" => {
             let key = take_kw(&mut kw, "key");
             let reverse = take_kw(&mut kw, "reverse").is_some_and(|v| v.truthy());
@@ -1751,7 +1747,7 @@ fn dict_method(
     }
     match name {
         "get" | "setdefault" | "pop" => {
-            let ([value], tail) = positional(interp, args, 2, name)?;
+            let ([value], tail) = positional(args, 2, name)?;
             let key = Interp::key(value.clone())?;
             let default = tail.first();
             match name {
@@ -1785,7 +1781,7 @@ fn dict_method(
             .map(|(key, value)| Value::tuple(vec![key.0, value]))
             .ok_or_else(|| Interp::exc(ExcKind::KeyError, "popitem(): dictionary is empty")),
         "update" if !matches!(dict.borrow().kind, DictKind::Counter) => {
-            arity(interp, args, 0, 1, name)?;
+            arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
                 let pairs = interp.mapping_items(source)?;
                 dict.borrow_mut().map.extend(pairs);
@@ -1822,9 +1818,7 @@ fn counter_method(interp: &mut Interp, receiver: &Value, dict: &RefCell<Dict>, n
             entries.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
             let limit = match args.first() {
                 Some(Value::None) | None => entries.len(),
-                Some(value) => {
-                    usize::try_from(expect_int(interp, value, "n")?.max(0)).map_err(|_| integer_overflow())?
-                }
+                Some(value) => usize::try_from(expect_int(value, "n")?.max(0)).map_err(|_| integer_overflow())?,
             };
             Ok(Value::list(
                 entries
@@ -1861,7 +1855,7 @@ fn set_method(
     no_kw(kw, name)?;
     match name {
         "add" | "remove" | "discard" => {
-            let ([value], _) = positional(interp, args, 1, name)?;
+            let ([value], _) = positional(args, 1, name)?;
             let key = Interp::key(value.clone())?;
             let mut set = set.borrow_mut();
             if name == "add" {
@@ -1895,7 +1889,7 @@ fn set_method(
             return Ok(Value::set(result));
         }
         "issubset" | "issuperset" | "isdisjoint" => {
-            let ([source], _) = positional(interp, args, 1, name)?;
+            let ([source], _) = positional(args, 1, name)?;
             let other = collect_set(interp, source)?;
             let set = set.borrow();
             return Ok(Value::Bool(match name {

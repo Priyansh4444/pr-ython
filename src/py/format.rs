@@ -53,7 +53,7 @@ pub(super) fn take_balanced(text: &str, open: char, close: char) -> Option<(&str
     None
 }
 
-fn parse_spec(interp: &Interp, mut text: &str) -> R<Spec> {
+fn parse_spec(mut text: &str) -> R<Spec> {
     const ALIGN: &[char] = &['<', '>', '=', '^'];
     let mut chars = text.chars();
     let first = chars.next().unwrap_or(' ');
@@ -93,15 +93,15 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     if spec.is_empty() {
         return interp.str_value(value);
     }
-    let s = parse_spec(interp, spec)?;
+    let s = parse_spec(spec)?;
     match value {
-        Value::Str(text) => format_str(interp, text, &s),
+        Value::Str(text) => format_str(text, &s),
         Value::Int(_) | Value::Bool(_) => match s.ty {
-            Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(interp, as_float(value)?, &s),
-            Some('s') => Err(format_code(interp, 's', value.type_name())),
-            _ => format_int(interp, as_int(value), &s),
+            Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(as_float(value)?, &s),
+            Some('s') => Err(format_code('s', value.type_name())),
+            _ => format_int(as_int(value), &s),
         },
-        Value::Float(f) => format_float(interp, *f, &s),
+        Value::Float(f) => format_float(*f, &s),
         Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => {
             Err(Interp::type_error(format!("unsupported format string passed to {}.__format__", value.type_name())))
         }
@@ -112,7 +112,7 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     }
 }
 
-fn format_code(interp: &Interp, ty: char, name: &str) -> Ex {
+fn format_code(ty: char, name: &str) -> Ex {
     Interp::exc(ExcKind::ValueError, format!("Unknown format code '{ty}' for object of type '{name}'"))
 }
 
@@ -150,9 +150,9 @@ fn truncate(body: &str, precision: Option<usize>) -> &str {
     precision.and_then(|p| body.get(..byte_offset(body, p))).unwrap_or(body)
 }
 
-fn format_str(interp: &Interp, text: &str, s: &Spec) -> R<String> {
+fn format_str(text: &str, s: &Spec) -> R<String> {
     let error = match s.ty {
-        Some(t) if t != 's' => return Err(format_code(interp, t, "str")),
+        Some(t) if t != 's' => return Err(format_code(t, "str")),
         _ if s.sign != '-' => "Sign not allowed in string format specifier",
         _ if s.alt => "Alternate form (#) not allowed in string format specifier",
         _ if s.align == Some('=') => "'=' alignment not allowed in string format specifier",
@@ -201,7 +201,7 @@ fn pad_int(digits: &str, n: i64, prefix: &str, s: &Spec) -> R<String> {
     }
 }
 
-fn format_char(interp: &Interp, n: i64, s: &Spec, align: char) -> R<String> {
+fn format_char(n: i64, s: &Spec, align: char) -> R<String> {
     let ch = u32::try_from(n)
         .ok()
         .and_then(char::from_u32)
@@ -209,7 +209,7 @@ fn format_char(interp: &Interp, n: i64, s: &Spec, align: char) -> R<String> {
     pad(ch.encode_utf8(&mut [0; 4]), "", s, align)
 }
 
-fn format_int(interp: &Interp, i: i64, s: &Spec) -> R<String> {
+fn format_int(i: i64, s: &Spec) -> R<String> {
     if s.precision.is_some() {
         return Err(Interp::exc(ExcKind::ValueError, "Precision not allowed in integer format specifier"));
     }
@@ -219,8 +219,8 @@ fn format_int(interp: &Interp, i: i64, s: &Spec) -> R<String> {
     let ty = match s.ty {
         None => 'd',
         Some(t @ ('d' | 'n' | 'b' | 'o' | 'x' | 'X')) => t,
-        Some('c') => return format_char(interp, i, s, '<'),
-        Some(t) => return Err(format_code(interp, t, "int")),
+        Some('c') => return format_char(i, s, '<'),
+        Some(t) => return Err(format_code(t, "int")),
     };
     let (mut digits, prefix) = integer_digits(i.unsigned_abs(), ty);
     if let Some(sep) = s.grouping {
@@ -273,7 +273,7 @@ fn trim_fraction(body: &str) -> &str {
     if body.contains('.') { body.trim_end_matches('0').trim_end_matches('.') } else { body }
 }
 
-fn float_body(interp: &Interp, x: f64, s: &Spec) -> R<String> {
+fn float_body(x: f64, s: &Spec) -> R<String> {
     let upper = matches!(s.ty, Some('E'..='G'));
     let percent = s.ty == Some('%');
     let precision = s.precision.unwrap_or(6);
@@ -293,7 +293,7 @@ fn float_body(interp: &Interp, x: f64, s: &Spec) -> R<String> {
                 float_repr(x, &mut out);
                 out
             }
-            Some(t) => return Err(format_code(interp, t, "float")),
+            Some(t) => return Err(format_code(t, "float")),
         }
     } else {
         String::from(match (x.is_nan(), upper) {
@@ -309,8 +309,8 @@ fn float_body(interp: &Interp, x: f64, s: &Spec) -> R<String> {
     Ok(body)
 }
 
-fn format_float(interp: &Interp, x: f64, s: &Spec) -> R<String> {
-    let mut body = float_body(interp, x.abs(), s)?;
+fn format_float(x: f64, s: &Spec) -> R<String> {
+    let mut body = float_body(x.abs(), s)?;
     if let Some(sep) = s.grouping {
         if s.zero {
             return unsupported("zero padding with grouping");
@@ -323,7 +323,7 @@ fn format_float(interp: &Interp, x: f64, s: &Spec) -> R<String> {
     pad(&body, sign_text(x.is_sign_negative() && !x.is_nan(), s.sign), s, '>')
 }
 
-fn percent_spec(interp: &Interp, text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec> {
+fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec> {
     let (mut left, mut zero, mut sign, mut alt) = (false, false, '-', false);
     while let Some(flag) = take_char(text, &['-', '0', '+', ' ', '#']) {
         match flag {
@@ -368,7 +368,7 @@ fn percent_spec(interp: &Interp, text: &mut &str, mut next_arg: impl FnMut() -> 
     })
 }
 
-fn percent_decimal(interp: &Interp, value: &Value, ty: char, spec: &Spec) -> R<String> {
+fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
     let (digits, negative) = match value {
         Value::Int(_) | Value::Bool(_) => {
             let n = as_int(value);
@@ -407,7 +407,7 @@ fn percent_value(
             };
             pad(truncate(&text, spec.precision), "", spec, '>')
         }
-        'd' | 'i' | 'u' => percent_decimal(interp, value, ty, spec),
+        'd' | 'i' | 'u' => percent_decimal(value, ty, spec),
         'x' | 'X' | 'o' => {
             let Value::Int(n) = value else {
                 return Err(Interp::type_error(format!(
@@ -415,17 +415,17 @@ fn percent_value(
                     value.type_name()
                 )));
             };
-            format_int(interp, *n, &Spec { precision: None, ..*spec })
+            format_int(*n, &Spec { precision: None, ..*spec })
         }
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
             if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
                 return Err(Interp::type_error(format!("must be real number, not {}", value.type_name())));
             }
-            format_float(interp, as_float(value)?, spec)
+            format_float(as_float(value)?, spec)
         }
         'c' => match value {
             Value::Str(s) if char_len(s) == 1 => pad(s, "", spec, '>'),
-            Value::Int(n) => format_char(interp, *n, spec, '>'),
+            Value::Int(n) => format_char(*n, spec, '>'),
             _ => Err(Interp::exc(
                 ExcKind::TypeError,
                 "%c requires an int or a unicode character, not a string of length 2",
@@ -438,7 +438,7 @@ fn percent_value(
     }
 }
 
-fn next_percent_arg<'a>(interp: &Interp, items: &mut std::slice::Iter<'a, Value>) -> R<&'a Value> {
+fn next_percent_arg<'a>(items: &mut std::slice::Iter<'a, Value>) -> R<&'a Value> {
     items.next().ok_or_else(|| Interp::exc(ExcKind::TypeError, "not enough arguments for format string"))
 }
 
@@ -460,7 +460,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         } else {
             None
         };
-        let spec = percent_spec(interp, &mut rest, || Ok(as_int(next_percent_arg(interp, &mut items)?)))?;
+        let spec = percent_spec(&mut rest, || Ok(as_int(next_percent_arg(&mut items)?)))?;
         let Some(ty) = spec.ty else {
             return unsupported("missing percent format type");
         };
@@ -476,7 +476,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
             value = interp.get_item(args, &Value::str(key))?;
             &value
         } else {
-            next_percent_arg(interp, &mut items)?
+            next_percent_arg(&mut items)?
         };
         let position = || {
             let end = fmt.len().saturating_sub(rest.len());

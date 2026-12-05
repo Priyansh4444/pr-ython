@@ -275,7 +275,7 @@ pub fn loads_str(text: &str) -> R<Value> {
     if decoder.tail.is_empty() { Ok(value) } else { Err(decoder.error("Extra data")) }
 }
 
-pub fn loads(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn loads(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if args.len() > 1 {
         return unsupported("extra positional arguments for json.loads");
     }
@@ -379,7 +379,7 @@ pub fn encode_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
 }
 
-fn literal(interp: &Interp, value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
+fn literal(value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
     match value {
         Value::None => out.push_str("null"),
         Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -466,7 +466,7 @@ impl Encoder<'_> {
                     self.collection(id, Entries::Object(&dict.borrow().map), level)?;
                 }
             }
-            other if !literal(self.interp, other, self.opts.allow_nan, &mut self.out)? => self.custom(other, level)?,
+            other if !literal(other, self.opts.allow_nan, &mut self.out)? => self.custom(other, level)?,
             _ => {}
         }
         Ok(())
@@ -580,7 +580,7 @@ impl Encoder<'_> {
             return Ok(Some(Cow::Borrowed(text)));
         }
         let mut text = String::new();
-        if literal(self.interp, key, self.opts.allow_nan, &mut text)? {
+        if literal(key, self.opts.allow_nan, &mut text)? {
             return Ok(Some(Cow::Owned(text)));
         }
         if matches!(self.opts.invalid_keys, InvalidKeys::Skip) {
@@ -646,5 +646,5 @@ pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "load() missing 1 required positional argument: 'fp'"));
     };
     let text = call_method(interp, fp, "read", Vec::new(), Vec::new())?;
-    loads(interp, vec![text], kw)
+    loads(vec![text], kw)
 }

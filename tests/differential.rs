@@ -1,4 +1,4 @@
-//! Exercises ordinary python3 entry points against the installed CPython.
+//! Exercises ordinary python3 entry points against the installed `CPython`.
 
 use std::collections::HashSet;
 use std::env;
@@ -70,7 +70,7 @@ fn assert_same(label: &str, expected: &Output, actual: &Output) {
     assert_eq!(actual.stderr, expected.stderr, "{label}: stderr");
 }
 
-fn assert_delegates(label: &str, without_python: Output) {
+fn assert_delegates(label: &str, without_python: &Output) {
     assert_eq!(without_python.status.code(), Some(127), "{label}: {without_python:?}");
     assert!(without_python.stdout.is_empty(), "{label}: code ran before fallback");
     assert!(without_python.stderr.starts_with(b"error[PRY001]"), "{label}: {without_python:?}");
@@ -87,24 +87,24 @@ fn expressions(name: &'static str, imports: &'static str) -> Group {
 }
 
 const TEXT: &[&str] = &[
-    r#"''"#,
-    r#"'alpha'"#,
-    r#"' a B  c '"#,
-    r#"'a,b,,c,'"#,
-    r#"'\t \nb \r\n'"#,
-    r#"'  '"#,
-    r#"'\x1cA\x1fB\x1ec'"#,
-    r#"'café LÉON'"#,
-    r#"'ÉTÉ 🐍 café '"#,
-    r#"'世界，世界'"#,
-    r#"'\u00a0hi\u2003world\u202f'"#,
-    r#"'naïve\u2028κόσμος\x85sí'"#,
-    r#"'α\r\nß\r💡\n'"#,
-    r#"'a\x00a\x00b'"#,
+    r"''",
+    r"'alpha'",
+    r"' a B  c '",
+    r"'a,b,,c,'",
+    r"'\t \nb \r\n'",
+    r"'  '",
+    r"'\x1cA\x1fB\x1ec'",
+    r"'café LÉON'",
+    r"'ÉTÉ 🐍 café '",
+    r"'世界，世界'",
+    r"'\u00a0hi\u2003world\u202f'",
+    r"'naïve\u2028κόσμος\x85sí'",
+    r"'α\r\nß\r💡\n'",
+    r"'a\x00a\x00b'",
     r#"'"a" \''"#,
-    r#"'MiXeD-ASCII-123'"#,
-    r#"'ΣΟΣİßéK'"#,
-    r#"'e\u0301 é'"#,
+    r"'MiXeD-ASCII-123'",
+    r"'ΣΟΣİßéK'",
+    r"'e\u0301 é'",
 ];
 
 fn string_cases() -> Vec<Group> {
@@ -115,7 +115,7 @@ fn string_cases() -> Vec<Group> {
     let mut joined = expressions("join and encoding", "");
     for &subject in TEXT {
         for method in ["split", "rsplit"] {
-            for separator in ["None", "','", "' '", "'a'", "'é'", "'💡'", r#"'\r\n'"#] {
+            for separator in ["None", "','", "' '", "'a'", "'é'", "'💡'", r"'\r\n'"] {
                 for width in [-2, 0, 1, 3] {
                     splitting.expressions.push(format!("{subject}.{method}({separator}, {width})"));
                 }
@@ -125,7 +125,7 @@ fn string_cases() -> Vec<Group> {
             splitting.expressions.push(format!("{subject}.splitlines(keepends={keep})"));
         }
         for method in ["find", "rfind", "count", "startswith", "endswith"] {
-            for needle in ["''", "'a'", "'é'", r#"'\x00'"#] {
+            for needle in ["''", "'a'", "'é'", r"'\x00'"] {
                 for (start, end) in [("-7", "4"), ("0", "None"), ("1", "-1"), ("40", "None")] {
                     searching.expressions.push(format!("{subject}.{method}({needle}, {start}, {end})"));
                 }
@@ -169,8 +169,8 @@ fn standard_library_cases() -> Vec<Group> {
     for subject in ["''", "'alpha42'", "'alpha09 beta_3'", "'café 42'", "'FOO123\\nbar456'", "'hello, world!'"] {
         for pattern in [r"\d+", r"[A-Za-z]+", r"\w+", r"\s+", r"\b[a-z]"] {
             regex.expressions.extend([
-                format!(r#"re.findall(r'{pattern}', {subject})"#),
-                format!(r#"re.sub(r'{pattern}', '*', {subject}, count=2)"#),
+                format!(r"re.findall(r'{pattern}', {subject})"),
+                format!(r"re.sub(r'{pattern}', '*', {subject}, count=2)"),
             ]);
         }
     }
@@ -179,7 +179,7 @@ fn standard_library_cases() -> Vec<Group> {
     for subject in TEXT {
         for ensure_ascii in ["True", "False"] {
             json.expressions.push(format!(
-                r#"json.dumps({{'name': {subject}, 'ok': True, 'items': [None, -1, {subject}]}}, ensure_ascii={ensure_ascii}, sort_keys=True)"#,
+                r"json.dumps({{'name': {subject}, 'ok': True, 'items': [None, -1, {subject}]}}, ensure_ascii={ensure_ascii}, sort_keys=True)",
             ));
         }
         json.expressions.push(format!("json.loads(json.dumps([{subject}, {{'id': 8}}]))"));
@@ -249,7 +249,7 @@ fn generated_python3_matrix_matches_cpython_without_fallback() {
                             mismatches.push(format!(
                                 "{}: {} expected {:?}, got {:?}",
                                 group.name,
-                                batch.get(index).map(String::as_str).unwrap_or("extra output"),
+                                batch.get(index).map_or("extra output", String::as_str),
                                 String::from_utf8_lossy(expected),
                                 String::from_utf8_lossy(actual),
                             ));
@@ -285,7 +285,7 @@ fn generated_python3_matrix_matches_cpython_without_fallback() {
     }
     assert!(unique.len() >= 1_000, "tested {} unique expressions", unique.len());
     let details = mismatches.iter().take(24).cloned().collect::<Vec<_>>().join("\n");
-    assert!(mismatches.is_empty(), "{} of {} expressions differed:\n{details}", mismatches.len(), unique.len(),);
+    assert!(mismatches.is_empty(), "{} of {} expressions differed:\n{details}", mismatches.len(), unique.len());
     eprintln!("matched CPython on {} distinct native Python expressions", unique.len());
 }
 
@@ -303,7 +303,7 @@ fn native_string_argument_errors_match_cpython() {
         let args = ["-c", &code];
         let expected = fixture.output(false, false, &args);
         assert!(expected.status.success());
-        assert!(!expected.stdout.is_empty());
+        assert_ne!(expected.stdout, b"");
         assert_same(expression, &expected, &fixture.output(true, true, &args));
     }
 }
@@ -339,7 +339,7 @@ fn common_python3_packages_delegate_before_output() {
         ("datetime", "from datetime import date; print((date(2024, 3, 1) - date(2024, 2, 28)).days)"),
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
-        ("gzip", r#"import gzip; print(gzip.decompress(gzip.compress(b'line\n')) == b'line\n')"#),
+        ("gzip", r"import gzip; print(gzip.decompress(gzip.compress(b'line\n')) == b'line\n')"),
         ("shlex", r#"import shlex; print(shlex.split('printf "a b"'))"#),
         ("tomllib", "import tomllib; print(tomllib.loads('[db]\\nport=5432')['db']['port'])"),
         ("urllib", "from urllib.parse import urlsplit; print(urlsplit('https://example.test:8080/a?b=c').port)"),
@@ -358,7 +358,7 @@ fn common_python3_packages_delegate_before_output() {
         let args = ["-c", code];
         let expected = fixture.output(false, false, &args);
         assert!(expected.status.success(), "{module}: {expected:?}");
-        assert_delegates(module, fixture.output(true, true, &args));
+        assert_delegates(module, &fixture.output(true, true, &args));
         assert_same(module, &expected, &fixture.output(true, false, &args));
     }
 }
@@ -366,7 +366,7 @@ fn common_python3_packages_delegate_before_output() {
 #[test]
 fn sqlite3_write_and_row_factory_match_cpython() {
     let fixture = Fixture::new();
-    let code = r#"import sqlite3
+    let code = r"import sqlite3
 import sys
 db = sqlite3.connect(sys.argv[1])
 db.execute('create table items (id integer primary key, label text, data blob)')
@@ -378,14 +378,14 @@ db.row_factory = sqlite3.Row
 rows = db.execute('select * from items where id >= ? order by id', (1,)).fetchall()
 print([(row['id'], row['label'], row['data'].hex()) for row in rows])
 db.close()
-"#;
+";
     let run =
         |launcher, no_python, path: &Path| fixture.output(launcher, no_python, &["-c", code, path.to_str().unwrap()]);
     let direct_path = fixture.0.join("direct.sqlite");
     let through_path = fixture.0.join("through.sqlite");
     let expected = run(false, false, &direct_path);
     assert!(expected.status.success(), "{expected:?}");
-    assert_delegates("sqlite3 on-disk writes", run(true, true, &through_path));
+    assert_delegates("sqlite3 on-disk writes", &run(true, true, &through_path));
     assert!(!through_path.exists());
     assert_same("SQLite", &expected, &run(true, false, &through_path));
     assert_eq!(fs::read(direct_path).unwrap(), fs::read(through_path).unwrap());
@@ -398,7 +398,7 @@ fn matplotlib_headless_output_matches_cpython() {
         eprintln!("optional CPython package matplotlib unavailable");
         return;
     }
-    let code = r#"import matplotlib
+    let code = r"import matplotlib
 matplotlib.use('Agg')
 from matplotlib import pyplot as plot
 import sys
@@ -409,7 +409,7 @@ ax.set(xlabel='seconds', ylabel='items')
 ax.legend()
 fig.savefig(sys.argv[1])
 print(matplotlib.get_backend().lower(), len(ax.lines), len(ax.collections))
-"#;
+";
     let run = |launcher, no_python, path: &Path| {
         fixture
             .command(launcher, no_python)
@@ -422,7 +422,7 @@ print(matplotlib.get_backend().lower(), len(ax.lines), len(ax.collections))
     let through_path = fixture.0.join("through.png");
     let expected = run(false, false, &direct_path);
     assert!(expected.status.success(), "{expected:?}");
-    assert_delegates("matplotlib Agg", run(true, true, &through_path));
+    assert_delegates("matplotlib Agg", &run(true, true, &through_path));
     assert!(!through_path.exists());
     assert_same("matplotlib Agg", &expected, &run(true, false, &through_path));
     let png = fs::read(direct_path).unwrap();
@@ -437,7 +437,7 @@ fn classes_decorators_and_dataclasses_run_natively() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes");
     let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     names.sort();
-    assert!(!names.is_empty());
+    assert_ne!(names.len(), 0);
     for path in names {
         let args = [path.to_str().unwrap()];
         let expected = fixture.output(false, false, &args);

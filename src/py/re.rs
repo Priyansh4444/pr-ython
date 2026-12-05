@@ -270,7 +270,7 @@ fn all_matches<T>(
     Ok(out)
 }
 
-fn text_arg(interp: &Interp, v: &Value) -> R<Rc<str>> {
+fn text_arg(v: &Value) -> R<Rc<str>> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         Value::Bytes(_) => unsupported("bytes regex subject"),
@@ -281,8 +281,8 @@ fn text_arg(interp: &Interp, v: &Value) -> R<Rc<str>> {
     }
 }
 
-fn int_arg(interp: &Interp, value: Option<Value>, name: &str) -> R<i64> {
-    value.map_or_else(|| Ok(0), |v| expect_int(interp, &v, name))
+fn int_arg(value: Option<Value>, name: &str) -> R<i64> {
+    value.map_or_else(|| Ok(0), |v| expect_int(&v, name))
 }
 
 fn missing_argument() -> Ex {
@@ -293,15 +293,15 @@ fn missing_argument() -> Ex {
 pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "compile" => {
-            let flags = int_arg(interp, args.get(1).cloned().or_else(|| take_kw(&mut kw, "flags")), "flags")?;
+            let flags = int_arg(args.get(1).cloned().or_else(|| take_kw(&mut kw, "flags")), "flags")?;
             no_kw(&kw, name)?;
-            arity(interp, &args, 1, 2, name)?;
+            arity(&args, 1, 2, name)?;
             let p = compile(interp, args.first().ok_or_else(missing_argument)?, flags)?;
             Ok(Value::Obj(Rc::new(Obj::Pattern(p))))
         }
         "escape" => {
-            arity(interp, &args, 1, 1, name)?;
-            let s = text_arg(interp, args.first().ok_or_else(missing_argument)?)?;
+            arity(&args, 1, 1, name)?;
+            let s = text_arg(args.first().ok_or_else(missing_argument)?)?;
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
                 if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
@@ -325,7 +325,7 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             if args.len() > max_positional {
                 return unsupported("re function with positional flags");
             }
-            let flags = int_arg(interp, take_kw(&mut kw, "flags"), "flags")?;
+            let flags = int_arg(take_kw(&mut kw, "flags"), "flags")?;
             let mut args = args.into_iter();
             let Some(pattern) = args.next() else {
                 return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() missing required argument")));
@@ -349,7 +349,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             }
             no_kw(&kw, name)?;
             let string = string.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "missing string"))?;
-            let text = text_arg(interp, &string)?;
+            let text = text_arg(&string)?;
             let found = if name == "search" {
                 capture_match(&p.regex, p, &text, 0)?
             } else {
@@ -364,7 +364,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             if args.len() > 0 {
                 return unsupported(format!("{name} pos"));
             }
-            let text = text_arg(interp, &string.unwrap_or(Value::None))?;
+            let text = text_arg(&string.unwrap_or(Value::None))?;
             if name == "finditer" {
                 let items = all_matches(p, &text, 0, make_match)?;
                 return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter())));
@@ -381,8 +381,8 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
         "split" => {
             let limit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
             no_kw(&kw, name)?;
-            let text = text_arg(interp, &string.unwrap_or(Value::None))?;
-            let limit = int_arg(interp, limit, "maxsplit")?;
+            let text = text_arg(&string.unwrap_or(Value::None))?;
+            let limit = int_arg(limit, "maxsplit")?;
             if limit < 0 {
                 return Ok(Value::list(vec![Value::Str(text)]));
             }
@@ -419,10 +419,10 @@ fn substitute(
     let (Some(repl), Some(string)) = (repl, string) else {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
-    let limit = usize::try_from(int_arg(interp, count, "count")?.max(0)).unwrap_or(usize::MAX);
-    let text = text_arg(interp, &string)?;
+    let limit = usize::try_from(int_arg(count, "count")?.max(0)).unwrap_or(usize::MAX);
+    let text = text_arg(&string)?;
     let template = match &repl {
-        Value::Str(r) => Some(parse_template(interp, p, r)?),
+        Value::Str(r) => Some(parse_template(p, r)?),
         Value::Bytes(_) => return unsupported("bytes replacement"),
         _ => None,
     };
@@ -466,7 +466,7 @@ enum Part<'a> {
     Group(usize),
 }
 
-fn parse_template<'a>(interp: &Interp, p: &Pattern, mut template: &'a str) -> R<Vec<Part<'a>>> {
+fn parse_template<'a>(p: &Pattern, mut template: &'a str) -> R<Vec<Part<'a>>> {
     let mut parts = Vec::new();
     while let Some((literal, escaped)) = template.split_once('\\') {
         if !literal.is_empty() {
@@ -534,7 +534,7 @@ fn template_group(p: &Pattern, letter: char, rest: &mut &str) -> R<usize> {
     usize::try_from(index).map_err(|_| Ex::Unsupported("group index".into()))
 }
 
-fn group_index(interp: &Interp, m: &MatchObj, g: &Value) -> R<usize> {
+fn group_index(m: &MatchObj, g: &Value) -> R<usize> {
     let index = match g {
         Value::Int(i) => usize::try_from(*i).ok(),
         Value::Bool(b) => Some(usize::from(*b)),
@@ -555,8 +555,8 @@ fn size_int(n: usize) -> R<Value> {
     i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-pub fn match_group(interp: &Interp, m: &MatchObj, index: &Value) -> R<Value> {
-    Ok(m.group(group_index(interp, m, index)?))
+pub fn match_group(m: &MatchObj, index: &Value) -> R<Value> {
+    Ok(m.group(group_index(m, index)?))
 }
 
 pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
@@ -569,10 +569,10 @@ pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
     })
 }
 
-pub fn match_method(interp: &Interp, m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn match_method(m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if name == "__getitem__" {
-        arity(interp, &args, 1, 1, name)?;
-        return match_group(interp, m, args.first().ok_or_else(missing_argument)?);
+        arity(&args, 1, 1, name)?;
+        return match_group(m, args.first().ok_or_else(missing_argument)?);
     }
     let mut args = args.into_iter();
     let arg = args.next();
@@ -580,13 +580,13 @@ pub fn match_method(interp: &Interp, m: &MatchObj, name: &str, args: Vec<Value>,
         "group" => {
             no_kw(&kw, name)?;
             let Some(arg) = arg else { return Ok(m.group(0)) };
-            let first = match_group(interp, m, &arg)?;
+            let first = match_group(m, &arg)?;
             if args.len() == 0 {
                 return Ok(first);
             }
             let mut out = vec![first];
             for arg in args {
-                out.push(match_group(interp, m, &arg)?);
+                out.push(match_group(m, &arg)?);
             }
             Ok(Value::tuple(out))
         }
@@ -603,7 +603,7 @@ pub fn match_method(interp: &Interp, m: &MatchObj, name: &str, args: Vec<Value>,
         }
         "start" | "end" | "span" => {
             no_kw(&kw, name)?;
-            let index = arg.as_ref().map_or(Ok(0), |arg| group_index(interp, m, arg))?;
+            let index = arg.as_ref().map_or(Ok(0), |arg| group_index(m, arg))?;
             let pair = m.groups.get(index).copied().flatten();
             let position = |byte| size_int(m.char_pos(byte));
             let (start, end) = if let Some((start, end)) = pair {

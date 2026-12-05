@@ -51,17 +51,17 @@ Reproduce: `pr-ython --native benchmarks/startup/startup.py ~/.bun/bin/bun`.
 
 ### What runs natively
 
-The language core (functions, closures, comprehensions, generators,
-exceptions, `with`, f-strings), plus `json`, `re`, `pathlib`, `os`,
+The language core (functions, closures, comprehensions, generator
+expressions, exceptions, `with`, f-strings), classes (inheritance, `super()`,
+properties, static and class methods, operator and container protocols,
+context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
-`copy`, `base64`, `hashlib`, `types`, `typing`, and simple `sqlite3` reports.
-Classes, decorators, `async`, NumPy and pandas, among others, run in CPython.
+`copy`, `base64`, `hashlib`, `types`, and `typing`. `yield`, `async`,
+`sqlite3`, NumPy and pandas, among others, run in CPython.
 
 ## Install and enable
-
-The build uses a C compiler for the bundled SQLite engine.
 
 ```sh
 cargo install --locked --path .
@@ -128,28 +128,6 @@ source is bounded to 8 MiB. Automatic native file reads use regular files
 up to 64 MiB. Matplotlib, NumPy, pandas, Pillow, and ReportLab use the
 selected CPython and its installed packages.
 
-### SQLite reports
-
-Native execution can run simple `sqlite3` reports on a private `:memory:`
-connection or a database the script explicitly opens as immutable. It
-supports ordinary tables in private memory, bound scalar parameters,
-selected rows with deterministic ordering, `count(*)`, `fetchone()`, and
-`fetchall()`. For example, an in-memory query can run without CPython.
-
-```python
-import sqlite3
-
-db = sqlite3.connect(':memory:')
-print(db.execute('SELECT ?, ?', ('north', 21)).fetchone())
-db.close()
-```
-
-For file-backed snapshots, the URI must include `immutable=1` and the
-database must be a regular rollback-journal file within the native read
-limit. Set `immutable=1` only for a database that cannot change while the
-report runs. Ordinary connections, WAL databases, unsupported queries, and
-queries that fail delegate to CPython. [SQLite URI parameters](https://www.sqlite.org/uri.html#recognized_query_parameters)
-
 ## Recover the CPython executable
 
 ```sh
@@ -165,20 +143,13 @@ path. Direct CPython is preferable when startup hooks or precise process
 semantics matter. The Rust launcher can normalize closed standard file
 descriptors and pass an absolute path as the interpreter's process name.
 
-## Native file plans
+## Code standards
 
-```sh
-pr-ython --files --help
-pr-ython --files size input.bin count input.bin '#'
-pr-ython --files histogram input.bin
-pr-ython --files replace input.txt TOKEN replacement > output.txt
-```
-
-File plans accept `cat`, `size`, `count`, `histogram`, and `replace`. They
-run in order in one process and open inputs read-only. Histogram prints
-256 comma-separated byte counts. Replacement emits nonoverlapping matches
-to stdout and reads the input into memory. Use a distinct output file
-when redirecting stdout.
+The crate builds with clippy's pedantic and nursery groups denied, plus
+`unwrap_used`, `expect_used`, `indexing_slicing`, `arithmetic_side_effects`,
+`as_conversions`, `string_slice` and `panic`, with no `#[allow]` escapes.
+Integer overflow, bad indexes and similar conditions become ordinary
+fallbacks to CPython instead of panics.
 
 ## Measurements
 

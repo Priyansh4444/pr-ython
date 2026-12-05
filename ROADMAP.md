@@ -28,7 +28,7 @@ Partly, and the useful part is the C libraries underneath them.
 
 | Bun component | What pr-ython uses or should use |
 |---|---|
-| `bun:sqlite` (SQLite + statement cache) | `rusqlite` with bundled SQLite and `prepare_cached` (done) |
+| `bun:sqlite` (SQLite + statement cache) | `rusqlite` with `prepare_cached`; the narrow report engine was removed, so `sqlite3` falls back for now |
 | mimalloc | `mimalloc` crate as the global allocator |
 | simdutf / highway | `simdutf8` and `memchr` for UTF-8 checks and line scanning |
 | libdeflate / zlib-ng | `libdeflater` / `zlib-rs` for `gzip` and `zlib` |
@@ -48,8 +48,8 @@ time, measured with `audit.py` and `pr-ython --check` over recorded scripts.
 
 Next steps, in order of measured impact:
 
-1. **Classes and decorators.** These are the biggest remaining reason
-   scripts fall back.
+1. ~~Classes and decorators~~ (done, including dataclasses and
+   `functools.lru_cache`). Generators (`yield`) are next.
 2. **`argparse`, `datetime`, `csv`, `collections.deque`/`namedtuple`,
    `dataclasses`.**
 3. **Arbitrary-precision integers** instead of falling back on i64 overflow.

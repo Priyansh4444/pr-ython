@@ -267,7 +267,7 @@ pub fn instance_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>,
     Err(Interp::exc(ExcKind::AttributeError, format!("'{}' object has no attribute '{name}'", inst.class.name)))
 }
 
-pub fn class_attr(interp: &Interp, class: &Rc<ClassObj>, name: &str) -> R<Value> {
+pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     match name {
         "__name__" => return Ok(Value::Str(class.name.clone())),
         "__qualname__" => {
@@ -313,13 +313,15 @@ pub fn set_instance_attr(
         && let Value::Obj(o) = &attr
         && let Obj::Property(_, setter) = &**o
     {
-        return match setter {
-            Some(s) => interp.call(s.clone(), vec![receiver.clone(), value], Vec::new()).map(|_| ()),
-            None => Err(Interp::exc_inexact(
-                ExcKind::AttributeError,
-                format!("property '{name}' of '{}' object has no setter", inst.class.name),
-            )),
-        };
+        return setter.as_ref().map_or_else(
+            || {
+                Err(Interp::exc_inexact(
+                    ExcKind::AttributeError,
+                    format!("property '{name}' of '{}' object has no setter", inst.class.name),
+                ))
+            },
+            |s| interp.call(s.clone(), vec![receiver.clone(), value], Vec::new()).map(|_| ()),
+        );
     }
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("assigning {name}"));
@@ -405,7 +407,7 @@ impl BoundTo for Value {
 }
 
 /// Builtin base-class methods reachable through `super()`.
-pub fn call_base_method(interp: &Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+pub fn call_base_method(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     no_kw(&kw, name)?;
     drop(kw);
     let mut args = args.into_iter();
@@ -711,10 +713,10 @@ pub fn rich_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
     {
         return interp.truthy(&r);
     }
-    comparison_fallback(interp, op, a, b, a.is(b))
+    comparison_fallback(op, a, b, a.is(b))
 }
 
-fn comparison_fallback(interp: &Interp, op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> {
+fn comparison_fallback(op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> {
     match op {
         CmpOp::Eq => Ok(equal),
         CmpOp::Ne => Ok(!equal),
@@ -734,7 +736,7 @@ fn sequence_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
     let (left, right) = match (a, b) {
         (Value::Tuple(x), Value::Tuple(y)) => (x.to_vec(), y.to_vec()),
         (Value::List(x), Value::List(y)) => (x.borrow().clone(), y.borrow().clone()),
-        _ => return comparison_fallback(interp, op, a, b, false),
+        _ => return comparison_fallback(op, a, b, false),
     };
     for (x, y) in left.iter().zip(&right) {
         if !x.is(y) && !rich_compare(interp, CmpOp::Eq, x, y)? {
@@ -758,7 +760,7 @@ fn sequence_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
 
 // ------------------------------------------------------------------ decorators & dataclasses
 
-pub fn dataclass(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn dataclass(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let flags = (
         flag(&mut kw, "init", true),
         flag(&mut kw, "repr", true),
@@ -776,12 +778,12 @@ pub fn dataclass(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     no_kw(&kw, "dataclass")?;
     match args.into_iter().next() {
         None => Ok(Value::Obj(Rc::new(Obj::DataclassDecorator(flags.0, flags.1, flags.2, flags.3)))),
-        Some(Value::Class(c)) => apply_dataclass(interp, c, flags),
+        Some(Value::Class(c)) => apply_dataclass(c, flags),
         Some(_) => unsupported("dataclass on a non-class"),
     }
 }
 
-pub fn apply_dataclass(interp: &Interp, class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> R<Value> {
+pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> R<Value> {
     let (init, repr, eq, order) = flags;
     if order && !eq {
         return Err(Interp::exc(ExcKind::ValueError, "eq must be true if order is true"));
@@ -796,7 +798,7 @@ pub fn apply_dataclass(interp: &Interp, class: Rc<ClassObj>, flags: (bool, bool,
         if *special {
             return unsupported("ClassVar/InitVar dataclass fields");
         }
-        fields.insert(name.clone(), annotated_field(interp, &class, name)?);
+        fields.insert(name.clone(), annotated_field(&class, name)?);
     }
     let fields: Vec<_> = fields.into_values().collect();
     let mut seen_default = false;
@@ -817,7 +819,7 @@ pub fn apply_dataclass(interp: &Interp, class: Rc<ClassObj>, flags: (bool, bool,
     Ok(Value::Class(class))
 }
 
-fn annotated_field(interp: &Interp, class: &ClassObj, name: &Rc<str>) -> R<DataclassField> {
+fn annotated_field(class: &ClassObj, name: &Rc<str>) -> R<DataclassField> {
     let value = class.dict.borrow().get(name).cloned();
     if let Some(Value::Obj(obj)) = &value
         && let Obj::FieldSpec(spec) = &**obj
@@ -907,7 +909,7 @@ fn flag(kw: &mut Kw, name: &str, default: bool) -> bool {
     take_kw(kw, name).map_or(default, |value| value.truthy())
 }
 
-pub fn field(interp: &Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn field(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if args.into_iter().next().is_some() {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "field() takes 0 positional arguments"));
     }

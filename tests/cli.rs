@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
@@ -56,7 +57,7 @@ fn run_with_input(command: &mut Command, input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn assert_same(direct: Output, shim: Output) {
+fn assert_same(direct: &Output, shim: &Output) {
     assert_eq!(shim.status, direct.status);
     assert_eq!(shim.stdout, direct.stdout);
     assert_eq!(shim.stderr, direct.stderr);
@@ -74,8 +75,8 @@ fn literal_subset_matches_cpython() {
         "print('opposite \"quote\"')",
     ] {
         assert_same(
-            clean_command("python").args(["-c", code]).output().unwrap(),
-            clean_command(BIN).args(["-c", code]).output().unwrap(),
+            &clean_command("python").args(["-c", code]).output().unwrap(),
+            &clean_command(BIN).args(["-c", code]).output().unwrap(),
         );
     }
     // With no fallback available, success demonstrates this code took the native route.
@@ -97,8 +98,8 @@ fn unsupported_programs_keep_cpython_errors_and_streams() {
         "raise RuntimeError('show the original traceback')",
     ] {
         assert_same(
-            clean_command("python").args(["-c", code]).output().unwrap(),
-            clean_command(BIN).args(["-c", code]).output().unwrap(),
+            &clean_command("python").args(["-c", code]).output().unwrap(),
+            &clean_command(BIN).args(["-c", code]).output().unwrap(),
         );
     }
     for (args, input) in [
@@ -106,8 +107,8 @@ fn unsupported_programs_keep_cpython_errors_and_streams() {
         (&["-m", "json.tool"][..], b"{\"items\":[2,3]}\n".as_slice()),
     ] {
         assert_same(
-            run_with_input(clean_command("python").args(args), input),
-            run_with_input(clean_command(BIN).args(args), input),
+            &run_with_input(clean_command("python").args(args), input),
+            &run_with_input(clean_command(BIN).args(args), input),
         );
     }
 }
@@ -134,7 +135,7 @@ fn path_and_handoff_skip_the_shim_and_keep_the_traceback() {
             .unwrap();
     let resolved = clean_command(&shim).env("PATH", &path).arg("--cpython-path").output().unwrap();
     assert!(resolved.status.success(), "{:?}", resolved.stderr);
-    assert!(resolved.stderr.is_empty());
+    assert_eq!(resolved.stderr, b"");
     let discovered = String::from_utf8(resolved.stdout).unwrap();
     let interpreter = Path::new(discovered.trim_end_matches('\n'));
     assert!(interpreter.is_absolute());
@@ -166,7 +167,7 @@ fn missing_interpreter_has_actionable_codes() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("help:"));
     let lookup = pr().arg("--cpython-path").output().unwrap();
     assert!(!lookup.status.success());
-    assert!(lookup.stdout.is_empty());
+    assert_eq!(lookup.stdout, b"");
     assert!(String::from_utf8_lossy(&lookup.stderr).contains("error[PRY002]"));
 }
 
@@ -260,7 +261,7 @@ fn bash_alias_routes_both_native_and_file_modes() {
     );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"native\n[1, 2]\n");
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
 }
 
 #[test]
@@ -269,13 +270,13 @@ fn checked_integer_programs_match_cpython() {
     let mut code = "print(6 * (7 + 2))\nprint(20 - 5 - 3)\nprint(-2 * -3)\nprint(5--3)\n".to_owned();
     for a in -8..=8 {
         for b in [-7, -3, 2, 5] {
-            code.push_str(&format!("print({a}//{b})\nprint({a}%{b})\n"));
+            writeln!(code, "print({a}//{b})\nprint({a}%{b})").unwrap();
         }
     }
     let direct = clean_command("python").args(["-c", &code]).output().unwrap();
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["-c", &code]).output().unwrap();
     assert!(native.status.success(), "{native:?}");
-    assert_same(direct, native);
+    assert_same(&direct, &native);
 }
 
 #[test]
@@ -288,8 +289,8 @@ fn integer_fallback_preserves_bigints_and_tracebacks() {
         "print(1 + 02)",
     ] {
         assert_same(
-            clean_command("python").args(["-c", code]).output().unwrap(),
-            clean_command(BIN).args(["-c", code]).output().unwrap(),
+            &clean_command("python").args(["-c", code]).output().unwrap(),
+            &clean_command(BIN).args(["-c", code]).output().unwrap(),
         );
     }
 }
@@ -301,7 +302,7 @@ fn range_reduction_matches_cpython_without_an_interpreter() {
     for start in [-12, -1, 0, 5] {
         for stop in [-7, 0, 16] {
             for step in [-5, -1, 1, 3] {
-                code.push_str(&format!("print(sum(range({start}, {stop}, {step})))\n"));
+                writeln!(code, "print(sum(range({start}, {stop}, {step})))").unwrap();
             }
         }
     }
@@ -309,12 +310,12 @@ fn range_reduction_matches_cpython_without_an_interpreter() {
     let expected = clean_command("python").args(["-c", &code]).output().unwrap();
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["-c", &code]).output().unwrap();
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
+    assert_same(&expected, &native);
 
     let bad = "print('first')\nprint(sum(range(1, 2, 0)))";
     assert_same(
-        clean_command("python").args(["-c", bad]).output().unwrap(),
-        clean_command(BIN).args(["-c", bad]).output().unwrap(),
+        &clean_command("python").args(["-c", bad]).output().unwrap(),
+        &clean_command(BIN).args(["-c", bad]).output().unwrap(),
     );
 }
 
@@ -327,7 +328,7 @@ fn python_file_runs_compiled_instructions_without_cpython() {
     assert!(expected.status.success(), "{expected:?}");
     for arguments in [vec![path.as_path()], vec![Path::new("--native"), path.as_path()]] {
         let native = clean_command(BIN).env("PATH", &fixture.0).args(arguments).output().unwrap();
-        assert_same(expected.clone(), native);
+        assert_same(&expected, &native);
     }
 }
 
@@ -336,10 +337,13 @@ fn unsupported_file_uses_original_cpython_or_native_diagnostic() {
     let fixture = Fixture::new();
     let path = fixture.0.join("fallback.py");
     fs::write(&path, "n = 10\nprint(n)\nraise ValueError('original')\n").unwrap();
-    assert_same(clean_command("python").arg(&path).output().unwrap(), clean_command(BIN).arg(&path).output().unwrap());
+    assert_same(
+        &clean_command("python").arg(&path).output().unwrap(),
+        &clean_command(BIN).arg(&path).output().unwrap(),
+    );
     let strict = clean_command(BIN).arg("--native").arg(&path).output().unwrap();
     assert!(!strict.status.success());
-    assert!(strict.stdout.is_empty());
+    assert_eq!(strict.stdout, b"");
     let stderr = String::from_utf8_lossy(&strict.stderr);
     assert!(stderr.contains("error[PRY006]"), "{stderr}");
     assert!(stderr.contains("--cpython-path"), "{stderr}");
@@ -356,9 +360,9 @@ fn python_json_file_runs_without_cpython_and_matches_serialization() {
     assert!(expected.status.success(), "{expected:?}");
     let native = clean_command(BIN).arg("--native").arg(&script).arg(&input).env("PATH", &fixture.0).output().unwrap();
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected.clone(), native);
+    assert_same(&expected, &native);
     let automatic = clean_command(BIN).arg(&script).arg(&input).env("PATH", &fixture.0).output().unwrap();
-    assert_same(expected, automatic);
+    assert_same(&expected, &automatic);
 }
 
 #[test]
@@ -369,7 +373,7 @@ fn json_floats_and_local_import_shadowing_match_cpython() {
     let script = fixture.0.join("json_work.py");
     fs::write(&script, "import json\nimport sys\nfrom pathlib import Path\ndata = json.loads(Path(sys.argv[1]).read_text())\nprint(data['flag'])\nprint(json.dumps(data['value']))\n").unwrap();
     let run = |program: &str| clean_command(program).arg(&script).arg(&input).output().unwrap();
-    assert_same(run("python"), run(BIN));
+    assert_same(&run("python"), &run(BIN));
     fs::write(
         fixture.0.join("json.py"),
         "def loads(_):\n    return {'flag': 'local import', 'value': 7}\ndef dumps(value):\n    return str(value)\n",
@@ -378,7 +382,7 @@ fn json_floats_and_local_import_shadowing_match_cpython() {
     let expected = run("python");
     assert!(expected.status.success());
     assert_eq!(expected.stdout, b"local import\n7\n");
-    assert_same(expected, run(BIN));
+    assert_same(&expected, &run(BIN));
 }
 
 #[test]
@@ -447,7 +451,7 @@ fn stdin_source_preserves_pipe_in_automatic_mode_and_works_natively_on_request()
         b"import stat, os\nprint(stat.S_ISFIFO(os.fstat(0).st_mode))\n",
     );
     assert!(expected.status.success(), "{expected:?}");
-    assert_same(expected, automatic);
+    assert_same(&expected, &automatic);
     let fixture = Fixture::new();
     let native = run_with_input(
         clean_command(BIN).env("PATH", &fixture.0).args(["--native", "-"]),
@@ -471,15 +475,15 @@ except json.JSONDecodeError as error:
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["--native", "-c", code]).output().unwrap();
     assert!(expected.status.success(), "{expected:?}");
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
+    assert_same(&expected, &native);
 }
 
 #[test]
 fn invalid_json_extra_positional_arguments_delegate_to_cpython() {
     let code = "import json; print(json.loads('1', 2))";
     assert_same(
-        clean_command("python3").args(["-c", code]).output().unwrap(),
-        clean_command(BIN).args(["--as", "python3", "-c", code]).output().unwrap(),
+        &clean_command("python3").args(["-c", code]).output().unwrap(),
+        &clean_command(BIN).args(["--as", "python3", "-c", code]).output().unwrap(),
     );
 }
 
@@ -499,7 +503,7 @@ print(json.dumps(summaries(rows)))
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["--native", "-c", code]).output().unwrap();
     assert!(expected.status.success(), "{expected:?}");
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
+    assert_same(&expected, &native);
 }
 
 #[test]
@@ -530,32 +534,32 @@ fn file_text_decoding_matches_cpython_with_invalid_bytes_and_newlines() {
     let fixture = Fixture::new();
     let file = fixture.0.join("mixed-encoding.txt");
     fs::write(&file, b"a\xef\xbf\xbd\xffb\r\nc\rd\n").unwrap();
-    let code = r#"import json
+    let code = r"import json
 import sys
 from pathlib import Path
 path = Path(sys.argv[1])
 print(json.dumps(path.read_text(encoding='utf-8', errors='ignore')))
 with open(path, encoding='utf-8', errors='replace', newline='') as stream:
     print(json.dumps(stream.read()))
-"#;
+";
     let expected = clean_command("python3").args(["-c", code]).arg(&file).output().unwrap();
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["--native", "-c", code]).arg(&file).output().unwrap();
     assert!(expected.status.success(), "{expected:?}");
     assert!(native.status.success(), "{native:?}");
-    assert_same(expected, native);
+    assert_same(&expected, &native);
 }
 
 #[test]
 fn json_reductions_defer_to_normal_execution_for_other_data() {
     let fixture = Fixture::new();
     let input = fixture.0.join("reductions.json");
-    let code = r#"import json
+    let code = r"import json
 import sys
 data = json.load(open(sys.argv[1], encoding='utf-8'))
 print(len(data['rows']))
 print(sum(row['v'] for row in data['rows']))
 print(min(row['v'] for row in data['rows']))
-"#;
+";
     for source in [
         r#"{"rows":[{"v":true},{"v":2}]}"#,
         r#"{"rows":[{"v":7,"v":2.5},{"v":-1}]}"#,
@@ -568,14 +572,14 @@ print(min(row['v'] for row in data['rows']))
         fs::write(&input, source).unwrap();
         let expected = clean_command("python3").args(["-c", code]).arg(&input).output().unwrap();
         let actual = clean_command(BIN).args(["--as", "python3", "-c", code]).arg(&input).output().unwrap();
-        assert_same(expected, actual);
+        assert_same(&expected, &actual);
     }
 }
 
 #[test]
 fn native_range_reductions_match_cpython_at_integer_limits() {
     let fixture = Fixture::new();
-    let code = r#"for start in range(-4, 5):
+    let code = r"for start in range(-4, 5):
     for stop in range(-4, 5):
         for step in (-4, -2, -1, 1, 2, 4):
             r = range(start, stop, step)
@@ -591,12 +595,12 @@ r = range(-limit, limit, 4611686018427387904)
 print(list(r), sum(r), min(r), max(r), r[-1], r[1:-1])
 r = range(limit, -limit - 1, -limit - 1)
 print(list(r), sum(r), min(r), max(r), any(r), all(r), -1 in r)
-"#;
+";
     let expected = clean_command("python3").args(["-c", code]).output().unwrap();
     let native = clean_command(BIN).env("PATH", &fixture.0).args(["--native", "-c", code]).output().unwrap();
     assert!(expected.status.success(), "{expected:?}");
     assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
-    assert_same(expected, native);
+    assert_same(&expected, &native);
 
     // CPython would have to walk this range to compute either extremum.
     let native = clean_command(BIN)

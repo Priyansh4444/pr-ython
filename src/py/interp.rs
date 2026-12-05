@@ -1332,7 +1332,7 @@ impl Interp {
                 args.insert(0, receiver);
                 match func {
                     Value::Builtin(name) if name.starts_with("BaseException.") || name.starts_with("object.") => {
-                        super::classes::call_base_method(self, name, args, kwargs)
+                        super::classes::call_base_method(name, args, kwargs)
                     }
                     other => self.call(other, args, kwargs),
                 }
@@ -1620,7 +1620,7 @@ impl Interp {
                 Ok(None)
             }
             Iter::Lines(obj) => {
-                let line = super::modules::file_readline(self, obj)?;
+                let line = super::modules::file_readline(obj)?;
                 Ok((!line.is_empty()).then(|| line_value(obj, line)))
             }
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
@@ -1803,7 +1803,7 @@ impl Interp {
             }
             (Mod, Str(fmt), _) => super::format::percent_format(self, fmt, &right).map(Value::string),
             (Div, _, _) if is_path(&left) || matches!(left, Str(_)) && is_path(&right) => {
-                super::modules::path_join(self, &left, &right)
+                super::modules::path_join(&left, &right)
             }
             (BitOr | BitAnd | Sub | BitXor, Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
                 let lhs = copy_set(&left)?;
@@ -2172,7 +2172,7 @@ impl Interp {
                 }
             }
             Value::Obj(o) => match &**o {
-                Obj::Match(m) => super::modules::match_group(self, m, index),
+                Obj::Match(m) => super::modules::match_group(m, index),
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
             Value::Type(_) | Value::Builtin(_) => unsupported("generic alias subscript"),
@@ -2344,7 +2344,7 @@ impl Interp {
         match obj {
             Value::Module(m) => super::modules::module_attr(self, m, name),
             Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),
-            Value::Class(class) => super::classes::class_attr(self, class, name),
+            Value::Class(class) => super::classes::class_attr(class, name),
             _ => super::builtins::get_attr(self, obj, name),
         }
     }

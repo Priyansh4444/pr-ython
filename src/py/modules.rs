@@ -199,11 +199,11 @@ fn arg(args: &[Value], index: usize) -> R<&Value> {
     args.get(index).ok_or_else(|| Ex::Unsupported("missing positional argument".into()))
 }
 
-fn exact_args<'a, const N: usize>(interp: &Interp, args: &'a [Value], name: &str) -> R<&'a [Value; N]> {
+fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [Value; N]> {
     if let Ok(args) = args.try_into() {
         return Ok(args);
     }
-    arity(interp, args, N, N, name)?;
+    arity(args, N, N, name)?;
     unsupported("invalid positional arguments")
 }
 
@@ -234,7 +234,7 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         "os" => super::fs::os_function(interp, func, args, kw),
         "os.path" => super::fs::os_path_function(interp, func, args, kw),
         "json" => match func {
-            "loads" => super::json::loads(interp, args, kw),
+            "loads" => super::json::loads(args, kw),
             "dumps" => super::json::dumps(interp, args, kw),
             "load" => super::json::load(interp, args, kw),
             "dump" => super::json::dump(interp, args, kw),
@@ -243,7 +243,7 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         "re" => super::re::module_function(interp, func, args, kw),
         "subprocess" => super::process::function(interp, func, args, kw),
         "shutil" => super::fs::shutil_function(interp, func, args, kw),
-        "glob" => glob_function(interp, func, args, kw),
+        "glob" => glob_function(func, args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
@@ -254,7 +254,7 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         "textwrap" => textwrap_function(interp, func, &args, kw),
         "string" => capwords(interp, &args, kw),
         "typing" if func == "cast" => {
-            let [_, value] = exact_args(interp, &args, func)?;
+            let [_, value] = exact_args(&args, func)?;
             Ok(value.clone())
         }
         "typing" => unsupported(format!("calling typing.{func}")),
@@ -266,11 +266,11 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
         }
         "copy" => {
             no_kw(&kw, func)?;
-            let [value] = exact_args(interp, &args, func)?;
+            let [value] = exact_args(&args, func)?;
             if func == "copy" { shallow_copy(value) } else { deep_copy(value, &mut HashMap::new(), 0) }
         }
-        "base64" => base64_function(interp, func, &args, &kw),
-        "hashlib" => hashlib_function(interp, func, args, kw),
+        "base64" => base64_function(func, &args, &kw),
+        "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
         _ => unsupported(name),
     }
@@ -278,12 +278,12 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
 
 fn dataclasses_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     match name {
-        "dataclass" => return super::classes::dataclass(interp, args, kw),
-        "field" => return super::classes::field(interp, args, kw),
+        "dataclass" => return super::classes::dataclass(args, kw),
+        "field" => return super::classes::field(args, kw),
         _ => {}
     }
     no_kw(&kw, name)?;
-    let [value] = exact_args(interp, &args, name)?;
+    let [value] = exact_args(&args, name)?;
     let instance = matches!(value, Value::Instance(i) if i.class.dataclass_info().is_some());
     match name {
         "is_dataclass" => Ok(Value::Bool(instance || matches!(value, Value::Class(c) if c.dataclass_info().is_some()))),
@@ -300,7 +300,7 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
 
     let sep = positional_or_keyword(args, 1, &mut kw, "sep").unwrap_or(Value::None);
     no_kw(&kw, "capwords")?;
-    arity(interp, args, 1, 2, "capwords")?;
+    arity(args, 1, 2, "capwords")?;
     let Value::Str(text) = arg(args, 0)? else { return unsupported("capwords argument") };
     let words = str_method(interp, text, "split", vec![sep.clone()], Vec::new())?;
     let out = interp
@@ -321,16 +321,16 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
 
 fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
-    let [subject, pattern] = exact_args(interp, args, name)?;
-    let pattern = super::fs::fspath(interp, pattern)?;
+    let [subject, pattern] = exact_args(args, name)?;
+    let pattern = super::fs::fspath(pattern)?;
     if name != "filter" {
-        return Ok(Value::Bool(super::fs::fnmatch(&super::fs::fspath(interp, subject)?, &pattern)?));
+        return Ok(Value::Bool(super::fs::fnmatch(&super::fs::fspath(subject)?, &pattern)?));
     }
     let re = regex::Regex::new(&super::fs::fnmatch_regex(&pattern))
         .map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
     let mut out = Vec::new();
     for name in interp.collect_values(subject)? {
-        if re.is_match(&super::fs::fspath(interp, &name)?) {
+        if re.is_match(&super::fs::fspath(&name)?) {
             out.push(name);
         }
     }
@@ -339,7 +339,7 @@ fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) ->
 
 // ------------------------------------------------------------------ objects
 
-pub fn object_attr(interp: &mut Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>> {
+pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>> {
     match &**o {
         Obj::Path(p) => super::fs::path_attr(interp, p, name),
         Obj::Match(m) => Ok(super::re::match_attr(m, name)),
@@ -392,13 +392,13 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
         Obj::Path(p) => super::fs::path_method(interp, p, name, args, kw),
         Obj::File(_) => super::fs::file_method(interp, o, name, args, kw),
         Obj::Pattern(p) => super::re::pattern_method(interp, p, name, args, kw),
-        Obj::Match(m) => super::re::match_method(interp, m, name, args, kw),
+        Obj::Match(m) => super::re::match_method(m, name, args, kw),
         Obj::Completed(c) => {
             no_kw(&kw, name)?;
             super::process::completed_method(interp, c, name)
         }
         Obj::Stream(fd) => stream_method(interp, *fd, name, &args, &kw),
-        Obj::Hash(h) => hash_method(interp, h, name, &args, &kw),
+        Obj::Hash(h) => hash_method(h, name, &args, &kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
@@ -424,7 +424,7 @@ fn stream_method(interp: &mut Interp, fd: u8, name: &str, args: &[Value], kw: &K
     no_kw(kw, name)?;
     match (fd, name) {
         (1 | 2, "write" | "writelines") => {
-            let [value] = exact_args(interp, args, name)?;
+            let [value] = exact_args(args, name)?;
             if name == "write" {
                 return stream_write(interp, fd, value);
             }
@@ -456,10 +456,10 @@ fn stream_method(interp: &mut Interp, fd: u8, name: &str, args: &[Value], kw: &K
 
 // ------------------------------------------------------------------ glob / time
 
-fn glob_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+fn glob_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     match name {
         "glob" | "iglob" => {
-            let results = super::fs::glob_glob(interp, args, kw)?;
+            let results = super::fs::glob_glob(args, kw)?;
             let values: Vec<Value> = results.into_iter().map(Value::string).collect();
             Ok(if name == "glob" { Value::list(values) } else { Interp::make_iter(Iter::Values(values.into_iter())) })
         }
@@ -467,8 +467,8 @@ fn glob_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
             if name == "escape" {
                 no_kw(&kw, name)?;
             }
-            let [path] = exact_args(interp, &args, name)?;
-            let path = super::fs::fspath(interp, path)?;
+            let [path] = exact_args(&args, name)?;
+            let path = super::fs::fspath(path)?;
             if name == "has_magic" {
                 return Ok(Value::Bool(super::fs::has_magic(&path)));
             }
@@ -511,7 +511,7 @@ fn time_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
         "perf_counter" | "monotonic" => Ok(Value::Float(ns_to_seconds(clock_ns(libc::CLOCK_MONOTONIC)?))),
         "perf_counter_ns" | "monotonic_ns" => Ok(Value::Int(clock_ns(libc::CLOCK_MONOTONIC)?)),
         "sleep" => {
-            let [value] = exact_args(interp, args, name)?;
+            let [value] = exact_args(args, name)?;
             let secs = match value {
                 Value::Int(i) => i.as_(),
                 Value::Float(f) => *f,
@@ -537,7 +537,7 @@ fn time_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 
 // ------------------------------------------------------------------ math
 
-fn num(interp: &Interp, v: &Value) -> R<f64> {
+fn num(v: &Value) -> R<f64> {
     match v {
         Value::Int(i) => Ok(i.as_()),
         Value::Bool(b) => Ok(f64::from(u8::from(*b))),
@@ -546,7 +546,7 @@ fn num(interp: &Interp, v: &Value) -> R<f64> {
     }
 }
 
-fn int_arg(interp: &Interp, v: &Value) -> R<i64> {
+fn int_arg(v: &Value) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Bool(b) => Ok(i64::from(*b)),
@@ -557,7 +557,7 @@ fn int_arg(interp: &Interp, v: &Value) -> R<i64> {
     }
 }
 
-fn float_to_int(interp: &Interp, f: f64) -> R<Value> {
+fn float_to_int(f: f64) -> R<Value> {
     if f.is_nan() {
         return Err(Interp::exc(ExcKind::ValueError, "cannot convert float NaN to integer"));
     }
@@ -575,44 +575,41 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
         "prod" => {
             let start = take_kw(&mut kw, "start").unwrap_or(Value::Int(1));
             no_kw(&kw, name)?;
-            let [items] = exact_args(interp, args, name)?;
+            let [items] = exact_args(args, name)?;
             return interp
                 .collect_values(items)?
                 .into_iter()
                 .try_fold(start, |acc, v| interp.binop(BinOp::Mul, acc, v));
         }
-        "isclose" => return isclose(interp, args, kw),
+        "isclose" => return isclose(args, kw),
         _ => no_kw(&kw, name)?,
     }
     match name {
-        "gcd" | "lcm" => math_gcd(interp, name == "lcm", args),
-        "comb" | "perm" => math_combinatorics(interp, name, args),
-        "log" | "log2" | "log10" | "pow" | "atan2" | "copysign" => math_binary(interp, name, args),
+        "gcd" | "lcm" => math_gcd(name == "lcm", args),
+        "comb" | "perm" => math_combinatorics(name, args),
+        "log" | "log2" | "log10" | "pow" | "atan2" | "copysign" => math_binary(name, args),
         _ => {
-            let [value] = exact_args(interp, args, name)?;
+            let [value] = exact_args(args, name)?;
             if name == "fsum" {
-                let values = interp.collect_values(value)?.iter().map(|v| num(interp, v)).collect::<R<Vec<_>>>()?;
+                let values = interp.collect_values(value)?.iter().map(num).collect::<R<Vec<_>>>()?;
                 return exact_ratio_to_f64(&values, 1).map(Value::Float);
             }
-            math_unary(interp, name, value)
+            math_unary(name, value)
         }
     }
 }
 
-fn math_unary(interp: &Interp, name: &str, value: &Value) -> R<Value> {
+fn math_unary(name: &str, value: &Value) -> R<Value> {
     match name {
         "floor" | "ceil" | "trunc" => {
             return match value {
                 Value::Int(i) => Ok(Value::Int(*i)),
                 Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
-                Value::Float(f) => float_to_int(
-                    interp,
-                    match name {
-                        "floor" => f.floor(),
-                        "ceil" => f.ceil(),
-                        _ => f.trunc(),
-                    },
-                ),
+                Value::Float(f) => float_to_int(match name {
+                    "floor" => f.floor(),
+                    "ceil" => f.ceil(),
+                    _ => f.trunc(),
+                }),
                 other => Err(Interp::exc_inexact(
                     ExcKind::TypeError,
                     format!("must be real number, not {}", other.type_name()),
@@ -620,7 +617,7 @@ fn math_unary(interp: &Interp, name: &str, value: &Value) -> R<Value> {
             };
         }
         "isqrt" | "factorial" => {
-            let n = int_arg(interp, value)?;
+            let n = int_arg(value)?;
             if n < 0 {
                 let message = if name == "isqrt" {
                     "isqrt() argument must be nonnegative"
@@ -636,7 +633,7 @@ fn math_unary(interp: &Interp, name: &str, value: &Value) -> R<Value> {
         }
         _ => {}
     }
-    let x = num(interp, value)?;
+    let x = num(value)?;
     let result = match name {
         "sqrt" => {
             if x < 0.0 {
@@ -666,10 +663,10 @@ fn math_unary(interp: &Interp, name: &str, value: &Value) -> R<Value> {
         "fabs" => x.abs(),
         _ => return unsupported(format!("math.{name}")),
     };
-    checked(interp, result, x.is_finite())
+    checked(result, x.is_finite())
 }
 
-fn checked(interp: &Interp, result: f64, finite_inputs: bool) -> R<Value> {
+fn checked(result: f64, finite_inputs: bool) -> R<Value> {
     if finite_inputs && result.is_nan() {
         return Err(Interp::exc_inexact(ExcKind::ValueError, "math domain error"));
     }
@@ -679,16 +676,16 @@ fn checked(interp: &Interp, result: f64, finite_inputs: bool) -> R<Value> {
     Ok(Value::Float(result))
 }
 
-fn math_binary(interp: &Interp, name: &str, args: &[Value]) -> R<Value> {
+fn math_binary(name: &str, args: &[Value]) -> R<Value> {
     let log = matches!(name, "log" | "log2" | "log10");
-    arity(interp, args, if log { 1 } else { 2 }, if matches!(name, "log2" | "log10") { 1 } else { 2 }, name)?;
+    arity(args, if log { 1 } else { 2 }, if matches!(name, "log2" | "log10") { 1 } else { 2 }, name)?;
     let value = arg(args, 0)?;
     if log {
         if matches!(value, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
             return unsupported("log of a large integer");
         }
         let positive = |value| {
-            let x = num(interp, value)?;
+            let x = num(value)?;
             if x <= 0.0 { Err(Interp::exc(ExcKind::ValueError, "expected a positive input")) } else { Ok(x) }
         };
         let x = positive(value)?;
@@ -704,18 +701,18 @@ fn math_binary(interp: &Interp, name: &str, args: &[Value]) -> R<Value> {
             }
         }));
     }
-    let x = num(interp, value)?;
-    let y = num(interp, arg(args, 1)?)?;
+    let x = num(value)?;
+    let y = num(arg(args, 1)?)?;
     let result = match name {
         "pow" if x == 0.0 && y < 0.0 => return Err(Interp::exc(ExcKind::ValueError, "math domain error")),
         "pow" => x.powf(y),
         "atan2" => x.atan2(y),
         _ => x.copysign(y),
     };
-    checked(interp, result, x.is_finite() && y.is_finite())
+    checked(result, x.is_finite() && y.is_finite())
 }
 
-fn math_gcd(interp: &Interp, lcm: bool, args: &[Value]) -> R<Value> {
+fn math_gcd(lcm: bool, args: &[Value]) -> R<Value> {
     const fn gcd(mut a: u64, mut b: u64) -> u64 {
         while let Some(remainder) = a.checked_rem(b) {
             (a, b) = (b, remainder);
@@ -724,7 +721,7 @@ fn math_gcd(interp: &Interp, lcm: bool, args: &[Value]) -> R<Value> {
     }
     let mut acc = u64::from(lcm);
     for arg in args {
-        let n = int_arg(interp, arg)?.unsigned_abs();
+        let n = int_arg(arg)?.unsigned_abs();
         let divisor = gcd(acc, n);
         acc = if !lcm {
             divisor
@@ -741,11 +738,11 @@ fn math_gcd(interp: &Interp, lcm: bool, args: &[Value]) -> R<Value> {
     Ok(Value::Int(i64::try_from(acc).map_err(|_| overflow())?))
 }
 
-fn math_combinatorics(interp: &Interp, name: &str, args: &[Value]) -> R<Value> {
-    arity(interp, args, 1, 2, name)?;
-    let n = int_arg(interp, arg(args, 0)?)?;
+fn math_combinatorics(name: &str, args: &[Value]) -> R<Value> {
+    arity(args, 1, 2, name)?;
+    let n = int_arg(arg(args, 0)?)?;
     let k = match args.get(1) {
-        Some(v) => int_arg(interp, v)?,
+        Some(v) => int_arg(v)?,
         None if name == "perm" => n,
         None => return Err(Interp::exc_inexact(ExcKind::TypeError, "comb expected 2 arguments")),
     };
@@ -768,14 +765,14 @@ fn math_combinatorics(interp: &Interp, name: &str, args: &[Value]) -> R<Value> {
     Ok(Value::Int(result))
 }
 
-fn isclose(interp: &Interp, args: &[Value], mut kw: Kw) -> R<Value> {
+fn isclose(args: &[Value], mut kw: Kw) -> R<Value> {
     let mut tolerance =
-        |name, default| take_kw(&mut kw, name).map(|v| num(interp, &v)).transpose().map(|v| v.unwrap_or(default));
+        |name, default| take_kw(&mut kw, name).map(|v| num(&v)).transpose().map(|v| v.unwrap_or(default));
     let rel = tolerance("rel_tol", 1e-9)?;
     let abs = tolerance("abs_tol", 0.0)?;
     no_kw(&kw, "isclose")?;
-    let [a, b] = exact_args(interp, args, "isclose")?;
-    let (a, b) = (num(interp, a)?, num(interp, b)?);
+    let [a, b] = exact_args(args, "isclose")?;
+    let (a, b) = (num(a)?, num(b)?);
     if rel < 0.0 || abs < 0.0 {
         return Err(Interp::exc(ExcKind::ValueError, "tolerances must be non-negative"));
     }
@@ -863,10 +860,10 @@ fn round_exact_ratio(total: i128, mut exp: i32, denominator: u128) -> R<f64> {
 
 fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
-    let [items] = exact_args(interp, args, name)?;
+    let [items] = exact_args(args, name)?;
     let data = interp.collect_values(items)?;
     match name {
-        "mean" | "fmean" => statistics_mean(interp, name, &data),
+        "mean" | "fmean" => statistics_mean(name, &data),
         "median" | "median_low" | "median_high" => {
             if data.is_empty() {
                 return Err(Interp::exc(ExcKind::StatisticsError, "no median for empty data"));
@@ -902,7 +899,7 @@ fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw)
     }
 }
 
-fn statistics_mean(interp: &Interp, name: &str, data: &[Value]) -> R<Value> {
+fn statistics_mean(name: &str, data: &[Value]) -> R<Value> {
     let n = u64::try_from(data.len()).map_err(|_| overflow())?;
     if n == 0 {
         return Err(Interp::exc(ExcKind::StatisticsError, format!("{name} requires at least one data point")));
@@ -963,7 +960,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             let times = positional_or_keyword(&args, 1, &mut kw, "times");
             no_kw(&kw, name)?;
             let Some(times) = times else { return unsupported("infinite repeat") };
-            let n = usize::try_from(expect_int(interp, &times, "times")?.max(0)).map_err(|_| overflow())?;
+            let n = usize::try_from(expect_int(&times, "times")?.max(0)).map_err(|_| overflow())?;
             if n > MAX_EAGER {
                 return unsupported("huge repeat");
             }
@@ -983,7 +980,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         }
         "pairwise" => {
             no_kw(&kw, name)?;
-            let [items] = exact_args(interp, &args, name)?;
+            let [items] = exact_args(&args, name)?;
             interp.collect_values(items)?.windows(2).map(|w| Value::tuple(w.to_vec())).collect()
         }
         "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
@@ -994,11 +991,11 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
 
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, "islice")?;
-    arity(interp, args, 2, 4, "islice")?;
+    arity(args, 2, 4, "islice")?;
     let iter = interp.iter_value(arg(args, 0)?)?;
     let index = |index, default| {
         let Some(value) = args.get(index).filter(|v| non_none(v)) else { return Ok(default) };
-        let i = expect_int(interp, value, "islice index")?;
+        let i = expect_int(value, "islice index")?;
         if i < 0 {
             return Err(Interp::exc_inexact(
                 ExcKind::ValueError,
@@ -1016,7 +1013,7 @@ fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
 }
 
 fn product(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let repeat = take_kw(&mut kw, "repeat").map(|v| expect_int(interp, &v, "repeat")).transpose()?.unwrap_or(1);
+    let repeat = take_kw(&mut kw, "repeat").map(|v| expect_int(&v, "repeat")).transpose()?.unwrap_or(1);
     no_kw(&kw, "product")?;
     let pools = args.iter().map(|arg| interp.collect_values(arg)).collect::<R<Vec<_>>>()?;
     let mut result = vec![Vec::new()];
@@ -1056,7 +1053,7 @@ fn combinations(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
         None if permutations => n,
         None => return Err(Interp::exc_inexact(ExcKind::TypeError, "missing r")),
         Some(value) => {
-            let r = expect_int(interp, &value, "r")?;
+            let r = expect_int(&value, "r")?;
             if r < 0 {
                 return Err(Interp::exc(ExcKind::ValueError, "r must be non-negative"));
             }
@@ -1145,10 +1142,10 @@ fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -
 fn itertools_binary(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
     let strict = name == "batched" && take_kw(&mut kw, "strict").is_some_and(|v| v.truthy());
     no_kw(&kw, name)?;
-    let [first, second] = exact_args(interp, args, name)?;
+    let [first, second] = exact_args(args, name)?;
     match name {
         "batched" => {
-            let n = expect_int(interp, second, "n")?;
+            let n = expect_int(second, "n")?;
             if n < 1 {
                 return Err(Interp::exc(ExcKind::ValueError, "n must be at least one"));
             }
@@ -1203,7 +1200,7 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
     match name {
         "reduce" => {
             no_kw(&kw, name)?;
-            arity(interp, &args, 2, 3, name)?;
+            arity(&args, 2, 3, name)?;
             let func = arg(&args, 0)?;
             let iter = interp.iter_value(arg(&args, 1)?)?;
             let mut acc = if let Some(initial) = args.get(2) {
@@ -1255,7 +1252,7 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         }
         "wraps" => {
             no_kw(&kw, name)?;
-            arity(interp, &args, 1, 1, name)?;
+            arity(&args, 1, 1, name)?;
             let Ok([func]) = <[Value; 1]>::try_from(args) else { return unsupported("wraps arguments") };
             Ok(Value::Obj(Rc::new(Obj::Wraps(func))))
         }
@@ -1279,11 +1276,11 @@ fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw)
             Ok(Value::Obj(Rc::new(Obj::AttrGetter(s.clone()))))
         }
         "not_" | "truth" => {
-            let [value] = exact_args(interp, &args, name)?;
+            let [value] = exact_args(&args, name)?;
             Ok(Value::Bool(interp.truthy(value)? ^ (name == "not_")))
         }
         _ => {
-            arity(interp, &args, 2, 2, name)?;
+            arity(&args, 2, 2, name)?;
             let Ok([a, b]) = <[Value; 2]>::try_from(args) else { return unsupported("operator arguments") };
             let op = match name {
                 "add" | "concat" => BinOp::Add,
@@ -1321,7 +1318,7 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
     match name {
         "dedent" => {
             no_kw(&kw, name)?;
-            let [value] = exact_args(interp, args, name)?;
+            let [value] = exact_args(args, name)?;
             let Value::Str(text) = value else {
                 return Err(Interp::exc(
                     ExcKind::TypeError,
@@ -1348,7 +1345,7 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
         "indent" => {
             let predicate = positional_or_keyword(args, 2, &mut kw, "predicate").filter(non_none);
             no_kw(&kw, name)?;
-            arity(interp, args, 2, 3, name)?;
+            arity(args, 2, 3, name)?;
             let [Value::Str(text), Value::Str(prefix), ..] = args else { return unsupported("indent arguments") };
             let mut out = String::with_capacity(text.len());
             for line in super::strings::splitlines(text, true) {
@@ -1447,9 +1444,9 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn base64_function(interp: &Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
-    let [value] = exact_args(interp, args, name)?;
+    let [value] = exact_args(args, name)?;
     let decode = name.ends_with("decode");
     let alphabet = if name.starts_with("urlsafe") { B64_URL } else { B64 };
     let data = match value {
@@ -1547,7 +1544,7 @@ fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
     text
 }
 
-fn hashlib_function(interp: &Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     take_kw(&mut kw, "usedforsecurity");
     let mut args = args.into_iter();
     let lower;
@@ -1569,12 +1566,12 @@ fn hashlib_function(interp: &Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
         _ => return unsupported(format!("hash algorithm {algorithm}")),
     };
     if let Some(data) = data {
-        hash_update(interp, &mut state, &data)?;
+        hash_update(&mut state, &data)?;
     }
     Ok(Value::Obj(Rc::new(Obj::Hash(RefCell::new(state)))))
 }
 
-fn hash_update(interp: &Interp, state: &mut HashState, data: &Value) -> R<()> {
+fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
     let bytes = match data {
         Value::Bytes(b) => &**b,
         Value::Str(_) => return Err(Interp::exc(ExcKind::TypeError, "Strings must be encoded before hashing")),
@@ -1594,12 +1591,12 @@ fn hash_update(interp: &Interp, state: &mut HashState, data: &Value) -> R<()> {
     Ok(())
 }
 
-fn hash_method(interp: &Interp, h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+fn hash_method(h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
     match name {
         "update" => {
-            let [data] = exact_args(interp, args, name)?;
-            hash_update(interp, &mut h.borrow_mut(), data)?;
+            let [data] = exact_args(args, name)?;
+            hash_update(&mut h.borrow_mut(), data)?;
             Ok(Value::None)
         }
         "digest" | "hexdigest" => {

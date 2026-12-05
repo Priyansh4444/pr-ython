@@ -11,13 +11,8 @@ use memchr::memmem;
 use std::iter::repeat_n;
 use std::rc::Rc;
 
-fn positional<'a, const N: usize>(
-    interp: &Interp,
-    args: &'a [Value],
-    max: usize,
-    name: &str,
-) -> R<(&'a [Value; N], &'a [Value])> {
-    arity(interp, args, N, max, name)?;
+fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str) -> R<(&'a [Value; N], &'a [Value])> {
+    arity(args, N, max, name)?;
     args.split_first_chunk().ok_or_else(|| Ex::Unsupported("missing validated positional arguments".into()))
 }
 
@@ -25,7 +20,7 @@ fn index_value(n: usize) -> R<Value> {
     i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-fn search_bounds<'a>(interp: &Interp, s: &'a str, args: &[Value]) -> R<(usize, Option<&'a str>)> {
+fn search_bounds<'a>(s: &'a str, args: &[Value]) -> R<(usize, Option<&'a str>)> {
     let index = |value: Option<&Value>| match value {
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
@@ -48,10 +43,10 @@ fn search_bounds<'a>(interp: &Interp, s: &'a str, args: &[Value]) -> R<(usize, O
     Ok((start, s.get(start..offset(end))))
 }
 
-fn search(interp: &Interp, s: &str, name: &str, args: &[Value]) -> R<Value> {
-    let ([needle], bounds) = positional(interp, args, 3, name)?;
+fn search(s: &str, name: &str, args: &[Value]) -> R<Value> {
+    let ([needle], bounds) = positional(args, 3, name)?;
     if matches!(name, "startswith" | "endswith") {
-        let (_, hay) = search_bounds(interp, s, bounds)?;
+        let (_, hay) = search_bounds(s, bounds)?;
         let candidates = match needle {
             Value::Str(_) => std::slice::from_ref(needle),
             Value::Tuple(items) => items,
@@ -77,8 +72,8 @@ fn search(interp: &Interp, s: &str, name: &str, args: &[Value]) -> R<Value> {
         }
         return Ok(Value::Bool(false));
     }
-    let needle = expect_str(interp, needle, "must be str")?;
-    let (start, hay) = search_bounds(interp, s, bounds)?;
+    let needle = expect_str(needle, "must be str")?;
+    let (start, hay) = search_bounds(s, bounds)?;
     if name == "count" {
         return index_value(hay.map_or(0, |hay| {
             if needle.is_empty() { char_len(hay).saturating_add(1) } else { hay.matches(&**needle).count() }
@@ -189,12 +184,12 @@ fn split_whitespace(mut rest: &str, max: usize, reverse: bool) -> Vec<Value> {
     out
 }
 
-fn split(interp: &Interp, s: &str, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
+fn split(s: &str, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     let sep_kw = take_kw(&mut kw, "sep");
     let max_kw = take_kw(&mut kw, "maxsplit");
     no_kw(&kw, name)?;
-    arity(interp, args, 0, 2, name)?;
-    let max = args.get(1).or(max_kw.as_ref()).map_or(Ok(-1), |v| expect_int(interp, v, "maxsplit"))?;
+    arity(args, 0, 2, name)?;
+    let max = args.get(1).or(max_kw.as_ref()).map_or(Ok(-1), |v| expect_int(v, "maxsplit"))?;
     let limit = usize::try_from(max).unwrap_or(usize::MAX);
     let reverse = name == "rsplit";
     let parts = match args.first().or(sep_kw.as_ref()) {
@@ -213,13 +208,13 @@ fn split(interp: &Interp, s: &str, name: &str, args: &[Value], mut kw: Kw) -> R<
     Ok(Value::list(parts))
 }
 
-fn replace(interp: &Interp, s: &Rc<str>, args: &[Value], mut kw: Kw) -> R<Value> {
+fn replace(s: &Rc<str>, args: &[Value], mut kw: Kw) -> R<Value> {
     let count = take_kw(&mut kw, "count");
     no_kw(&kw, "replace")?;
-    let ([old, new], rest) = positional(interp, args, 3, "replace")?;
-    let old = expect_str(interp, old, "replace() argument 1")?;
-    let new = expect_str(interp, new, "replace() argument 2")?;
-    let count = rest.first().or(count.as_ref()).map_or(Ok(-1), |v| expect_int(interp, v, "count"))?;
+    let ([old, new], rest) = positional(args, 3, "replace")?;
+    let old = expect_str(old, "replace() argument 1")?;
+    let new = expect_str(new, "replace() argument 2")?;
+    let count = rest.first().or(count.as_ref()).map_or(Ok(-1), |v| expect_int(v, "count"))?;
     if count < 0 && !old.is_empty() && !s.contains(&**old) {
         return Ok(Value::Str(s.clone()));
     }
@@ -231,7 +226,7 @@ fn trim<'a>(s: &'a str, name: &str, matches: impl FnMut(char) -> bool + Copy) ->
     if name == "lstrip" { left } else { left.trim_end_matches(matches) }
 }
 
-fn strip(interp: &Interp, s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<Value> {
+fn strip(s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<Value> {
     let out = match chars {
         None | Some(Value::None) => trim(s, name, py_isspace),
         Some(Value::Str(set)) => trim(s, name, |c| set.chars().any(|member| member == c)),
@@ -245,7 +240,7 @@ fn strip(interp: &Interp, s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<V
     Ok(if out.len() == s.len() { Value::Str(s.clone()) } else { Value::str(out) })
 }
 
-fn join_strings(interp: &Interp, separator: &str, items: &[Value]) -> R<Value> {
+fn join_strings(separator: &str, items: &[Value]) -> R<Value> {
     if let [item @ Value::Str(_)] = items {
         return Ok(item.clone());
     }
@@ -348,10 +343,10 @@ fn single_char(s: &str) -> Option<char> {
     chars.as_str().is_empty().then_some(first)
 }
 
-fn justify(interp: &Interp, s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
+fn justify(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
     let zfill = name == "zfill";
-    let ([width], rest) = positional(interp, args, if zfill { 1 } else { 2 }, name)?;
-    let width = usize::try_from(expect_int(interp, width, "width")?.max(0)).unwrap_or(usize::MAX);
+    let ([width], rest) = positional(args, if zfill { 1 } else { 2 }, name)?;
+    let width = usize::try_from(expect_int(width, "width")?.max(0)).unwrap_or(usize::MAX);
     let fill = match rest.first() {
         None if zfill => '0',
         None => ' ',
@@ -375,9 +370,9 @@ fn justify(interp: &Interp, s: &Rc<str>, name: &str, args: &[Value]) -> R<Value>
     pad_sections(body, head, fill, padding).map(Value::string)
 }
 
-fn partition(interp: &Interp, s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
-    let ([sep], _) = positional(interp, args, 1, name)?;
-    let sep = expect_str(interp, sep, "must be str")?;
+fn partition(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
+    let ([sep], _) = positional(args, 1, name)?;
+    let sep = expect_str(sep, "must be str")?;
     if sep.is_empty() {
         return Err(Interp::exc(ExcKind::ValueError, "empty separator"));
     }
@@ -398,7 +393,7 @@ fn encoding_args(args: Vec<Value>, mut kw: Kw, name: &str) -> R<(Option<Value>, 
     Ok((encoding, errors))
 }
 
-fn encode(interp: &Interp, s: &str, encoding: Option<Value>) -> R<Value> {
+fn encode(s: &str, encoding: Option<Value>) -> R<Value> {
     let encoding = match encoding {
         None => return Ok(Value::Bytes(Rc::from(s.as_bytes()))),
         Some(Value::Str(e)) => e.to_ascii_lowercase().replace('_', "-"),
@@ -417,8 +412,8 @@ fn encode(interp: &Interp, s: &str, encoding: Option<Value>) -> R<Value> {
     }
 }
 
-fn expandtabs(interp: &Interp, s: &str, size: Option<&Value>) -> R<Value> {
-    let size = size.map_or(Ok(8), |v| expect_int(interp, v, "tabsize"))?;
+fn expandtabs(s: &str, size: Option<&Value>) -> R<Value> {
+    let size = size.map_or(Ok(8), |v| expect_int(v, "tabsize"))?;
     let size = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
     let mut out = String::new();
     let mut column = 0usize;
@@ -445,8 +440,8 @@ fn expandtabs(interp: &Interp, s: &str, size: Option<&Value>) -> R<Value> {
     Ok(Value::string(out))
 }
 
-fn translate(interp: &Interp, s: &str, args: &[Value]) -> R<Value> {
-    let ([table], _) = positional(interp, args, 1, "translate")?;
+fn translate(s: &str, args: &[Value]) -> R<Value> {
+    let ([table], _) = positional(args, 1, "translate")?;
     let Value::Dict(table) = table else {
         return unsupported("translate with a non-dict table");
     };
@@ -469,8 +464,8 @@ fn translate(interp: &Interp, s: &str, args: &[Value]) -> R<Value> {
 
 pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
-        "replace" => replace(interp, s, &args, kw),
-        "split" | "rsplit" => split(interp, s, name, &args, kw),
+        "replace" => replace(s, &args, kw),
+        "split" | "rsplit" => split(s, name, &args, kw),
         "splitlines" => {
             let keep_kw = take_kw(&mut kw, "keepends");
             no_kw(&kw, name)?;
@@ -486,25 +481,25 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
         }
         "join" => {
             no_kw(&kw, name)?;
-            let ([items], _) = positional(interp, &args, 1, name)?;
+            let ([items], _) = positional(&args, 1, name)?;
             match items {
-                Value::List(items) => join_strings(interp, s, &items.borrow()),
-                Value::Tuple(items) => join_strings(interp, s, items),
+                Value::List(items) => join_strings(s, &items.borrow()),
+                Value::Tuple(items) => join_strings(s, items),
                 // CPython exhausts iterables before reporting a non-string item.
                 iterable => {
                     let items = interp.collect_values(iterable)?;
-                    join_strings(interp, s, &items)
+                    join_strings(s, &items)
                 }
             }
         }
         "startswith" | "endswith" | "find" | "rfind" | "index" | "rindex" | "count" => {
             no_kw(&kw, name)?;
-            search(interp, s, name, &args)
+            search(s, name, &args)
         }
         "strip" | "lstrip" | "rstrip" => {
             no_kw(&kw, name)?;
-            arity(interp, &args, 0, 1, name)?;
-            strip(interp, s, args.first(), name)
+            arity(&args, 0, 1, name)?;
+            strip(s, args.first(), name)
         }
         "lower" | "upper" | "casefold" | "swapcase" | "title" | "capitalize" => {
             no_kw(&kw, name)?;
@@ -519,25 +514,25 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: Vec<Value>
             if name != "zfill" {
                 no_kw(&kw, name)?;
             }
-            justify(interp, s, name, &args)
+            justify(s, name, &args)
         }
-        "partition" | "rpartition" => partition(interp, s, name, &args),
+        "partition" | "rpartition" => partition(s, name, &args),
         "removeprefix" | "removesuffix" => {
-            let ([affix], _) = positional(interp, &args, 1, name)?;
-            let affix = expect_str(interp, affix, "must be str")?;
+            let ([affix], _) = positional(&args, 1, name)?;
+            let affix = expect_str(affix, "must be str")?;
             let out = if name == "removeprefix" { s.strip_prefix(&**affix) } else { s.strip_suffix(&**affix) };
             Ok(out.map_or_else(|| Value::Str(s.clone()), Value::str))
         }
         "encode" => {
             let (encoding, _) = encoding_args(args, kw, name)?;
-            encode(interp, s, encoding)
+            encode(s, encoding)
         }
         "expandtabs" => {
             let size = args.into_iter().next().or_else(|| take_kw(&mut kw, "tabsize"));
-            expandtabs(interp, s, size.as_ref())
+            expandtabs(s, size.as_ref())
         }
         "format" => format_method(interp, s, &args, &kw).map(Value::string),
-        "translate" => translate(interp, s, &args),
+        "translate" => translate(s, &args),
         _ => no_method(interp, &Value::Str(s.clone()), name),
     }
 }
@@ -546,7 +541,7 @@ fn code_point(c: char) -> Value {
     Value::Int(i64::from(u32::from(c)))
 }
 
-pub fn maketrans(interp: &Interp, args: Vec<Value>) -> R<Value> {
+pub fn maketrans(args: Vec<Value>) -> R<Value> {
     let mut map = Map::default();
     let mut args = args.into_iter();
     match (args.next(), args.next()) {
@@ -602,7 +597,7 @@ fn field_value(interp: &mut Interp, mut value: Value, mut rest: &str) -> R<Value
     Ok(value)
 }
 
-fn format_argument(interp: &Interp, name: &str, args: &[Value], kw: &Kw, next_auto: &mut Option<usize>) -> R<Value> {
+fn format_argument(name: &str, args: &[Value], kw: &Kw, next_auto: &mut Option<usize>) -> R<Value> {
     let index = if name.is_empty() {
         let index = next_auto.ok_or_else(|| {
             Interp::exc(
@@ -648,7 +643,7 @@ pub fn format_method(interp: &mut Interp, mut fmt: &str, args: &[Value], kw: &Kw
         let (head, spec) = field.split_once(':').unwrap_or((field, ""));
         let (head, conversion) = head.split_once('!').map_or((head, None), |(h, c)| (h, Some(c)));
         let (name, lookups) = split_attr(head);
-        let argument = format_argument(interp, name, args, kw, &mut next_auto)?;
+        let argument = format_argument(name, args, kw, &mut next_auto)?;
         let value = field_value(interp, argument, lookups)?;
         let value = match conversion {
             None => value,
@@ -670,7 +665,7 @@ pub fn format_method(interp: &mut Interp, mut fmt: &str, args: &[Value], kw: &Kw
     Ok(out)
 }
 
-fn bytes_arg<'a>(interp: &Interp, value: &'a Value) -> R<&'a [u8]> {
+fn bytes_arg(value: &Value) -> R<&[u8]> {
     match value {
         Value::Bytes(bytes) => Ok(bytes),
         other => Err(Interp::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
@@ -696,9 +691,9 @@ fn bytes_splitlines(b: &[u8]) -> R<Value> {
     Ok(Value::list(out))
 }
 
-fn bytes_search(interp: &Interp, b: &[u8], name: &str, args: &[Value]) -> R<Value> {
-    let ([p], _) = positional(interp, args, 1, name)?;
-    let p = bytes_arg(interp, p)?;
+fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
+    let ([p], _) = positional(args, 1, name)?;
+    let p = bytes_arg(p)?;
     match name {
         "startswith" => Ok(Value::Bool(b.starts_with(p))),
         "endswith" => Ok(Value::Bool(b.ends_with(p))),
@@ -707,13 +702,13 @@ fn bytes_search(interp: &Interp, b: &[u8], name: &str, args: &[Value]) -> R<Valu
     }
 }
 
-fn bytes_segment(interp: &Interp, b: &[u8], name: &str, args: &[Value]) -> R<Value> {
+fn bytes_segment(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
     let (sep, replacement) = if name == "replace" {
-        let ([sep, replacement], _) = positional(interp, args, 2, name)?;
-        (bytes_arg(interp, sep)?, Some(bytes_arg(interp, replacement)?))
+        let ([sep, replacement], _) = positional(args, 2, name)?;
+        (bytes_arg(sep)?, Some(bytes_arg(replacement)?))
     } else {
         let sep = args.first().ok_or_else(|| Ex::Unsupported("missing bytes separator".into()))?;
-        (bytes_arg(interp, sep)?, None)
+        (bytes_arg(sep)?, None)
     };
     let Some(replacement) = replacement else {
         if sep.is_empty() {
@@ -747,7 +742,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
     match name {
         "decode" => {
             let (encoding, errors) = encoding_args(args, kw, name)?;
-            super::builtins::decode_bytes(interp, b, encoding, errors)
+            super::builtins::decode_bytes(b, encoding, errors)
         }
         "hex" => {
             no_kw(&kw, name)?;
@@ -761,9 +756,9 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
             }
             Ok(Value::string(out))
         }
-        "startswith" | "endswith" | "count" | "find" => bytes_search(interp, b, name, &args),
-        "replace" => bytes_segment(interp, b, name, &args),
-        "split" if !args.is_empty() => bytes_segment(interp, b, name, &args),
+        "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, &args),
+        "replace" => bytes_segment(b, name, &args),
+        "split" if !args.is_empty() => bytes_segment(b, name, &args),
         "strip" | "lstrip" | "rstrip" if args.is_empty() => {
             let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
             let mut bytes: &[u8] = b;
@@ -779,13 +774,13 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: Vec<Val
         }
         "splitlines" => bytes_splitlines(b),
         "join" => {
-            let ([arg], _) = positional(interp, &args, 1, name)?;
+            let ([arg], _) = positional(&args, 1, name)?;
             let mut out = Vec::new();
             for (i, item) in interp.collect_values(arg)?.iter().enumerate() {
                 if i > 0 {
                     out.extend_from_slice(b);
                 }
-                out.extend_from_slice(bytes_arg(interp, item)?);
+                out.extend_from_slice(bytes_arg(item)?);
             }
             Ok(Value::Bytes(Rc::from(out)))
         }

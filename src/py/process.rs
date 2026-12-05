@@ -39,7 +39,7 @@ enum Target {
     File(std::fs::File),
 }
 
-fn target(interp: &Interp, v: Option<Value>, allow_merge: bool) -> R<Target> {
+fn target(v: Option<Value>, allow_merge: bool) -> R<Target> {
     Ok(match v {
         None | Some(Value::None) => Target::Inherit,
         Some(Value::Int(PIPE)) => Target::Pipe,
@@ -140,7 +140,7 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     }
     let text = text || encoding.is_some();
     let shell = take_kw(kw, "shell").is_some_and(|v| v.truthy());
-    let cwd = optional_kw(kw, "cwd").map(|v| fspath(interp, &v)).transpose()?;
+    let cwd = optional_kw(kw, "cwd").map(|v| fspath(&v)).transpose()?;
     let timeout = match optional_kw(kw, "timeout") {
         None => None,
         Some(Value::Int(i)) => Some(i.as_()),
@@ -160,14 +160,10 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     Ok((
         cmd,
         Spec {
-            stdin: if input.is_some() { Target::Pipe } else { target(interp, stdin, false)? },
+            stdin: if input.is_some() { Target::Pipe } else { target(stdin, false)? },
             input,
-            stdout: if capture {
-                Target::Pipe
-            } else {
-                target(interp, stdout.or_else(|| default_out.map(Value::Int)), false)?
-            },
-            stderr: if capture { Target::Pipe } else { target(interp, stderr, true)? },
+            stdout: if capture { Target::Pipe } else { target(stdout.or_else(|| default_out.map(Value::Int)), false)? },
+            stderr: if capture { Target::Pipe } else { target(stderr, true)? },
             shell,
             cwd,
             timeout,
@@ -189,7 +185,7 @@ fn parse_env(interp: &mut Interp, value: &Value) -> R<Vec<(String, String)>> {
         .collect()
 }
 
-fn argv_of(interp: &Interp, command: &Value, shell: bool) -> R<Vec<String>> {
+fn argv_of(command: &Value, shell: bool) -> R<Vec<String>> {
     let borrowed;
     let items = match command {
         Value::List(items) => {
@@ -206,7 +202,7 @@ fn argv_of(interp: &Interp, command: &Value, shell: bool) -> R<Vec<String>> {
     for item in items {
         argv.push(match item {
             Value::Str(s) => s.to_string(),
-            Value::Obj(o) if matches!(&**o, Obj::Path(_)) => fspath(interp, item)?,
+            Value::Obj(o) if matches!(&**o, Obj::Path(_)) => fspath(item)?,
             Value::Bytes(_) => return unsupported("bytes argv"),
             other => {
                 return Err(Interp::exc(
@@ -232,7 +228,7 @@ fn stdio(t: Target) -> R<Stdio> {
     })
 }
 
-fn redirect_output(command: &mut Command, interp: &Interp, out: Target, err: Target) -> R<Option<PipeReader>> {
+fn redirect_output(command: &mut Command, out: Target, err: Target) -> R<Option<PipeReader>> {
     if !matches!(err, Target::Merge) {
         command.stdout(stdio(out)?).stderr(stdio(err)?);
         return Ok(None);
@@ -284,7 +280,7 @@ fn capture<R: Read + Send + 'static>(pipe: R) -> std::thread::JoinHandle<Vec<u8>
 }
 
 fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
-    let command_line = argv_of(interp, &args, spec.shell)?;
+    let command_line = argv_of(&args, spec.shell)?;
     let (program, arguments) = command_line.split_first().ok_or_else(|| Ex::Unsupported("empty argv".into()))?;
     let mut command = Command::new(program);
     command.args(arguments).env_clear().envs(spec.env.unwrap_or_else(|| environ_pairs(interp)));
@@ -302,7 +298,7 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
         .map_err(|_| Ex::Unsupported("subprocess timeout out of range".into()))?;
     interp.commit()?;
     command.stdin(stdio(spec.stdin)?);
-    let merged = redirect_output(&mut command, interp, spec.stdout, spec.stderr)?;
+    let merged = redirect_output(&mut command, spec.stdout, spec.stderr)?;
     let mut child = command.spawn().map_err(|e| Interp::os_error(&e, program))?;
     drop(command);
     let writer = child.stdin.take().zip(spec.input).map(|(mut stdin, data)| {
@@ -324,14 +320,14 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
         let _ = writer.join();
     }
     let returncode = status.code().map_or_else(|| i64::from(status.signal().unwrap_or(0)).saturating_neg(), i64::from);
-    let stdout = output_value(interp, stdout, spec.text)?;
-    let stderr = output_value(interp, stderr, spec.text)?;
+    let stdout = output_value(stdout, spec.text)?;
+    let stderr = output_value(stderr, spec.text)?;
     Ok(Completed { args, returncode, stdout, stderr })
 }
 
-fn output_value(interp: &Interp, data: Option<Vec<u8>>, text: bool) -> R<Value> {
+fn output_value(data: Option<Vec<u8>>, text: bool) -> R<Value> {
     match data {
-        Some(data) if text => decode_text(interp, data, None, true).map(Value::string),
+        Some(data) if text => decode_text(data, None, true).map(Value::string),
         Some(data) => Ok(Value::Bytes(Rc::from(data))),
         None => Ok(Value::None),
     }
