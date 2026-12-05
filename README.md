@@ -66,11 +66,19 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 Loops and functions that work on `int`, `float` and `bool` compile to
 machine code with [Cranelift](https://cranelift.dev) once they are hot: a
 `for`/`while` loop after 200 iterations (when it has at least 1,000 left or
-keeps recurring), a function after 50 calls with numeric arguments. Types are
-inferred from the values on entry, so each variable keeps one machine type for
-the whole region. Statements outside that subset, such as `d[k] = v`,
-`print(...)` or `lst.append(x)`, stay in the loop and run in the interpreter
-as callouts, so one dict insert does not stop a loop from compiling.
+keeps recurring), a function after 50 calls with numeric arguments. A loop
+that has compiled once runs natively from its first iteration the next time
+it starts. Types are inferred from the values on entry, so each variable keeps
+one machine type for the whole region.
+
+Loops can also work on lists whose elements share one of those types, and on
+ASCII strings: `xs[i]`, `xs[i] = v`, `xs[i] += v`, `len(xs)`, `for x in xs`
+and character comparisons such as `a[i] == b[j]` or `s[i] == "x"` all run in
+machine code. Statements outside that subset, such as `d[k] = v`,
+`print(...)`, `lst.append(x)` or `cur = [0] * n`, stay in the loop and run in
+the interpreter as callouts, so one dict insert does not stop a loop from
+compiling. If a list's element type changes under a compiled loop, the
+program hands off to CPython, as any other unsupported case does.
 
 The compiled code follows the interpreter exactly. Integer overflow,
 division by zero, `math.sqrt` of a negative number and similar edge cases
@@ -85,10 +93,15 @@ messages and tracebacks match. `PR_YTHON_JIT=0` turns the tier off.
 | Mandelbrot 400×400 | 284 ms | 1,945 ms | 45 ms |
 | 5M-step two-body simulation | 775 ms | 4,497 ms | 101 ms |
 | 2M-iteration loop with dict inserts | 132 ms | 174 ms | 11 ms |
+| LCS of two 1,200-character strings (list DP) | 70 ms | 375 ms | 27 ms |
+| Sieve of Eratosthenes to 2M, then `sum` | 131 ms | 339 ms | 75 ms |
 
 Times include process start (about 2 ms) and compilation (about 1 ms for
-the first region). Object-heavy code (method calls, instances) still runs in
-the tree-walker and is about 2-3x slower than CPython 3.15.
+the first region). A `for x in data` loop summing squares of 3M floats takes
+13 ms against CPython's 105 ms, measured inside the script. Building such a
+list with a comprehension still runs in the tree-walker, about 1.5-2x slower
+than CPython, as does object-heavy code (method calls, instances), which is
+about 2-3x slower.
 
 ## Install and enable
 
