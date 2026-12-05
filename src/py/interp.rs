@@ -460,6 +460,9 @@ impl Interp {
                 if let Value::Range(range) = iterable {
                     return self.range_loop(stmt, target, *range, (body, orelse), f);
                 }
+                if let Value::List(items) = &iterable {
+                    return self.list_loop(stmt, target, items, (body, orelse), f);
+                }
                 return self.for_stmt(target, &iterable, body, orelse, f);
             }
             StmtKind::Break => return Ok(Flow::Break),
@@ -532,8 +535,8 @@ impl Interp {
     fn while_loop(&mut self, stmt: &Stmt, cond: &Expr, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
         let mut count = 0;
         loop {
-            if (count == super::native::HOT_LOOP || count == super::native::LONG_LOOP)
-                && let Some(result) = super::native::run_loop(self, stmt, f, None, count == super::native::LONG_LOOP)
+            if let Some(visit) = super::native::Visit::after(count)
+                && let Some(result) = super::native::run_loop(self, stmt, f, &super::native::Iteration::While, visit)
             {
                 return result;
             }
@@ -560,8 +563,9 @@ impl Interp {
     ) -> R<Flow> {
         let mut count = 0;
         while range_active(cur, end, step) {
-            if count == super::native::HOT_LOOP
-                && let Some(result) = super::native::run_loop(self, stmt, f, Some((cur, end, step)), false)
+            if let Some(visit) = super::native::Visit::after(count)
+                && let Some(result) =
+                    super::native::run_loop(self, stmt, f, &super::native::Iteration::Range(cur, end, step), visit)
             {
                 return result;
             }
@@ -574,6 +578,36 @@ impl Interp {
             }
             let Some(next) = cur.checked_add(step) else { break };
             cur = next;
+        }
+        self.block(orelse, f)
+    }
+
+    /// A `for` over a list, which reads the length on every iteration like the list iterator.
+    fn list_loop(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        items: &RefCell<Vec<Value>>,
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let (mut at, mut count) = (0, 0);
+        loop {
+            if let Some(visit) = super::native::Visit::after(count)
+                && let Some(result) =
+                    super::native::run_loop(self, stmt, f, &super::native::Iteration::List(items, at), visit)
+            {
+                return result;
+            }
+            count = count.saturating_add(1);
+            let Some(item) = items.borrow().get(at).cloned() else { break };
+            at = at.saturating_add(1);
+            self.assign(target, item, f)?;
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
         }
         self.block(orelse, f)
     }
@@ -2612,7 +2646,13 @@ fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {
     if !items.is_empty() {
         let size = items.len().checked_mul(count).ok_or_else(integer_overflow)?;
         result.try_reserve_exact(size).map_err(|_| Ex::Unsupported("sequence repetition too large".into()))?;
-        result.extend(std::iter::repeat_n(items.iter().cloned(), count).flatten());
+        if let [item] = items {
+            result.resize(size, item.clone());
+        } else {
+            for _ in 0..count {
+                result.extend_from_slice(items);
+            }
+        }
     }
     Ok(result)
 }

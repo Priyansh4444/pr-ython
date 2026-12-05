@@ -3,7 +3,8 @@
 use super::super::ast::{Arg, BinOp, CmpOp, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::value::Value;
 use super::analyze::{
-    Builtin, Callee, Key, Plan, Reject, Res, Scope, Session, Ty, World, addr, bin_ty, call_ty, index, unary_ty,
+    Builtin, Callee, Key, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, bin_ty, call_ty, index,
+    seq_key, unary_ty,
 };
 use super::{CMPS, OPS, field, tag};
 use cranelift_codegen::ir::Value as Cv;
@@ -35,6 +36,13 @@ struct Slot {
     var: Variable,
     ty: Ty,
     flag: Option<Variable>,
+}
+
+/// A sequence's address and length, refreshed after every callout.
+struct SeqSlot {
+    seq: Seq,
+    at: Variable,
+    len: Variable,
 }
 
 /// Helper signatures: (ctx, i64 * n) -> i64.
@@ -69,6 +77,9 @@ pub struct Emitter<'a, 'w, 'f> {
     scope: &'a Scope,
     ctx: Cv,
     slots: HashMap<Key, Slot>,
+    seqs: Vec<(Key, SeqSlot)>,
+    /// Nested list loops so far, each holding its list in its own slot after the sequences.
+    holds: usize,
     loops: Vec<(Block, Block)>,
     err: Block,
     line_var: Variable,
@@ -83,7 +94,7 @@ pub fn loop_region(
     mut builder: FunctionBuilder,
     sh: Shared,
     scope: &Scope,
-    (order, known_step): (Vec<Key>, Option<i64>),
+    (order, shape): (Vec<Key>, Shape),
     stmt: &Stmt,
 ) -> Res<()> {
     let entry = builder.create_block();
@@ -101,6 +112,7 @@ pub fn loop_region(
         Mode::Loop { exit, status, vars, order, module_level: scope.module_level },
     );
     emitter.reload(true);
+    emitter.refresh_seqs()?;
     emitter.line = stmt.line;
     match &stmt.kind {
         StmtKind::For(Expr::Name(name), _, body, orelse) => {
@@ -111,32 +123,100 @@ pub fn loop_region(
             };
             let cur = load(&mut emitter, n)?;
             let end = load(&mut emitter, n.saturating_add(1))?;
+            let known_step = match shape {
+                Shape::Items(ty) => return emitter.finish_loop(|e| e.list_loop(name, (end, cur, ty), body, orelse)),
+                Shape::Step(step) => Some(step),
+                Shape::Any => None,
+            };
             let step = match known_step {
                 Some(step) => emitter.int(step),
                 None => load(&mut emitter, n.saturating_add(2))?,
             };
-            emitter.for_loop(name, &Range { start: cur, end, step, const_step: known_step }, body, orelse)?;
+            emitter.finish_loop(|e| {
+                e.for_loop(name, &Range { start: cur, end, step, const_step: known_step }, body, orelse)
+            })
         }
-        StmtKind::While(cond, body, orelse) => emitter.while_loop(cond, body, orelse)?,
-        _ => return Err(Reject),
+        StmtKind::While(cond, body, orelse) => emitter.finish_loop(|e| e.while_loop(cond, body, orelse)),
+        _ => Err(Reject),
     }
-    let zero = emitter.builder.ins().iconst(types::I64, 0);
-    emitter.builder.def_var(status, zero);
-    emitter.builder.ins().jump(exit, &[]);
-    // Error exit: record the line, then leave with status 1.
-    emitter.builder.switch_to_block(emitter.err);
-    let line = emitter.builder.use_var(emitter.line_var);
-    let none = emitter.builder.ins().iconst(types::I64, 0);
-    emitter.helper(field::UNWIND, &[none, line])?;
-    let one = emitter.builder.ins().iconst(types::I64, 1);
-    emitter.builder.def_var(status, one);
-    emitter.builder.ins().jump(exit, &[]);
-    emitter.builder.switch_to_block(exit);
-    emitter.spill();
-    let code = emitter.builder.use_var(status);
-    emitter.builder.ins().return_(&[code]);
-    emitter.finish();
-    Ok(())
+}
+
+impl Emitter<'_, '_, '_> {
+    /// Emits a loop region's root with `root`, then its normal, error and exit paths.
+    fn finish_loop(mut self, root: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
+        root(&mut self)?;
+        let Mode::Loop { exit, status, .. } = self.mode else { return Err(Reject) };
+        let zero = self.int(0);
+        self.builder.def_var(status, zero);
+        self.builder.ins().jump(exit, &[]);
+        // Error exit: record the line, then leave with status 1.
+        self.builder.switch_to_block(self.err);
+        let line = self.builder.use_var(self.line_var);
+        let none = self.int(0);
+        self.helper(field::UNWIND, &[none, line])?;
+        let one = self.int(1);
+        self.builder.def_var(status, one);
+        self.builder.ins().jump(exit, &[]);
+        self.builder.switch_to_block(exit);
+        self.spill();
+        let code = self.builder.use_var(status);
+        self.builder.ins().return_(&[code]);
+        self.finish();
+        Ok(())
+    }
+
+    /// `for name in list`, from item `start` on. The length is read on every iteration, like
+    /// the list iterator does.
+    fn list_loop(&mut self, name: &Name, (list, start, ty): (Cv, Cv, Ty), body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
+        let cur = self.builder.declare_var(types::I64);
+        self.builder.def_var(cur, start);
+        let (header, inner, other, after) = (
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+        );
+        self.builder.ins().jump(header, &[]);
+        self.builder.switch_to_block(header);
+        let i = self.builder.use_var(cur);
+        let len = self.helper(field::LIST_LEN, &[list])?;
+        self.check();
+        let active = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
+        self.builder.ins().brif(active, inner, &[], other, &[]);
+        self.builder.switch_to_block(inner);
+        let tag = self.int(tag(ty));
+        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
+        self.check();
+        let next = self.builder.ins().iadd_imm_s(i, 1);
+        self.builder.def_var(cur, next);
+        let item = self.decode(bits, ty);
+        self.store(name, item)?;
+        self.loops.push((header, after));
+        self.block(body)?;
+        self.loops.pop();
+        self.builder.ins().jump(header, &[]);
+        self.builder.switch_to_block(other);
+        self.block(orelse)?;
+        self.builder.ins().jump(after, &[]);
+        self.builder.switch_to_block(after);
+        Ok(())
+    }
+
+    /// `for name in seq` nested in a region: the loop holds the list it started with.
+    fn seq_loop(&mut self, name: &Name, seq: &Expr, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
+        let Expr::Name(seq) = seq else { return Err(Reject) };
+        let key = seq_key(seq).ok_or(Reject)?;
+        let index = self.seqs.iter().position(|(k, _)| *k == key).ok_or(Reject)?;
+        let Some((_, SeqSlot { seq: Seq::List(ty), .. })) = self.seqs.get(index) else { return Err(Reject) };
+        let ty = *ty;
+        let slot = self.seqs.len().saturating_add(self.holds);
+        self.holds = self.holds.saturating_add(1);
+        let slot = self.int(i64::try_from(slot).map_err(|_| Reject)?);
+        let seq = self.int(i64::try_from(index).map_err(|_| Reject)?);
+        let list = self.helper(field::HOLD, &[slot, seq])?;
+        let start = self.int(0);
+        self.list_loop(name, (list, start, ty), body, orelse)
+    }
 }
 
 /// A native function: `fn(ctx, args...) -> ret`.
@@ -221,9 +301,31 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             let flag = (!bound).then(|| builder.declare_var(types::I64));
             slots.insert(*key, Slot { var, ty: *ty, flag });
         }
+        let mut seqs: Vec<(Key, SeqSlot)> = scope
+            .seqs
+            .iter()
+            .map(|(key, seq)| {
+                (*key, SeqSlot { seq: *seq, at: builder.declare_var(types::I64), len: builder.declare_var(types::I64) })
+            })
+            .collect();
+        seqs.sort_unstable_by_key(|(k, _)| *k);
         let line_var = builder.declare_var(types::I64);
         let err = builder.create_block();
-        Self { builder, sh, scope, ctx, slots, loops: Vec::new(), err, line_var, line: 0, sigs: HashMap::new(), mode }
+        Self {
+            builder,
+            sh,
+            scope,
+            ctx,
+            slots,
+            seqs,
+            holds: 0,
+            loops: Vec::new(),
+            err,
+            line_var,
+            line: 0,
+            sigs: HashMap::new(),
+            mode,
+        }
     }
 
     fn finish(mut self) {
@@ -360,6 +462,107 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
+    /// Reloads every sequence's address and length from its variable (loop regions only).
+    fn refresh_seqs(&mut self) -> Res<()> {
+        let Mode::Loop { vars, .. } = self.mode else { return Ok(()) };
+        if self.seqs.is_empty() {
+            return Ok(());
+        }
+        self.helper(field::SEQS, &[vars])?;
+        let base = self.order_len().saturating_mul(2).saturating_add(3);
+        for i in 0..self.seqs.len() {
+            let at = Self::offset(base.saturating_add(i.saturating_mul(2)))?;
+            let len = Self::offset(base.saturating_add(i.saturating_mul(2)).saturating_add(1))?;
+            let (at_var, len_var) = self.seqs.get(i).map(|(_, s)| (s.at, s.len)).ok_or(Reject)?;
+            let at = self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, at);
+            let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, len);
+            self.builder.def_var(at_var, at);
+            self.builder.def_var(len_var, len);
+        }
+        Ok(())
+    }
+
+    /// The address and length of the sequence `target` names, which must be a `seq`.
+    fn seq(&mut self, target: &Expr, want: fn(Seq) -> bool) -> Res<(Seq, Cv, Cv)> {
+        let Expr::Name(name) = target else { return Err(Reject) };
+        let key = seq_key(name).ok_or(Reject)?;
+        let (_, slot) = self.seqs.iter().find(|(k, s)| *k == key && want(s.seq)).ok_or(Reject)?;
+        let (seq, at, len) = (slot.seq, slot.at, slot.len);
+        Ok((seq, self.builder.use_var(at), self.builder.use_var(len)))
+    }
+
+    fn list(&mut self, target: &Expr) -> Res<(Ty, Cv)> {
+        match self.seq(target, |s| matches!(s, Seq::List(_)))? {
+            (Seq::List(ty), at, _) => Ok((ty, at)),
+            _ => Err(Reject),
+        }
+    }
+
+    fn index(&mut self, at: &Expr) -> Res<Cv> {
+        let i = self.expr(at)?;
+        if i.ty.int_like() { Ok(i.v) } else { Err(Reject) }
+    }
+
+    fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
+        let (ty, list) = self.list(target)?;
+        let i = self.index(at)?;
+        let tag = self.int(tag(ty));
+        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
+        self.check();
+        Ok(self.decode(bits, ty))
+    }
+
+    fn list_set(&mut self, target: &Expr, at: &Expr, v: V) -> Res<()> {
+        let (ty, list) = self.list(target)?;
+        if ty != v.ty {
+            return Err(Reject);
+        }
+        let i = self.index(at)?;
+        let (tag, bits) = (self.int(tag(ty)), self.bits(v));
+        self.helper(field::LIST_SET, &[list, i, tag, bits])?;
+        self.check();
+        Ok(())
+    }
+
+    /// A one-character string as its code point: an indexed ASCII string, read inline.
+    fn char_at(&mut self, target: &Expr, at: &Expr) -> Res<V> {
+        let (_, base, len) = self.seq(target, |s| s == Seq::Str)?;
+        let i = self.index(at)?;
+        let wrapped = self.builder.ins().iadd(i, len);
+        let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
+        let i = self.builder.ins().select(negative, wrapped, i);
+        let outside = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+        let (bad, ok) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(outside, bad, &[], ok, &[]);
+        self.builder.switch_to_block(bad);
+        // A variable that no longer holds an ASCII string reads as address 0.
+        let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
+        let (changed, range) = (self.int(4), self.int(3));
+        let code = self.builder.ins().select(gone, changed, range);
+        self.helper(field::FAIL, &[code])?;
+        let line = self.int(i64::from(self.line));
+        self.builder.def_var(self.line_var, line);
+        self.builder.ins().jump(self.err, &[]);
+        self.builder.switch_to_block(ok);
+        let addr = self.builder.ins().iadd(base, i);
+        Ok(V { v: self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), addr, 0), ty: Ty::Int })
+    }
+
+    /// A comparison operand; `true` for a one-character string compared by code point.
+    fn operand(&mut self, e: &Expr) -> Res<(bool, V)> {
+        match e {
+            Expr::Sub(target, at) if self.seq(target, |s| s == Seq::Str).is_ok() => {
+                Ok((true, self.char_at(target, at)?))
+            }
+            Expr::Const(Value::Str(s)) => {
+                let mut chars = s.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else { return Err(Reject) };
+                Ok((true, V { v: self.int(i64::from(u32::from(c))), ty: Ty::Int }))
+            }
+            _ => Ok((false, self.expr(e)?)),
+        }
+    }
+
     const fn key(&self, name: &Name) -> Option<Key> {
         match name.var.get() {
             Var::Local(slot) => Some((false, slot)),
@@ -412,29 +615,14 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
         self.line = s.line;
         match &s.kind {
-            StmtKind::Assign(targets, value) => {
-                if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets.as_slice(), value)
-                    && names.len() == values.len()
-                {
-                    let values = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
-                    for (name, v) in names.iter().zip(values) {
-                        let Expr::Name(name) = name else { return Err(Reject) };
-                        self.store(name, v)?;
-                    }
-                    return Ok(());
-                }
-                if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
-                    return self.callout_stmt(s);
-                }
-                let v = self.expr(value)?;
-                targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, v) } else { Err(Reject) })
-            }
+            StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) => {
                 let a = self.load(name)?;
                 let b = self.expr(value)?;
                 let v = self.binop(*op, a, b, value)?;
                 self.store(name, v)
             }
+            StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.aug_element(s, (seq, at), *op, value),
             StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
                 let v = self.expr(value)?;
                 self.store(name, v)
@@ -454,6 +642,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(())
             }
             StmtKind::While(cond, body, orelse) => self.while_loop(cond, body, orelse),
+            StmtKind::For(Expr::Name(name), seq @ Expr::Name(_), body, orelse) => {
+                self.seq_loop(name, seq, body, orelse)
+            }
             StmtKind::For(Expr::Name(name), Expr::Call(_, args), body, orelse) => {
                 let mut values = Vec::with_capacity(3);
                 for arg in args {
@@ -495,6 +686,57 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout_stmt(s),
             _ => Err(Reject),
         }
+    }
+
+    fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
+            && names.len() == values.len()
+        {
+            let values = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
+            for (name, v) in names.iter().zip(values) {
+                let Expr::Name(name) = name else { return Err(Reject) };
+                self.store(name, v)?;
+            }
+            return Ok(());
+        }
+        if self.scope.callouts.contains(&addr(s)) {
+            return self.callout_stmt(s);
+        }
+        if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
+            let v = self.expr(value)?;
+            return targets.iter().try_for_each(|target| match target {
+                Expr::Name(n) => self.store(n, v),
+                Expr::Sub(seq, at) => self.list_set(seq, at, v),
+                _ => Err(Reject),
+            });
+        }
+        if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
+            return self.callout_stmt(s);
+        }
+        let v = self.expr(value)?;
+        targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, v) } else { Err(Reject) })
+    }
+
+    /// `seq[at] op= value` on a list, read and written in place.
+    fn aug_element(&mut self, s: &Stmt, (seq, at): (&Expr, &Expr), op: BinOp, value: &Expr) -> Res<()> {
+        if self.scope.callouts.contains(&addr(s)) {
+            return self.callout_stmt(s);
+        }
+        let (ty, list) = self.list(seq)?;
+        let i = self.index(at)?;
+        let tag = self.int(tag(ty));
+        let bits = self.helper(field::LIST_GET, &[list, i, tag])?;
+        self.check();
+        let old = self.decode(bits, ty);
+        let b = self.expr(value)?;
+        let v = self.binop(op, old, b, value)?;
+        if v.ty != ty {
+            return Err(Reject);
+        }
+        let bits = self.bits(v);
+        self.helper(field::LIST_SET, &[list, i, tag, bits])?;
+        self.check();
+        Ok(())
     }
 
     fn ret(&mut self, v: V) -> Res<()> {
@@ -601,6 +843,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let r = self.helper(field::CALLOUT, &[node, kind, vars])?;
         self.check();
         self.reload(false);
+        self.refresh_seqs()?;
         Ok(r)
     }
 
@@ -663,11 +906,14 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Cv> {
-        let mut left = self.expr(first)?;
+        let (chars, mut left) = self.operand(first)?;
         let result = self.builder.declare_var(types::I8);
         let done = self.builder.create_block();
         for (i, (op, right)) in rest.iter().enumerate() {
-            let right_v = self.expr(right)?;
+            let (is_char, right_v) = self.operand(right)?;
+            if is_char != chars {
+                return Err(Reject);
+            }
             let c = self.cmp(*op, left, right_v)?;
             self.builder.def_var(result, c);
             if i.saturating_add(1) == rest.len() {
@@ -778,6 +1024,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(V { v: self.builder.use_var(result), ty: then_value.ty })
             }
             Expr::Call(callee, args) => self.call(callee, args),
+            Expr::Sub(target, at) => self.list_get(target, at),
             _ => Err(Reject),
         }
     }
@@ -911,6 +1158,20 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
+        if let [Arg::Pos(target)] = args
+            && self.sh.world.is_len(f)
+        {
+            let (seq, at, len) = self.seq(target, |_| true)?;
+            if seq == Seq::Str {
+                // Address 0 means the variable changed; reading its length fails like an index.
+                let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, at, 0);
+                self.fail_if(gone, 4)?;
+                return Ok(V { v: len, ty: Ty::Int });
+            }
+            let n = self.helper(field::LIST_LEN, &[at])?;
+            self.check();
+            return Ok(V { v: n, ty: Ty::Int });
+        }
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             let Arg::Pos(e) = arg else { return Err(Reject) };
@@ -972,7 +1233,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.call_value(value, &values, Ty::Float)
             }
             Callee::Math(value, ret, name) => self.math(value, &values, ret, name),
-            Callee::Builtin(Builtin::Range) => Err(Reject),
+            Callee::Builtin(Builtin::Range | Builtin::Len) => Err(Reject),
         }
     }
 

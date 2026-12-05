@@ -687,6 +687,14 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         let total = count.checked_mul(endpoints).and_then(|sum| sum.checked_add(i128::from(*initial)));
         return py_int(total.ok_or_else(integer_overflow)?);
     }
+    if let (Value::List(list), Value::Int(_) | Value::Bool(_)) = (source, &result)
+        && let Some(total) = list.borrow().iter().try_fold(as_int(&result), |total, v| match v {
+            Value::Int(_) | Value::Bool(_) => total.checked_add(as_int(v)),
+            _ => None,
+        })
+    {
+        return Ok(Value::Int(total));
+    }
     let mut items = interp.collect_unordered(source)?.into_iter();
     if matches!(result, Value::Int(_) | Value::Bool(_)) {
         let mut total = as_int(&result);

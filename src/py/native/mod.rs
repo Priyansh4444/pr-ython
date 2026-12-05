@@ -9,19 +9,21 @@ mod emit;
 use super::ast::{BinOp, CmpOp, Expr, FuncDef, Module, Stmt};
 use super::interp::{Ex, Flow, Frame, Interp, MAX_DEPTH, R};
 use super::value::{ExcKind, Function, Value};
-use analyze::{Guard, Key, Known, Reject, Res, Scope, Session, Ty, World, addr, index};
+use analyze::{Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
 use cranelift_codegen::ir::{AbiParam, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module as _;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::rc::Rc;
 
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
+
 /// Loop iterations interpreted before compiling the rest of the loop.
-pub const HOT_LOOP: u32 = 200;
+const HOT_LOOP: u32 = 200;
 /// Iterations after which a `while` loop counts as long-running.
-pub const LONG_LOOP: u32 = 2000;
+const LONG_LOOP: u32 = 2000;
 /// Calls interpreted before compiling a function.
 const HOT_CALLS: u32 = 50;
 
@@ -48,6 +50,11 @@ type Call1 = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
 type Callout = extern "C" fn(*mut Ctx, i64, i64, *mut i64) -> i64;
 type Fail = extern "C" fn(*mut Ctx, i64) -> i64;
 type Unwind = extern "C" fn(*mut Ctx, i64, i64) -> i64;
+type ListGet = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
+type ListSet = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
+type ListLen = extern "C" fn(*mut Ctx, i64) -> i64;
+type Seqs = extern "C" fn(*mut Ctx, *mut i64) -> i64;
+type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
 /// State shared between native code and its helpers.
@@ -64,10 +71,17 @@ pub struct Ctx {
     callout: Callout,
     fail: Fail,
     unwind: Unwind,
+    list_get: ListGet,
+    list_set: ListSet,
+    list_len: ListLen,
+    seqs: Seqs,
+    hold: Hold,
     interp: *mut Interp,
     frame: *mut Frame,
     region: *const Region,
     error: Option<Ex>,
+    /// The region's sequences, held so their storage outlives every native access.
+    held: Vec<Value>,
     /// Native function frames unwound by an error, innermost first.
     frames: Vec<(Rc<str>, u32)>,
 }
@@ -85,6 +99,11 @@ pub mod field {
     pub const CALLOUT: i32 = 64;
     pub const FAIL: i32 = 72;
     pub const UNWIND: i32 = 80;
+    pub const LIST_GET: i32 = 88;
+    pub const LIST_SET: i32 = 96;
+    pub const LIST_LEN: i32 = 104;
+    pub const SEQS: i32 = 112;
+    pub const HOLD: i32 = 120;
 }
 
 const _: () = {
@@ -92,7 +111,8 @@ const _: () = {
     assert!(offset_of!(Ctx, depth) == 8 && offset_of!(Ctx, limit) == 16 && offset_of!(Ctx, ret_tag) == 24);
     assert!(offset_of!(Ctx, ret_bits) == 32 && offset_of!(Ctx, binop) == 40 && offset_of!(Ctx, compare) == 48);
     assert!(offset_of!(Ctx, call1) == 56 && offset_of!(Ctx, callout) == 64 && offset_of!(Ctx, fail) == 72);
-    assert!(offset_of!(Ctx, unwind) == 80);
+    assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
+    assert!(offset_of!(Ctx, list_len) == 104 && offset_of!(Ctx, seqs) == 112 && offset_of!(Ctx, hold) == 120);
 };
 
 impl Ctx {
@@ -110,10 +130,16 @@ impl Ctx {
             callout: h_callout,
             fail: h_fail,
             unwind: h_unwind,
+            list_get: h_list_get,
+            list_set: h_list_set,
+            list_len: h_list_len,
+            seqs: h_seqs,
+            hold: h_hold,
             interp: std::ptr::from_mut(interp),
             frame,
             region,
             error: None,
+            held: Vec::new(),
             frames: Vec::new(),
         }
     }
@@ -203,8 +229,9 @@ fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
 /// A compiled loop, specialized for the types its variables had on entry.
 pub struct Region {
     vars: Vec<(Key, Ty)>,
-    /// The step of a `for` root, compiled in as a constant.
-    step: Option<i64>,
+    /// Sequences indexed natively; their pointers follow the range state in the variable array.
+    seqs: Vec<(Key, Seq)>,
+    shape: Shape,
     entry: Vec<Option<Ty>>,
     module_level: bool,
     guards: Vec<Guard>,
@@ -212,8 +239,14 @@ pub struct Region {
 }
 
 impl Region {
-    fn matches(&self, globals: &[Value], frame: &Frame, step: Option<i64>) -> bool {
-        self.step == step
+    fn matches(&self, globals: &[Value], frame: &Frame, iteration: &Iteration) -> bool {
+        let root = match (self.shape, iteration) {
+            (Shape::Any, Iteration::While | Iteration::Range(..)) => true,
+            (Shape::Step(known), Iteration::Range(_, _, step)) => known == *step,
+            (Shape::Items(ty), Iteration::List(items, _)) => analyze::list_fits(items, ty),
+            _ => false,
+        };
+        root && self.seqs.iter().all(|(key, seq)| seq.fits(&read(globals, frame, *key)))
             && self.vars.iter().zip(&self.entry).all(|((key, _), entry)| {
                 let value = read(globals, frame, *key);
                 if matches!(value, Value::Undef) {
@@ -233,7 +266,7 @@ struct FnEntry {
 }
 
 enum Root<'a> {
-    Loop { stmt: &'a Stmt, scope: &'a Scope, order: Vec<Key>, step: Option<i64> },
+    Loop { stmt: &'a Stmt, scope: &'a Scope, order: Vec<Key>, shape: Shape },
     Func,
 }
 
@@ -256,11 +289,11 @@ impl Jit {
     pub fn new(module: &Module, globals: usize) -> Self {
         Self {
             module: None,
-            known: HashMap::new(),
-            entries: HashMap::new(),
-            loops: HashMap::new(),
-            calls: HashMap::new(),
-            visits: HashMap::new(),
+            known: analyze::KnownMap::new(),
+            entries: HashMap::default(),
+            loops: HashMap::default(),
+            calls: HashMap::default(),
+            visits: HashMap::default(),
             consts: analyze::constant_globals(module, globals).into(),
             keep: Vec::new(),
             defs: Vec::new(),
@@ -326,9 +359,9 @@ impl Jit {
         let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut ctx.func)).collect();
         let b = FunctionBuilder::new(&mut ctx.func, builder);
         match root {
-            Root::Loop { stmt, scope, order, step } => {
+            Root::Loop { stmt, scope, order, shape } => {
                 let shared = emit::Shared { world, session, funcs, keep, base, target: module.target_config() };
-                emit::loop_region(b, shared, scope, (order.clone(), *step), stmt)?;
+                emit::loop_region(b, shared, scope, (order.clone(), *shape), stmt)?;
             }
             Root::Func => {
                 let plan = session.plans.first().ok_or(Reject)?;
@@ -361,20 +394,26 @@ impl Jit {
         interp: &Interp,
         (stmt, frame): (&Stmt, &Frame),
         module_level: bool,
-        step: Option<i64>,
+        shape: Shape,
     ) -> Res<Rc<Region>> {
         let consts = self.consts.clone();
         let world = World { interp, consts: &consts, slots: &frame.slots };
         let mut session = Session::default();
-        let mut scope = Scope { module_level, is_loop: true, ..Scope::default() };
+        let item = match shape {
+            Shape::Items(ty) => Some(ty),
+            Shape::Any | Shape::Step(_) => None,
+        };
+        let mut scope = Scope { module_level, is_loop: true, item, ..Scope::default() };
         session.solve(&world, Some((stmt, &mut scope)), &self.known)?;
         let mut order: Vec<Key> = scope.types.keys().copied().collect();
         order.sort_unstable();
         let vars = order.iter().map(|k| scope.types.get(k).map(|t| (*k, *t)).ok_or(Reject)).collect::<Res<Vec<_>>>()?;
         let entry = order.iter().map(|k| scope.entry.get(k).copied().flatten()).collect();
         let guards = session.guards.iter().cloned().collect();
-        let code = self.compile(&world, &session, &Root::Loop { stmt, scope: &scope, order, step })?;
-        Ok(Rc::new(Region { vars, step, entry, module_level, guards, code }))
+        let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
+        seqs.sort_unstable_by_key(|(k, _)| *k);
+        let code = self.compile(&world, &session, &Root::Loop { stmt, scope: &scope, order, shape })?;
+        Ok(Rc::new(Region { vars, seqs, shape, entry, module_level, guards, code }))
     }
 
     fn compile_function(&mut self, interp: &Interp, func: &Function, sig: Vec<Ty>) -> Res<Rc<FnEntry>> {
@@ -393,28 +432,95 @@ impl Jit {
     }
 }
 
-/// Runs the rest of a hot loop natively. `None` means the interpreter should continue.
-/// `long` says the loop will keep running for a while, so compiling it pays off.
+/// When the interpreter offers a loop to the native tier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Visit {
+    /// Before the first iteration: only code compiled earlier runs.
+    Start,
+    /// After [`HOT_LOOP`] iterations.
+    Hot,
+    /// After [`LONG_LOOP`] iterations: the loop will keep running, so compiling pays off.
+    Long,
+}
+
+impl Visit {
+    /// The visit, if any, after `count` interpreted iterations.
+    pub const fn after(count: u32) -> Option<Self> {
+        match count {
+            0 => Some(Self::Start),
+            HOT_LOOP => Some(Self::Hot),
+            LONG_LOOP => Some(Self::Long),
+            _ => None,
+        }
+    }
+}
+
+/// Where a loop the interpreter offers stands.
+pub enum Iteration<'a> {
+    While,
+    /// A `for` over a range: the next value, the end and the step.
+    Range(i64, i64, i64),
+    /// A `for` over a list: the list and the index of the next item.
+    List(&'a RefCell<Vec<Value>>, usize),
+}
+
+impl Iteration<'_> {
+    /// Whether at least 1000 iterations remain.
+    fn long(&self) -> bool {
+        match self {
+            Self::While => false,
+            Self::Range(cur, end, step) => {
+                (i128::from(*end).saturating_sub(i128::from(*cur))).checked_div(i128::from(*step)).unwrap_or(0) >= 1000
+            }
+            Self::List(items, at) => items.try_borrow().is_ok_and(|items| items.len().saturating_sub(*at) >= 1000),
+        }
+    }
+
+    /// The root's compiled shape: a range keeps its step only on the first attempt.
+    fn shape(&self, first: bool) -> Option<Shape> {
+        match self {
+            Self::While => Some(Shape::Any),
+            Self::Range(_, _, step) => Some(if first { Shape::Step(*step) } else { Shape::Any }),
+            Self::List(items, _) => {
+                let ty = items.try_borrow().ok()?.first().and_then(Ty::of)?;
+                analyze::list_fits(items, ty).then_some(Shape::Items(ty))
+            }
+        }
+    }
+
+    /// The root's state as stored after the variable pairs.
+    fn state(&self) -> [i64; 3] {
+        match self {
+            Self::While => [0; 3],
+            Self::Range(cur, end, step) => [*cur, *end, *step],
+            Self::List(items, at) => {
+                [i64::try_from(*at).unwrap_or(i64::MAX), i64::try_from(expose(*items)).unwrap_or(0), 0]
+            }
+        }
+    }
+}
+
+/// Runs the rest of a loop natively. `None` means the interpreter should continue.
 pub fn run_loop(
     interp: &mut Interp,
     stmt: &Stmt,
     frame: &mut Frame,
-    range: Option<(i64, i64, i64)>,
-    long: bool,
+    iteration: &Iteration,
+    visit: Visit,
 ) -> Option<R<Flow>> {
     let key = addr(stmt);
+    if visit == Visit::Start && !interp.native.as_ref()?.loops.contains_key(&key) {
+        return None;
+    }
+    let long = visit == Visit::Long;
     let module_level = interp.stack.len() == 1 && frame.slots.is_empty();
-    let long = long
-        || range.is_some_and(|(cur, end, step)| {
-            (i128::from(end).saturating_sub(i128::from(cur))).checked_div(i128::from(step)).unwrap_or(0) >= 1000
-        });
+    let long = long || iteration.long();
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
-    let step = range.map(|(_, _, step)| step);
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
-    let region = match regions.iter().find(|region| region.matches(globals, frame, step)) {
+    let region = match regions.iter().find(|region| region.matches(globals, frame, iteration)) {
         Some(region) => region.clone(),
-        None if attempts >= 4 => return None,
+        None if attempts >= 4 || visit == Visit::Start => return None,
         None if !long && {
             let visits = jit.visits.entry(key).or_insert(0);
             *visits = visits.saturating_add(1);
@@ -424,23 +530,26 @@ pub fn run_loop(
             return None;
         }
         None => {
+            // A loop seen with another step before gets a version that reads the step at run time.
+            let shape = iteration.shape(attempts == 0)?;
             let mut jit = interp.native.take()?;
-            let compiled = jit.compile_loop(interp, (stmt, frame), module_level, step).ok();
+            let compiled = jit.compile_loop(interp, (stmt, frame), module_level, shape).ok();
             let entry = jit.loops.entry(key).or_default();
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
             interp.native = Some(jit);
-            compiled.filter(|region| region.matches(&interp.globals, frame, step))?
+            compiled.filter(|region| region.matches(&interp.globals, frame, iteration))?
         }
     };
-    let mut vars = Vec::with_capacity(region.vars.len().saturating_mul(2).saturating_add(3));
+    let mut vars =
+        Vec::with_capacity(region.vars.len().saturating_add(region.seqs.len()).saturating_mul(2).saturating_add(3));
     for (key, _) in &region.vars {
         vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
     }
-    if let Some(range) = range {
-        vars.extend(<[i64; 3]>::from(range));
-    }
+    vars.extend(iteration.state());
+    vars.resize(vars.len().saturating_add(region.seqs.len().saturating_mul(2)), 0);
     let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(&region));
+    ctx.held = vec![Value::None; region.seqs.len()];
     // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
     let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
     for (i, (key, ty)) in region.vars.iter().enumerate() {
@@ -592,7 +701,9 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
     let error = match code {
         0 => Ex::Unsupported("native read of an unbound variable".into()),
         1 => Ex::Unsupported("recursion depth beyond the native limit".into()),
-        _ => Interp::exc(ExcKind::ValueError, "range() arg 3 must not be zero"),
+        2 => Interp::exc(ExcKind::ValueError, "range() arg 3 must not be zero"),
+        3 => Interp::exc(ExcKind::IndexError, "string index out of range"),
+        _ => Ex::Unsupported("native sequence changed".into()),
     };
     ctx.set_error(error)
 }
@@ -614,4 +725,116 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
         }
     }
     0
+}
+
+/// The list behind an address from [`h_seqs`]; `None` when the variable no longer holds one.
+fn list_at<'a>(list: i64) -> Option<&'a RefCell<Vec<Value>>> {
+    let list = usize::try_from(list).ok().filter(|l| *l != 0)?;
+    // SAFETY: nonzero addresses come from `h_seqs`, which holds the list in `Ctx::held`.
+    Some(unsafe { &*std::ptr::with_exposed_provenance::<RefCell<Vec<Value>>>(list) })
+}
+
+/// A Python index into a sequence of `len` items.
+fn position(at: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let at = if at < 0 { at.checked_add(len)? } else { at };
+    usize::try_from(at).ok().filter(|_| at < len)
+}
+
+fn changed() -> Ex {
+    Ex::Unsupported("native sequence changed".into())
+}
+
+extern "C" fn h_list_get(ctx: *mut Ctx, list: i64, at: i64, ty: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    let Some(items) = list_at(list).and_then(|l| l.try_borrow().ok()) else { return ctx.set_error(changed()) };
+    match position(at, items.len()).and_then(|i| items.get(i)) {
+        Some(item) if Ty::of(item) == untag(ty) => to_bits(item).0,
+        Some(_) => ctx.set_error(Ex::Unsupported("native list element type changed".into())),
+        None => ctx.set_error(Interp::exc(ExcKind::IndexError, "list index out of range")),
+    }
+}
+
+extern "C" fn h_list_set(ctx: *mut Ctx, list: i64, at: i64, ty: i64, bits: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    let Some(mut items) = list_at(list).and_then(|l| l.try_borrow_mut().ok()) else {
+        return ctx.set_error(changed());
+    };
+    let len = items.len();
+    let Some(item) = position(at, len).and_then(|i| items.get_mut(i)) else {
+        return ctx.set_error(Interp::exc(ExcKind::IndexError, "list assignment index out of range"));
+    };
+    // Overwrite numbers in place: replacing them would run the general drop.
+    match (item, untag(ty)) {
+        (Value::Int(old), Some(Ty::Int)) => *old = bits,
+        (Value::Bool(old), Some(Ty::Bool)) => *old = bits != 0,
+        (Value::Float(old), Some(Ty::Float)) => *old = f64::from_bits(bits.cast_unsigned()),
+        (item, _) => *item = value(ty, bits),
+    }
+    0
+}
+
+extern "C" fn h_list_len(ctx: *mut Ctx, list: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    let Some(items) = list_at(list).and_then(|l| l.try_borrow().ok()) else { return ctx.set_error(changed()) };
+    i64::try_from(items.len()).unwrap_or(i64::MAX)
+}
+
+/// Reads each sequence of the region from its variable, holding it, and writes its
+/// (address, length) after the range state in `vars`. An address of 0 means the variable no
+/// longer holds a fitting sequence; native accesses then fail.
+extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    // SAFETY: loop regions always carry their frame and region.
+    let (frame, region) = unsafe { (&*ctx.frame, &*ctx.region) };
+    let base = region.vars.len().saturating_mul(2).saturating_add(3);
+    // SAFETY: `vars` holds the variable pairs, the range state, then a pair per sequence.
+    let out = unsafe { std::slice::from_raw_parts_mut(vars.add(base), region.seqs.len().saturating_mul(2)) };
+    let (out, _) = out.as_chunks_mut::<2>();
+    for (((key, seq), held), pair) in region.seqs.iter().zip(&mut ctx.held).zip(out) {
+        let current = read(&interp.globals, frame, *key);
+        let same = match (&current, &*held) {
+            (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
+            (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            let fits = match (&current, seq) {
+                (Value::List(_), Seq::List(_)) => true,
+                (Value::Str(s), Seq::Str) => s.is_ascii(),
+                _ => false,
+            };
+            *held = if fits { current } else { Value::None };
+        }
+        let (at, len) = match &*held {
+            Value::List(items) => (expose(&**items), 0),
+            Value::Str(s) => (s.as_ptr().expose_provenance(), s.len()),
+            _ => (0, 0),
+        };
+        *pair = [i64::try_from(at).unwrap_or(0), i64::try_from(len).unwrap_or(0)];
+    }
+    0
+}
+
+/// Holds the list sequence `seq` currently refers to in `slot`, for a nested loop over it.
+extern "C" fn h_hold(ctx: *mut Ctx, slot: i64, seq: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    let (Ok(slot), Ok(seq)) = (usize::try_from(slot), usize::try_from(seq)) else { return ctx.set_error(changed()) };
+    let list = ctx.held.get(seq).cloned().unwrap_or(Value::None);
+    let at = match &list {
+        Value::List(items) => expose(&**items),
+        _ => 0,
+    };
+    if ctx.held.len() <= slot {
+        ctx.held.resize(slot.saturating_add(1), Value::None);
+    }
+    if let Some(held) = ctx.held.get_mut(slot) {
+        *held = list;
+    }
+    i64::try_from(at).unwrap_or(0)
 }
