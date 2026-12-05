@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/pry-thon.svg" width="220" alt="pry-thon: a deadpan python with messy hair, drawn in white ink on black"></p>
+
 # pr-ython
 
 **A drop-in `python` / `python3` that starts in ~1.4 ms instead of ~17 ms.**
