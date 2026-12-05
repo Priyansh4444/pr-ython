@@ -232,9 +232,25 @@ impl Parser {
 
     fn with_stmt(&mut self) -> ParseResult<StmtKind> {
         self.advance(1);
+        // `with (a as x, b as y):` lists items in parentheses. Like CPython's grammar, that reading
+        // wins only if the closing parenthesis is followed by the colon; otherwise the parentheses
+        // belong to the first item's expression, as in `with (yield_lock()) as lock:`.
         if self.at_op("(") {
-            return self.err("parenthesized with-items are unsupported");
+            let start = self.pos;
+            self.advance(1);
+            if let Ok(items) = self.with_items(true)
+                && self.eat_op(")")
+                && self.at_op(":")
+            {
+                return Ok(StmtKind::With(items, self.block()?));
+            }
+            self.pos = start;
         }
+        let items = self.with_items(false)?;
+        Ok(StmtKind::With(items, self.block()?))
+    }
+
+    fn with_items(&mut self, parenthesized: bool) -> ParseResult<Vec<(Expr, Option<Expr>)>> {
         let mut items = Vec::new();
         loop {
             let context = self.test()?;
@@ -243,11 +259,11 @@ impl Parser {
                 p.target()
             })?;
             items.push((context, target));
-            if !self.eat_op(",") {
+            if !self.eat_op(",") || (parenthesized && self.at_op(")")) {
                 break;
             }
         }
-        Ok(StmtKind::With(items, self.block()?))
+        Ok(items)
     }
 
     fn def_stmt(&mut self, decorators: Vec<Expr>) -> ParseResult<StmtKind> {
