@@ -222,6 +222,8 @@ pub struct Interp {
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
     effects: Effects,
+    /// Machine-code tier for hot numeric loops and functions.
+    pub native: Option<Box<super::native::Jit>>,
 }
 
 enum Effects {
@@ -229,7 +231,7 @@ enum Effects {
     Cpython,
 }
 
-const MAX_DEPTH: usize = 900;
+pub const MAX_DEPTH: usize = 900;
 
 impl Interp {
     pub fn new(global_names: Vec<Rc<str>>, argv: Vec<String>) -> Self {
@@ -253,6 +255,7 @@ impl Interp {
             script_dir: None,
             stdin_consumed: false,
             stdin_buffer: None,
+            native: None,
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -396,6 +399,9 @@ impl Interp {
 
     pub fn run_module(&mut self, module: &Module) -> R<()> {
         let mut frame = Frame::empty();
+        if std::env::var_os("PR_YTHON_JIT").is_none_or(|v| v != "0") {
+            self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len())));
+        }
         self.stack.push((Rc::from("<module>"), 0));
         match self.block(&module.body, &mut frame)? {
             Flow::Normal => Ok(()),
@@ -423,7 +429,7 @@ impl Interp {
         Ok(Flow::Normal)
     }
 
-    fn stmt(&mut self, stmt: &Stmt, f: &mut Frame) -> R<Flow> {
+    pub fn stmt(&mut self, stmt: &Stmt, f: &mut Frame) -> R<Flow> {
         if let Some(top) = self.stack.last_mut() {
             top.1 = stmt.line;
         }
@@ -447,14 +453,14 @@ impl Interp {
                 return if self.truthy(&test)? { self.block(body, f) } else { self.block(orelse, f) };
             }
             StmtKind::While(cond, body, orelse) => {
-                return self.run_loop(body, orelse, f, |this, frame| {
-                    let test = this.eval(cond, frame)?;
-                    this.truthy(&test)
-                });
+                return self.while_loop(stmt, cond, body, orelse, f);
             }
             StmtKind::For(target, iter, body, orelse) => {
                 let iterable = self.eval(iter, f)?;
-                return self.for_stmt(target, iterable, body, orelse, f);
+                if let Value::Range(range) = iterable {
+                    return self.range_loop(stmt, target, *range, (body, orelse), f);
+                }
+                return self.for_stmt(target, &iterable, body, orelse, f);
             }
             StmtKind::Break => return Ok(Flow::Break),
             StmtKind::Continue => return Ok(Flow::Continue),
@@ -523,12 +529,57 @@ impl Interp {
         Ok(Flow::Normal)
     }
 
-    fn for_stmt(&mut self, target: &Expr, iterable: Value, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
-        if let Value::Range(range) = iterable {
-            let mut items = range_iter(range.0, range.1, range.2);
-            return self.for_items(target, |_| Ok(items.next().map(Value::Int)), body, orelse, f);
+    fn while_loop(&mut self, stmt: &Stmt, cond: &Expr, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
+        let mut count = 0;
+        loop {
+            if (count == super::native::HOT_LOOP || count == super::native::LONG_LOOP)
+                && let Some(result) = super::native::run_loop(self, stmt, f, None, count == super::native::LONG_LOOP)
+            {
+                return result;
+            }
+            count = count.saturating_add(1);
+            let test = self.eval(cond, f)?;
+            if !self.truthy(&test)? {
+                return self.block(orelse, f);
+            }
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
         }
-        let it = self.iter_value(&iterable)?;
+    }
+
+    fn range_loop(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        (mut cur, end, step): (i64, i64, i64),
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let mut count = 0;
+        while range_active(cur, end, step) {
+            if count == super::native::HOT_LOOP
+                && let Some(result) = super::native::run_loop(self, stmt, f, Some((cur, end, step)), false)
+            {
+                return result;
+            }
+            count = count.saturating_add(1);
+            self.assign(target, Value::Int(cur), f)?;
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
+            let Some(next) = cur.checked_add(step) else { break };
+            cur = next;
+        }
+        self.block(orelse, f)
+    }
+
+    fn for_stmt(&mut self, target: &Expr, iterable: &Value, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
+        let it = self.iter_value(iterable)?;
         self.for_items(target, |this| this.next(&it), body, orelse, f)
     }
 
@@ -813,6 +864,15 @@ impl Interp {
     }
 
     fn invoke(&mut self, func: &Function, receiver: Option<Value>, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
+        if receiver.is_none()
+            && kwargs.is_empty()
+            && !args.is_empty()
+            && self.native.is_some()
+            && args.iter().all(|a| matches!(a, Value::Int(_) | Value::Float(_) | Value::Bool(_)))
+            && let Some(result) = super::native::call(self, func, &args)
+        {
+            return result;
+        }
         let def = &func.def;
         let mut frame = Self::new_frame(&def.scope, func.closure.clone());
         frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);

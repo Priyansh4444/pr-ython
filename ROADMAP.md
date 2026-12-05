@@ -53,9 +53,11 @@ Next steps, in order of measured impact:
 2. **`argparse`, `datetime`, `csv`, `collections.deque`/`namedtuple`,
    `dataclasses`.**
 3. **Arbitrary-precision integers** instead of falling back on i64 overflow.
-4. **A bytecode/register VM** to replace the tree-walker for loop-heavy
-   scripts. Bun's JIT wins on long loops. A compact VM with inline caches
-   narrows that gap without adding compile time.
+4. ~~Native code for numeric loops~~ (done: a Cranelift tier for `int`,
+   `float` and `bool` loops and functions, 7-65x faster than CPython on
+   those). Next: lists of numbers and strings inside compiled regions, and a
+   register VM with inline caches for object-heavy code, which the tree-walker
+   still runs about 2-3x slower than CPython 3.15.
 5. **The allocator and SIMD items** from the table above.
 6. **Carets in post-commit tracebacks**, so stderr matches CPython after a
    side effect too.

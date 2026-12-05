@@ -61,6 +61,35 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `copy`, `base64`, `hashlib`, `types`, and `typing`. `yield`, `async`,
 `sqlite3`, NumPy and pandas, among others, run in CPython.
 
+### Machine code for hot loops
+
+Loops and functions that work on `int`, `float` and `bool` compile to
+machine code with [Cranelift](https://cranelift.dev) once they are hot: a
+`for`/`while` loop after 200 iterations (when it has at least 1,000 left or
+keeps recurring), a function after 50 calls with numeric arguments. Types are
+inferred from the values on entry, so each variable keeps one machine type for
+the whole region. Statements outside that subset, such as `d[k] = v`,
+`print(...)` or `lst.append(x)`, stay in the loop and run in the interpreter
+as callouts, so one dict insert does not stop a loop from compiling.
+
+The compiled code follows the interpreter exactly. Integer overflow,
+division by zero, `math.sqrt` of a negative number and similar edge cases
+leave the fast path through the interpreter's own operators, so errors,
+messages and tracebacks match. `PR_YTHON_JIT=0` turns the tier off.
+
+| Script | CPython 3.15 | Tree-walker | Native tier |
+| --- | ---: | ---: | ---: |
+| `sum(range(10**8))` as a `for` loop | 3,356 ms | 3,076 ms | 52 ms |
+| Trial-division primes below 2M | 3,855 ms | 21,877 ms | 441 ms |
+| Recursive `fib(35)` | 435 ms | 3,872 ms | 64 ms |
+| Mandelbrot 400×400 | 284 ms | 1,945 ms | 45 ms |
+| 5M-step two-body simulation | 775 ms | 4,497 ms | 101 ms |
+| 2M-iteration loop with dict inserts | 132 ms | 174 ms | 11 ms |
+
+Times include process start (about 2 ms) and compilation (about 1 ms for
+the first region). Object-heavy code (method calls, instances) still runs in
+the tree-walker and is about 2-3x slower than CPython 3.15.
+
 ## Install and enable
 
 ```sh

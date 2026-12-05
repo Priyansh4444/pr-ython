@@ -10,6 +10,7 @@ mod interp;
 mod json;
 mod lexer;
 mod modules;
+mod native;
 mod objects;
 mod parser;
 mod process;

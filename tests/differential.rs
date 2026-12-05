@@ -433,8 +433,17 @@ print(matplotlib.get_backend().lower(), len(ax.lines), len(ax.collections))
 
 #[test]
 fn classes_decorators_and_dataclasses_run_natively() {
+    fixtures_match_cpython("classes");
+}
+
+#[test]
+fn compiled_loops_and_functions_match_cpython() {
+    fixtures_match_cpython("native");
+}
+
+fn fixtures_match_cpython(group: &str) {
     let fixture = Fixture::new();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(group);
     let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     names.sort();
     assert_ne!(names.len(), 0);

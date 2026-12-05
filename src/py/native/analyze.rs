@@ -1,0 +1,835 @@
+//! Type inference for native regions. A region is a hot loop or a function called with
+//! numeric arguments. Every name it uses natively must hold one of `int`, `float` or `bool`
+//! for the whole region; statements that cannot run natively call back into the interpreter.
+
+use super::super::ast::{Arg, BinOp, CmpOp, Expr, FuncDef, Module, Name, Stmt, StmtKind, UnaryOp, Var};
+use super::super::interp::Interp;
+use super::super::value::{Function, Value};
+use cranelift_module::FuncId;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+}
+
+impl Ty {
+    pub const fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Int(_) => Some(Self::Int),
+            Value::Float(_) => Some(Self::Float),
+            Value::Bool(_) => Some(Self::Bool),
+            _ => None,
+        }
+    }
+
+    pub const fn int_like(self) -> bool {
+        matches!(self, Self::Int | Self::Bool)
+    }
+}
+
+/// A variable: whether it is a module global, and its slot.
+pub type Key = (bool, u32);
+
+#[derive(Debug)]
+pub struct Reject;
+pub type Res<T> = Result<T, Reject>;
+
+/// A global binding that compiled code relies on.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Guard {
+    Func(u32, usize),
+    Undef(u32),
+    Module(u32, &'static str),
+}
+
+impl Guard {
+    pub fn holds(&self, globals: &[Value]) -> bool {
+        let (slot, ok): (u32, fn(&Value, &Self) -> bool) = match self {
+            Self::Func(slot, _) => {
+                (*slot, |v, g| matches!((v, g), (Value::Func(f), Self::Func(_, a)) if addr(&*f.def) == *a))
+            }
+            Self::Undef(slot) => (*slot, |v, _| matches!(v, Value::Undef)),
+            Self::Module(slot, _) => (*slot, |v, g| matches!((v, g), (Value::Module(m), Self::Module(_, n)) if m == n)),
+        };
+        globals.get(index(slot)).is_some_and(|value| ok(value, self))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Abs,
+    Min,
+    Max,
+    Int,
+    Float,
+    Range,
+}
+
+pub enum Callee {
+    Func(Rc<FuncDef>),
+    Builtin(Builtin),
+    /// A `math` function of one numeric argument with a known result type.
+    Math(Value, Ty, &'static str),
+}
+
+/// Interpreter state the compiler reads.
+pub struct World<'a> {
+    pub interp: &'a Interp,
+    /// Globals bound exactly once, by a top-level statement.
+    pub consts: &'a [bool],
+    pub slots: &'a [Value],
+}
+
+impl World<'_> {
+    pub fn global(&self, slot: u32) -> Option<&Value> {
+        self.interp.globals.get(index(slot))
+    }
+
+    /// A read-only global with a numeric value, embedded as a constant.
+    pub fn constant(&self, slot: u32) -> Option<&Value> {
+        self.consts.get(index(slot)).filter(|c| **c)?;
+        self.global(slot).filter(|v| Ty::of(v).is_some())
+    }
+
+    pub fn callee(&self, f: &Expr) -> Res<(Callee, Guard)> {
+        match f {
+            Expr::Name(name) => {
+                let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+                match self.global(slot) {
+                    Some(Value::Func(func)) if eligible(func) => {
+                        Ok((Callee::Func(func.def.clone()), Guard::Func(slot, addr(&*func.def))))
+                    }
+                    Some(Value::Undef) => {
+                        let builtin = match &*name.id {
+                            "abs" => Builtin::Abs,
+                            "min" => Builtin::Min,
+                            "max" => Builtin::Max,
+                            "int" => Builtin::Int,
+                            "float" => Builtin::Float,
+                            "range" => Builtin::Range,
+                            _ => return Err(Reject),
+                        };
+                        Ok((Callee::Builtin(builtin), Guard::Undef(slot)))
+                    }
+                    _ => Err(Reject),
+                }
+            }
+            Expr::Attr(module, attr) => {
+                let Expr::Name(name) = &**module else { return Err(Reject) };
+                let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+                if !matches!(self.global(slot), Some(Value::Module("math"))) {
+                    return Err(Reject);
+                }
+                let (name, ret) = match &**attr {
+                    "sqrt" => ("sqrt", Ty::Float),
+                    "fabs" => ("fabs", Ty::Float),
+                    "floor" => ("floor", Ty::Int),
+                    "ceil" => ("ceil", Ty::Int),
+                    "trunc" => ("trunc", Ty::Int),
+                    "sin" | "cos" | "tan" | "atan" | "exp" | "log" | "log2" | "log10" => ("", Ty::Float),
+                    "isqrt" => ("", Ty::Int),
+                    _ => return Err(Reject),
+                };
+                let value = super::super::modules::module_attr(self.interp, "math", attr).map_err(|_| Reject)?;
+                Ok((Callee::Math(value, ret, name), Guard::Module(slot, "math")))
+            }
+            _ => Err(Reject),
+        }
+    }
+}
+
+pub fn eligible(func: &Function) -> bool {
+    let def = &func.def;
+    func.closure.is_empty()
+        && func.owner.borrow().is_none()
+        && def.vararg.is_none()
+        && def.kwarg.is_none()
+        && def.positional == def.params.len()
+        && def.scope.cells.borrow().is_empty()
+}
+
+pub fn addr<T>(value: &T) -> usize {
+    std::ptr::from_ref(value).addr()
+}
+
+pub fn index(slot: u32) -> usize {
+    usize::try_from(slot).unwrap_or(usize::MAX)
+}
+
+pub fn bin_ty(op: BinOp, a: Ty, b: Ty, rhs: &Expr) -> Res<Ty> {
+    use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, MatMul, Mod, Mul, Pow, Sub};
+    if a.int_like() && b.int_like() {
+        return match op {
+            BitAnd | BitOr | BitXor if a == Ty::Bool && b == Ty::Bool => Ok(Ty::Bool),
+            Div => Ok(Ty::Float),
+            Pow if matches!(rhs, Expr::Const(Value::Int(n)) if *n >= 0) => Ok(Ty::Int),
+            Pow | MatMul => Err(Reject),
+            _ => Ok(Ty::Int),
+        };
+    }
+    match op {
+        Add | Sub | Mul | Div | FloorDiv | Mod | Pow => Ok(Ty::Float),
+        _ => Err(Reject),
+    }
+}
+
+pub const fn unary_ty(op: UnaryOp, operand: Ty) -> Res<Ty> {
+    match (op, operand) {
+        (UnaryOp::Not, _) => Ok(Ty::Bool),
+        (UnaryOp::Invert, Ty::Float) => Err(Reject),
+        (_, Ty::Float) => Ok(Ty::Float),
+        _ => Ok(Ty::Int),
+    }
+}
+
+pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
+    let one = || match args {
+        [t] => Ok(*t),
+        _ => Err(Reject),
+    };
+    Ok(Some(match callee {
+        Callee::Builtin(Builtin::Abs) => {
+            if one()?.int_like() {
+                Ty::Int
+            } else {
+                Ty::Float
+            }
+        }
+        Callee::Builtin(Builtin::Min | Builtin::Max) => match args {
+            [first, rest @ ..] if !rest.is_empty() && *first != Ty::Bool && rest.iter().all(|t| t == first) => *first,
+            _ => return Err(Reject),
+        },
+        Callee::Builtin(Builtin::Int) => one().map(|_| Ty::Int)?,
+        Callee::Builtin(Builtin::Float) => one().map(|_| Ty::Float)?,
+        Callee::Math(_, ret, _) => one().map(|_| *ret)?,
+        Callee::Builtin(Builtin::Range) | Callee::Func(_) => return Err(Reject),
+    }))
+}
+
+pub const fn native_compare(op: CmpOp) -> bool {
+    matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+}
+
+/// The variables of one region, with their types.
+#[derive(Default, Clone)]
+pub struct Scope {
+    pub types: HashMap<Key, Ty>,
+    /// Loop regions: each variable's type on entry (`None` when unbound).
+    pub entry: HashMap<Key, Option<Ty>>,
+    pub module_level: bool,
+    pub is_loop: bool,
+    pub ret: Option<Ty>,
+    /// Loop and `if` tests evaluated by the interpreter.
+    pub tests: HashSet<usize>,
+}
+
+/// A function compiled for one argument signature.
+pub struct Plan {
+    pub def: Rc<FuncDef>,
+    pub sig: Vec<Ty>,
+    pub scope: Scope,
+    /// Already compiled by an earlier session.
+    pub existing: Option<FuncId>,
+}
+
+pub struct Known {
+    pub id: FuncId,
+    pub ret: Ty,
+    pub guards: Vec<Guard>,
+}
+
+pub type KnownMap = HashMap<(usize, Vec<Ty>), Known>;
+
+#[derive(Default)]
+pub struct Session {
+    pub plans: Vec<Plan>,
+    pub index: HashMap<(usize, Vec<Ty>), usize>,
+    pub guards: HashSet<Guard>,
+}
+
+impl Session {
+    pub fn plan(&mut self, def: &Rc<FuncDef>, sig: Vec<Ty>, known: &KnownMap) -> usize {
+        let key = (addr(&**def), sig);
+        if let Some(&i) = self.index.get(&key) {
+            return i;
+        }
+        let mut scope = Scope::default();
+        let existing = known.get(&key).map(|k| {
+            self.guards.extend(k.guards.iter().cloned());
+            scope.ret = Some(k.ret);
+            k.id
+        });
+        for (i, ty) in (0u32..).zip(&key.1) {
+            scope.types.insert((false, i), *ty);
+        }
+        let i = self.plans.len();
+        self.plans.push(Plan { def: def.clone(), sig: key.1.clone(), scope, existing });
+        self.index.insert(key, i);
+        i
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for plan in self.plans.drain(len..) {
+            self.index.remove(&(addr(&*plan.def), plan.sig));
+        }
+    }
+
+    /// Infers every plan (and the loop root, if any) to a fixed point, then verifies.
+    pub fn solve(&mut self, w: &World, mut root: Option<(&Stmt, &mut Scope)>, known: &KnownMap) -> Res<()> {
+        for strict in [false, true] {
+            for _ in 0..32 {
+                let mut changed = false;
+                if let Some((stmt, scope)) = root.as_mut() {
+                    changed |= Typer::run(self, w, scope, known, strict, |t| t.root(stmt))?;
+                }
+                let mut i = 0;
+                while let Some(plan) = self.plans.get_mut(i) {
+                    if plan.existing.is_none() {
+                        let mut scope = plan.scope.clone();
+                        let def = plan.def.clone();
+                        let result = Typer::run(self, w, &mut scope, known, strict, |t| t.function(&def));
+                        if let Some(plan) = self.plans.get_mut(i) {
+                            plan.scope = scope;
+                        }
+                        changed |= result?;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if !changed || strict {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Typer<'a, 'w> {
+    session: &'a mut Session,
+    w: &'a World<'w>,
+    scope: &'a mut Scope,
+    known: &'a KnownMap,
+    strict: bool,
+    changed: bool,
+}
+
+impl Typer<'_, '_> {
+    /// Runs `pass` until the region's own types stop changing; reports whether anything changed.
+    fn run(
+        session: &mut Session,
+        w: &World,
+        scope: &mut Scope,
+        known: &KnownMap,
+        strict: bool,
+        mut pass: impl FnMut(&mut Typer) -> Res<()>,
+    ) -> Res<bool> {
+        let mut t = Typer { session, w, scope, known, strict, changed: false };
+        let mut any = false;
+        loop {
+            t.changed = false;
+            pass(&mut t)?;
+            any |= t.changed;
+            if !t.changed || strict {
+                return Ok(any);
+            }
+        }
+    }
+
+    fn root(&mut self, stmt: &Stmt) -> Res<()> {
+        match &stmt.kind {
+            StmtKind::For(Expr::Name(n), _, body, orelse) => {
+                self.store(n, Some(Ty::Int))?;
+                self.block(body)?;
+                self.block(orelse)
+            }
+            StmtKind::While(cond, body, orelse) => {
+                self.test(cond)?;
+                self.block(body)?;
+                self.block(orelse)
+            }
+            _ => Err(Reject),
+        }
+    }
+
+    fn function(&mut self, def: &FuncDef) -> Res<()> {
+        self.block(&def.body)?;
+        if self.strict && (self.scope.ret.is_none() || !returns(&def.body)) {
+            return Err(Reject);
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, body: &[Stmt]) -> Res<()> {
+        body.iter().try_for_each(|s| self.stmt(s))
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Res<()> {
+        match &s.kind {
+            StmtKind::Assign(targets, value) => {
+                if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets.as_slice(), value)
+                    && names.len() == values.len()
+                {
+                    let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
+                    for (name, ty) in names.iter().zip(tys) {
+                        let Expr::Name(name) = name else { return Err(Reject) };
+                        self.store(name, ty)?;
+                    }
+                    return Ok(());
+                }
+                if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
+                    return self.callout(s);
+                }
+                let ty = self.expr(value)?;
+                targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, ty) } else { Err(Reject) })
+            }
+            StmtKind::AugAssign(Expr::Name(name), op, value) => {
+                let ty = match (self.load(name)?, self.expr(value)?) {
+                    (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
+                    _ => None,
+                };
+                self.store(name, ty)
+            }
+            StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
+                let ty = self.expr(value)?;
+                self.store(name, ty)
+            }
+            StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
+                self.test(cond)?;
+                self.block(body)?;
+                self.block(orelse)
+            }
+            StmtKind::For(Expr::Name(name), Expr::Call(f, args), body, orelse) => {
+                if !matches!(self.w.callee(f)?, (Callee::Builtin(Builtin::Range), _))
+                    || args.is_empty()
+                    || args.len() > 3
+                {
+                    return Err(Reject);
+                }
+                self.guard(f)?;
+                for arg in args {
+                    let Arg::Pos(e) = arg else { return Err(Reject) };
+                    if self.expr(e)?.is_some_and(|t| !t.int_like()) {
+                        return Err(Reject);
+                    }
+                }
+                self.store(name, Some(Ty::Int))?;
+                self.block(body)?;
+                self.block(orelse)
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Pass
+            | StmtKind::AnnAssign(_, None, _)
+            | StmtKind::Expr(Expr::Const(_)) => Ok(()),
+            StmtKind::Return(Some(value)) if !self.scope.module_level => {
+                let ty = self.expr(value)?;
+                match (ty, self.scope.ret) {
+                    (Some(t), Some(r)) if t != r => Err(Reject),
+                    (Some(t), None) => {
+                        self.scope.ret = Some(t);
+                        self.changed = true;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout(s),
+            _ => Err(Reject),
+        }
+    }
+
+    fn callout(&self, s: &Stmt) -> Res<()> {
+        if self.scope.is_loop && !binds(s) { Ok(()) } else { Err(Reject) }
+    }
+
+    /// A loop or `if` test: native when possible, otherwise evaluated by the interpreter.
+    fn test(&mut self, cond: &Expr) -> Res<()> {
+        let key = addr(cond);
+        if self.scope.tests.contains(&key) {
+            return Ok(());
+        }
+        let (plans, guards) = (self.session.plans.len(), self.session.guards.clone());
+        match self.expr(cond) {
+            Ok(_) => Ok(()),
+            Err(Reject) if self.scope.is_loop && !binds_expr(cond) => {
+                self.session.truncate(plans);
+                self.session.guards = guards;
+                self.scope.tests.insert(key);
+                self.changed = true;
+                Ok(())
+            }
+            Err(reject) => Err(reject),
+        }
+    }
+
+    fn guard(&mut self, f: &Expr) -> Res<Callee> {
+        let (callee, guard) = self.w.callee(f)?;
+        self.session.guards.insert(guard);
+        Ok(callee)
+    }
+
+    const fn key(&self, name: &Name) -> Option<Key> {
+        match name.var.get() {
+            Var::Local(slot) => Some((false, slot)),
+            Var::Global(slot) if self.scope.module_level => Some((true, slot)),
+            _ => None,
+        }
+    }
+
+    fn seed(&mut self, key: Key) -> Res<()> {
+        if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
+            return Ok(());
+        }
+        let value = if key.0 { self.w.global(key.1) } else { self.w.slots.get(index(key.1)) };
+        let ty = match value {
+            Some(Value::Undef) => None,
+            Some(v) => Some(Ty::of(v).ok_or(Reject)?),
+            None => return Err(Reject),
+        };
+        self.scope.entry.insert(key, ty);
+        if let Some(ty) = ty {
+            self.scope.types.insert(key, ty);
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, name: &Name) -> Res<Option<Ty>> {
+        let Some(key) = self.key(name) else {
+            let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+            return self.w.constant(slot).and_then(Ty::of).map(Some).ok_or(Reject);
+        };
+        self.seed(key)?;
+        let ty = self.scope.types.get(&key).copied();
+        if ty.is_none() && self.strict { Err(Reject) } else { Ok(ty) }
+    }
+
+    fn store(&mut self, name: &Name, ty: Option<Ty>) -> Res<()> {
+        let key = self.key(name).ok_or(Reject)?;
+        self.seed(key)?;
+        let Some(ty) = ty else {
+            return if self.strict { Err(Reject) } else { Ok(()) };
+        };
+        match self.scope.types.get(&key) {
+            Some(old) if *old == ty => Ok(()),
+            Some(_) => Err(Reject),
+            None => {
+                self.scope.types.insert(key, ty);
+                self.changed = true;
+                Ok(())
+            }
+        }
+    }
+
+    const fn known(&self, ty: Option<Ty>) -> Res<Option<Ty>> {
+        if ty.is_none() && self.strict { Err(Reject) } else { Ok(ty) }
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Res<Option<Ty>> {
+        let ty = match expr {
+            Expr::Const(value) => Some(Ty::of(value).ok_or(Reject)?),
+            Expr::Name(name) => self.load(name)?,
+            Expr::Bin(op, lhs, rhs) => match (self.expr(lhs)?, self.expr(rhs)?) {
+                (Some(left), Some(right)) => Some(bin_ty(*op, left, right, rhs)?),
+                _ => None,
+            },
+            Expr::Unary(op, operand) => self.expr(operand)?.map(|ty| unary_ty(*op, ty)).transpose()?,
+            Expr::And(lhs, rhs) | Expr::Or(lhs, rhs) => join(self.expr(lhs)?, self.expr(rhs)?)?,
+            Expr::IfExp(cond, then, other) => {
+                self.expr(cond)?;
+                join(self.expr(then)?, self.expr(other)?)?
+            }
+            Expr::Compare(first, rest) => {
+                let mut known = self.expr(first)?.is_some();
+                for (op, operand) in rest {
+                    if !native_compare(*op) {
+                        return Err(Reject);
+                    }
+                    known &= self.expr(operand)?.is_some();
+                }
+                known.then_some(Ty::Bool)
+            }
+            Expr::Call(callee, args) => self.call(callee, args)?,
+            _ => return Err(Reject),
+        };
+        self.known(ty)
+    }
+
+    fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<Option<Ty>> {
+        let mut tys = Vec::with_capacity(args.len());
+        for arg in args {
+            let Arg::Pos(e) = arg else { return Err(Reject) };
+            if let Some(t) = self.expr(e)? {
+                tys.push(t);
+            }
+        }
+        let callee = self.guard(f)?;
+        if tys.len() != args.len() {
+            return Ok(None);
+        }
+        match callee {
+            Callee::Func(def) => {
+                if def.params.len() != tys.len() {
+                    return Err(Reject);
+                }
+                let i = self.session.plan(&def, tys, self.known);
+                Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
+            }
+            other => call_ty(&other, &tys),
+        }
+    }
+}
+
+fn join(a: Option<Ty>, b: Option<Ty>) -> Res<Option<Ty>> {
+    match (a, b) {
+        (Some(x), Some(y)) if x != y => Err(Reject),
+        (Some(x), Some(_)) => Ok(Some(x)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether control can never fall off the end of `body`.
+fn returns(body: &[Stmt]) -> bool {
+    match body.last().map(|s| &s.kind) {
+        Some(StmtKind::Return(_)) => true,
+        Some(StmtKind::If(_, a, b)) => returns(a) && returns(b),
+        _ => false,
+    }
+}
+
+/// Whether a statement run by the interpreter could bind a name of the region.
+fn binds(s: &Stmt) -> bool {
+    let target_binds = |t: &Expr| {
+        let mut found = false;
+        target_names(t, &mut |_| found = true);
+        found
+    };
+    match &s.kind {
+        StmtKind::Expr(e) => binds_expr(e),
+        StmtKind::Assign(targets, value) => {
+            targets.iter().any(|t| target_binds(t) || binds_expr(t)) || binds_expr(value)
+        }
+        StmtKind::AugAssign(target, _, value) => target_binds(target) || binds_expr(target) || binds_expr(value),
+        _ => true,
+    }
+}
+
+pub fn binds_expr(e: &Expr) -> bool {
+    let mut found = false;
+    visit(e, &mut |e| found |= matches!(e, Expr::Walrus(..)));
+    found
+}
+
+/// Calls `visitor` on `expr` and every subexpression evaluated in the same scope or a comprehension.
+fn visit(expr: &Expr, visitor: &mut dyn FnMut(&Expr)) {
+    visitor(expr);
+    let mut go = |child: &Expr| visit(child, visitor);
+    match expr {
+        Expr::Const(_) | Expr::Name(_) | Expr::Lambda(_) => {}
+        Expr::Attr(operand, _) | Expr::Unary(_, operand) | Expr::Starred(operand) | Expr::Walrus(_, operand) => {
+            go(operand);
+        }
+        Expr::Sub(lhs, rhs) | Expr::Bin(_, lhs, rhs) | Expr::And(lhs, rhs) | Expr::Or(lhs, rhs) => {
+            go(lhs);
+            go(rhs);
+        }
+        Expr::Slice(start, end, step) => {
+            for bound in [start, end, step].into_iter().flatten() {
+                go(bound);
+            }
+        }
+        Expr::Call(callee, args) => {
+            go(callee);
+            for arg in args {
+                let (Arg::Pos(value) | Arg::Star(value) | Arg::Kw(_, value) | Arg::StarStar(value)) = arg;
+                go(value);
+            }
+        }
+        Expr::Compare(first, rest) => {
+            go(first);
+            for (_, operand) in rest {
+                go(operand);
+            }
+        }
+        Expr::IfExp(cond, then, other) => {
+            go(cond);
+            go(then);
+            go(other);
+        }
+        Expr::Tuple(items) | Expr::List(items) | Expr::Set(items) => items.iter().for_each(go),
+        Expr::Dict(items) => items.iter().for_each(|(k, v)| {
+            if let Some(k) = k {
+                go(k);
+            }
+            go(v);
+        }),
+        Expr::Comp(comp) => {
+            go(&comp.elt);
+            if let Some(v) = &comp.value {
+                go(v);
+            }
+            for clause in &comp.fors {
+                go(&clause.target);
+                go(&clause.iter);
+                clause.ifs.iter().for_each(&mut go);
+            }
+        }
+        Expr::FStr(parts) => visit_parts(parts, &mut go),
+    }
+}
+
+fn visit_parts(parts: &[super::super::ast::FPart], go: &mut dyn FnMut(&Expr)) {
+    for part in parts {
+        if let super::super::ast::FPart::Field { expr, spec, .. } = part {
+            go(expr);
+            if let Some(spec) = spec {
+                visit_parts(spec, go);
+            }
+        }
+    }
+}
+
+fn target_names<'e>(t: &'e Expr, f: &mut dyn FnMut(&'e Name)) {
+    match t {
+        Expr::Name(n) => f(n),
+        Expr::Tuple(items) | Expr::List(items) => items.iter().for_each(|i| target_names(i, f)),
+        Expr::Starred(inner) => target_names(inner, f),
+        _ => {}
+    }
+}
+
+/// Globals bound exactly once, by an unconditional top-level statement.
+pub fn constant_globals(module: &Module, count: usize) -> Vec<bool> {
+    let mut stores = vec![0u32; count];
+    let mut top = vec![false; count];
+    for stmt in &module.body {
+        let mut mark = |name: &Name| {
+            if let Var::Global(slot) = name.var.get()
+                && let Some(t) = top.get_mut(index(slot))
+            {
+                *t = true;
+            }
+        };
+        match &stmt.kind {
+            StmtKind::Assign(targets, _) if targets.iter().all(|t| matches!(t, Expr::Name(_))) => {
+                for target in targets {
+                    target_names(target, &mut mark);
+                }
+            }
+            StmtKind::AnnAssign(Expr::Name(n), Some(_), _) | StmtKind::Def(n, ..) => mark(n),
+            StmtKind::Import(names) => names.iter().for_each(|(_, n, _)| mark(n)),
+            StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| mark(n)),
+            _ => {}
+        }
+    }
+    count_block(&module.body, &mut |name| {
+        if let Var::Global(slot) = name.var.get()
+            && let Some(n) = stores.get_mut(index(slot))
+        {
+            *n = n.saturating_add(1);
+        }
+    });
+    stores.iter().zip(top).map(|(n, t)| *n == 1 && t).collect()
+}
+
+fn count_block(body: &[Stmt], f: &mut dyn FnMut(&Name)) {
+    for stmt in body {
+        count_stmt(stmt, f);
+    }
+}
+
+fn count_expr(e: &Expr, f: &mut dyn FnMut(&Name)) {
+    visit(e, &mut |e| match e {
+        Expr::Walrus(n, _) => f(n),
+        Expr::Lambda(def) => count_block(&def.body, f),
+        _ => {}
+    });
+}
+
+fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
+    let targets = |t: &Expr, f: &mut dyn FnMut(&Name)| {
+        target_names(t, f);
+        count_expr(t, f);
+    };
+    match &stmt.kind {
+        StmtKind::Assign(ts, value) => {
+            for target in ts {
+                targets(target, f);
+            }
+            count_expr(value, f);
+        }
+        StmtKind::AugAssign(t, _, value) | StmtKind::AnnAssign(t, Some(value), _) => {
+            targets(t, f);
+            count_expr(value, f);
+        }
+        StmtKind::AnnAssign(t, None, _) => targets(t, f),
+        StmtKind::If(c, a, b) | StmtKind::While(c, a, b) => {
+            count_expr(c, f);
+            count_block(a, f);
+            count_block(b, f);
+        }
+        StmtKind::For(t, iter, a, b) => {
+            targets(t, f);
+            count_expr(iter, f);
+            count_block(a, f);
+            count_block(b, f);
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::Raise(Some(e), None) => count_expr(e, f),
+        StmtKind::Raise(a, b) => [a, b].into_iter().flatten().for_each(|e| count_expr(e, f)),
+        StmtKind::Try { body, handlers, orelse, finally } => {
+            count_block(body, f);
+            for h in handlers {
+                if let Some(n) = &h.name {
+                    f(n);
+                }
+                if let Some(k) = &h.kind {
+                    count_expr(k, f);
+                }
+                count_block(&h.body, f);
+            }
+            count_block(orelse, f);
+            count_block(finally, f);
+        }
+        StmtKind::With(items, body) => {
+            for (e, t) in items {
+                count_expr(e, f);
+                if let Some(t) = t {
+                    targets(t, f);
+                }
+            }
+            count_block(body, f);
+        }
+        StmtKind::Def(n, def, decorators) => {
+            f(n);
+            for decorator in decorators {
+                count_expr(decorator, f);
+            }
+            def.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| count_expr(d, f));
+            count_block(&def.body, f);
+        }
+        StmtKind::Class(n, class) => {
+            f(n);
+            class.bases.iter().for_each(|b| count_expr(b, f));
+            class.decorators.iter().for_each(|d| count_expr(d, f));
+            count_block(&class.body, f);
+        }
+        StmtKind::Import(names) => names.iter().for_each(|(_, n, _)| f(n)),
+        StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| f(n)),
+        StmtKind::Del(ts) => ts.iter().for_each(|t| targets(t, f)),
+        StmtKind::Assert(a, b) => {
+            count_expr(a, f);
+            if let Some(b) = b {
+                count_expr(b, f);
+            }
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Pass
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_) => {}
+    }
+}
