@@ -233,8 +233,42 @@ fn stream(fd: u8) -> Value {
     Value::Obj(Rc::new(Obj::Stream(fd)))
 }
 
+/// Whether `CPython` implements `module.func` in C, so that an exception passing through it adds
+/// no frames to a traceback.
+fn implemented_in_c(module: &str, func: &str) -> bool {
+    match module {
+        "sys" | "math" | "time" | "itertools" | "operator" | "types" => true,
+        "functools" => matches!(func, "reduce" | "partial"),
+        "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
+        "hashlib" => func != "new",
+        "csv" => matches!(func, "reader" | "writer"),
+        _ => false,
+    }
+}
+
+/// Marks an exception leaving a library function `CPython` writes in Python: its traceback
+/// there would show the library's own frames.
+pub fn through_library<T>(result: R<T>) -> R<T> {
+    if let Err(Ex::Py(exc)) = &result {
+        exc.foreign_frames.set(true);
+    }
+    result
+}
+
 pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<Value>, kw: Kw) -> R<Value> {
     let Some((module, func)) = name.rsplit_once('.') else { return unsupported(name) };
+    let result = module_function(interp, module, func, name, args, kw);
+    if implemented_in_c(module, func) { result } else { through_library(result) }
+}
+
+fn module_function(
+    interp: &mut Interp,
+    module: &'static str,
+    func: &'static str,
+    name: &'static str,
+    args: Vec<Value>,
+    kw: Kw,
+) -> R<Value> {
     match module {
         "sys" => match func {
             "exit" => call_builtin(interp, "exit", args, kw),
@@ -399,6 +433,27 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
 }
 
 pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    let result = obj_method(interp, o, name, args, kw);
+    // Files, streams, regular expressions, hashes and the csv reader and writer are C types;
+    // paths, subprocess results and the dict forms of csv are Python classes.
+    if matches!(
+        &**o,
+        Obj::File(_)
+            | Obj::Stream(_)
+            | Obj::Pattern(_)
+            | Obj::Match(_)
+            | Obj::Hash(_)
+            | Obj::CsvReader(_)
+            | Obj::CsvWriter(_)
+            | Obj::DictView(..)
+    ) {
+        result
+    } else {
+        through_library(result)
+    }
+}
+
+fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     match &**o {
         Obj::Path(p) => super::fs::path_method(interp, p, name, args, kw),
         Obj::File(_) => super::fs::file_method(interp, o, name, args, kw),

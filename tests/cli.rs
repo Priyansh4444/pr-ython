@@ -421,6 +421,56 @@ fn python3_alias_and_path_shim_choose_python3_for_fallback() {
 }
 
 #[test]
+fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
+    let program = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/cases.py")).unwrap();
+    let fixture = Fixture::new();
+    let native = [
+        "nested",
+        "method",
+        "prop",
+        "lambda",
+        "genexpr",
+        "listcomp",
+        "user",
+        "chain",
+        "context",
+        "classbody",
+        "sorted",
+        "map",
+        "next",
+        "open",
+        "attr",
+        "unpack",
+        "assert",
+        "dictmethod",
+        "strfmt",
+        "intconv",
+        "decorated",
+        "gennested",
+        "sysexit",
+        "printed",
+    ];
+    // CPython would show frames of json, pathlib, posixpath or collections, a multi-line
+    // generator expression reports the line of the part that failed, notes are not native, and
+    // keyword errors can carry qualified names and "Did you mean" hints.
+    let handed_off = ["json", "pathread", "ospath", "genmulti", "reraise", "counter", "note", "kwerr"];
+    for case in native.iter().chain(&handed_off) {
+        let expected = run_with_input(clean_command("python3").args(["-", case]), &program);
+        assert_same(&expected, &run_with_input(clean_command(BIN).args(["-", case]), &program));
+        // With both streams on one pipe, stdout is flushed before the traceback, as in CPython.
+        let merged = |interpreter: &str| {
+            run_with_input(clean_command("sh").args(["-c", "\"$0\" - \"$1\" 2>&1", interpreter, case]), &program)
+        };
+        assert_same(&merged("python3"), &merged(BIN));
+        if native.contains(case) {
+            // No CPython on PATH: the traceback must come from pr-ython itself.
+            let alone = run_with_input(clean_command(BIN).env("PATH", &fixture.0).args(["-", case]), &program);
+            assert_same(&expected, &alone);
+        }
+    }
+}
+
+#[test]
 fn a_failed_write_before_any_effect_still_hands_off() {
     // Opening for writing, writing a whole file, or removing one either happens or changes
     // nothing, so a failure before any other effect leaves the run free to go to CPython,

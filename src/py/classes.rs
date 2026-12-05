@@ -485,10 +485,11 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
         let mut out = format!("{qualname}(");
         for (index, field) in info.fields.iter().filter(|field| field.repr).enumerate() {
             repr_separator(index, &mut out);
-            let value = instance_attr(interp, v, inst, &field.name)?;
+            // The generated `__repr__` is Python code: its frames show in a traceback.
+            let value = super::modules::through_library(instance_attr(interp, v, inst, &field.name))?;
             out.push_str(&field.name);
             out.push('=');
-            out.push_str(&interp.repr(&value)?);
+            out.push_str(&super::modules::through_library(interp.repr(&value))?);
         }
         out.push(')');
         return Ok(out);
@@ -688,7 +689,9 @@ fn try_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Option
                 left.push(instance_attr(interp, a, x, &field.name)?);
                 right.push(instance_attr(interp, b, y, &field.name)?);
             }
-            let result = rich_compare(interp, op, &Value::tuple(left), &Value::tuple(right))?;
+            // The generated comparison is Python code: its frame shows in a traceback.
+            let result =
+                super::modules::through_library(rich_compare(interp, op, &Value::tuple(left), &Value::tuple(right)))?;
             return Ok(Some(Value::Bool(result)));
         }
     }
@@ -897,7 +900,10 @@ fn dataclass_init(interp: &mut Interp, inst: &Instance, info: &DataclassInfo, ar
         let value = match (arg, &field.default, &field.factory) {
             (Some(value), _, _) => value,
             (None, Some(default), _) => default.clone(),
-            (None, None, Some(factory)) => interp.call(factory.clone(), Vec::new(), Vec::new())?,
+            // The generated `__init__` is Python code: its frame shows in a traceback.
+            (None, None, Some(factory)) => {
+                super::modules::through_library(interp.call(factory.clone(), Vec::new(), Vec::new()))?
+            }
             _ => continue,
         };
         inst.dict.borrow_mut().insert(field.name.clone(), value);

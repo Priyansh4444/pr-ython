@@ -272,13 +272,18 @@ fn run_inner(request: Request) -> Outcome {
             return Outcome::Exit(1);
         }
         Err(Ex::Py(exc)) => {
+            // A program read from standard input shows no source lines in CPython's traceback,
+            // so when no library frames would appear either, pr-ython's traceback is CPython's.
+            let reproducible = matches!(request.mode, Mode::Stdin) && exc.reproducible_traceback();
             if exc.kind == ExcKind::SystemExit {
                 system_exit(&mut interp, &exc)
-            } else if !interp.out.committed() {
+            } else if !interp.out.committed() && !reproducible {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             } else {
                 let mut text = String::new();
                 format_exception(&mut interp, &mut text, &exc, &file, &request.source, &mut Vec::new());
+                // CPython flushes sys.stdout before it prints the traceback.
+                interp.out.flush_stdout();
                 interp.write_stderr(&text);
                 1
             }
@@ -313,6 +318,8 @@ fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
         Value::Bool(b) => i32::from(b),
         other => {
             let text = interp.str_value(&other).unwrap_or_else(|_| other.str_string());
+            // CPython flushes sys.stdout before it prints the exit message.
+            interp.out.flush_stdout();
             interp.write_stderr(&format!("{text}\n"));
             1
         }

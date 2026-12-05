@@ -310,6 +310,10 @@ pub struct ExcObj {
     pub suppress_context: std::cell::Cell<bool>,
     /// Overrides the `str()` text when it differs from args formatting.
     pub message: Option<Rc<str>>,
+    /// Whether `CPython`'s traceback would show frames pr-ython does not record: the exception
+    /// passed through a library function `CPython` writes in Python, or through a generator
+    /// expression spanning several lines.
+    pub foreign_frames: std::cell::Cell<bool>,
 }
 
 impl ExcObj {
@@ -343,7 +347,28 @@ impl ExcObj {
             cause: RefCell::new(None),
             suppress_context: std::cell::Cell::new(false),
             message: None,
+            foreign_frames: std::cell::Cell::new(false),
         }
+    }
+
+    /// Whether `CPython` would print this exception's traceback, with its cause or context,
+    /// exactly as pr-ython does for a program read from standard input, which shows no source
+    /// lines.
+    pub fn reproducible_traceback(self: &Rc<Self>) -> bool {
+        let mut seen: Vec<*const Self> = Vec::new();
+        let mut next = Some(Rc::clone(self));
+        while let Some(exc) = next {
+            if seen.contains(&Rc::as_ptr(&exc)) {
+                break;
+            }
+            if !exc.exact || exc.foreign_frames.get() || seen.len() > 64 {
+                return false;
+            }
+            seen.push(Rc::as_ptr(&exc));
+            let cause = exc.cause.borrow().clone();
+            next = cause.or_else(|| exc.context.borrow().clone().filter(|_| !exc.suppress_context.get()));
+        }
+        true
     }
 
     pub fn attr(&self, name: &str) -> Option<Value> {

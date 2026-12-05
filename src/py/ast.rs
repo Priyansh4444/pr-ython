@@ -109,6 +109,8 @@ pub struct Comp {
     pub value: Option<Expr>,
     pub fors: Vec<CompFor>,
     pub scope: ScopeInfo,
+    /// First and last source lines: a generator expression's frame reports the line it runs.
+    pub lines: (u32, u32),
 }
 
 #[derive(Debug, Default)]

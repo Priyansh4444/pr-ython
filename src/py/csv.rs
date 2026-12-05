@@ -546,7 +546,8 @@ pub fn is_reader(value: &Value) -> bool {
 pub fn next(interp: &mut Interp, obj: &Obj) -> R<Option<Value>> {
     match obj {
         Obj::CsvReader(reader) => reader_next(interp, reader),
-        Obj::DictReader(reader) => dict_reader_next(interp, reader),
+        // `DictReader` is a Python class: its frames show in a traceback.
+        Obj::DictReader(reader) => super::modules::through_library(dict_reader_next(interp, reader)),
         _ => unsupported("csv iteration"),
     }
 }
@@ -701,7 +702,7 @@ pub fn attr(interp: &mut Interp, obj: &Obj, name: &str) -> R<Option<Value>> {
     Ok(match (obj, name) {
         (Obj::CsvReader(r), "line_num") => Some(Value::Int(r.borrow().line_num)),
         (Obj::DictReader(r), "line_num") => Some(Value::Int(r.borrow().line_num)),
-        (Obj::DictReader(r), "fieldnames") => Some(dict_fieldnames(interp, r)?),
+        (Obj::DictReader(r), "fieldnames") => Some(super::modules::through_library(dict_fieldnames(interp, r))?),
         (Obj::DictReader(r), "reader") => Some(Value::Obj(r.borrow().reader.clone())),
         (Obj::DictReader(r), "restkey") => Some(r.borrow().restkey.clone()),
         (Obj::DictReader(r), "restval") => Some(r.borrow().restval.clone()),

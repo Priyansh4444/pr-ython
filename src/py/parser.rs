@@ -892,8 +892,9 @@ impl Parser {
             self.advance(2);
             return Ok(Arg::Kw(name, self.test()?));
         }
+        let start = self.line();
         let value = self.named_test()?;
-        let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None)? } else { value };
+        let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None, start)? } else { value };
         Ok(Arg::Pos(value))
     }
 
@@ -959,9 +960,10 @@ impl Parser {
         if self.at_kw("yield") {
             return self.err("yield is unsupported");
         }
+        let start = self.line();
         let first = self.star_expr_or_test()?;
         if self.at_kw("for") {
-            return self.closed_comprehension(CompKind::Gen, first, None, ")");
+            return self.closed_comprehension(CompKind::Gen, first, None, ")", start);
         }
         if self.eat_op(")") {
             return if matches!(first, Expr::Starred(_)) {
@@ -992,7 +994,8 @@ impl Parser {
         build: fn(Vec<Expr>) -> Expr,
     ) -> ParseResult<Expr> {
         if self.at_kw("for") {
-            return self.closed_comprehension(kind, first, None, close);
+            let start = self.line();
+            return self.closed_comprehension(kind, first, None, close, start);
         }
         let mut items = vec![first];
         if self.eat_op(",") {
@@ -1017,7 +1020,8 @@ impl Parser {
         }
         let value = self.test()?;
         if self.at_kw("for") {
-            return self.closed_comprehension(CompKind::Dict, first, Some(value), "}");
+            let start = self.line();
+            return self.closed_comprehension(CompKind::Dict, first, Some(value), "}", start);
         }
         self.dict_rest(Some(first), value)
     }
@@ -1028,8 +1032,9 @@ impl Parser {
         first: Expr,
         value: Option<Expr>,
         close: &str,
+        start: u32,
     ) -> ParseResult<Expr> {
-        let comp = self.comprehension(kind, first, value)?;
+        let comp = self.comprehension(kind, first, value, start)?;
         self.expect_op(close)?;
         Ok(comp)
     }
@@ -1049,7 +1054,8 @@ impl Parser {
         Ok(Expr::Dict(items))
     }
 
-    fn comprehension(&mut self, kind: CompKind, elt: Expr, value: Option<Expr>) -> ParseResult<Expr> {
+    /// The rest of a comprehension whose first expression started on line `start`.
+    fn comprehension(&mut self, kind: CompKind, elt: Expr, value: Option<Expr>, start: u32) -> ParseResult<Expr> {
         if matches!(elt, Expr::Starred(_)) {
             return self.err("iterable unpacking cannot be used in comprehension");
         }
@@ -1067,7 +1073,9 @@ impl Parser {
         if self.at_kw("async") {
             return self.err("async comprehensions are unsupported");
         }
-        Ok(Expr::Comp(Rc::new(Comp { kind, elt, value, fors, scope: ScopeInfo::default() })))
+        // The next token (its closing bracket, or what follows) bounds the lines it spans.
+        let lines = (start, self.line());
+        Ok(Expr::Comp(Rc::new(Comp { kind, elt, value, fors, scope: ScopeInfo::default(), lines })))
     }
 
     fn strings(&mut self) -> ParseResult<Expr> {

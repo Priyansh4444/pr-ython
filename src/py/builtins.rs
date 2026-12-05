@@ -1046,9 +1046,8 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
         TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet => {
             construct_collection(interp, kind, &args, &kw)
         }
-        TypeKind::Dict | TypeKind::OrderedDict | TypeKind::DefaultDict | TypeKind::Counter => {
-            construct_mapping(interp, kind, args, kw)
-        }
+        TypeKind::Counter => super::modules::through_library(construct_mapping(interp, kind, args, kw)),
+        TypeKind::Dict | TypeKind::OrderedDict | TypeKind::DefaultDict => construct_mapping(interp, kind, args, kw),
         TypeKind::Bytes => {
             let encoding = take_kw(&mut kw, "encoding");
             no_kw(&kw, "bytes")?;
@@ -1058,7 +1057,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
             no_kw(&kw, "range")?;
             construct_range(&args)
         }
-        TypeKind::Path => super::modules::path_new(args, kw),
+        TypeKind::Path => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
 }
@@ -1675,7 +1674,13 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         Value::Str(s) => super::strings::str_method(interp, s, name, &args, kw),
         Value::Bytes(b) => super::strings::bytes_method(interp, b, name, &args, kw),
         Value::List(list) => list_method(interp, list, name, args, kw),
-        Value::Dict(dict) => dict_method(interp, &receiver, dict, name, &args, kw),
+        Value::Dict(dict) => {
+            // Counter's own methods are Python code: their frames show in a traceback.
+            let counter = matches!(dict.borrow().kind, DictKind::Counter)
+                && matches!(name, "most_common" | "elements" | "update" | "subtract" | "total");
+            let result = dict_method(interp, &receiver, dict, name, &args, kw);
+            if counter { super::modules::through_library(result) } else { result }
+        }
         Value::Set(set) => set_method(interp, &receiver, set, name, &args, &kw),
         Value::FrozenSet(set)
             if matches!(

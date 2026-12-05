@@ -366,6 +366,8 @@ pub struct Interp {
     pub global_names: Vec<Rc<str>>,
     pub out: Output,
     pub stack: Vec<(Rc<str>, u32)>,
+    /// The frame name of a generator expression, shared by every one.
+    genexpr: Rc<str>,
     pub handling: Vec<Rc<ExcObj>>,
     pub argv: Value,
     pub environ: Value,
@@ -401,6 +403,7 @@ impl Interp {
             global_names,
             out: Output::new(),
             stack: Vec::new(),
+            genexpr: Rc::from("<genexpr>"),
             handling: Vec::new(),
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
             environ: Value::dict(environ),
@@ -683,8 +686,7 @@ impl Interp {
                 self.assign(target, value, f)?;
             }
             StmtKind::If(cond, body, orelse) => {
-                let test = self.eval(cond, f)?;
-                return if self.truthy(&test)? { self.block(body, f) } else { self.block(orelse, f) };
+                return if self.test(cond, f)? { self.block(body, f) } else { self.block(orelse, f) };
             }
             StmtKind::While(cond, body, orelse) => {
                 return self.while_loop(stmt, cond, body, orelse, f);
@@ -748,8 +750,7 @@ impl Interp {
                 }
             }
             StmtKind::Assert(test, msg) if !self.optimize => {
-                let value = self.eval(test, f)?;
-                if !self.truthy(&value)? {
+                if !self.test(test, f)? {
                     let args = match msg {
                         Some(m) => vec![self.eval(m, f)?],
                         None => Vec::new(),
@@ -775,8 +776,7 @@ impl Interp {
                 return result;
             }
             count = count.saturating_add(1);
-            let test = self.eval(cond, f)?;
-            if !self.truthy(&test)? {
+            if !self.test(cond, f)? {
                 return self.block(orelse, f);
             }
             match self.block(body, f)? {
@@ -1380,7 +1380,43 @@ impl Interp {
     // -------------------------------------------------------------- expressions
 
     #[inline]
+    /// The truth value of `e`, as `if` and `while` see it. `and`, `or`, `not` and comparisons
+    /// yield it directly instead of building the values they would produce: their results are
+    /// only tested once, so the outcome is the same.
+    pub fn test(&mut self, e: &Expr, f: &mut Frame) -> R<bool> {
+        match e {
+            Expr::Compare(first, rest) => {
+                let mut left = self.eval(first, f)?;
+                for (op, right) in rest {
+                    let right = self.eval(right, f)?;
+                    if !self.compare(*op, &left, &right)? {
+                        return Ok(false);
+                    }
+                    left = right;
+                }
+                Ok(true)
+            }
+            Expr::And(a, b) => Ok(self.test(a, f)? && self.test(b, f)?),
+            Expr::Or(a, b) => Ok(self.test(a, f)? || self.test(b, f)?),
+            Expr::Unary(UnaryOp::Not, operand) => Ok(!self.test(operand, f)?),
+            _ => {
+                let value = self.eval(e, f)?;
+                self.truthy(&value)
+            }
+        }
+    }
+
+    #[inline]
     pub fn truthy(&mut self, value: &Value) -> R<bool> {
+        match value {
+            Value::Bool(b) => Ok(*b),
+            Value::Int(i) => Ok(*i != 0),
+            Value::None => Ok(false),
+            _ => self.truthy_slow(value),
+        }
+    }
+
+    fn truthy_slow(&mut self, value: &Value) -> R<bool> {
         match value {
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
             Value::Instance(_) => {
@@ -1487,8 +1523,11 @@ impl Interp {
                 Ok(Value::Bool(true))
             }
             Expr::IfExp(cond, a, b) => {
-                let test = self.eval(cond, f)?;
-                if self.truthy(&test)? { self.eval(a, f) } else { self.eval(b, f) }
+                if self.test(cond, f)? {
+                    self.eval(a, f)
+                } else {
+                    self.eval(b, f)
+                }
             }
             Expr::Lambda(def) => self.make_function(def, f),
             Expr::Tuple(items) => Ok(Value::tuple(self.eval_items(items, f)?)),
@@ -2091,21 +2130,35 @@ impl Interp {
 
     fn comp_conditions(&mut self, clause: &CompFor, frame: &mut Frame) -> R<bool> {
         for cond in &clause.ifs {
-            let test = self.eval(cond, frame)?;
-            if !self.truthy(&test)? {
+            if !self.test(cond, frame)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
+    /// The next item of a generator expression, which runs in a frame of its own as in `CPython`.
     fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
-        if let [clause] = g.comp.fors.as_slice()
+        let (start, end) = g.comp.lines;
+        self.stack.push((Rc::clone(&self.genexpr), start));
+        let result = if let [clause] = g.comp.fors.as_slice()
             && let Some(cursor) = g.stack.first_mut()
         {
-            return self.comp_item(clause, &g.comp.elt, cursor, &mut g.frame);
+            self.comp_item(clause, &g.comp.elt, cursor, &mut g.frame)
+        } else {
+            self.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+        };
+        if let Err(Ex::Py(exc)) = &result {
+            if exc.traceback.borrow().is_empty() {
+                exc.traceback.borrow_mut().clone_from(&self.stack);
+            }
+            // CPython reports the line of the part that failed, which pr-ython does not track.
+            if start != end {
+                exc.foreign_frames.set(true);
+            }
         }
-        self.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+        self.stack.pop();
+        result
     }
 
     fn nested_comp_item(
@@ -2227,9 +2280,10 @@ impl Interp {
         // A Python callback may try to resume this iterator while it is running.
         let result = match state {
             Iter::Walk(walk) => {
+                // `os.walk` is a Python generator: its frames show in a traceback.
                 let (result, next) = super::modules::walk_next(self, walk);
                 state = next;
-                result
+                super::modules::through_library(result)
             }
             _ => self.advance(&mut state),
         };
