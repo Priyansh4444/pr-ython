@@ -245,23 +245,32 @@ pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
 }
 
 pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<String> {
-    let text = match String::from_utf8(data) {
-        Ok(text) => text,
-        Err(error) => match errors {
-            Some("replace") => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-            Some("ignore") => error.as_bytes().utf8_chunks().map(|chunk| chunk.valid()).collect(),
-            _ => {
-                return match super::builtins::decode_bytes(error.as_bytes(), None, None) {
-                    Err(e) => Err(e),
-                    Ok(_) => unsupported("decode"),
-                };
-            }
-        },
+    let text = if simdutf8::basic::from_utf8(&data).is_ok() {
+        // The complete buffer was validated above, and ownership has not changed.
+        unsafe { String::from_utf8_unchecked(data) }
+    } else {
+        match errors {
+            Some("replace") => String::from_utf8_lossy(&data).into_owned(),
+            Some("ignore") => data.utf8_chunks().map(|chunk| chunk.valid()).collect(),
+            _ => return super::builtins::decode_bytes(&data, None, None).and_then(|_| unsupported("decode")),
+        }
     };
-    if translate && text.contains('\r') {
-        return Ok(text.replace("\r\n", "\n").replace('\r', "\n"));
+    if !translate || memchr::memchr(b'\r', text.as_bytes()).is_none() {
+        return Ok(text);
     }
-    Ok(text)
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\r', text.as_bytes()) {
+        // A carriage return is a single ASCII byte, so each offset is a character boundary.
+        out.push_str(text.get(start..end).unwrap_or_default());
+        out.push('\n');
+        start = end.saturating_add(1);
+        if text.as_bytes().get(start) == Some(&b'\n') {
+            start = start.saturating_add(1);
+        }
+    }
+    out.push_str(text.get(start..).unwrap_or_default());
+    Ok(out)
 }
 
 fn check_encoding(encoding: Option<Value>) -> R<()> {
@@ -453,25 +462,34 @@ fn remaining_file(file: &FileObj) -> R<&[u8]> {
     file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))
 }
 
-fn read_file_bytes(file: &mut FileObj, limit: impl FnOnce(&[u8]) -> usize) -> R<Vec<u8>> {
-    let rest = remaining_file(file)?;
+fn read_file_slice(file: &mut FileObj, limit: impl FnOnce(&[u8]) -> usize) -> R<&[u8]> {
+    let rest = file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
     let length = limit(rest);
-    let bytes = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid file read length".into()))?.to_vec();
+    let bytes = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid file read length".into()))?;
     file.pos = file.pos.saturating_add(length);
     Ok(bytes)
 }
 
-pub fn file_readline(obj: &Rc<Obj>) -> R<Vec<u8>> {
+pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
-    read_file_bytes(&mut *readable_file(file)?, line_len)
+    let mut file = readable_file(file)?;
+    let binary = file.binary;
+    let line = read_file_slice(&mut file, line_len)?;
+    Ok((!line.is_empty()).then(|| bytes_or_text(binary, line)))
 }
 
 fn int_size(count: usize) -> R<Value> {
     i64::try_from(count).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-fn bytes_or_text(binary: bool, data: Vec<u8>) -> Value {
-    if binary { Value::Bytes(Rc::from(data)) } else { Value::string(String::from_utf8(data).unwrap_or_default()) }
+const fn text_file_slice(data: &[u8]) -> &str {
+    // A text file's bytes were validated when opened. Reads split only at a
+    // character boundary or immediately after an ASCII newline.
+    unsafe { std::str::from_utf8_unchecked(data) }
+}
+
+fn bytes_or_text(binary: bool, data: &[u8]) -> Value {
+    if binary { Value::Bytes(Rc::from(data)) } else { Value::str(text_file_slice(data)) }
 }
 
 pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -486,7 +504,7 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
             if name == "readlines" {
                 let lines = remaining_file(&file)?
                     .split_inclusive(|b| *b == b'\n')
-                    .map(|line| bytes_or_text(binary, line.to_vec()))
+                    .map(|line| bytes_or_text(binary, line))
                     .collect();
                 file.pos = file.data.len();
                 return Ok(Value::list(lines));
@@ -500,15 +518,11 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
             } else {
                 None
             };
-            let data = read_file_bytes(&mut file, |rest| match size {
+            let data = read_file_slice(&mut file, |rest| match size {
                 _ if name == "readline" => line_len(rest),
                 Some(n) if n >= 0 => {
                     let n = usize::try_from(n).unwrap_or(usize::MAX);
-                    if binary {
-                        n.min(rest.len())
-                    } else {
-                        super::builtins::byte_offset(std::str::from_utf8(rest).unwrap_or(""), n)
-                    }
+                    if binary { n.min(rest.len()) } else { super::builtins::byte_offset(text_file_slice(rest), n) }
                 }
                 _ => rest.len(),
             })?;

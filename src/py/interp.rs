@@ -2,16 +2,17 @@
 //! that any unsupported operation before that point can transparently re-run in `CPython`.
 
 use super::ast::{
-    Arg, BinOp, CmpOp, Comp, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind,
-    UnaryOp, Var,
+    Arg, BinOp, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt,
+    StmtKind, UnaryOp, Var,
 };
 use super::objects::{Obj, ViewKind};
 use super::value::{
-    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeySet, Map, Value, py_eq, range_contains, range_len,
-    range_value, set_order_checked,
+    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, StrKey, TypeKind, Value,
+    is_hashable, py_eq, range_contains, range_len, range_value, set_order_checked,
 };
 use num_traits::AsPrimitive;
-use std::cell::RefCell;
+use smallvec::{SmallVec, smallvec};
+use std::cell::{RefCell, RefMut};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
@@ -25,6 +26,20 @@ pub enum Ex {
 pub type R<T> = Result<T, Ex>;
 type Keywords = Vec<(Rc<str>, Value)>;
 type Slice = (Option<i64>, Option<i64>, Option<i64>);
+
+#[derive(Default)]
+struct FString(SmallVec<[u8; 32]>);
+
+impl FString {
+    fn push_str(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn as_str(&self) -> &str {
+        // All additions come from str fragments, never raw bytes.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
 
 enum Subscript {
     Index(Value),
@@ -51,7 +66,7 @@ pub enum Flow {
 }
 
 pub struct Frame {
-    pub slots: Vec<Value>,
+    pub slots: SmallVec<[Value; 2]>,
     pub closure: Rc<[Rc<RefCell<Value>>]>,
     /// Class that defined the running method, for zero-argument `super()`.
     pub owner: Option<Rc<ClassObj>>,
@@ -59,7 +74,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn empty() -> Self {
-        Self { slots: Vec::new(), closure: Rc::from(Vec::new()), owner: None }
+        Self { slots: SmallVec::new(), closure: Rc::from(Vec::new()), owner: None }
     }
 }
 
@@ -88,12 +103,138 @@ pub enum Iter {
     User(Value),
     Running,
     Done,
+    GenDone,
+}
+
+impl Iter {
+    fn next_simple(&mut self) -> Option<R<Option<Value>>> {
+        let value = match self {
+            Self::List(list, index) => {
+                let value = list.borrow().get(*index).cloned();
+                *index = if value.is_some() { index.saturating_add(1) } else { usize::MAX };
+                value
+            }
+            Self::Tuple(items, index) => indexed_next(items, index).cloned(),
+            Self::Values(items) => items.next(),
+            Self::Range(current, end, step) => {
+                if !range_active(*current, *end, *step) {
+                    return Some(Ok(None));
+                }
+                let value = *current;
+                *current = current.checked_add(*step).unwrap_or(*end);
+                Some(Value::Int(value))
+            }
+            Self::Str(text, pos) => {
+                let Some(suffix) = text.get(*pos..) else {
+                    return Some(unsupported("invalid string iterator position"));
+                };
+                let Some(first) = suffix.chars().next() else {
+                    return Some(Ok(None));
+                };
+                let width = first.len_utf8();
+                *pos = pos.saturating_add(width);
+                suffix.get(..width).map(Value::str)
+            }
+            Self::StdinLines(text, pos) => {
+                let line = text.get(*pos..).and_then(|text| text.split_inclusive('\n').next());
+                line.map(|line| {
+                    *pos = pos.saturating_add(line.len());
+                    Value::str(line)
+                })
+            }
+            Self::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
+            Self::Dict(dict, index, len, kind) => {
+                let dict = dict.borrow();
+                if dict.map.len() != *len {
+                    *len = usize::MAX;
+                    return Some(Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration")));
+                }
+                let Some((key, value)) = dict.map.get_index(*index) else {
+                    return Some(Ok(None));
+                };
+                *index = index.saturating_add(1);
+                Some(match kind {
+                    ViewKind::Keys => key.0.clone(),
+                    ViewKind::Values => value.clone(),
+                    ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
+                })
+            }
+            Self::Reversed(list, index) => {
+                let Some(previous) = index.checked_sub(1) else {
+                    return Some(Ok(None));
+                };
+                *index = previous;
+                list.borrow().get(previous).cloned()
+            }
+            Self::Count(current, step) => {
+                let value = *current;
+                let Some(next) = current.checked_add(*step) else { return Some(unsupported("overflow")) };
+                *current = next;
+                Some(Value::Int(value))
+            }
+            Self::Done | Self::GenDone => None,
+            Self::Running => return Some(Err(Interp::exc(ExcKind::ValueError, "generator already executing"))),
+            _ => return None,
+        };
+        Some(Ok(value))
+    }
 }
 
 pub struct GenState {
     pub comp: Rc<Comp>,
     pub frame: Frame,
-    pub stack: Vec<Value>,
+    stack: SmallVec<[Cursor; 1]>,
+}
+
+/// An iterator private to an executing frame can keep its cursor on the stack.
+enum Cursor {
+    Simple(Iter),
+    Shared(Value),
+}
+
+impl Cursor {
+    fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
+        match self {
+            Self::Simple(iter) => iter.next_simple().unwrap_or_else(|| unsupported("invalid private iterator")),
+            Self::Shared(value) => interp.next(value),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        // A hint for unfiltered comprehensions. Limit eager allocation for large ranges.
+        match self {
+            Self::Simple(Iter::List(list, _)) => list.borrow().len(),
+            Self::Simple(Iter::Tuple(items, _)) => items.len(),
+            Self::Simple(Iter::Dict(_, _, len, _)) => *len,
+            Self::Simple(Iter::Range(start, end, step)) => {
+                usize::try_from(range_len(*start, *end, *step).min(1_000_000)).unwrap_or_default()
+            }
+            _ => 0,
+        }
+    }
+}
+
+enum ItemSource<'a> {
+    Cursor(Cursor),
+    Generator(RefMut<'a, Iter>),
+}
+
+pub(super) struct ItemStream<'a>(ItemSource<'a>);
+
+impl ItemStream<'_> {
+    pub(super) fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
+        match &mut self.0 {
+            ItemSource::Cursor(cursor) => cursor.next(interp),
+            ItemSource::Generator(state) => {
+                let Iter::Gen(generator) = &mut **state else { return Ok(None) };
+                let result = interp.gen_next(generator);
+                if !matches!(result, Ok(Some(_))) {
+                    **state = Iter::GenDone;
+                }
+                result
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ output
@@ -323,6 +464,14 @@ impl Interp {
 
     // -------------------------------------------------------------- variables
 
+    fn direct_slot<'a>(&'a self, name: &Name, f: &'a Frame) -> Option<&'a Value> {
+        match name.var.get() {
+            Var::Local(slot) => f.slots.get(slot_index(slot)),
+            Var::Global(slot) => self.globals.get(slot_index(slot)),
+            _ => None,
+        }
+    }
+
     pub fn load(&self, name: &Name, f: &Frame) -> R<Value> {
         let value = match name.var.get() {
             Var::Local(slot) => match f.slots.get(slot_index(slot)) {
@@ -381,6 +530,58 @@ impl Interp {
         }
     }
 
+    fn assign_stmt(&mut self, targets: &[Expr], value: &Expr, frame: &mut Frame) -> R<()> {
+        if let [target] = targets {
+            if self.increment_dict(target, value, frame).is_some() {
+                return Ok(());
+            }
+            let value = self.eval(value, frame)?;
+            return self.assign(target, value, frame);
+        }
+        let value = self.eval(value, frame)?;
+        targets.iter().try_for_each(|target| self.assign(target, value.clone(), frame))
+    }
+
+    /// A counter update with two identical, callback-free string lookups needs one hash probe.
+    fn increment_dict(&self, target: &Expr, value: &Expr, frame: &Frame) -> Option<()> {
+        let Expr::Sub(dest, key) = target else { return None };
+        let Expr::Bin(BinOp::Add, call, increment) = value else { return None };
+        let (Expr::Name(dest), Expr::Const(Value::Int(increment))) = (&**dest, &**increment) else { return None };
+        let Expr::Call(method, args) = &**call else { return None };
+        let Expr::Attr(receiver, method) = &**method else { return None };
+        let Expr::Name(receiver) = &**receiver else { return None };
+        if &**method != "get" || receiver.var.get() != dest.var.get() {
+            return None;
+        }
+        let [Arg::Pos(lookup), Arg::Pos(Expr::Const(Value::Int(default)))] = args.as_slice() else { return None };
+        let Value::Dict(dict) = self.direct_slot(dest, frame)? else { return None };
+        let key = match (&**key, lookup) {
+            (Expr::Name(a), Expr::Name(b)) if a.var.get() == b.var.get() => self.direct_slot(a, frame)?.clone(),
+            (Expr::Sub(a, ai), Expr::Sub(b, bi)) => {
+                let (Expr::Name(a), Expr::Const(Value::Str(ai))) = (&**a, &**ai) else { return None };
+                let (Expr::Name(b), Expr::Const(Value::Str(bi))) = (&**b, &**bi) else { return None };
+                if a.var.get() != b.var.get() || ai != bi {
+                    return None;
+                }
+                dict_item_hint(self.direct_slot(a, frame)?, ai, a)?
+            }
+            _ => return None,
+        };
+        let Value::Str(key) = key else { return None };
+        let mut dict = dict.borrow_mut();
+        if !matches!(dict.kind, DictKind::Plain) {
+            return None;
+        }
+        match dict.map.get_mut(&StrKey(&key)) {
+            Some(Value::Int(old)) => *old = old.checked_add(*increment)?,
+            Some(_) => return None,
+            None => {
+                dict.map.insert(Key(Value::Str(key)), Value::Int(default.checked_add(*increment)?));
+            }
+        }
+        Some(())
+    }
+
     fn delete(&mut self, name: &Name, f: &mut Frame) -> R<()> {
         self.load(name, f)?;
         self.store(name, Value::Undef, f);
@@ -437,12 +638,7 @@ impl Interp {
             StmtKind::Expr(e) => {
                 self.eval(e, f)?;
             }
-            StmtKind::Assign(targets, value) => {
-                let value = self.eval(value, f)?;
-                for target in targets {
-                    self.assign(target, value.clone(), f)?;
-                }
-            }
+            StmtKind::Assign(targets, value) => self.assign_stmt(targets, value, f)?,
             StmtKind::AugAssign(target, op, value) => self.aug_assign(target, *op, value, f)?,
             StmtKind::AnnAssign(target, Some(value), _) => {
                 let value = self.eval(value, f)?;
@@ -579,8 +775,8 @@ impl Interp {
     }
 
     fn for_stmt(&mut self, target: &Expr, iterable: &Value, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
-        let it = self.iter_value(iterable)?;
-        self.for_items(target, |this| this.next(&it), body, orelse, f)
+        let mut it = self.cursor(iterable)?;
+        self.for_items(target, |this| it.next(this), body, orelse, f)
     }
 
     fn for_items(
@@ -850,7 +1046,7 @@ impl Interp {
     }
 
     pub fn new_frame(scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
-        let mut slots = vec![Value::Undef; slot_index(scope.slots.get())];
+        let mut slots = smallvec![Value::Undef; slot_index(scope.slots.get())];
         for &cell in scope.cells.borrow().iter() {
             if let Some(slot) = slots.get_mut(slot_index(cell)) {
                 *slot = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
@@ -863,20 +1059,27 @@ impl Interp {
         self.invoke(func, None, args, kwargs)
     }
 
-    fn invoke(&mut self, func: &Function, receiver: Option<Value>, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
+    fn invoke(
+        &mut self,
+        func: &Function,
+        receiver: Option<Value>,
+        args: impl AsRef<[Value]> + IntoIterator<Item = Value>,
+        kwargs: Keywords,
+    ) -> R<Value> {
+        let positional = args.as_ref();
         if receiver.is_none()
             && kwargs.is_empty()
-            && !args.is_empty()
+            && !positional.is_empty()
             && self.native.is_some()
-            && args.iter().all(|a| matches!(a, Value::Int(_) | Value::Float(_) | Value::Bool(_)))
-            && let Some(result) = super::native::call(self, func, &args)
+            && positional.iter().all(|a| matches!(a, Value::Int(_) | Value::Float(_) | Value::Bool(_)))
+            && let Some(result) = super::native::call(self, func, positional)
         {
             return result;
         }
         let def = &func.def;
         let mut frame = Self::new_frame(&def.scope, func.closure.clone());
         frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-        let count = args.len().saturating_add(usize::from(receiver.is_some()));
+        let count = positional.len().saturating_add(usize::from(receiver.is_some()));
         if count == def.positional
             && count == def.params.len()
             && kwargs.is_empty()
@@ -887,9 +1090,7 @@ impl Interp {
                 write_slot(slot, arg);
             }
         } else {
-            if let Some(receiver) = receiver {
-                args.insert(0, receiver);
-            }
+            let args = receiver.into_iter().chain(args).collect();
             Self::bind_arguments(func, args, kwargs, &mut frame)?;
         }
         if self.stack.len() >= MAX_DEPTH {
@@ -985,8 +1186,17 @@ impl Interp {
     }
 
     fn unpack(&mut self, targets: &[Expr], value: &Value, f: &mut Frame) -> R<()> {
-        let mut items = self.collect_values(value)?;
         let star = targets.iter().position(|target| matches!(target, Expr::Starred(_)));
+        if let Value::Tuple(items) = value
+            && star.is_none()
+            && items.len() == targets.len()
+        {
+            return targets
+                .iter()
+                .zip(items.iter().cloned())
+                .try_for_each(|(target, item)| self.assign(target, item, f));
+        }
+        let mut items = self.collect_values(value)?;
         let Some(star) = star else {
             if items.len() != targets.len() {
                 let amount = if items.len() > targets.len() { "too many" } else { "not enough" };
@@ -1097,6 +1307,7 @@ impl Interp {
 
     // -------------------------------------------------------------- expressions
 
+    #[inline]
     pub fn truthy(&mut self, value: &Value) -> R<bool> {
         match value {
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
@@ -1119,7 +1330,23 @@ impl Interp {
         }
     }
 
+    #[inline]
     pub fn eval(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+        match e {
+            Expr::Const(v) => Ok(v.clone()),
+            Expr::Name(name) => {
+                if let Some(value) = self.direct_slot(name, f)
+                    && !matches!(value, Value::Undef | Value::Cell(_))
+                {
+                    return Ok(value.clone());
+                }
+                self.load(name, f)
+            }
+            _ => self.eval_complex(e, f),
+        }
+    }
+
+    fn eval_complex(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
         match e {
             Expr::Const(v) => Ok(v.clone()),
             Expr::Name(name) => self.load(name, f),
@@ -1128,10 +1355,26 @@ impl Interp {
                 self.get_attr(&obj, name)
             }
             Expr::Sub(obj, index) => {
+                if let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**index)
+                    && let Some(obj) = self.direct_slot(name, f)
+                    && let Some(value) = dict_item_hint(obj, key, name)
+                {
+                    return Ok(value);
+                }
+                if let Some(value) = self.split_item(obj, index, f) {
+                    return value;
+                }
                 let obj = self.eval(obj, f)?;
-                match self.eval_subscript(index, f)? {
-                    Subscript::Index(index) => self.get_item(&obj, &index),
-                    Subscript::Slice((lo, hi, step)) => Self::get_slice(&obj, lo, hi, step),
+                match &**index {
+                    Expr::Const(index) => self.get_item(&obj, index),
+                    Expr::Slice(lo, hi, step) => {
+                        let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f)?;
+                        Self::get_slice(&obj, lo, hi, step)
+                    }
+                    index => {
+                        let index = self.eval(index, f)?;
+                        self.get_item(&obj, &index)
+                    }
                 }
             }
             Expr::Slice(..) => unsupported("slice objects"),
@@ -1139,7 +1382,18 @@ impl Interp {
             Expr::Bin(op, a, b) => {
                 let a = self.eval(a, f)?;
                 let b = self.eval(b, f)?;
-                self.binop(*op, a, b)
+                match (op, a, b) {
+                    (BinOp::Add, Value::Int(a), Value::Int(b)) => {
+                        a.checked_add(b).map(Value::Int).ok_or_else(integer_overflow)
+                    }
+                    (BinOp::Sub, Value::Int(a), Value::Int(b)) => {
+                        a.checked_sub(b).map(Value::Int).ok_or_else(integer_overflow)
+                    }
+                    (BinOp::Mul, Value::Int(a), Value::Int(b)) => {
+                        a.checked_mul(b).map(Value::Int).ok_or_else(integer_overflow)
+                    }
+                    (op, a, b) => self.binop(*op, a, b),
+                }
             }
             Expr::Unary(op, operand) => {
                 let value = self.eval(operand, f)?;
@@ -1179,9 +1433,9 @@ impl Interp {
             Expr::Starred(_) => unsupported("starred expression"),
             Expr::Comp(comp) => self.eval_comp(comp, f),
             Expr::FStr(parts) => {
-                let mut out = String::new();
+                let mut out = FString::default();
                 self.fstring(parts, f, &mut out)?;
-                Ok(Value::string(out))
+                Ok(Value::str(out.as_str()))
             }
             Expr::Walrus(name, value) => {
                 let v = self.eval(value, f)?;
@@ -1215,6 +1469,30 @@ impl Interp {
         }
     }
 
+    fn split_item(&self, obj: &Expr, index: &Expr, frame: &Frame) -> Option<R<Value>> {
+        let Expr::Const(index @ Value::Int(_)) = index else { return None };
+        let Expr::Call(method, args) = obj else { return None };
+        let Expr::Attr(receiver, name) = &**method else { return None };
+        let Expr::Name(receiver) = &**receiver else { return None };
+        let [Arg::Pos(Expr::Const(Value::Str(sep))), Arg::Pos(Expr::Const(Value::Int(1)))] = args.as_slice() else {
+            return None;
+        };
+        let Value::Str(text) = self.direct_slot(receiver, frame)? else { return None };
+        if sep.is_empty() {
+            return None;
+        }
+        let pair = match &**name {
+            "split" => text.split_once(&**sep),
+            "rsplit" => text.rsplit_once(&**sep),
+            _ => return None,
+        };
+        let result = pair.map_or_else(
+            || Self::sequence_item(&[&**text], index, "list").map(|part| Value::str(part)),
+            |pair| Self::sequence_item(&<[&str; 2]>::from(pair), index, "list").map(|part| Value::str(part)),
+        );
+        Some(result)
+    }
+
     fn eval_dict(&mut self, items: &[(Option<Expr>, Expr)], f: &mut Frame) -> R<Value> {
         let mut map = Map::default();
         for (key, value) in items {
@@ -1230,13 +1508,38 @@ impl Interp {
         Ok(Value::dict(map))
     }
 
-    fn fstring(&mut self, parts: &[FPart], f: &mut Frame, out: &mut String) -> R<()> {
+    fn fstring_text<'a>(&'a self, expr: &Expr, frame: &'a Frame) -> Option<&'a str> {
+        match expr {
+            Expr::Name(name) => match self.direct_slot(name, frame)? {
+                Value::Str(text) => Some(text),
+                _ => None,
+            },
+            Expr::Sub(receiver, slice) => {
+                let Expr::Name(name) = &**receiver else { return None };
+                let Expr::Slice(None, Some(stop), None) = &**slice else { return None };
+                let Expr::Const(Value::Int(stop)) = &**stop else { return None };
+                let Value::Str(text) = self.direct_slot(name, frame)? else { return None };
+                let end = super::builtins::byte_offset(text, usize::try_from(*stop).ok()?);
+                text.get(..end)
+            }
+            _ => None,
+        }
+    }
+
+    fn fstring(&mut self, parts: &[FPart], f: &mut Frame, out: &mut FString) -> R<()> {
         for part in parts {
             match part {
                 FPart::Lit(text) => out.push_str(text),
                 FPart::Field { expr, conversion, spec, debug } => {
                     if let Some(text) = debug {
                         out.push_str(text);
+                    }
+                    if spec.is_none()
+                        && conversion.is_none()
+                        && let Some(text) = self.fstring_text(expr, f)
+                    {
+                        out.push_str(text);
+                        continue;
                     }
                     let value = self.eval(expr, f)?;
                     let value = match conversion {
@@ -1247,11 +1550,16 @@ impl Interp {
                     };
                     match spec {
                         Some(spec_parts) => {
-                            let mut spec_text = String::new();
+                            let mut spec_text = FString::default();
                             self.fstring(spec_parts, f, &mut spec_text)?;
-                            out.push_str(&super::format::format_value(self, &value, &spec_text)?);
+                            out.push_str(&super::format::format_value(self, &value, spec_text.as_str())?);
                         }
-                        None => out.push_str(&self.str_value(&value)?),
+                        None => match &value {
+                            Value::Int(n) => out.push_str(itoa::Buffer::new().format(*n)),
+                            Value::Float(n) => super::value::write_float(*n, |text| out.push_str(text)),
+                            Value::Str(s) => out.push_str(s),
+                            _ => out.push_str(&self.str_value(&value)?),
+                        },
                     }
                 }
             }
@@ -1291,9 +1599,52 @@ impl Interp {
         Ok((part(lo)?, part(hi)?, part(step)?))
     }
 
+    fn trimmed_str<'a>(&'a self, expr: &Expr, frame: &'a Frame) -> Option<&'a str> {
+        let Expr::Call(method, args) = expr else { return None };
+        let Expr::Attr(receiver, name) = &**method else { return None };
+        let Expr::Name(receiver) = &**receiver else { return None };
+        if !args.is_empty() || !matches!(&**name, "strip" | "lstrip" | "rstrip") {
+            return None;
+        }
+        let Value::Str(text) = self.direct_slot(receiver, frame)? else { return None };
+        Some(super::strings::trim(text, name, super::builtins::py_isspace))
+    }
+
     fn eval_call(&mut self, func: &Expr, args: &[Arg], f: &mut Frame) -> R<Value> {
         if let Expr::Attr(obj, name) = func {
+            if args.is_empty()
+                && &**name == "lower"
+                && let Some(text) = self.trimmed_str(obj, f)
+            {
+                let result = super::strings::case_convert(text, "lower");
+                return super::builtins::method_result(name, result);
+            }
             let receiver = self.eval(obj, f)?;
+            if let Value::Str(text) = &receiver {
+                let mut pos = SmallVec::<[Value; 2]>::new();
+                if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
+                    for arg in args {
+                        if let Arg::Pos(expr) = arg {
+                            pos.push(self.eval(expr, f)?);
+                        }
+                    }
+                    let result = super::strings::str_method(self, text, name, &pos, Vec::new());
+                    return super::builtins::method_result(name, result);
+                }
+            }
+            if let Value::Dict(dict) = &receiver
+                && &**name == "get"
+                && let [Arg::Pos(key), tail @ ..] = args
+                && matches!(tail, [] | [Arg::Pos(_)])
+            {
+                let key = self.eval(key, f)?;
+                let default = match tail {
+                    [Arg::Pos(default)] => Some(self.eval(default, f)?),
+                    _ => None,
+                };
+                let result = super::builtins::dict_get(dict, &key, default.as_ref());
+                return super::builtins::method_result(name, result);
+            }
             if let Value::Module(module) = receiver {
                 let callee = super::modules::module_attr(self, module, name)?;
                 let (pos, kw) = self.eval_args(args, f)?;
@@ -1323,6 +1674,10 @@ impl Interp {
             return super::classes::make_super(self, f.owner.clone(), first);
         }
         let callee = self.eval(func, f)?;
+        if let [Arg::Pos(arg)] = args {
+            let value = self.eval(arg, f)?;
+            return self.call_one(callee, value);
+        }
         let (pos, kw) = self.eval_args(args, f)?;
         self.call(callee, pos, kw)
     }
@@ -1350,6 +1705,29 @@ impl Interp {
             }
         }
         Ok((pos, kw))
+    }
+
+    pub(super) fn call_one(&mut self, callee: Value, value: Value) -> R<Value> {
+        match callee {
+            Value::Func(func) => {
+                if self.stack.len() < MAX_DEPTH
+                    && let [param] = func.def.params.as_slice()
+                    && func.def.positional == 1
+                    && let [stmt] = func.def.body.as_slice()
+                    && let StmtKind::Return(Some(Expr::Sub(obj, key))) = &stmt.kind
+                    && let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**key)
+                    && name.var.get() == param.name.var.get()
+                    && let Some(result) = dict_item_hint(&value, key, name)
+                {
+                    return Ok(result);
+                }
+                self.invoke(&func, None, [value], Vec::new())
+            }
+            Value::Type(TypeKind::Str) => super::builtins::str_from_value(self, &value),
+            Value::Type(TypeKind::Int) => super::builtins::int_from_value(&value),
+            Value::Type(TypeKind::Float) => super::builtins::float_from_value(&value),
+            callee => self.call(callee, vec![value], Vec::new()),
+        }
     }
 
     pub fn call(&mut self, callee: Value, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
@@ -1412,23 +1790,201 @@ impl Interp {
 
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
-        let first = self.eval(&first.iter, f)?;
-        let first = self.iter_value(&first)?;
-        let closure = Self::capture(&comp.scope, f);
-        let frame = Self::new_frame(&comp.scope, closure);
-        let mut state = GenState { comp: comp.clone(), frame, stack: vec![first] };
+        let iterable = self.eval(&first.iter, f)?;
+        let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        if comp.kind == CompKind::Gen {
+            let cursor = self.cursor(&iterable)?;
+            let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
+            return Ok(Self::make_iter(Iter::Gen(Box::new(state))));
+        }
+        if let [clause] = comp.fors.as_slice() {
+            if comp.kind == CompKind::List
+                && let Some(values) = self.int_comp(clause, &comp.elt, &iterable, &frame)
+            {
+                return Ok(Value::list(values));
+            }
+            if let Some(result) = self.enumerated_comp(comp, clause, &iterable, &mut frame) {
+                return result;
+            }
+            let mut cursor = self.cursor(&iterable)?;
+            let capacity = if clause.ifs.is_empty() { cursor.capacity() } else { 0 };
+            return self.materialize_comp(comp, &mut frame, capacity, |this, frame| {
+                this.comp_item(clause, &comp.elt, &mut cursor, frame)
+            });
+        }
+        let mut stack = smallvec![self.cursor(&iterable)?];
+        self.materialize_comp(comp, &mut frame, 0, |this, frame| this.nested_comp_item(comp, frame, &mut stack))
+    }
+
+    fn enumerated_comp(
+        &mut self,
+        comp: &Comp,
+        clause: &CompFor,
+        iterable: &Value,
+        frame: &mut Frame,
+    ) -> Option<R<Value>> {
+        let (Expr::Tuple(targets) | Expr::List(targets)) = &clause.target else { return None };
+        let [Expr::Name(index), Expr::Name(item)] = targets.as_slice() else { return None };
+        let Value::Iter(iter) = iterable else { return None };
+        if Rc::strong_count(iter) != 1 {
+            return None;
+        }
+        let state = iter.try_borrow().ok()?;
+        let Iter::Enumerate(inner, start) = &*state else { return None };
+        let mut current = Some(*start);
+        Some(self.materialize_comp(comp, frame, 0, |this, frame| {
+            while let Some(next) = this.next(inner)? {
+                let n = current.ok_or_else(integer_overflow)?;
+                current = n.checked_add(1);
+                this.store(index, Value::Int(n), frame);
+                this.store(item, next, frame);
+                if this.comp_conditions(clause, frame)? {
+                    return this.eval(&comp.elt, frame).map(Some);
+                }
+            }
+            Ok(None)
+        }))
+    }
+
+    fn int_comp(&self, clause: &CompFor, elt: &Expr, iterable: &Value, frame: &Frame) -> Option<Vec<Value>> {
+        let Expr::Name(target) = &clause.target else { return None };
+        let same_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.var.get() == target.var.get());
+        if !clause.ifs.is_empty() || !matches!(target.var.get(), Var::Local(_)) {
+            return None;
+        }
+        match elt {
+            Expr::Bin(op, left, right) => {
+                let apply = match op {
+                    BinOp::Add => i64::checked_add,
+                    BinOp::Sub => i64::checked_sub,
+                    BinOp::Mul => i64::checked_mul,
+                    _ => return None,
+                };
+                match (&**left, &**right) {
+                    (source, Expr::Const(Value::Int(right))) if same_target(source) => {
+                        map_ints(iterable, |n| apply(n, *right).map(Value::Int))
+                    }
+                    (Expr::Const(Value::Int(left)), source) if same_target(source) => {
+                        map_ints(iterable, |n| apply(*left, n).map(Value::Int))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(callee, args) if matches!(args.as_slice(), [Arg::Pos(arg)] if same_target(arg)) => {
+                let Expr::Name(callee) = &**callee else { return None };
+                // The exact conversion has no Python callbacks and cannot rebind the callable.
+                match self.load(callee, frame).ok()? {
+                    Value::Type(TypeKind::Str) => {
+                        map_ints(iterable, |n| Some(Value::str(itoa::Buffer::new().format(n))))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn with_list_generator<T>(source: &Value, consume: impl FnOnce(&Comp, &[Value]) -> Option<T>) -> Option<T> {
+        let Value::Iter(cell) = source else { return None };
+        if Rc::strong_count(cell) != 1 {
+            return None;
+        }
+        let mut iter = cell.try_borrow_mut().ok()?;
+        let Iter::Gen(generator) = &mut *iter else { return None };
+        let [Cursor::Simple(Iter::List(items, 0))] = generator.stack.as_slice() else { return None };
+        let result = consume(&generator.comp, &items.borrow())?;
+        *iter = Iter::GenDone;
+        Some(result)
+    }
+
+    /// Reduce a constant integer projection over strings without making a Python object per match.
+    pub(super) fn sum_string_matches(source: &Value, initial: i64) -> Option<i64> {
+        Self::with_list_generator(source, |comp, items| {
+            let [clause] = comp.fors.as_slice() else { return None };
+            let Expr::Const(Value::Int(increment)) = &comp.elt else { return None };
+            let [condition] = clause.ifs.as_slice() else { return None };
+            let Expr::Name(target) = &clause.target else { return None };
+            let is_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.var.get() == target.var.get());
+            let count = match condition {
+                Expr::Compare(needle, tail) => {
+                    let Expr::Const(Value::Str(needle)) = &**needle else { return None };
+                    let [(op @ (CmpOp::In | CmpOp::NotIn), expr)] = tail.as_slice() else { return None };
+                    if !is_target(expr) {
+                        return None;
+                    }
+                    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+                    count_strings(items, |text| finder.find(text.as_bytes()).is_some() == (*op == CmpOp::In))?
+                }
+                Expr::Call(method, args) => {
+                    let Expr::Attr(receiver, name) = &**method else { return None };
+                    let [Arg::Pos(Expr::Const(Value::Str(needle)))] = args.as_slice() else { return None };
+                    if !is_target(receiver) {
+                        return None;
+                    }
+                    match &**name {
+                        "startswith" => count_strings(items, |text| text.starts_with(&**needle))?,
+                        "endswith" => count_strings(items, |text| text.ends_with(&**needle))?,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            let total = i128::from(*increment).checked_mul(i128::try_from(count).ok()?)?;
+            i64::try_from(total.checked_add(i128::from(initial))?).ok()
+        })
+    }
+
+    /// Project numeric fields from dictionary rows, preserving the sum builtin's numeric reduction.
+    pub(super) fn sum_row_fields(
+        source: &Value,
+        reduce: impl FnOnce(&mut dyn Iterator<Item = R<Value>>) -> R<Value>,
+    ) -> Option<Value> {
+        Self::with_list_generator(source, |comp, items| {
+            let [clause] = comp.fors.as_slice() else { return None };
+            let Expr::Name(target) = &clause.target else { return None };
+            let (key, name) = row_field(&comp.elt, target)?;
+            let filter = match clause.ifs.as_slice() {
+                [] => None,
+                [condition] => Some(row_field(condition, target)?),
+                _ => return None,
+            };
+            let mut values = items.iter().filter_map(|item| {
+                let Value::Dict(row) = item else { return Some(unsupported("non-dictionary row")) };
+                let row = row.borrow();
+                if let Some((key, name)) = &filter {
+                    match dict_field(&row.map, key, name) {
+                        Some(Value::Bool(true)) => {}
+                        Some(Value::Bool(false)) => return None,
+                        _ => return Some(unsupported("non-boolean row filter")),
+                    }
+                }
+                Some(match dict_field(&row.map, &key, name) {
+                    Some(n @ (Value::Int(_) | Value::Bool(_) | Value::Float(_))) => Ok(n.clone()),
+                    _ => unsupported("non-numeric row field"),
+                })
+            });
+            reduce(&mut values).ok()
+        })
+    }
+
+    fn materialize_comp(
+        &mut self,
+        comp: &Comp,
+        frame: &mut Frame,
+        capacity: usize,
+        mut next: impl FnMut(&mut Self, &mut Frame) -> R<Option<Value>>,
+    ) -> R<Value> {
         match comp.kind {
-            CompKind::Gen => Ok(Self::make_iter(Iter::Gen(Box::new(state)))),
             CompKind::List => {
-                let mut out = Vec::new();
-                while let Some(value) = self.gen_next(&mut state)? {
+                let mut out = Vec::with_capacity(capacity);
+                while let Some(value) = next(self, frame)? {
                     out.push(value);
                 }
                 Ok(Value::list(out))
             }
             CompKind::Set => {
                 let mut out = KeySet::default();
-                while let Some(value) = self.gen_next(&mut state)? {
+                while let Some(value) = next(self, frame)? {
                     out.insert(Self::key(value)?);
                 }
                 Ok(Value::set(out))
@@ -1437,39 +1993,103 @@ impl Interp {
                 let mut out = Map::default();
                 let value_expr =
                     comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
-                while let Some(key) = self.gen_next(&mut state)? {
-                    let value = self.eval(value_expr, &mut state.frame)?;
+                while let Some(key) = next(self, frame)? {
+                    let value = self.eval(value_expr, frame)?;
                     out.insert(Self::key(key)?, value);
                 }
                 Ok(Value::dict(out))
             }
+            CompKind::Gen => unsupported("materializing a generator expression"),
         }
     }
 
-    fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
-        'advance: while let Some(it) = g.stack.last() {
-            let Some(item) = self.next(it)? else {
-                g.stack.pop();
-                continue;
-            };
-            let level = g.stack.len().saturating_sub(1);
-            let Some([clause, rest @ ..]) = g.comp.fors.get(level..) else {
-                return unsupported("invalid comprehension level");
-            };
-            self.assign(&clause.target, item, &mut g.frame)?;
-            for cond in &clause.ifs {
-                let test = self.eval(cond, &mut g.frame)?;
-                if !self.truthy(&test)? {
-                    continue 'advance;
-                }
+    fn comp_item(&mut self, clause: &CompFor, elt: &Expr, cursor: &mut Cursor, frame: &mut Frame) -> R<Option<Value>> {
+        while let Some(item) = cursor.next(self)? {
+            if self.bind_comp_item(clause, item, frame)? {
+                return self.eval(elt, frame).map(Some);
             }
-            let Some(next) = rest.first() else {
-                return self.eval(&g.comp.elt, &mut g.frame).map(Some);
-            };
-            let iterable = self.eval(&next.iter, &mut g.frame)?;
-            g.stack.push(self.iter_value(&iterable)?);
         }
         Ok(None)
+    }
+
+    fn bind_comp_item(&mut self, clause: &CompFor, item: Value, frame: &mut Frame) -> R<bool> {
+        self.assign(&clause.target, item, frame)?;
+        self.comp_conditions(clause, frame)
+    }
+
+    fn comp_conditions(&mut self, clause: &CompFor, frame: &mut Frame) -> R<bool> {
+        for cond in &clause.ifs {
+            let test = self.eval(cond, frame)?;
+            if !self.truthy(&test)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
+        if let [clause] = g.comp.fors.as_slice()
+            && let Some(cursor) = g.stack.first_mut()
+        {
+            return self.comp_item(clause, &g.comp.elt, cursor, &mut g.frame);
+        }
+        self.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+    }
+
+    fn nested_comp_item(
+        &mut self,
+        comp: &Comp,
+        frame: &mut Frame,
+        stack: &mut SmallVec<[Cursor; 1]>,
+    ) -> R<Option<Value>> {
+        while let Some(cursor) = stack.last_mut() {
+            let Some(item) = cursor.next(self)? else {
+                stack.pop();
+                continue;
+            };
+            let level = stack.len().saturating_sub(1);
+            let Some([clause, rest @ ..]) = comp.fors.get(level..) else {
+                return unsupported("invalid comprehension level");
+            };
+            if !self.bind_comp_item(clause, item, frame)? {
+                continue;
+            }
+            let Some(next) = rest.first() else {
+                return self.eval(&comp.elt, frame).map(Some);
+            };
+            let iterable = self.eval(&next.iter, frame)?;
+            stack.push(self.cursor(&iterable)?);
+        }
+        Ok(None)
+    }
+
+    fn simple_iter(value: &Value) -> Option<Iter> {
+        Some(match value {
+            Value::List(list) => Iter::List(list.clone(), 0),
+            Value::Tuple(items) => Iter::Tuple(items.clone(), 0),
+            Value::Str(text) => Iter::Str(text.clone(), 0),
+            Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
+            Value::Range(range) => Iter::Range(range.0, range.1, range.2),
+            Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
+            _ => return None,
+        })
+    }
+
+    fn cursor(&mut self, value: &Value) -> R<Cursor> {
+        Self::simple_iter(value)
+            .map_or_else(|| self.iter_value(value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
+    }
+
+    pub(super) fn item_stream<'a>(&mut self, value: &'a Value) -> R<ItemStream<'a>> {
+        // A generator passed by expression has no alias that can resume it.
+        if let Value::Iter(cell) = value
+            && Rc::strong_count(cell) == 1
+            && let Ok(iter) = cell.try_borrow_mut()
+            && matches!(*iter, Iter::Gen(_))
+        {
+            return Ok(ItemStream(ItemSource::Generator(iter)));
+        }
+        self.cursor(value).map(|cursor| ItemStream(ItemSource::Cursor(cursor)))
     }
 
     pub fn make_iter(iter: Iter) -> Value {
@@ -1478,14 +2098,11 @@ impl Interp {
 
     /// Return an iterator value for any iterable.
     pub fn iter_value(&mut self, value: &Value) -> R<Value> {
+        if let Some(iter) = Self::simple_iter(value) {
+            return Ok(Self::make_iter(iter));
+        }
         let iter = match value {
             Value::Iter(_) => return Ok(value.clone()),
-            Value::List(list) => Iter::List(list.clone(), 0),
-            Value::Tuple(items) => Iter::Tuple(items.clone(), 0),
-            Value::Str(text) => Iter::Str(text.clone(), 0),
-            Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
-            Value::Range(range) => Iter::Range(range.0, range.1, range.2),
-            Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
             Value::Set(set) => set_iter(&set.borrow())?,
             Value::FrozenSet(set) => set_iter(set)?,
             Value::Obj(obj) => match &**obj {
@@ -1522,76 +2139,12 @@ impl Interp {
         let Value::Iter(cell) = it else {
             return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
         };
-        let mut state = 'simple: {
+        let mut state = {
             let mut state = cell.borrow_mut();
-            let value = match &mut *state {
-                Iter::List(list, index) => {
-                    let value = list.borrow().get(*index).cloned();
-                    *index = if value.is_some() { index.saturating_add(1) } else { usize::MAX };
-                    value
-                }
-                Iter::Tuple(items, index) => indexed_next(items, index).cloned(),
-                Iter::Values(items) => items.next(),
-                Iter::Range(current, end, step) => {
-                    if !range_active(*current, *end, *step) {
-                        return Ok(None);
-                    }
-                    let value = *current;
-                    *current = current.checked_add(*step).unwrap_or(*end);
-                    Some(Value::Int(value))
-                }
-                Iter::Str(text, pos) => {
-                    let Some(suffix) = text.get(*pos..) else {
-                        return unsupported("invalid string iterator position");
-                    };
-                    let Some(first) = suffix.chars().next() else {
-                        return Ok(None);
-                    };
-                    let width = first.len_utf8();
-                    *pos = pos.saturating_add(width);
-                    suffix.get(..width).map(Value::str)
-                }
-                Iter::StdinLines(text, pos) => {
-                    let line = text.get(*pos..).and_then(|text| text.split_inclusive('\n').next());
-                    line.map(|line| {
-                        *pos = pos.saturating_add(line.len());
-                        Value::str(line)
-                    })
-                }
-                Iter::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
-                Iter::Dict(dict, index, len, kind) => {
-                    let dict = dict.borrow();
-                    if dict.map.len() != *len {
-                        *len = usize::MAX;
-                        return Err(Self::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"));
-                    }
-                    let Some((key, value)) = dict.map.get_index(*index) else {
-                        return Ok(None);
-                    };
-                    *index = index.saturating_add(1);
-                    Some(match kind {
-                        ViewKind::Keys => key.0.clone(),
-                        ViewKind::Values => value.clone(),
-                        ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
-                    })
-                }
-                Iter::Reversed(list, index) => {
-                    let Some(previous) = index.checked_sub(1) else {
-                        return Ok(None);
-                    };
-                    *index = previous;
-                    list.borrow().get(previous).cloned()
-                }
-                Iter::Count(current, step) => {
-                    let value = *current;
-                    *current = current.checked_add(*step).ok_or_else(|| Ex::Unsupported("overflow".into()))?;
-                    Some(Value::Int(value))
-                }
-                Iter::Done => None,
-                Iter::Running => return Err(Self::exc(ExcKind::ValueError, "generator already executing")),
-                _ => break 'simple std::mem::replace(&mut *state, Iter::Running),
-            };
-            return Ok(value);
+            if let Some(result) = state.next_simple() {
+                return result;
+            }
+            std::mem::replace(&mut *state, Iter::Running)
         };
         // A Python callback may try to resume this iterator while it is running.
         let result = match state {
@@ -1602,7 +2155,13 @@ impl Interp {
             }
             _ => self.advance(&mut state),
         };
-        *cell.borrow_mut() = if matches!(result, Ok(Some(_))) { state } else { Iter::Done };
+        *cell.borrow_mut() = if matches!(result, Ok(Some(_))) {
+            state
+        } else if matches!(state, Iter::Gen(_)) {
+            Iter::GenDone
+        } else {
+            Iter::Done
+        };
         result
     }
 
@@ -1679,10 +2238,7 @@ impl Interp {
                 }
                 Ok(None)
             }
-            Iter::Lines(obj) => {
-                let line = super::modules::file_readline(obj)?;
-                Ok((!line.is_empty()).then(|| line_value(obj, line)))
-            }
+            Iter::Lines(obj) => super::modules::file_readline(obj),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
@@ -1732,9 +2288,9 @@ impl Interp {
                 Ok(values)
             }
             _ => {
-                let it = self.iter_value(value)?;
+                let mut it = self.item_stream(value)?;
                 let mut out = Vec::new();
-                while let Some(v) = self.next(&it)? {
+                while let Some(v) = it.next(self)? {
                     out.push(v);
                 }
                 Ok(out)
@@ -1753,6 +2309,14 @@ impl Interp {
 
     pub fn key(value: Value) -> R<Key> {
         Key::new(value).map_err(|t| Self::type_error(format!("unhashable type: '{t}'")))
+    }
+
+    pub(super) fn key_ref(value: &Value) -> R<KeyRef<'_>> {
+        if is_hashable(value) {
+            Ok(KeyRef(value))
+        } else {
+            Err(Self::type_error(format!("unhashable type: '{}'", value.type_name())))
+        }
     }
 
     pub fn mapping_items(&mut self, value: &Value) -> R<Vec<(Key, Value)>> {
@@ -2135,15 +2699,15 @@ impl Interp {
             Value::List(l) => Ok(l.borrow().iter().any(|v| v.is(item) || py_eq(v, item))),
             Value::Tuple(t) => Ok(t.iter().any(|v| v.is(item) || py_eq(v, item))),
             Value::Dict(d) => {
-                let key = Self::key(item.clone())?;
+                let key = Self::key_ref(item)?;
                 Ok(d.borrow().map.contains_key(&key))
             }
             Value::Set(s) => {
-                let key = Self::key(item.clone())?;
+                let key = Self::key_ref(item)?;
                 Ok(s.borrow().contains(&key))
             }
             Value::FrozenSet(s) => {
-                let key = Self::key(item.clone())?;
+                let key = Self::key_ref(item)?;
                 Ok(s.contains(&key))
             }
             Value::Range(r) => {
@@ -2164,7 +2728,7 @@ impl Interp {
             },
             Value::Obj(o) => match &**o {
                 Obj::DictView(ViewKind::Keys, d) => {
-                    let key = Self::key(item.clone())?;
+                    let key = Self::key_ref(item)?;
                     Ok(d.borrow().map.contains_key(&key))
                 }
                 Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| v.is(item) || py_eq(v, item))),
@@ -2216,7 +2780,7 @@ impl Interp {
                 i64::try_from(range_value(start, step, pos)).map(Value::Int).map_err(|_| integer_overflow())
             }
             Value::Dict(d) => {
-                let key = Self::key(index.clone())?;
+                let key = Self::key_ref(index)?;
                 if let Some(v) = d.borrow().map.get(&key) {
                     return Ok(v.clone());
                 }
@@ -2224,7 +2788,7 @@ impl Interp {
                 match kind {
                     DictKind::Default(factory) if !matches!(factory, Value::None) => {
                         let v = self.call(factory, Vec::new(), Vec::new())?;
-                        d.borrow_mut().map.insert(key, v.clone());
+                        d.borrow_mut().map.insert(Key(index.clone()), v.clone());
                         Ok(v)
                     }
                     DictKind::Counter => Ok(Value::Int(0)),
@@ -2470,6 +3034,25 @@ fn indexed_next<'a, T>(items: &'a [T], index: &mut usize) -> Option<&'a T> {
     value
 }
 
+fn dict_item_hint(obj: &Value, key: &str, name: &Name) -> Option<Value> {
+    let Value::Dict(dict) = obj else { return None };
+    dict_field(&dict.borrow().map, &StrKey(key), name).cloned()
+}
+
+#[inline]
+fn dict_field<'a>(map: &'a Map, key: &StrKey<'_>, name: &Name) -> Option<&'a Value> {
+    // Each name occurrence can remember a candidate slot. A new dictionary can
+    // have a different key order, so the key still needs checking on every hit.
+    if let Some((stored, value)) = map.get_index(name.dict_index.get())
+        && indexmap::Equivalent::equivalent(key, stored)
+    {
+        return Some(value);
+    }
+    let (index, _, value) = map.get_full(key)?;
+    name.dict_index.set(index);
+    Some(value)
+}
+
 fn slot_index(index: u32) -> usize {
     usize::try_from(index).unwrap_or(usize::MAX)
 }
@@ -2492,6 +3075,43 @@ fn write_slot(slot: &mut Value, value: Value) {
         *cell.borrow_mut() = value;
     } else {
         *slot = value;
+    }
+}
+
+fn row_field<'a>(expr: &'a Expr, target: &Name) -> Option<(StrKey<'a>, &'a Name)> {
+    let Expr::Sub(obj, key) = expr else { return None };
+    let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**key) else { return None };
+    (name.var.get() == target.var.get()).then_some((StrKey(key), name))
+}
+
+fn count_strings(items: &[Value], mut matches: impl FnMut(&str) -> bool) -> Option<usize> {
+    let mut count = 0usize;
+    for item in items {
+        let Value::Str(text) = item else { return None };
+        count = count.wrapping_add(usize::from(matches(text)));
+    }
+    Some(count)
+}
+
+fn map_ints(iterable: &Value, mut apply: impl FnMut(i64) -> Option<Value>) -> Option<Vec<Value>> {
+    let mut map_slice = |items: &[Value]| {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Value::Int(item) = item else { return None };
+            out.push(apply(*item)?);
+        }
+        Some(out)
+    };
+    match iterable {
+        Value::List(items) => map_slice(&items.borrow()),
+        Value::Tuple(items) => map_slice(items),
+        Value::Range(range) => {
+            if range_len(range.0, range.1, range.2) > 1_000_000 {
+                return None;
+            }
+            range_iter(range.0, range.1, range.2).map(apply).collect()
+        }
+        _ => None,
     }
 }
 
@@ -2674,15 +3294,6 @@ fn slice_items<T: Clone>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i6
 
 pub fn split_lines_keep(text: &str) -> Vec<String> {
     text.split_inclusive('\n').map(str::to_owned).collect()
-}
-
-fn line_value(obj: &Rc<Obj>, line: Vec<u8>) -> Value {
-    if let Obj::File(f) = &**obj
-        && f.borrow().binary
-    {
-        return Value::Bytes(Rc::from(line));
-    }
-    Value::string(String::from_utf8(line).unwrap_or_default())
 }
 
 impl std::fmt::Debug for Iter {

@@ -441,6 +441,11 @@ fn compiled_loops_and_functions_match_cpython() {
     fixtures_match_cpython("native");
 }
 
+#[test]
+fn interpreter_fast_paths_match_cpython_without_fallback() {
+    fixtures_match_cpython("interpreter");
+}
+
 fn fixtures_match_cpython(group: &str) {
     let fixture = Fixture::new();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(group);

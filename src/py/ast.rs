@@ -18,11 +18,12 @@ pub enum Var {
 pub struct Name {
     pub id: Rc<str>,
     pub var: Cell<Var>,
+    pub dict_index: Cell<usize>,
 }
 
 impl Name {
     pub const fn new(id: Rc<str>) -> Self {
-        Self { id, var: Cell::new(Var::Unresolved) }
+        Self { id, var: Cell::new(Var::Unresolved), dict_index: Cell::new(usize::MAX) }
     }
 }
 

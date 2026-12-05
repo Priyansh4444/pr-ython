@@ -1,7 +1,7 @@
 //! Runtime values with CPython-compatible equality, hashing, ordering and repr.
 
 use super::ast::FuncDef;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::{Equivalent, IndexMap, IndexSet};
 use num_traits::ToPrimitive;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -489,9 +489,7 @@ impl Value {
             Self::None => out.push_str("None"),
             Self::Ellipsis => out.push_str("Ellipsis"),
             Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
-            Self::Int(i) => {
-                let _ = write!(out, "{i}");
-            }
+            Self::Int(i) => out.push_str(itoa::Buffer::new().format(*i)),
             Self::Float(f) => float_repr(*f, out),
             Self::Str(s) => str_repr(s, out),
             Self::Bytes(b) => bytes_repr(b, out),
@@ -701,48 +699,44 @@ pub const fn range_contains(start: i64, stop: i64, stride: i64, item: i64) -> bo
 }
 
 pub fn float_repr(f: f64, out: &mut String) {
+    write_float(f, |text| out.push_str(text));
+}
+
+pub(super) fn write_float(f: f64, mut push: impl FnMut(&str)) {
     if f.is_nan() {
-        out.push_str("nan");
+        push("nan");
         return;
     }
-    let sci = format!("{f:e}");
-    let Some((mantissa, exponent)) = sci.split_once('e') else {
-        out.push_str(&sci);
-        return;
-    };
-    let Ok(exponent) = exponent.parse::<i32>() else {
-        out.push_str(&sci);
-        return;
-    };
-    if !(-4..16).contains(&exponent) {
-        let _ = write!(out, "{mantissa}e{exponent:+03}");
+    if f.is_infinite() {
+        push(if f.is_sign_negative() { "-inf" } else { "inf" });
         return;
     }
-    let digits = mantissa.strip_prefix('-').map_or(mantissa, |digits| {
-        out.push('-');
-        digits
-    });
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if exponent < 0 {
-        out.push_str("0.");
-        for _ in 1..exponent.unsigned_abs() {
-            out.push('0');
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(f);
+    if let Some((mantissa, exponent)) = text.split_once('e') {
+        push(mantissa);
+        push("e");
+        let digits = exponent.strip_prefix('-').unwrap_or(exponent);
+        push(if digits.len() == exponent.len() { "+" } else { "-" });
+        if digits.len() == 1 {
+            push("0");
         }
-        out.push_str(whole);
-        out.push_str(fraction);
+        push(digits);
     } else {
-        out.push_str(whole);
-        let shift = usize::try_from(exponent).unwrap_or_default();
-        if let Some((moved, remaining)) = fraction.split_at_checked(shift) {
-            out.push_str(moved);
-            out.push('.');
-            out.push_str(if remaining.is_empty() { "0" } else { remaining });
-        } else {
-            out.push_str(fraction);
-            for _ in fraction.len()..shift {
-                out.push('0');
+        // Ryū uses fixed notation at exponent -5, where Python uses scientific notation.
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        if let Some((first, rest)) = unsigned.strip_prefix("0.0000").and_then(|s| s.split_at_checked(1)) {
+            if f.is_sign_negative() {
+                push("-");
             }
-            out.push_str(".0");
+            push(first);
+            if !rest.is_empty() {
+                push(".");
+                push(rest);
+            }
+            push("e-05");
+        } else {
+            push(text);
         }
     }
 }
@@ -885,7 +879,7 @@ pub fn is_hashable(value: &Value) -> bool {
 
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
-        self.0.is(&other.0) || py_eq(&self.0, &other.0)
+        KeyRef(&self.0).equivalent(other)
     }
 }
 
@@ -897,6 +891,39 @@ impl Hash for Key {
     }
 }
 
+pub struct KeyRef<'a>(pub &'a Value);
+
+impl Equivalent<Key> for KeyRef<'_> {
+    fn equivalent(&self, key: &Key) -> bool {
+        match (self.0, &key.0) {
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (value, other) => value.is(other) || py_eq(value, other),
+        }
+    }
+}
+
+impl Hash for KeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_value(self.0, state);
+    }
+}
+
+pub(super) struct StrKey<'a>(pub &'a str);
+
+impl Equivalent<Key> for StrKey<'_> {
+    fn equivalent(&self, key: &Key) -> bool {
+        matches!(&key.0, Value::Str(text) if self.0 == &**text)
+    }
+}
+
+impl Hash for StrKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write(self.0.as_bytes());
+    }
+}
+
+#[inline]
 fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
     match value {
         Value::Instance(i) => {
@@ -920,10 +947,7 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
                 state.write_u64(f.to_bits());
             }
         }
-        Value::Str(s) => {
-            state.write_u8(1);
-            s.hash(state);
-        }
+        Value::Str(s) => StrKey(s).hash(state),
         Value::Bytes(b) => {
             state.write_u8(2);
             b.hash(state);
