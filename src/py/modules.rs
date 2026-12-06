@@ -195,6 +195,7 @@ stdlib! { interp;
     "fnmatch" => [fnmatch, fnmatchcase, filter],
     "__future__" => [] { "annotations" => Value::Builtin("__future__.feature"), },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
+    "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
 }
 
 pub fn import(_interp: &Interp, name: &str) -> R<Value> {
@@ -323,6 +324,7 @@ fn module_function(
         "base64" => base64_function(func, &args, &kw),
         "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
+        "tempfile" => super::tempfile::function(interp, func, args, kw),
         _ => unsupported(name),
     }
 }
@@ -396,6 +398,7 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Match(m) => Ok(super::re::match_attr(m, name)),
         Obj::Pattern(p) => Ok(super::re::pattern_attr(p, name)),
         Obj::Completed(c) => Ok(super::process::completed_attr(c, name)),
+        Obj::TempDir(dir) => Ok((name == "name").then(|| Value::Str(dir.name.clone()))),
         Obj::Stat(s) => Ok(match name {
             "st_size" => Some(Value::Int(s.size)),
             "st_mtime" => Some(Value::Float(s.mtime)),
@@ -475,6 +478,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
             super::csv::method(interp, o, name, &args, &kw)
         }
         Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
+        Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }

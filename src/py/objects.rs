@@ -39,6 +39,7 @@ pub enum Obj {
     DictReader(RefCell<super::csv::DictReader>),
     DictWriter(super::csv::DictWriter),
     Random(RefCell<Box<super::random::Mt>>),
+    TempDir(super::tempfile::TempDir),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +164,7 @@ impl Obj {
             Self::DictReader(_) => "csv.DictReader",
             Self::DictWriter(_) => "csv.DictWriter",
             Self::Random(_) => "random.Random",
+            Self::TempDir(_) => "tempfile.TemporaryDirectory",
         }
     }
 
@@ -196,6 +198,11 @@ impl Obj {
 
     pub fn repr_into(&self, out: &mut String) {
         match self {
+            Self::TempDir(dir) => {
+                out.push_str("<TemporaryDirectory ");
+                str_repr(&dir.name, out);
+                out.push('>');
+            }
             Self::Path(p) => {
                 out.push_str("PosixPath(");
                 str_repr(p, out);

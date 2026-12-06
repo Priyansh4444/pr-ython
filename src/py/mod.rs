@@ -21,6 +21,7 @@ mod re;
 mod resolve;
 mod strindex;
 mod strings;
+mod tempfile;
 mod value;
 
 use interp::{Ex, Interp};
@@ -95,12 +96,12 @@ const ATTRS: &[&str] = &[
     "__cause__", "__class__", "__context__", "__func__", "__init__", "__module__", "__name__", "__next__",
     "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append",
     "args", "as_integer_ratio", "as_posix", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold",
-    "center", "check_returncode", "chmod", "clear", "close", "closed", "cmd", "code", "colno", "conjugate", "copy",
-    "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard",
-    "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs",
-    "expanduser", "extend", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall", "finditer",
-    "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group", "groupdict",
-    "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
+    "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "conjugate",
+    "copy", "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest",
+    "discard", "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists",
+    "expandtabs", "expanduser", "extend", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall",
+    "finditer", "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
+    "groupdict", "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
     "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum",
     "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric",
     "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath",
@@ -291,6 +292,7 @@ fn run_inner(request: Request) -> Outcome {
             }
         }
     };
+    interp.finalize();
     interp.out.finish();
     let code = if interp.out.broken_pipe {
         let _ = std::io::Write::write_all(

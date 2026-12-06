@@ -152,6 +152,11 @@ fn absolute(p: &str) -> R<String> {
     }
 }
 
+pub fn abspath(path: String) -> R<String> {
+    let path = if path.starts_with('/') { path } else { os_join(&cwd()?, &path) };
+    Ok(normpath(&path))
+}
+
 /// posixpath.normpath semantics, including '..' collapsing.
 pub fn normpath(p: &str) -> String {
     let root = anchor(p);
@@ -707,7 +712,7 @@ fn fs_change(interp: &mut Interp, path: &str, operation: impl FnOnce() -> std::i
 }
 
 /// Where a file system operation failed: the error and the path it names.
-type FsResult = Result<(), (std::io::Error, String)>;
+pub type FsResult = Result<(), (std::io::Error, String)>;
 
 fn fs_change_at(interp: &mut Interp, operation: impl FnOnce() -> FsResult) -> R<Value> {
     interp.commit()?;
@@ -1296,7 +1301,7 @@ fn recursive_step(rest: &[&str], dir: &str, out: &mut Vec<String>, stack: &mut V
     Ok(())
 }
 
-fn os_join(a: &str, b: &str) -> String {
+pub fn os_join(a: &str, b: &str) -> String {
     if b.starts_with('/') || a.is_empty() {
         b.to_string()
     } else if a.ends_with('/') {
@@ -1489,11 +1494,7 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
             let stem = path.strip_suffix(suffix).unwrap_or(&path);
             Ok(Value::tuple(vec![Value::str(stem), Value::str(suffix)]))
         }
-        "abspath" => {
-            let path = one_path(args, name)?;
-            let path = if path.starts_with('/') { path } else { os_join(&cwd()?, &path) };
-            Ok(Value::string(normpath(&path)))
-        }
+        "abspath" => Ok(Value::string(abspath(one_path(args, name)?)?)),
         "normpath" => Ok(Value::string(normpath(&one_path(args, name)?))),
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
@@ -1813,7 +1814,7 @@ fn is_symlink(path: &str) -> bool {
 /// `shutil.rmtree` in `CPython`'s order: each directory's files are unlinked as it is listed and
 /// its subdirectories are visited afterwards, last listed first, then it is removed. An error
 /// names the directory being processed. With `ignore`, errors are skipped.
-fn rmtree(top: &str, ignore: bool) -> FsResult {
+pub fn rmtree(top: &str, ignore: bool) -> FsResult {
     let mut stack = vec![Step::Walk(top.to_owned(), true)];
     while let Some(step) = stack.pop() {
         let failure = match step {

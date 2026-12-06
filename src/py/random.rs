@@ -118,7 +118,7 @@ impl Mt {
     }
 
     /// A uniform integer in `0..n`, `n > 0`, drawn as `_randbelow_with_getrandbits` does.
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         let k = u64::BITS.wrapping_sub(n.leading_zeros());
         loop {
             let r = self.bits(k);

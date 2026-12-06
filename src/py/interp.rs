@@ -389,6 +389,7 @@ pub struct Interp {
     pub rng: Option<Box<super::random::Mt>>,
     /// Files opened for reading whose rest is read on demand.
     lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
+    temp_dirs: Vec<std::rc::Weak<super::objects::Obj>>,
 }
 
 enum Effects {
@@ -418,6 +419,7 @@ impl Interp {
             native: None,
             rng: None,
             lazy_files: Vec::new(),
+            temp_dirs: Vec::new(),
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -441,6 +443,23 @@ impl Interp {
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
     /// Fails, handing the program to `CPython`, when a side effect may not happen natively now.
+    pub fn track_temp_dir(&mut self, obj: &Rc<Obj>) {
+        self.temp_dirs.retain(|dir| dir.strong_count() > 0);
+        self.temp_dirs.push(Rc::downgrade(obj));
+    }
+
+    /// What `CPython`'s finalizers do at exit: remove the temporary directories still alive.
+    pub fn finalize(&mut self) {
+        for dir in std::mem::take(&mut self.temp_dirs) {
+            if let Some(obj) = dir.upgrade()
+                && let Obj::TempDir(dir) = &*obj
+                && dir.delete
+            {
+                let _ = dir.cleanup();
+            }
+        }
+    }
+
     fn may_commit(&mut self) -> R<()> {
         if let Some(reason) = super::value::unreproducible() {
             return unsupported(reason);
@@ -1046,6 +1065,7 @@ impl Interp {
         let manager = self.eval(context, f)?;
         let entered = match &manager {
             Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => manager.clone(),
+            Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Value::Str(dir.name.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(&manager, "__enter__")
                     && super::classes::has_special(&manager, "__exit__") =>
@@ -1064,6 +1084,13 @@ impl Interp {
             self.assign(target, entered, f)?;
         }
         let result = self.with_stmt(rest, body, f);
+        if let Value::Obj(obj) = &manager
+            && let Obj::TempDir(dir) = &**obj
+            && dir.delete
+        {
+            let cleaned = dir.cleanup();
+            return if result.is_ok() { cleaned.and(result) } else { result };
+        }
         if let Value::Obj(obj) = &manager
             && let Obj::File(file) = &**obj
         {
