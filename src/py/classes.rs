@@ -28,7 +28,7 @@ pub const fn not_implemented() -> Value {
     Value::Builtin("NotImplemented")
 }
 
-fn is_not_implemented(v: &Value) -> bool {
+pub fn is_not_implemented(v: &Value) -> bool {
     matches!(v, Value::Builtin("NotImplemented"))
 }
 
@@ -631,6 +631,9 @@ pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     if !is_user(&a) && !is_user(&b) {
         return interp.binop(op, a, b);
     }
+    if let Some(error) = super::interp::sequence_error(op, &a, &b) {
+        return Err(error);
+    }
     Err(Interp::exc(
         ExcKind::TypeError,
         format!("unsupported operand type(s) for {symbol}: '{}' and '{}'", a.type_name(), b.type_name()),
@@ -700,23 +703,29 @@ fn try_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Option
 
 /// Rich comparison where at least one side is a user object.
 pub fn rich_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
+    let result = rich_compare_value(interp, op, a, b)?;
+    interp.truthy(&result)
+}
+
+/// `a op b` with user classes involved, as the special method returned it.
+pub fn rich_compare_value(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Value> {
     if !contains_user_objects(a, 0) && !contains_user_objects(b, 0) {
-        return interp.compare(op, a, b);
+        return interp.compare(op, a, b).map(Value::Bool);
     }
     if let (Value::Tuple(_) | Value::List(_), Value::Tuple(_) | Value::List(_)) = (a, b) {
-        return sequence_compare(interp, op, a, b);
+        return sequence_compare(interp, op, a, b).map(Value::Bool);
     }
     if let Some(r) = try_compare(interp, op, a, b)?
         && !is_not_implemented(&r)
     {
-        return interp.truthy(&r);
+        return Ok(r);
     }
     if let Some(r) = try_compare(interp, comparison(op).0, b, a)?
         && !is_not_implemented(&r)
     {
-        return interp.truthy(&r);
+        return Ok(r);
     }
-    comparison_fallback(op, a, b, a.is(b))
+    comparison_fallback(op, a, b, a.is(b)).map(Value::Bool)
 }
 
 fn comparison_fallback(op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> {

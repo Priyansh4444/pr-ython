@@ -4,6 +4,7 @@
 mod ast;
 mod builtins;
 mod classes;
+mod counter;
 mod csv;
 mod format;
 mod fs;

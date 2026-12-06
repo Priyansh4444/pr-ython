@@ -431,7 +431,7 @@ impl Value {
                 DictKind::Plain => "dict",
                 DictKind::Default(_) => "collections.defaultdict",
                 DictKind::Counter => "Counter",
-                DictKind::Ordered => "OrderedDict",
+                DictKind::Ordered => "collections.OrderedDict",
             },
             Self::Set(_) => "set",
             Self::FrozenSet(_) => "frozenset",
@@ -879,6 +879,13 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
                 return true;
             }
             let (x, y) = (x.borrow(), y.borrow());
+            if matches!((&x.kind, &y.kind), (DictKind::Counter, DictKind::Counter)) {
+                // Counter equality treats a missing key as a zero count.
+                let zero = Value::Int(0);
+                let count = |map: &Map, k: &Key| map.get(k).cloned().unwrap_or_else(|| zero.clone());
+                return x.map.iter().all(|(k, v)| same_or_eq(v, &count(&y.map, k)))
+                    && y.map.iter().all(|(k, v)| same_or_eq(&count(&x.map, k), v));
+            }
             x.map.len() == y.map.len() && x.map.iter().all(|(k, v)| y.map.get(k).is_some_and(|w| same_or_eq(v, w)))
         }
         (Value::Set(x), Value::Set(y)) => set_eq(&x.borrow(), &y.borrow()),

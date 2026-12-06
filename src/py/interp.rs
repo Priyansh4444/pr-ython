@@ -10,7 +10,7 @@ use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, StrKey, TypeKind, Value,
     is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
 };
-use num_traits::AsPrimitive;
+use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
 use std::cell::{RefCell, RefMut};
 use std::cmp::Ordering;
@@ -1364,6 +1364,19 @@ impl Interp {
     }
 
     fn inplace(&mut self, op: BinOp, current: Value, rhs: Value) -> R<Value> {
+        if let Value::List(_) = current
+            && matches!(op, BinOp::Add | BinOp::Mul)
+            && super::classes::is_user(&rhs)
+        {
+            // list has no in-place number slot, so the right operand's __radd__ or __rmul__ goes
+            // first.
+            let name = if op == BinOp::Add { "__radd__" } else { "__rmul__" };
+            if let Some(result) = super::classes::call_special(self, &rhs, name, vec![current.clone()])?
+                && !super::classes::is_not_implemented(&result)
+            {
+                return Ok(result);
+            }
+        }
         match (&current, op) {
             (Value::List(list), BinOp::Add) => {
                 let items = self.collect_values(&rhs)?;
@@ -1382,11 +1395,44 @@ impl Interp {
                     *set.borrow_mut() = result;
                 }
             }
+            (Value::Dict(dict), BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor)
+                if super::counter::is_counter(&current) =>
+            {
+                let Value::Dict(other) = &rhs else { return unsupported("Counter in-place operator") };
+                if !super::counter::is_counter(&rhs) {
+                    return unsupported("Counter in-place operator with another mapping");
+                }
+                super::counter::inplace(op, dict, other)?;
+            }
             (Value::Dict(dict), BinOp::BitOr) => {
+                // dict |= accepts any mapping or iterable of pairs, with update()'s errors.
+                if !matches!(rhs, Value::Dict(_)) {
+                    return unsupported("dict |= with a non-dict");
+                }
                 let pairs = self.mapping_items(&rhs)?;
                 dict.borrow_mut().map.extend(pairs);
             }
-            _ => return self.binop(op, current, rhs),
+            // Only a type with sequence slots of its own can repeat the sequence on its right.
+            (Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Range(_), BinOp::Mul)
+                if matches!(rhs, Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_)) =>
+            {
+                return Err(Self::binop_type_error("*=", &current, &rhs));
+            }
+            _ => {
+                let user_repeat = op == BinOp::Mul && super::classes::is_user(&current);
+                let names = (current.type_name(), rhs.type_name());
+                return self.binop(op, current, rhs).map_err(|error| {
+                    // A user class has sequence slots, so it never repeats the sequence on its right.
+                    let repeat = format!("can't multiply sequence by non-int of type '{}'", names.0);
+                    if user_repeat && message_is(&error, &repeat) {
+                        return Self::type_error(format!(
+                            "unsupported operand type(s) for *=: '{}' and '{}'",
+                            names.0, names.1
+                        ));
+                    }
+                    inplace_error(error, op)
+                });
+            }
         }
         Ok(current)
     }
@@ -1545,17 +1591,7 @@ impl Interp {
                 let left = self.eval(a, f)?;
                 if self.truthy(&left)? == matches!(e, Expr::And(..)) { self.eval(b, f) } else { Ok(left) }
             }
-            Expr::Compare(first, rest) => {
-                let mut left = self.eval(first, f)?;
-                for (op, right) in rest {
-                    let right = self.eval(right, f)?;
-                    if !self.compare(*op, &left, &right)? {
-                        return Ok(Value::Bool(false));
-                    }
-                    left = right;
-                }
-                Ok(Value::Bool(true))
-            }
+            Expr::Compare(first, rest) => self.eval_compare(first, rest, f),
             Expr::IfExp(cond, a, b) => {
                 if self.test(cond, f)? {
                     self.eval(a, f)
@@ -1602,6 +1638,9 @@ impl Interp {
             (Pos, Bool(b)) => Ok(Int(i64::from(b))),
             (Invert, Int(n)) => Ok(Int(!n)),
             (Invert, Bool(b)) => Ok(Int(!i64::from(b))),
+            (Neg | Pos, Value::Dict(dict)) if matches!(dict.borrow().kind, DictKind::Counter) => {
+                super::counter::unary(op == Neg, &dict)
+            }
             (op, other) => {
                 let symbol = match op {
                     Neg => "-",
@@ -2481,14 +2520,16 @@ impl Interp {
     }
 
     pub fn key(value: Value) -> R<Key> {
-        Key::new(value).map_err(|t| Self::type_error(format!("unhashable type: '{t}'")))
+        // CPython words this by context ("cannot use 'list' as a dict key ..."), so the
+        // message is not reproduced.
+        Key::new(value).map_err(|t| Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{t}'")))
     }
 
     pub(super) fn key_ref(value: &Value) -> R<KeyRef<'_>> {
         if is_hashable(value) {
             Ok(KeyRef(value))
         } else {
-            Err(Self::type_error(format!("unhashable type: '{}'", value.type_name())))
+            Err(Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{}'", value.type_name())))
         }
     }
 
@@ -2586,21 +2627,22 @@ impl Interp {
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Rc::from([lhs.as_ref(), rhs.as_ref()].concat()))),
-            (Add, seq @ (Str(_) | List(_) | Tuple(_)), other) => {
-                let name = seq.type_name();
-                Err(Self::type_error(format!("can only concatenate {name} (not \"{}\") to {name}", other.type_name())))
+            (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
+                if !super::classes::is_user(other) && !matches!((op, other), (Mul, Int(_) | Bool(_))) =>
+            {
+                sequence_error(op, &left, &right)
+                    .map_or_else(|| Err(Self::binop_type_error(binop_symbol(op), &left, &right)), Err)
             }
             (Mul, seq @ (Str(_) | List(_) | Tuple(_) | Bytes(_)), n @ (Int(_) | Bool(_)))
-            | (Mul, n @ (Int(_) | Bool(_)), seq @ (Str(_) | List(_) | Tuple(_) | Bytes(_)))
-                if !matches!((seq, n), (Bytes(_), Bool(_))) =>
-            {
+            | (Mul, n @ (Int(_) | Bool(_)), seq @ (Str(_) | List(_) | Tuple(_) | Bytes(_))) => {
                 repeat_sequence(seq, as_int(n))
             }
-            (Mul, Str(_) | List(_) | Tuple(_), other) => {
-                Err(Self::type_error(format!("can't multiply sequence by non-int of type '{}'", other.type_name())))
-            }
+            (Mod, Bytes(_), _) => unsupported("bytes % formatting"),
             (Mod, Str(fmt), _) => super::format::percent_format(self, fmt, &right).map(Value::string),
-            (Div, _, _) if is_path(&left) || matches!(left, Str(_)) && is_path(&right) => {
+            (Div, _, _)
+                if !super::classes::is_user(&right)
+                    && (is_path(&left) || matches!(left, Str(_)) && is_path(&right)) =>
+            {
                 super::modules::path_join(&left, &right)
             }
             (BitOr | BitAnd | Sub | BitXor, Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
@@ -2614,13 +2656,31 @@ impl Interp {
                 };
                 Ok(if matches!(left, FrozenSet(_)) { FrozenSet(Rc::new(result)) } else { Value::set(result) })
             }
-            (BitOr, Dict(lhs), Dict(rhs)) => {
-                let mut map = lhs.borrow().map.clone();
-                map.extend(rhs.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())));
-                Ok(Value::dict(map))
+            (Add | Sub | BitOr | BitAnd, Dict(lhs), Dict(rhs))
+                if super::counter::is_counter(&left) && super::counter::is_counter(&right) =>
+            {
+                super::counter::binop(op, lhs, rhs)
             }
+            (Add | Sub | BitOr | BitAnd | BitXor, Dict(_), Dict(_))
+                if super::counter::is_counter(&left) || super::counter::is_counter(&right) =>
+            {
+                unsupported("Counter operator with another mapping")
+            }
+            (BitOr, Dict(lhs), Dict(rhs)) => {
+                let (lhs, rhs) = (lhs.borrow(), rhs.borrow());
+                let mut map = lhs.map.clone();
+                map.extend(rhs.map.iter().map(|(key, value)| (key.clone(), value.clone())));
+                // A dict subclass on the right takes over through its __ror__.
+                let kind = if matches!(lhs.kind, DictKind::Plain) { rhs.kind.clone() } else { lhs.kind.clone() };
+                Ok(Value::Dict(Rc::new(RefCell::new(super::value::Dict { map, kind }))))
+            }
+            (BitOr, Value::Type(_) | Value::Class(_) | Value::ExcType(_), _)
+            | (BitOr, _, Value::Type(_) | Value::Class(_) | Value::ExcType(_)) => unsupported("type union"),
             _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
                 super::classes::binop(self, op, left, right)
+            }
+            (Mul, other, Str(_) | List(_) | Tuple(_) | Bytes(_)) if !matches!(other, Value::Obj(_)) => {
+                sequence_error(op, &left, &right).map_or_else(|| Err(Self::binop_type_error("*", &left, &right)), Err)
             }
             _ => Err(Self::binop_type_error(binop_symbol(op), &left, &right)),
         }
@@ -2719,6 +2779,31 @@ impl Interp {
         ))
     }
 
+    /// A comparison chain's value: it stops at the first false link and evaluates to it.
+    fn eval_compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)], f: &mut Frame) -> R<Value> {
+        let mut left = self.eval(first, f)?;
+        let mut result = Value::Bool(true);
+        for (op, right) in rest {
+            let right = self.eval(right, f)?;
+            result = self.compare_value(*op, &left, &right)?;
+            if !matches!(result, Value::Bool(true)) && !self.truthy(&result)? {
+                return Ok(result);
+            }
+            left = right;
+        }
+        Ok(result)
+    }
+
+    /// `a op b` as an expression's value: a user class's rich comparison can return anything.
+    fn compare_value(&mut self, op: CmpOp, a: &Value, b: &Value) -> R<Value> {
+        if !matches!(op, CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn)
+            && (super::classes::is_user(a) || super::classes::is_user(b))
+        {
+            return super::classes::rich_compare_value(self, op, a, b);
+        }
+        self.compare(op, a, b).map(Value::Bool)
+    }
+
     pub fn compare(&mut self, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
         match op {
             CmpOp::Eq | CmpOp::Ne => {
@@ -2735,6 +2820,12 @@ impl Interp {
             CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
                 if super::classes::is_user(a) || super::classes::is_user(b) {
                     return super::classes::rich_compare(self, op, a, b);
+                }
+                if let (Value::Dict(x), Value::Dict(y)) = (a, b)
+                    && super::counter::is_counter(a)
+                    && super::counter::is_counter(b)
+                {
+                    return super::counter::compare(op, x, y);
                 }
                 Ok(self.order(a, b, op)?.is_some_and(|order| match op {
                     CmpOp::Lt => order.is_lt(),
@@ -2825,6 +2916,14 @@ impl Interp {
             if let Some(r) = super::classes::call_special(self, container, "__contains__", vec![item.clone()])? {
                 return self.truthy(&r);
             }
+            if !super::classes::has_special(container, "__iter__")
+                && !super::classes::has_special(container, "__getitem__")
+            {
+                return Err(Self::exc_inexact(
+                    ExcKind::TypeError,
+                    format!("argument of type '{}' is not a container or iterable", container.type_name()),
+                ));
+            }
             let it = self.iter_value(container)?;
             return self.iter_contains(&it, item, true);
         }
@@ -2885,11 +2984,17 @@ impl Interp {
                 Ok(s.contains(&key))
             }
             Value::Range(r) => {
-                let Some(needle) = int_like(item) else {
-                    return Ok(false);
-                };
                 let (start, end, step) = **r;
-                Ok(range_contains(start, end, step, needle))
+                match item {
+                    _ if let Some(needle) = int_like(item) => Ok(range_contains(start, end, step, needle)),
+                    // Other values compare against each element: only an integral float can match.
+                    Value::Float(x) => {
+                        Ok(x.fract() == 0.0
+                            && x.to_i64().is_some_and(|needle| range_contains(start, end, step, needle)))
+                    }
+                    Value::Instance(_) | Value::Obj(_) => unsupported("range membership of an object"),
+                    _ => Ok(false),
+                }
             }
             Value::Bytes(b) => match item {
                 Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_ref())),
@@ -2898,7 +3003,8 @@ impl Interp {
                         .map_err(|_| Self::exc(ExcKind::ValueError, "byte must be in range(0, 256)"))?;
                     Ok(b.contains(&byte))
                 }
-                _ => Err(Self::type_error("a bytes-like object is required")),
+                Value::Bool(needle) => Ok(b.contains(&u8::from(*needle))),
+                other => Err(Self::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
             },
             Value::Obj(o) => match &**o {
                 Obj::DictView(ViewKind::Keys, d) => {
@@ -3428,6 +3534,51 @@ fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {
         }
     }
     Ok(result)
+}
+
+/// The error of `+` or `*` with a builtin sequence that cannot take the other operand.
+pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
+    use Value::{Bytes, List, Str, Tuple};
+    let sequence = |value: &Value| matches!(value, Str(_) | List(_) | Tuple(_) | Bytes(_));
+    let message = match (op, left, right) {
+        (BinOp::Add, Bytes(_), other) => format!("can't concat {} to bytes", other.type_name()),
+        (BinOp::Add, Str(_) | List(_) | Tuple(_), other) => {
+            let name = left.type_name();
+            format!("can only concatenate {name} (not \"{}\") to {name}", other.type_name())
+        }
+        (BinOp::Mul, _, _) => {
+            // The sequence on the left repeats when both are sequences.
+            let other = if sequence(left) {
+                right
+            } else if sequence(right) {
+                left
+            } else {
+                return None;
+            };
+            format!("can't multiply sequence by non-int of type '{}'", other.type_name())
+        }
+        _ => return None,
+    };
+    Some(Interp::type_error(message))
+}
+
+fn message_is(error: &Ex, text: &str) -> bool {
+    matches!(error, Ex::Py(exc) if exc.args.borrow().first().is_some_and(|m| matches!(m, Value::Str(m) if **m == *text)))
+}
+
+/// `x op= y` fails with the augmented operator in the message: "for +=:", "for **=:".
+fn inplace_error(error: Ex, op: BinOp) -> Ex {
+    let Ex::Py(exc) = &error else { return error };
+    let prefix = format!("unsupported operand type(s) for {}: ", binop_symbol(op));
+    if exc.kind == ExcKind::TypeError
+        && exc.exact
+        && let Some(Value::Str(message)) = exc.args.borrow().first().cloned()
+        && let Some(rest) = message.strip_prefix(&prefix)
+    {
+        let symbol = if op == BinOp::Pow { "**" } else { binop_symbol(op) };
+        return Interp::type_error(format!("unsupported operand type(s) for {symbol}=: {rest}"));
+    }
+    error
 }
 
 const fn binop_symbol(op: BinOp) -> &'static str {

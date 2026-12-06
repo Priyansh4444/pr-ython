@@ -440,7 +440,8 @@ fn percent_value(
 }
 
 fn next_percent_arg<'a>(items: &mut std::slice::Iter<'a, Value>) -> R<&'a Value> {
-    items.next().ok_or_else(|| Interp::exc(ExcKind::TypeError, "not enough arguments for format string"))
+    // Newer CPythons append the counts to these messages, so they are not reproduced.
+    items.next().ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "not enough arguments for format string"))
 }
 
 pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String> {
@@ -448,7 +449,9 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         Value::Tuple(t) => t.iter(),
         value => std::slice::from_ref(value).iter(),
     };
-    let mapping = matches!(args, Value::Dict(_));
+    // Like CPython, anything subscriptable but a tuple or str counts as a mapping, which
+    // turns off the "not all arguments converted" check.
+    let mapping = matches!(args, Value::Dict(_) | Value::List(_) | Value::Bytes(_) | Value::Range(_));
     let (mut out, mut rest) = (String::new(), fmt);
     while let Some((literal, field)) = rest.split_once('%') {
         out.push_str(literal);
@@ -486,7 +489,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         out.push_str(&percent_value(interp, arg, &spec, ty, position)?);
     }
     if !mapping && items.len() > 0 {
-        return Err(Interp::type_error("not all arguments converted during string formatting"));
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "not all arguments converted during string formatting"));
     }
     out.push_str(rest);
     Ok(out)
