@@ -139,13 +139,19 @@ impl Invocation {
     }
 }
 
+/// Whether one of the first two lines declares an encoding other than UTF-8, as PEP 263
+/// reads it: a comment matching `coding[:=]\s*([-\w.]+)`.
 fn declares_other_encoding(source: &str) -> bool {
     source.lines().take(2).any(|line| {
-        let line = line.trim_start();
-        line.starts_with('#') && line.contains("coding") && {
-            let lower = line.to_ascii_lowercase();
-            !(lower.contains("utf-8") || lower.contains("utf8"))
-        }
+        let Some(comment) = line.trim_start_matches([' ', '\t', '\x0c']).strip_prefix('#') else { return false };
+        comment.match_indices("coding").any(|(at, word)| {
+            let after = comment.get(at.saturating_add(word.len())..).unwrap_or_default();
+            let Some(name) = after.strip_prefix([':', '=']) else { return false };
+            let name = name.trim_start_matches([' ', '\t']);
+            let end = name.find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))).unwrap_or(name.len());
+            let name = name.get(..end).unwrap_or_default().to_ascii_lowercase().replace('_', "-");
+            !matches!(name.as_str(), "utf-8" | "utf8")
+        })
     })
 }
 

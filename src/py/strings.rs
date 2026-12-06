@@ -421,7 +421,7 @@ fn encoding_args(args: &[Value], mut kw: Kw, name: &str) -> R<(Option<Value>, Op
     Ok((encoding, errors))
 }
 
-fn encode(s: &str, encoding: Option<Value>) -> R<Value> {
+pub fn encode(s: &str, encoding: Option<Value>) -> R<Value> {
     let encoding = match encoding {
         None => return Ok(Value::Bytes(Rc::from(s.as_bytes()))),
         Some(Value::Str(e)) => e.to_ascii_lowercase().replace('_', "-"),

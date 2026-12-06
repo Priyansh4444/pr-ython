@@ -66,13 +66,12 @@ impl Entry {
 }
 
 thread_local! {
-    static CACHE: RefCell<(Vec<Entry>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_entry<T>(text: &Rc<str>, read: impl FnOnce(&Entry) -> T) -> T {
     CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let (entries, next) = &mut *cache;
+        let mut entries = cache.borrow_mut();
         if let Some(entry) = entries.iter().find(|entry| Rc::ptr_eq(&entry.text, text)) {
             return read(entry);
         }
@@ -80,10 +79,12 @@ fn with_entry<T>(text: &Rc<str>, read: impl FnOnce(&Entry) -> T) -> T {
         let result = read(&entry);
         if entries.len() < SLOTS {
             entries.push(entry);
-        } else if let Some(slot) = entries.get_mut(*next) {
+        } else if let Some(slot) = entries.iter_mut().min_by_key(|entry| entry.text.len()) {
+            // The shortest string is the cheapest to index again. Slices of a long string
+            // (`for m in ...: r = s[a:b]; len(r)`) then churn the short slots while the
+            // long string keeps its index.
             *slot = entry;
         }
-        *next = next.wrapping_add(1).checked_rem(SLOTS).unwrap_or(0);
         result
     })
 }

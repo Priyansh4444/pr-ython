@@ -103,6 +103,8 @@ pub enum Iter {
     Walk(Box<super::modules::WalkState>),
     /// `re.finditer`, matching as it goes.
     Regex(Box<super::re::Scan>),
+    /// `Path.glob` under `**`, walking as it goes.
+    Glob(Box<super::fs::GlobWalk>),
     /// A user object implementing `__next__`.
     User(Value),
     Running,
@@ -385,6 +387,8 @@ pub struct Interp {
     pub native: Option<Box<super::native::Jit>>,
     /// The generator behind the `random` module's functions, seeded on first use.
     pub rng: Option<Box<super::random::Mt>>,
+    /// Files opened for reading whose rest is read on demand.
+    lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
 }
 
 enum Effects {
@@ -413,6 +417,7 @@ impl Interp {
             stdin_buffer: None,
             native: None,
             rng: None,
+            lazy_files: Vec::new(),
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -436,14 +441,30 @@ impl Interp {
 
     /// Mark the point after which a `CPython` re-run would repeat side effects.
     /// Fails, handing the program to `CPython`, when a side effect may not happen natively now.
-    fn may_commit(&self) -> R<()> {
+    fn may_commit(&mut self) -> R<()> {
         if let Some(reason) = super::value::unreproducible() {
             return unsupported(reason);
         }
         if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
+        // Whatever a partly read file holds must be known before the first effect: a decoding
+        // problem found later could no longer go to CPython.
+        for file in std::mem::take(&mut self.lazy_files) {
+            if let Some(obj) = file.upgrade()
+                && let super::objects::Obj::File(file) = &*obj
+            {
+                let mut file = file.try_borrow_mut().map_err(|_| Ex::Unsupported("file in use".into()))?;
+                super::fs::load_rest(&mut file)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Remembers a file whose rest is read on demand, to read it in full before an effect.
+    pub fn track_lazy_file(&mut self, obj: &Rc<super::objects::Obj>) {
+        self.lazy_files.retain(|file| file.strong_count() > 0);
+        self.lazy_files.push(Rc::downgrade(obj));
     }
 
     pub fn commit(&mut self) -> R<()> {
@@ -2276,10 +2297,14 @@ impl Interp {
 
     pub fn next(&mut self, it: &Value) -> R<Option<Value>> {
         let Value::Iter(cell) = it else {
-            if let Value::Obj(obj) = it
-                && super::csv::is_reader(it)
-            {
-                return super::csv::next(self, obj);
+            if let Value::Obj(obj) = it {
+                if super::csv::is_reader(it) {
+                    return super::csv::next(self, obj);
+                }
+                // A file is its own iterator.
+                if matches!(&**obj, Obj::File(_)) {
+                    return super::modules::file_readline(obj);
+                }
             }
             return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
         };
@@ -2386,6 +2411,7 @@ impl Interp {
             Iter::Lines(obj) => super::modules::file_readline(obj),
             Iter::Csv(obj) => super::csv::next(self, obj),
             Iter::Regex(scan) => scan.next_value(),
+            Iter::Glob(walk) => walk.next_value(),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
@@ -2498,7 +2524,8 @@ impl Interp {
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) if super::classes::contains_user_objects(value, 0) => {
                 self.repr(value)
             }
-            Value::Bytes(_) => unsupported("str() of bytes emits BytesWarning-sensitive text"),
+            // Only `python -b` warns here, and that flag (like PYTHONWARNINGS) goes to CPython.
+            Value::Bytes(_) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
         }

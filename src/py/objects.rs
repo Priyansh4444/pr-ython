@@ -64,9 +64,11 @@ pub struct FileObj {
     pub binary: bool,
     pub line_end: LineEnd,
     pub reading: bool,
-    /// Entire contents for read mode, consumed from `pos`.
+    /// Contents read so far in read mode, consumed from `pos`.
     pub data: Vec<u8>,
     pub pos: usize,
+    /// The unread rest of a large file opened for reading before any side effect.
+    pub rest: Option<Box<super::fs::Unread>>,
     pub writer: Option<std::io::BufWriter<std::fs::File>>,
     pub closed: bool,
 }

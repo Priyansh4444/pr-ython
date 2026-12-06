@@ -548,7 +548,8 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
             Err(error) => Err(error),
         };
     }
-    if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) {
+    let file = matches!(source, Value::Obj(obj) if matches!(&**obj, Obj::File(_)));
+    if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
         return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
     interp.next(source)?.or_else(|| default.cloned()).ok_or_else(stop_iteration)
@@ -1202,21 +1203,23 @@ fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
 fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option<&Value>) -> R<Value> {
     let bytes = match (source, encoding) {
         (None, _) => Rc::from([]),
-        (Some(Value::Str(s)), Some(_)) => Rc::from(s.as_bytes()),
+        (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone())),
         (Some(Value::Int(n)), None) => {
             let len = usize::try_from((*n).max(0)).map_err(|_| integer_overflow())?;
             Rc::from(vec![0u8; len])
         }
         (Some(Value::Bytes(bytes)), None) => bytes.clone(),
-        (Some(value @ (Value::List(_) | Value::Tuple(_))), None) => {
-            let bytes = interp.collect_values(value)?.into_iter().map(|item| {
-                if let Value::Int(n) = item
-                    && let Ok(byte) = u8::try_from(n)
-                {
-                    Ok(byte)
-                } else {
-                    Err(Interp::exc(ExcKind::ValueError, "bytes must be in range(0, 256)"))
+        (Some(value @ (Value::List(_) | Value::Tuple(_) | Value::Range(_) | Value::Iter(_))), None) => {
+            let bytes = interp.collect_values(value)?.into_iter().map(|item| match item {
+                Value::Int(n) => {
+                    u8::try_from(n).map_err(|_| Interp::exc(ExcKind::ValueError, "bytes must be in range(0, 256)"))
                 }
+                Value::Bool(b) => Ok(u8::from(b)),
+                Value::Instance(_) => unsupported("__index__ on an instance"),
+                other => Err(Interp::type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name()
+                ))),
             });
             Rc::from(bytes.collect::<R<Vec<_>>>()?)
         }

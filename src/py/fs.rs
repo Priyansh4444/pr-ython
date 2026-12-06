@@ -387,10 +387,23 @@ pub fn open_path(
         reading: kind == b'r',
         data: Vec::new(),
         pos: 0,
+        rest: None,
         writer: None,
         closed: false,
     };
     if kind == b'r' {
+        // Before any side effect, a large file is read as far as the program asks: a
+        // `read(200)` of a 50 MB file then costs what it does in CPython.
+        if !interp.out.committed()
+            && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > LAZY_SIZE)
+            && let Some((data, rest)) = open_lazily(path, binary, errors.clone(), translate)?
+        {
+            obj.data = data;
+            obj.rest = Some(rest);
+            let obj = Rc::new(Obj::File(RefCell::new(obj)));
+            interp.track_lazy_file(&obj);
+            return Ok(Value::Obj(obj));
+        }
         let data = read_file(interp, path)?;
         obj.data = if binary { data } else { decode_text(data, errors.as_deref(), translate)?.into_bytes() };
     } else {
@@ -406,8 +419,70 @@ pub fn open_path(
     Ok(Value::Obj(Rc::new(Obj::File(RefCell::new(obj)))))
 }
 
+/// Bytes read from a large file before anything else is read.
+const PEEK: u64 = 64 << 10;
+/// Files larger than this are read on demand.
+const LAZY_SIZE: u64 = 2 * PEEK;
+
+/// The part of a file not read yet, and how to decode it.
+#[derive(Debug)]
+pub struct Unread {
+    file: fs::File,
+    /// Bytes read but not decoded: an incomplete character, or a carriage return that may
+    /// begin a line break.
+    raw: Vec<u8>,
+    binary: bool,
+    errors: Option<Rc<str>>,
+    translate: bool,
+}
+
+/// The first `PEEK` bytes of `path`, decoded up to a point where decoding the rest separately
+/// gives the same text as decoding the whole file, or `None` to read it all now.
+fn open_lazily(
+    path: &str,
+    binary: bool,
+    errors: Option<Rc<str>>,
+    translate: bool,
+) -> R<Option<(Vec<u8>, Box<Unread>)>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| Interp::os_error(&e, path))?;
+    let mut head = Vec::new();
+    (&file).take(PEEK).read_to_end(&mut head).map_err(|e| Interp::os_error(&e, path))?;
+    let mut cut = head.len();
+    if !binary {
+        cut = simdutf8::compat::from_utf8(&head).map_or_else(|e| e.valid_up_to(), |_| head.len());
+        if head.len().saturating_sub(cut) > 3 {
+            return Ok(None);
+        }
+        if translate && cut > 0 && head.get(cut.saturating_sub(1)) == Some(&b'\r') {
+            cut = cut.saturating_sub(1);
+        }
+    }
+    let raw = head.split_off(cut);
+    let data = if binary { head } else { decode_text(head, errors.as_deref(), translate)?.into_bytes() };
+    Ok(Some((data, Box::new(Unread { file, raw, binary, errors, translate }))))
+}
+
+/// Reads and decodes the rest of a lazily opened file.
+pub fn load_rest(file: &mut FileObj) -> R<()> {
+    let Some(mut rest) = file.rest.take() else { return Ok(()) };
+    let path = file.path.clone();
+    let mut raw = std::mem::take(&mut rest.raw);
+    rest.file.read_to_end(&mut raw).map_err(|e| Interp::os_error(&e, &path))?;
+    if rest.binary {
+        file.data.extend_from_slice(&raw);
+    } else {
+        file.data.extend_from_slice(decode_text(raw, rest.errors.as_deref(), rest.translate)?.as_bytes());
+    }
+    Ok(())
+}
+
 pub fn close_file(file: &mut FileObj) -> std::io::Result<()> {
     file.closed = true;
+    file.rest = None;
     if let Some(mut writer) = file.writer.take() {
         writer.flush()?;
     }
@@ -472,13 +547,20 @@ fn file_line_len(line_end: LineEnd, data: &[u8]) -> usize {
     }
 }
 
-fn remaining_file(file: &FileObj) -> R<&[u8]> {
+fn remaining_file(file: &mut FileObj) -> R<&[u8]> {
+    load_rest(file)?;
     file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))
 }
 
-fn read_file_slice(file: &mut FileObj, limit: impl FnOnce(&[u8]) -> usize) -> R<&[u8]> {
+fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> usize) -> R<&[u8]> {
     let rest = file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
-    let length = limit(rest);
+    let mut length = limit(rest);
+    if length == rest.len() && file.rest.is_some() {
+        // The read reaches the end of what was read so far, so it may need more.
+        load_rest(file)?;
+        length = limit(file.data.get(file.pos..).unwrap_or_default());
+    }
+    let rest = file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
     let bytes = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid file read length".into()))?;
     file.pos = file.pos.saturating_add(length);
     Ok(bytes)
@@ -518,7 +600,7 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
             let binary = file.binary;
             let line_end = file.line_end;
             if name == "readlines" {
-                let mut rest = remaining_file(&file)?;
+                let mut rest = remaining_file(&mut file)?;
                 let mut lines = Vec::new();
                 while !rest.is_empty() {
                     let (line, tail) = rest.split_at(file_line_len(line_end, rest));
@@ -874,7 +956,7 @@ fn path_iter(root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         }
         let pattern = one_path(args, name)?;
         let pattern = if name == "rglob" { join_raw("**", &pattern) } else { pattern };
-        Vec::from_iter(path_glob(root, &pattern)?.into_iter().map(path_obj))
+        return Ok(Interp::make_iter(path_glob_iter(root, &pattern)?));
     };
     Ok(Interp::make_iter(Iter::Values(items.into_iter())))
 }
@@ -1025,16 +1107,81 @@ fn glob_class(pattern: &str) -> Option<(String, &str)> {
     Some((class, rest))
 }
 
+/// A compiled fnmatch pattern. Compiled patterns are kept, as `CPython` caches them, because
+/// a recursive glob matches the same part in every directory it visits.
 fn glob_matcher(pattern: &str, kind: &str) -> R<regex::Regex> {
-    regex::Regex::new(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))
+    thread_local! {
+        static MATCHERS: RefCell<std::collections::HashMap<String, regex::Regex>> = RefCell::default();
+    }
+    if let Some(regex) = MATCHERS.with_borrow(|cache| cache.get(pattern).cloned()) {
+        return Ok(regex);
+    }
+    let regex = regex::Regex::new(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
+    MATCHERS.with_borrow_mut(|cache| {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), regex.clone());
+    });
+    Ok(regex)
 }
 
 pub fn fnmatch(name: &str, pattern: &str) -> R<bool> {
     Ok(glob_matcher(pattern, "fnmatch")?.is_match(name))
 }
 
+/// What `Path.glob` does to each selected path before yielding it.
+#[derive(Debug)]
+struct GlobOutput {
+    strip_dot: bool,
+    trailing_slash: bool,
+    trim_recursive: bool,
+    anchor_len: usize,
+}
+
+impl GlobOutput {
+    fn finish(&self, mut path: String) -> R<String> {
+        if self.strip_dot {
+            path = path.strip_prefix("./").ok_or_else(|| Ex::Unsupported("invalid glob path".into()))?.to_string();
+        }
+        if self.trailing_slash || (self.trim_recursive && path.len() > self.anchor_len && path.ends_with('/')) {
+            path.pop();
+        }
+        if path.is_empty() {
+            // Path('') is the current directory.
+            path.push('.');
+        }
+        Ok(path)
+    }
+}
+
+/// A `Path.glob` that starts with `**`, walked one directory at a time as `CPython`'s
+/// generators do, so a loop that stops early does not walk the whole tree.
+#[derive(Debug)]
+pub struct GlobWalk {
+    rest: Vec<String>,
+    stack: Vec<String>,
+    queue: std::collections::VecDeque<String>,
+    output: GlobOutput,
+}
+
+impl GlobWalk {
+    pub fn next_value(&mut self) -> R<Option<Value>> {
+        loop {
+            if let Some(path) = self.queue.pop_front() {
+                return Ok(Some(path_obj(Rc::from(self.output.finish(path)?))));
+            }
+            let Some(dir) = self.stack.pop() else { return Ok(None) };
+            let rest: Vec<&str> = self.rest.iter().map(String::as_str).collect();
+            let mut found = Vec::new();
+            recursive_step(&rest, &dir, &mut found, &mut self.stack)?;
+            self.queue.extend(found);
+        }
+    }
+}
+
 /// Port of `CPython` 3.15's `_GlobberBase` for pathlib, including its traversal order.
-pub fn path_glob(root: &str, pattern: &str) -> R<Vec<String>> {
+fn glob_parts(pattern: &str) -> R<(Vec<&str>, GlobOutput)> {
     if pattern.starts_with('/') {
         return Err(Interp::exc(ExcKind::NotImplementedError, "Non-relative patterns are unsupported"));
     }
@@ -1050,19 +1197,30 @@ pub fn path_glob(root: &str, pattern: &str) -> R<Vec<String>> {
         parts.push("");
     }
     let trim_recursive = parts.last() == Some(&"**");
-    let start = if root.is_empty() { "/".into() } else { os_join(root, "") };
+    Ok((parts, GlobOutput { strip_dot: false, trailing_slash, trim_recursive, anchor_len: 0 }))
+}
+
+fn glob_start(root: &str) -> String {
+    if root.is_empty() { "/".into() } else { os_join(root, "") }
+}
+
+fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
+    let (parts, mut output) = glob_parts(pattern)?;
+    output.strip_dot = root == ".";
+    output.anchor_len = anchor(root).len();
+    let start = glob_start(root);
+    if parts.first() == Some(&"**") {
+        let rest: Vec<String> = parts.iter().skip_while(|p| **p == "**").map(|p| (*p).to_string()).collect();
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let mut first = Vec::new();
+        select(&rest_refs, &start, false, &mut first)?;
+        let walk = GlobWalk { rest, stack: vec![start], queue: first.into(), output };
+        return Ok(Iter::Glob(Box::new(walk)));
+    }
     let mut out = Vec::new();
     select(&parts, &start, false, &mut out)?;
-    let anchor_len = anchor(root).len();
-    for path in &mut out {
-        if root == "." {
-            *path = path.strip_prefix("./").ok_or_else(|| Ex::Unsupported("invalid glob path".into()))?.to_string();
-        }
-        if trailing_slash || (trim_recursive && path.len() > anchor_len && path.ends_with('/')) {
-            path.pop();
-        }
-    }
-    Ok(out)
+    let items = out.into_iter().map(|path| Ok(path_obj(Rc::from(output.finish(path)?)))).collect::<R<Vec<_>>>()?;
+    Ok(Iter::Values(items.into_iter()))
 }
 
 fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
@@ -1114,18 +1272,24 @@ fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<Strin
     select(rest, path, exists, out)?;
     let mut stack = vec![path.to_string()];
     while let Some(dir) = stack.pop() {
-        for entry in scandir(&dir)? {
-            if rest.is_empty() || entry.is_dir_nofollow {
-                let mut child = os_join(&dir, &entry.name);
-                if rest.is_empty() {
-                    out.push(child.clone());
-                } else {
-                    child.push('/');
-                    select(rest, &child, true, out)?;
-                }
-                if entry.is_dir_nofollow {
-                    stack.push(child);
-                }
+        recursive_step(rest, &dir, out, &mut stack)?;
+    }
+    Ok(())
+}
+
+/// One directory of a `**` walk: its matches, and its subdirectories pushed to walk next.
+fn recursive_step(rest: &[&str], dir: &str, out: &mut Vec<String>, stack: &mut Vec<String>) -> R<()> {
+    for entry in scandir(dir)? {
+        if rest.is_empty() || entry.is_dir_nofollow {
+            let mut child = os_join(dir, &entry.name);
+            if rest.is_empty() {
+                out.push(child.clone());
+            } else {
+                child.push('/');
+                select(rest, &child, true, out)?;
+            }
+            if entry.is_dir_nofollow {
+                stack.push(child);
             }
         }
     }
