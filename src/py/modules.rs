@@ -196,10 +196,21 @@ stdlib! { interp;
     "__future__" => [] { "annotations" => Value::Builtin("__future__.feature"), },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
+    "shlex" => [quote, split, join],
+    "difflib" => [unified_diff],
 }
 
 pub fn import(_interp: &Interp, name: &str) -> R<Value> {
     module_static(name).map_or_else(|| unsupported(format!("import {name}")), |m| Ok(Value::Module(m)))
+}
+
+/// `__import__(name)` returns the top-level package, as `import a.b` binds `a`.
+pub fn dynamic_import(name: &str) -> R<Value> {
+    let top = name.split('.').next().unwrap_or(name);
+    match (module_static(name), module_static(top)) {
+        (Some(_), Some(top)) => Ok(Value::Module(top)),
+        _ => unsupported(format!("import {name}")),
+    }
 }
 
 pub fn import_from(interp: &Interp, module: &Value, module_name: &str, attr: &str) -> R<Value> {
@@ -325,6 +336,8 @@ fn module_function(
         "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
         "tempfile" => super::tempfile::function(interp, func, args, kw),
+        "shlex" => super::strings::shlex_function(interp, func, args, kw),
+        "difflib" => super::difflib::function(interp, func, args, kw),
         _ => unsupported(name),
     }
 }

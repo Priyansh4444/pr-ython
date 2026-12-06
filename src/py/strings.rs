@@ -829,3 +829,128 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
         _ => no_method(interp, &Value::Bytes(b.clone()), name),
     }
 }
+
+// ------------------------------------------------------------------ shlex
+
+/// `shlex.quote`: unchanged when every character is safe, else single-quoted.
+fn shlex_quote(text: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "%+,-./:=@_".contains(c);
+    if text.is_empty() {
+        return "''".into();
+    }
+    if text.chars().all(safe) {
+        return text.into();
+    }
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+/// `shlex.split` in POSIX mode with whitespace splitting: `shlex.shlex.read_token` without the
+/// states those settings make unreachable.
+fn shlex_split(text: &str, comments: bool) -> R<Vec<String>> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Space,
+        Word,
+        Quote(char),
+        /// After a backslash, in a word (`None`) or in double quotes.
+        Escape(Option<char>),
+    }
+    let whitespace = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let mut chars = text.chars();
+    let mut tokens = Vec::new();
+    loop {
+        let (mut token, mut quoted, mut state) = (String::new(), false, State::Space);
+        loop {
+            let next = chars.next();
+            match (state, next) {
+                (State::Space | State::Word, None) => break,
+                (State::Space, Some(c)) if whitespace(c) => {}
+                (State::Word, Some(c)) if whitespace(c) => break,
+                (State::Space | State::Word, Some('#')) if comments => {
+                    chars.by_ref().find(|&c| c == '\n');
+                    if matches!(state, State::Word) {
+                        break;
+                    }
+                }
+                (State::Space | State::Word, Some('\\')) => state = State::Escape(None),
+                (State::Space | State::Word, Some(q @ ('\'' | '"'))) => state = State::Quote(q),
+                (State::Space | State::Word, Some(c)) => {
+                    token.push(c);
+                    state = State::Word;
+                }
+                (State::Quote(_), None) => return Err(Interp::exc(ExcKind::ValueError, "No closing quotation")),
+                (State::Quote(q), Some(c)) if c == q => {
+                    quoted = true;
+                    state = State::Word;
+                }
+                (State::Quote('"'), Some('\\')) => {
+                    quoted = true;
+                    state = State::Escape(Some('"'));
+                }
+                (State::Quote(_), Some(c)) => {
+                    quoted = true;
+                    token.push(c);
+                }
+                (State::Escape(_), None) => return Err(Interp::exc(ExcKind::ValueError, "No escaped character")),
+                (State::Escape(within), Some(c)) => {
+                    // Inside quotes, only the quote and the backslash can be escaped.
+                    if within.is_some_and(|q| c != q && c != '\\') {
+                        token.push('\\');
+                    }
+                    token.push(c);
+                    state = within.map_or(State::Word, State::Quote);
+                }
+            }
+        }
+        if token.is_empty() && !quoted {
+            return Ok(tokens);
+        }
+        tokens.push(token);
+    }
+}
+
+pub fn shlex_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    match name {
+        "quote" => {
+            no_kw(&kw, name)?;
+            let [value] = args.as_slice() else { return unsupported("shlex.quote arguments") };
+            match value {
+                _ if !value.truthy() => Ok(Value::str("''")),
+                Value::Str(text) => Ok(Value::string(shlex_quote(text))),
+                // The message differs between CPython versions.
+                other => Err(Interp::exc_inexact(
+                    ExcKind::TypeError,
+                    format!("expected string object, got '{}'", other.type_name()),
+                )),
+            }
+        }
+        "join" => {
+            no_kw(&kw, name)?;
+            let [items] = args.as_slice() else { return unsupported("shlex.join arguments") };
+            let mut parts = Vec::new();
+            for item in interp.collect_values(items)? {
+                parts.push(match &item {
+                    _ if !item.truthy() => "''".to_owned(),
+                    Value::Str(text) => shlex_quote(text),
+                    _ => return unsupported("shlex.join of a non-str"),
+                });
+            }
+            Ok(Value::string(parts.join(" ")))
+        }
+        "split" => {
+            let mut args = args.into_iter();
+            let text = args.next().or_else(|| take_kw(&mut kw, "s"));
+            let comments = args.next().or_else(|| take_kw(&mut kw, "comments")).is_some_and(|v| v.truthy());
+            let posix = args.next().or_else(|| take_kw(&mut kw, "posix")).is_none_or(|v| v.truthy());
+            no_kw(&kw, name)?;
+            match text {
+                Some(Value::Str(text)) if posix && args.next().is_none() => {
+                    Ok(Value::list(shlex_split(&text, comments)?.into_iter().map(Value::string).collect()))
+                }
+                Some(Value::None) => Err(Interp::exc(ExcKind::ValueError, "s argument must not be None")),
+                _ => unsupported("shlex.split arguments"),
+            }
+        }
+        _ => unsupported(format!("shlex.{name}")),
+    }
+}

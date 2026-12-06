@@ -643,6 +643,13 @@ impl<'a> Resolver<'a> {
             }
             Expr::Lambda(def) => return self.function(def),
             Expr::Comp(comp) => return self.comprehension(comp),
+            // __import__("name") checks like `import name`.
+            Expr::Call(func, args)
+                if matches!(&**func, Expr::Name(name) if &*name.id == "__import__")
+                    && let [Arg::Pos(Expr::Const(super::value::Value::Str(module)))] = args.as_slice() =>
+            {
+                self.imports.push(Import { module: module.clone(), member: None });
+            }
             _ => {}
         }
         visit_children(expr, &mut |child| self.expr(child))

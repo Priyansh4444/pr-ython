@@ -183,6 +183,14 @@ builtin_functions! {
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
     "getattr" | "hasattr" | "setattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
+    "__import__" => {
+        no_kw(&kw, name)?;
+        match args.as_slice() {
+            // The static check vetted literal names; other names could be shadowed by local files.
+            [Value::Str(module)] => super::modules::dynamic_import(module),
+            _ => unsupported("__import__ with a computed name or extra arguments"),
+        }
+    },
     "repr" | "ascii" | "format" | "len" | "type" | "callable" | "isinstance" | "issubclass" => {
         inspect_value(interp, name, &args, &kw)
     },

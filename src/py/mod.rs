@@ -6,6 +6,7 @@ mod builtins;
 mod classes;
 mod counter;
 mod csv;
+mod difflib;
 mod format;
 mod fs;
 mod interp;
