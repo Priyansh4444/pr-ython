@@ -589,6 +589,7 @@ impl Parser {
             kwarg: None,
             body: Vec::new(),
             scope: ScopeInfo::default(),
+            native_calls: std::cell::Cell::new(0),
         };
         let mut keyword_only = false;
         let mut seen_default = false;

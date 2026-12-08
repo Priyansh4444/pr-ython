@@ -1230,6 +1230,22 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(V { v: value, ty })
     }
 
+    /// The arguments of a positional call, then the literal defaults of parameters it leaves out.
+    fn call_args(&mut self, callee: &Callee, args: &[Arg]) -> Res<Vec<V>> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let Arg::Pos(e) = arg else { return Err(Reject) };
+            values.push(self.expr(e)?);
+        }
+        if let Callee::Func(def) = callee {
+            for param in super::analyze::literal_defaults(def, values.len())? {
+                let Some(default) = &param.default else { return Err(Reject) };
+                values.push(self.expr(default)?);
+            }
+        }
+        Ok(values)
+    }
+
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
         if let [Arg::Pos(target)] = args
             && self.sh.world.is_len(f)
@@ -1238,13 +1254,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             self.present(slot)?;
             return Ok(V { v: self.cell(slot, |c| c.len)?, ty: Ty::Int });
         }
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let Arg::Pos(e) = arg else { return Err(Reject) };
-            values.push(self.expr(e)?);
-        }
-        let tys: Vec<Ty> = values.iter().map(|v| v.ty).collect();
         let (callee, _) = self.sh.world.callee(f)?;
+        let values = self.call_args(&callee, args)?;
+        let tys: Vec<Ty> = values.iter().map(|v| v.ty).collect();
         match callee {
             Callee::Func(def) => {
                 let i = *self.sh.session.index.get(&(addr(&*def), tys)).ok_or(Reject)?;

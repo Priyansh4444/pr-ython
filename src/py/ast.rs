@@ -138,6 +138,9 @@ pub struct FuncDef {
     pub kwarg: Option<Name>,
     pub body: Vec<Stmt>,
     pub scope: ScopeInfo,
+    /// Calls seen by the native tier, or `u32::MAX` once compiling it failed: functions are
+    /// nearly always called with one signature, so one failure stops the attempts.
+    pub native_calls: std::cell::Cell<u32>,
 }
 
 #[derive(Debug)]

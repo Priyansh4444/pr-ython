@@ -1,12 +1,30 @@
 //! Native runtime for a Python subset. Anything outside the subset falls back to `CPython`
 //! before the first externally visible side effect.
 
+/// Records an operation for type feedback when built with `--features feedback`.
+macro_rules! feedback {
+    ($($arg:tt)*) => {
+        #[cfg(feature = "feedback")]
+        super::feedback::record(format_args!($($arg)*));
+    };
+}
+
+/// The shape of a value, for `feedback!` (which drops its arguments in other builds).
+#[cfg(feature = "feedback")]
+macro_rules! shape {
+    ($value:expr) => {
+        super::feedback::shape($value)
+    };
+}
+
 mod ast;
 mod builtins;
 mod classes;
 mod counter;
 mod csv;
 mod difflib;
+#[cfg(feature = "feedback")]
+mod feedback;
 mod format;
 mod fs;
 mod interp;
@@ -294,6 +312,8 @@ fn run_inner(request: Request) -> Outcome {
         }
     };
     interp.finalize();
+    #[cfg(feature = "feedback")]
+    feedback::dump();
     interp.out.finish();
     let code = if interp.out.broken_pipe {
         let _ = std::io::Write::write_all(

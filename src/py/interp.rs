@@ -900,6 +900,7 @@ impl Interp {
     }
 
     fn for_stmt(&mut self, target: &Expr, iterable: &Value, body: &[Stmt], orelse: &[Stmt], f: &mut Frame) -> R<Flow> {
+        feedback!("for {}", shape!(iterable));
         let mut it = self.cursor(iterable)?;
         self.for_items(target, |this| it.next(this), body, orelse, f)
     }
@@ -1597,6 +1598,7 @@ impl Interp {
             Expr::Bin(op, a, b) => {
                 let a = self.eval(a, f)?;
                 let b = self.eval(b, f)?;
+                feedback!("binop {op:?} {} {}", shape!(&a), shape!(&b));
                 match (op, a, b) {
                     (BinOp::Add, Value::Int(a), Value::Int(b)) => {
                         a.checked_add(b).map(Value::Int).ok_or_else(integer_overflow)
@@ -1831,6 +1833,7 @@ impl Interp {
                 return super::builtins::method_result(name, result);
             }
             let receiver = self.eval(obj, f)?;
+            feedback!("method {}.{name}", shape!(&receiver));
             if let Value::Str(text) = &receiver {
                 let mut pos = SmallVec::<[Value; 2]>::new();
                 if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
@@ -1942,6 +1945,13 @@ impl Interp {
     }
 
     pub fn call(&mut self, callee: Value, mut args: Vec<Value>, kwargs: Keywords) -> R<Value> {
+        feedback!(
+            "call {}",
+            match &callee {
+                Value::Builtin(name) => name,
+                other => other.type_name(),
+            }
+        );
         match callee {
             Value::Func(func) => self.call_function(&func, args, kwargs),
             Value::Builtin(name) => super::builtins::call_builtin(self, name, args, kwargs),
@@ -2812,6 +2822,7 @@ impl Interp {
         let mut result = Value::Bool(true);
         for (op, right) in rest {
             let right = self.eval(right, f)?;
+            feedback!("compare {op:?} {} {}", shape!(&left), shape!(&right));
             result = self.compare_value(*op, &left, &right)?;
             if !matches!(result, Value::Bool(true)) && !self.truthy(&result)? {
                 return Ok(result);
@@ -3059,6 +3070,7 @@ impl Interp {
     // -------------------------------------------------------------- subscripts
 
     pub fn get_item(&mut self, obj: &Value, index: &Value) -> R<Value> {
+        feedback!("subscript {} {}", shape!(obj), shape!(index));
         if let Value::Instance(_) = obj {
             return super::classes::call_special(self, obj, "__getitem__", vec![index.clone()])?
                 .ok_or_else(|| Self::type_error(format!("'{}' object is not subscriptable", obj.type_name())));
@@ -3273,6 +3285,7 @@ impl Interp {
     }
 
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {
+        feedback!("attr {}.{name}", obj.type_name());
         match obj {
             Value::Module(m) => super::modules::module_attr(self, m, name),
             Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),

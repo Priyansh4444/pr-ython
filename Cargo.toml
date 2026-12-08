@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.97"
 description = "Drop-in python/python3 launcher that runs a Python subset natively with CPython fallback"
 
+[features]
+# Count operand shapes per operation; see src/py/feedback.rs.
+feedback = []
+
 [dependencies]
 libc = "0.2.191"
 memchr = "2.8.3"

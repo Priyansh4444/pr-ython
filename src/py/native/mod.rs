@@ -15,10 +15,15 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module as _;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
+/// Argument types of a call, kept inline for the usual handful of parameters.
+type Signature = SmallVec<[Ty; 8]>;
+/// A signature a function was compiled for, with its code or `None` if it would not compile.
+type Tried = (Signature, Option<Rc<FnEntry>>);
 
 /// Loop iterations interpreted before compiling the rest of the loop.
 const HOT_LOOP: u32 = 200;
@@ -26,6 +31,8 @@ const HOT_LOOP: u32 = 200;
 const LONG_LOOP: u32 = 2000;
 /// Calls interpreted before compiling a function.
 const HOT_CALLS: u32 = 50;
+/// `FuncDef::native_calls` of a function the native tier could not compile.
+const REJECTED: u32 = u32::MAX;
 
 pub const OPS: [BinOp; 13] = [
     BinOp::Add,
@@ -312,10 +319,10 @@ enum Root<'a> {
 pub struct Jit {
     module: Option<JITModule>,
     known: analyze::KnownMap,
-    entries: HashMap<(usize, Vec<Ty>), Option<Rc<FnEntry>>>,
+    /// Per function: each argument signature tried.
+    entries: HashMap<usize, Vec<Tried>>,
     /// Compiled versions of each loop, and how many compilations were attempted.
     loops: HashMap<usize, (Vec<Rc<Region>>, u32)>,
-    calls: HashMap<usize, u32>,
     /// Hot executions of short loops, which compile once they recur.
     visits: HashMap<usize, u32>,
     consts: Rc<[bool]>,
@@ -331,7 +338,6 @@ impl Jit {
             known: analyze::KnownMap::new(),
             entries: HashMap::default(),
             loops: HashMap::default(),
-            calls: HashMap::default(),
             visits: HashMap::default(),
             consts: analyze::constant_globals(module, globals).into(),
             keep: Vec::new(),
@@ -608,30 +614,43 @@ pub fn run_loop(
 
 /// Calls `func` natively once it is hot. `None` means the interpreter should run it.
 pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Value>> {
-    let jit = interp.native.as_mut()?;
-    let def = addr(&*func.def);
-    let count = jit.calls.entry(def).or_insert(0);
-    if *count < HOT_CALLS {
-        *count = count.saturating_add(1);
+    let calls = func.def.native_calls.get();
+    if calls < HOT_CALLS {
+        func.def.native_calls.set(calls.saturating_add(1));
         return None;
     }
-    let sig: Vec<Ty> = args.iter().map(Ty::of).collect::<Option<_>>()?;
-    let key = (def, sig);
-    let entry = if let Some(entry) = jit.entries.get(&key) {
+    if calls == REJECTED {
+        return None;
+    }
+    let jit = interp.native.as_mut()?;
+    let def = addr(&*func.def);
+    // Parameters the call leaves out take their numeric default values.
+    let missing = func.defaults.get(args.len()..).unwrap_or_default();
+    let mut values: SmallVec<[&Value; 8]> = args.iter().collect();
+    for default in missing {
+        values.push(default.as_ref().filter(|v| Ty::of(v).is_some())?);
+    }
+    let sig: Signature = values.iter().map(|v| Ty::of(v)).collect::<Option<_>>()?;
+    let known = jit.entries.get(&def).and_then(|tried| tried.iter().find(|(s, _)| *s == sig));
+    let entry = if let Some((_, entry)) = known {
         entry.clone()?
     } else {
         let mut jit = interp.native.take()?;
-        let entry = jit.compile_function(interp, func, key.1.clone()).ok();
-        jit.entries.insert(key, entry.clone());
+        let entry = jit.compile_function(interp, func, sig.to_vec()).ok();
+        let tried = jit.entries.entry(def).or_default();
+        if entry.is_none() && tried.iter().all(|(_, code)| code.is_none()) {
+            func.def.native_calls.set(REJECTED);
+        }
+        tried.push((sig, entry.clone()));
         interp.native = Some(jit);
         entry?
     };
     if !entry.guards.iter().all(|g| g.holds(&interp.globals)) {
         return None;
     }
-    let mut bits: Vec<i64> = args.iter().map(|a| to_bits(a).0).collect();
+    let mut bits: SmallVec<[i64; 8]> = values.iter().map(|a| to_bits(a).0).collect();
     let mut ctx = Ctx::new(interp, std::ptr::null_mut(), std::ptr::null());
-    // SAFETY: the trampoline reads exactly `args.len()` arguments of the compiled signature.
+    // SAFETY: the trampoline reads exactly `values.len()` arguments of the compiled signature.
     let result = unsafe { (entry.code)(&raw mut ctx, bits.as_mut_ptr()) };
     Some(if ctx.err == 0 { Ok(from_bits(result, Some(entry.ret))) } else { Err(ctx.take_error(interp)) })
 }

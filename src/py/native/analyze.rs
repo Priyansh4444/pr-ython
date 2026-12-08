@@ -228,6 +228,20 @@ pub fn eligible(func: &Function) -> bool {
         && def.scope.cells.borrow().is_empty()
 }
 
+/// The parameters a positional call with `given` arguments leaves to their defaults. Only
+/// numeric literals qualify: every function object made from `def` then has the same values,
+/// so the guard on `def` covers them.
+pub fn literal_defaults(def: &FuncDef, given: usize) -> Res<&[super::super::ast::Param]> {
+    let rest = def.params.get(given..).ok_or(Reject)?;
+    let literal = |e: &Expr| matches!(e, Expr::Const(Value::Int(_) | Value::Float(_) | Value::Bool(_)));
+    let numeric = |p: &super::super::ast::Param| match &p.default {
+        Some(Expr::Unary(UnaryOp::Neg, inner)) => literal(inner),
+        Some(e) => literal(e),
+        None => false,
+    };
+    if rest.iter().all(numeric) { Ok(rest) } else { Err(Reject) }
+}
+
 pub fn addr<T>(value: &T) -> usize {
     std::ptr::from_ref(value).addr()
 }
@@ -801,8 +815,9 @@ impl Typer<'_, '_> {
         }
         match callee {
             Callee::Func(def) => {
-                if def.params.len() != tys.len() {
-                    return Err(Reject);
+                for param in literal_defaults(&def, tys.len())? {
+                    let Some(default) = &param.default else { return Err(Reject) };
+                    tys.push(self.expr(default)?.ok_or(Reject)?);
                 }
                 let i = self.session.plan(&def, tys, self.known);
                 Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
