@@ -249,6 +249,17 @@ exc_kinds! {
     NotADirectoryError => "NotADirectoryError", Some(ExcKind::OSError);
     PermissionError => "PermissionError", Some(ExcKind::OSError);
     TimeoutError => "TimeoutError", Some(ExcKind::OSError);
+    ProcessLookupError => "ProcessLookupError", Some(ExcKind::OSError);
+    ChildProcessError => "ChildProcessError", Some(ExcKind::OSError);
+    InterruptedError => "InterruptedError", Some(ExcKind::OSError);
+    BlockingIOError => "BlockingIOError", Some(ExcKind::OSError);
+    ConnectionError => "ConnectionError", Some(ExcKind::OSError);
+    BrokenPipeError => "BrokenPipeError", Some(ExcKind::ConnectionError);
+    ConnectionRefusedError => "ConnectionRefusedError", Some(ExcKind::ConnectionError);
+    ConnectionResetError => "ConnectionResetError", Some(ExcKind::ConnectionError);
+    ConnectionAbortedError => "ConnectionAbortedError", Some(ExcKind::ConnectionError);
+    ImportError => "ImportError", Some(ExcKind::Exception);
+    ModuleNotFoundError => "ModuleNotFoundError", Some(ExcKind::ImportError);
     RuntimeError => "RuntimeError", Some(ExcKind::Exception);
     NotImplementedError => "NotImplementedError", Some(ExcKind::RuntimeError);
     RecursionError => "RecursionError", Some(ExcKind::RuntimeError);

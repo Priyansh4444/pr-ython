@@ -524,6 +524,11 @@ impl Interp {
         Self::os_error_value(error, Value::str(path), path2.map(Value::str))
     }
 
+    /// An `OSError` about no file, such as `os.kill`'s: `[Errno 3] No such process`.
+    pub fn os_error_bare(error: &std::io::Error) -> Ex {
+        Self::os_error_value(error, Value::None, None)
+    }
+
     /// An `OSError` whose `filename` is the object the caller passed, such as a `PosixPath`.
     pub fn os_error_value(error: &std::io::Error, path: Value, path2: Option<Value>) -> Ex {
         let Some(code) = error.raw_os_error() else {
@@ -535,11 +540,24 @@ impl Interp {
             libc::EISDIR => ExcKind::IsADirectoryError,
             libc::ENOTDIR => ExcKind::NotADirectoryError,
             libc::EACCES | libc::EPERM => ExcKind::PermissionError,
+            libc::ESRCH => ExcKind::ProcessLookupError,
+            libc::ECHILD => ExcKind::ChildProcessError,
+            libc::EINTR => ExcKind::InterruptedError,
+            libc::EAGAIN | libc::EALREADY | libc::EINPROGRESS => ExcKind::BlockingIOError,
+            libc::EPIPE | libc::ESHUTDOWN => ExcKind::BrokenPipeError,
+            libc::ECONNREFUSED => ExcKind::ConnectionRefusedError,
+            libc::ECONNRESET => ExcKind::ConnectionResetError,
+            libc::ECONNABORTED => ExcKind::ConnectionAbortedError,
+            libc::ETIMEDOUT => ExcKind::TimeoutError,
             _ => ExcKind::OSError,
         };
         let text = std::io::Error::from_raw_os_error(code).to_string();
         let strerror = text.rsplit_once(" (os error").map(|(head, _)| head.to_string()).unwrap_or(text);
-        let mut message = format!("[Errno {code}] {strerror}: {}", path.repr_string());
+        let mut message = format!("[Errno {code}] {strerror}");
+        if !matches!(path, Value::None) {
+            message.push_str(": ");
+            message.push_str(&path.repr_string());
+        }
         if let Some(other) = &path2 {
             message.push_str(" -> ");
             message.push_str(&other.repr_string());

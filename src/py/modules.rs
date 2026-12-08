@@ -75,7 +75,7 @@ stdlib! { interp;
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
-        stat, lstat, fspath, system, chdir,
+        stat, lstat, fspath, system, chdir, kill,
     ] {
         "environ" => interp.environ().clone(),
         "sep" => Value::str("/"),

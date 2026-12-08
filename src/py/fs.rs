@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
 
@@ -310,6 +310,20 @@ fn reject_kw(kw: Kw, name: &str) -> R<()> {
         Some((key, _)) => unsupported(format!("{name}() keyword argument '{key}'")),
         None => Ok(()),
     }
+}
+
+/// A `mode` argument for a file or directory the call creates; `default` when absent.
+fn mode_arg(mode: Option<&Value>, default: u32) -> R<u32> {
+    match mode {
+        None => Ok(default),
+        Some(Value::Int(mode)) => u32::try_from(*mode).map_err(|_| Ex::Unsupported("mode out of range".into())),
+        Some(_) => unsupported("non-integer mode"),
+    }
+}
+
+/// `mkdir(2)` with `mode`, which the umask then narrows.
+fn create_dir(path: &str, mode: u32) -> std::io::Result<()> {
+    fs::DirBuilder::new().mode(mode).create(path)
 }
 
 fn flag(kw: &mut Kw, name: &str, default: bool) -> bool {
@@ -721,13 +735,14 @@ fn fs_change_at(interp: &mut Interp, operation: impl FnOnce() -> FsResult) -> R<
 
 /// `os.makedirs`: missing parents are created first, so an error names the first directory
 /// whose creation failed.
-fn make_dirs(path: &str, exist_ok: bool) -> FsResult {
+/// `os.makedirs`: intermediate directories get the default mode, as in Python.
+fn make_dirs(path: &str, exist_ok: bool, mode: u32) -> FsResult {
     let (mut head, mut tail) = split(path);
     if tail.is_empty() {
         (head, tail) = split(head);
     }
     if !head.is_empty() && !tail.is_empty() && fs::metadata(head).is_err() {
-        match make_dirs(head, exist_ok) {
+        match make_dirs(head, exist_ok, 0o777) {
             Err((e, _)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             result => result?,
         }
@@ -735,7 +750,7 @@ fn make_dirs(path: &str, exist_ok: bool) -> FsResult {
             return Ok(());
         }
     }
-    match fs::create_dir(path) {
+    match create_dir(path, mode) {
         Err(e) if !(exist_ok && is_dir(path)) => Err((e, path.to_owned())),
         _ => Ok(()),
     }
@@ -743,12 +758,13 @@ fn make_dirs(path: &str, exist_ok: bool) -> FsResult {
 
 /// `Path.mkdir`: the directory itself is tried first and parents are created only when it
 /// reports a missing parent.
-fn path_mkdir(path: &str, parents: bool, exist_ok: bool) -> FsResult {
-    match fs::create_dir(path) {
+/// `Path.mkdir`: missing parents get the default mode, as in Python.
+fn path_mkdir(path: &str, (mode, parents): (u32, bool), exist_ok: bool) -> FsResult {
+    match create_dir(path, mode) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && parents && parent_of(path) != path => {
-            path_mkdir(parent_of(path), true, true)?;
-            path_mkdir(path, false, exist_ok)
+            path_mkdir(parent_of(path), (0o777, true), true)?;
+            path_mkdir(path, (mode, false), exist_ok)
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound && exist_ok && is_dir(path) => Ok(()),
         Err(e) => Err((e, path.to_owned())),
@@ -885,15 +901,15 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
             let parents = args.next().or_else(|| take_kw(&mut kw, "parents")).is_some_and(|v| v.truthy());
             let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
             reject_kw(kw, name)?;
-            if mode.is_some() {
-                return unsupported("mkdir mode");
-            }
-            fs_change_at(interp, || path_mkdir(path, parents, exist_ok))
+            let mode = mode_arg(mode.as_ref(), 0o777)?;
+            fs_change_at(interp, || path_mkdir(path, (mode, parents), exist_ok))
         }
         "touch" => {
-            let exist_ok = flag(&mut kw, "exist_ok", true);
+            let mut args = args.into_iter();
+            let mode = mode_arg(args.next().or_else(|| take_kw(&mut kw, "mode")).as_ref(), 0o666)?;
+            let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_none_or(|v| v.truthy());
             reject_kw(kw, name)?;
-            fs_change(interp, path, || touch(path, exist_ok))
+            fs_change(interp, path, || touch(path, exist_ok, mode))
         }
         "unlink" => {
             let missing_ok =
@@ -936,9 +952,9 @@ fn already_exists() -> std::io::Error {
     std::io::Error::from_raw_os_error(libc::EEXIST)
 }
 
-fn touch(path: &str, exist_ok: bool) -> std::io::Result<()> {
+fn touch(path: &str, exist_ok: bool, mode: u32) -> std::io::Result<()> {
     if fs::metadata(path).is_err() {
-        return fs::OpenOptions::new().create(true).append(true).open(path).map(drop);
+        return fs::OpenOptions::new().create(true).append(true).mode(mode).open(path).map(drop);
     }
     if !exist_ok {
         return Err(already_exists());
@@ -1550,15 +1566,19 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
         }
         "walk" => walk_start(args, kw),
         "makedirs" | "mkdir" => {
-            let exist_ok = flag(&mut kw, "exist_ok", false);
+            arity(&args, 1, if name == "mkdir" { 2 } else { 3 }, name)?;
+            let mut args = args.into_iter();
+            let path = fspath(&args.next().ok_or_else(|| Ex::Unsupported("mkdir path".into()))?)?;
+            let mode = mode_arg(args.next().or_else(|| take_kw(&mut kw, "mode")).as_ref(), 0o777)?;
+            let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
+            if name == "mkdir" && exist_ok {
+                return unsupported("mkdir() keyword argument 'exist_ok'");
+            }
             reject_kw(kw, name)?;
-            arity(&args, 1, 3, name)?;
-            let [arg] = args.try_into().map_err(|_| Ex::Unsupported("mkdir mode".into()))?;
-            let path = fspath(&arg)?;
             if name == "mkdir" {
-                fs_change(interp, &path, || fs::create_dir(&path))
+                fs_change(interp, &path, || create_dir(&path, mode))
             } else {
-                fs_change_at(interp, || make_dirs(&path, exist_ok))
+                fs_change_at(interp, || make_dirs(&path, exist_ok, mode))
             }
         }
         "remove" | "unlink" | "rmdir" => {
@@ -1581,6 +1601,22 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),
+        "kill" => {
+            reject_kw(kw, name)?;
+            let [Value::Int(pid), Value::Int(signal)] = args.as_slice() else {
+                return unsupported("os.kill arguments");
+            };
+            let (Ok(pid), Ok(signal)) = (libc::pid_t::try_from(*pid), i32::try_from(*signal)) else {
+                return unsupported("os.kill arguments out of range");
+            };
+            interp.commit()?;
+            // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+            if unsafe { libc::kill(pid, signal) } == 0 {
+                Ok(Value::None)
+            } else {
+                Err(Interp::os_error_bare(&std::io::Error::last_os_error()))
+            }
+        }
         "cpu_count" => {
             let n: i64 = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.as_();
             Ok(if n > 0 { Value::Int(n) } else { Value::None })
@@ -1894,7 +1930,7 @@ fn copy_tree(
     let entries = fs::read_dir(src)
         .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
         .map_err(|e| Interp::os_error(&e, src))?;
-    make_dirs(dst, dirs_exist_ok).map_err(|(e, at)| Interp::os_error(&e, &at))?;
+    make_dirs(dst, dirs_exist_ok, 0o777).map_err(|(e, at)| Interp::os_error(&e, &at))?;
     for entry in entries {
         let name = entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 name".into()))?;
         let (from, to) = (os_join(src, &name), os_join(dst, &name));
