@@ -622,17 +622,22 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
     if calls == REJECTED {
         return None;
     }
-    let jit = interp.native.as_mut()?;
     let def = addr(&*func.def);
     // Parameters the call leaves out take their numeric default values.
     let missing = func.defaults.get(args.len()..).unwrap_or_default();
-    let mut values: SmallVec<[&Value; 8]> = args.iter().collect();
-    for default in missing {
-        values.push(default.as_ref().filter(|v| Ty::of(v).is_some())?);
+    let mut sig = Signature::new();
+    let mut bits: SmallVec<[i64; 8]> = SmallVec::new();
+    for value in args {
+        sig.push(Ty::of(value)?);
+        bits.push(to_bits(value).0);
     }
-    let sig: Signature = values.iter().map(|v| Ty::of(v)).collect::<Option<_>>()?;
-    let known = jit.entries.get(&def).and_then(|tried| tried.iter().find(|(s, _)| *s == sig));
-    let entry = if let Some((_, entry)) = known {
+    for default in missing {
+        let value = default.as_ref()?;
+        sig.push(Ty::of(value)?);
+        bits.push(to_bits(value).0);
+    }
+    let tried = interp.native.as_ref()?.entries.get(&def);
+    let entry = if let Some((_, entry)) = tried.and_then(|tried| tried.iter().find(|(s, _)| *s == sig)) {
         entry.clone()?
     } else {
         let mut jit = interp.native.take()?;
@@ -648,9 +653,8 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
     if !entry.guards.iter().all(|g| g.holds(&interp.globals)) {
         return None;
     }
-    let mut bits: SmallVec<[i64; 8]> = values.iter().map(|a| to_bits(a).0).collect();
     let mut ctx = Ctx::new(interp, std::ptr::null_mut(), std::ptr::null());
-    // SAFETY: the trampoline reads exactly `values.len()` arguments of the compiled signature.
+    // SAFETY: the trampoline reads exactly `bits.len()` arguments of the compiled signature.
     let result = unsafe { (entry.code)(&raw mut ctx, bits.as_mut_ptr()) };
     Some(if ctx.err == 0 { Ok(from_bits(result, Some(entry.ret))) } else { Err(ctx.take_error(interp)) })
 }
@@ -763,6 +767,9 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
         1 => Ex::Unsupported("recursion depth beyond the native limit".into()),
         2 => Interp::exc(ExcKind::ValueError, "range() arg 3 must not be zero"),
         3 => Interp::exc(ExcKind::IndexError, "string index out of range"),
+        5 => Interp::exc(ExcKind::ValueError, "min() iterable argument is empty"),
+        6 => Interp::exc(ExcKind::ValueError, "max() iterable argument is empty"),
+        7 => Interp::exc(ExcKind::IndexError, "tuple index out of range"),
         _ => Ex::Unsupported("native sequence changed".into()),
     };
     ctx.set_error(error)
@@ -772,6 +779,10 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
     let line = u32::try_from(line).unwrap_or(0);
+    if def == emit::GENEXPR {
+        ctx.frames.push(("<genexpr>".into(), line));
+        return 0;
+    }
     match usize::try_from(def) {
         Ok(0) | Err(_) => {
             if let Some(top) = interp.stack.last_mut() {

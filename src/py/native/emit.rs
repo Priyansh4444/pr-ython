@@ -1,10 +1,10 @@
 //! Cranelift code generation for analyzed regions.
 
-use super::super::ast::{Arg, BinOp, CmpOp, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
+use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::value::Value;
 use super::analyze::{
-    Builtin, Callee, Key, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, bin_ty, call_ty, index,
-    seq_key, unary_ty,
+    Builtin, Callee, Key, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, bin_ty, call_ty, comp_var,
+    index, reduce_ty, reducible, seq_key, unary_ty,
 };
 use super::{CMPS, OPS, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
@@ -25,6 +25,18 @@ struct Range {
     step: Cv,
     const_step: Option<i64>,
 }
+
+/// What a reduced generator expression iterates over.
+enum Source {
+    Range(Range),
+    /// A sequence slot holding a list of this element type.
+    List(usize, Ty),
+    /// A constant tuple's items, all of this type: their address and count.
+    Tuple(Cv, i64, Ty),
+}
+
+/// `traceback` frame marker for [`field::UNWIND`]: a generator expression's frame.
+pub const GENEXPR: i64 = -1;
 
 #[derive(Clone, Copy)]
 struct V {
@@ -88,6 +100,9 @@ pub struct Emitter<'a, 'w, 'f> {
     line: u32,
     sigs: HashMap<usize, SigRef>,
     mode: Mode,
+    /// Inside a reduced generator expression: its loop variable's slot, variable and type, and
+    /// the enclosing variables it captures.
+    comp: Option<(u32, V, Rc<[Var]>)>,
 }
 
 /// The region entry for a loop: `fn(ctx, vars) -> status`, with variables in `order`
@@ -333,6 +348,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             line: 0,
             sigs: HashMap::new(),
             mode,
+            comp: None,
         }
     }
 
@@ -497,6 +513,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     /// The named sequence `target` refers to, and its slot.
     fn slot_of(&self, target: &Expr) -> Res<(Seq, usize)> {
         let Expr::Name(name) = target else { return Err(Reject) };
+        if self.comp.is_some() && matches!(name.var.get(), Var::Local(_)) {
+            return Err(Reject);
+        }
         let key = seq_key(name).ok_or(Reject)?;
         let slot = self.seqs.iter().position(|(k, _)| *k == key).ok_or(Reject)?;
         Ok((self.seqs.get(slot).ok_or(Reject)?.1, slot))
@@ -643,7 +662,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     const fn key(&self, name: &Name) -> Option<Key> {
-        match name.var.get() {
+        self.key_of(name.var.get())
+    }
+
+    const fn key_of(&self, var: Var) -> Option<Key> {
+        match var {
             Var::Local(slot) => Some((false, slot)),
             Var::Global(slot) if self.scope.module_level => Some((true, slot)),
             _ => None,
@@ -651,8 +674,15 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn load(&mut self, name: &Name) -> Res<V> {
-        let Some(key) = self.key(name) else {
-            let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+        let var = match &self.comp {
+            Some((slot, item, captures)) => match comp_var(name.var.get(), *slot, captures)? {
+                Some(var) => var,
+                None => return Ok(*item),
+            },
+            None => name.var.get(),
+        };
+        let Some(key) = self.key_of(var) else {
+            let Var::Global(slot) = var else { return Err(Reject) };
             return match self.sh.world.constant(slot) {
                 Some(Value::Int(i)) => Ok(V { v: self.int(*i), ty: Ty::Int }),
                 Some(Value::Bool(b)) => Ok(V { v: self.int(i64::from(*b)), ty: Ty::Bool }),
@@ -725,27 +755,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.seq_loop(s, name, seq, body, orelse)
             }
             StmtKind::For(Expr::Name(name), Expr::Call(_, args), body, orelse) => {
-                let mut values = Vec::with_capacity(3);
-                for arg in args {
-                    let Arg::Pos(e) = arg else { return Err(Reject) };
-                    values.push(self.expr(e)?.v);
-                }
-                let const_step = match args.get(2) {
-                    Some(Arg::Pos(Expr::Const(Value::Int(n)))) if *n != 0 => Some(*n),
-                    Some(_) => None,
-                    None => Some(1),
-                };
-                let (start, end, step) = match values.as_slice() {
-                    [end] => (self.int(0), *end, self.int(1)),
-                    [start, end] => (*start, *end, self.int(1)),
-                    [start, end, step] => (*start, *end, *step),
-                    _ => return Err(Reject),
-                };
-                if const_step.is_none() {
-                    let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, step, 0);
-                    self.fail_if(zero, 2)?;
-                }
-                self.for_loop(name, &Range { start, end, step, const_step }, body, orelse)
+                let range = self.range(args)?;
+                self.for_loop(name, &range, body, orelse)
             }
             StmtKind::Break => {
                 let (_, brk) = *self.loops.last().ok_or(Reject)?;
@@ -861,8 +872,48 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(())
     }
 
+    /// The bounds of `range(args)`, failing on a zero step.
+    fn range(&mut self, args: &[Arg]) -> Res<Range> {
+        let mut values = Vec::with_capacity(3);
+        for arg in args {
+            let Arg::Pos(e) = arg else { return Err(Reject) };
+            values.push(self.expr(e)?.v);
+        }
+        let const_step = match args.get(2) {
+            Some(Arg::Pos(Expr::Const(Value::Int(n)))) if *n != 0 => Some(*n),
+            Some(_) => None,
+            None => Some(1),
+        };
+        let (start, end, step) = match values.as_slice() {
+            [end] => (self.int(0), *end, self.int(1)),
+            [start, end] => (*start, *end, self.int(1)),
+            [start, end, step] => (*start, *end, *step),
+            _ => return Err(Reject),
+        };
+        if const_step.is_none() {
+            let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, step, 0);
+            self.fail_if(zero, 2)?;
+        }
+        Ok(Range { start, end, step, const_step })
+    }
+
+    /// Whether a range loop at `i` has items left.
+    fn range_active(&mut self, range: &Range, i: Cv) -> Cv {
+        let Range { end, step, const_step, .. } = *range;
+        match const_step {
+            Some(s) if s > 0 => self.builder.ins().icmp(IntCC::SignedLessThan, i, end),
+            Some(_) => self.builder.ins().icmp(IntCC::SignedGreaterThan, i, end),
+            None => {
+                let up = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+                let lt = self.builder.ins().icmp(IntCC::SignedLessThan, i, end);
+                let gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, i, end);
+                self.builder.ins().select(up, lt, gt)
+            }
+        }
+    }
+
     fn for_loop(&mut self, name: &Name, range: &Range, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
-        let Range { start, end, step, const_step } = *range;
+        let Range { start, step, .. } = *range;
         let cur = self.builder.declare_var(types::I64);
         self.builder.def_var(cur, start);
         let (header, inner, latch, next, other, after) = (
@@ -876,16 +927,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(header);
         let i = self.builder.use_var(cur);
-        let active = match const_step {
-            Some(s) if s > 0 => self.builder.ins().icmp(IntCC::SignedLessThan, i, end),
-            Some(_) => self.builder.ins().icmp(IntCC::SignedGreaterThan, i, end),
-            None => {
-                let up = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
-                let lt = self.builder.ins().icmp(IntCC::SignedLessThan, i, end);
-                let gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, i, end);
-                self.builder.ins().select(up, lt, gt)
-            }
-        };
+        let active = self.range_active(range, i);
         self.builder.ins().brif(active, inner, &[], other, &[]);
         self.builder.switch_to_block(inner);
         self.store(name, V { v: i, ty: Ty::Int })?;
@@ -1097,7 +1139,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(V { v: self.builder.use_var(result), ty: then_value.ty })
             }
             Expr::Call(callee, args) => self.call(callee, args),
-            Expr::Sub(target, at) => self.list_get(target, at),
+            Expr::Sub(target, at) => match &**target {
+                Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
+                _ => self.list_get(target, at),
+            },
             _ => Err(Reject),
         }
     }
@@ -1247,6 +1292,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
+        if let [Arg::Pos(Expr::Comp(comp))] = args
+            && comp.kind == CompKind::Gen
+        {
+            return self.reduction(f, comp);
+        }
         if let [Arg::Pos(target)] = args
             && self.sh.world.is_len(f)
         {
@@ -1311,7 +1361,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.call_value(value, &values, Ty::Float)
             }
             Callee::Math(value, ret, name) => self.math(value, &values, ret, name),
-            Callee::Builtin(Builtin::Range | Builtin::Len) => Err(Reject),
+            Callee::Builtin(Builtin::Range | Builtin::Len | Builtin::Sum | Builtin::Any | Builtin::All) => Err(Reject),
         }
     }
 
@@ -1368,5 +1418,242 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let r = self.helper(field::CALL1, &[ptr, ta, bits, tr])?;
         self.check();
         Ok(self.decode(r, ret))
+    }
+}
+
+impl Emitter<'_, '_, '_> {
+    /// `sum`, `any`, `all`, `min` or `max` of a generator expression: one native loop, with
+    /// no generator object. Errors inside the expression get its `<genexpr>` frame.
+    fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<V> {
+        let (Callee::Builtin(which), _) = self.sh.world.callee(f)? else { return Err(Reject) };
+        let (slot, clause) = reducible(comp)?;
+        let &(elt_ty, nonempty) = self.scope.reductions.get(&addr(comp)).ok_or(Reject)?;
+        let ty = reduce_ty(which, elt_ty, nonempty)?;
+        if self.comp.is_some() {
+            return Err(Reject);
+        }
+        let source = self.source(&clause.iter)?;
+        let acc = self.builder.declare_var(clif(ty));
+        let init = match (which, ty) {
+            (Builtin::All, _) => self.int(1),
+            (_, Ty::Float) => self.builder.ins().f64const(0.0),
+            _ => self.int(0),
+        };
+        self.builder.def_var(acc, init);
+        // A float sum's running compensation; for `min` and `max`, whether an item was seen.
+        let (compensation, seen) = (self.builder.declare_var(types::F64), self.builder.declare_var(types::I64));
+        let (zero_f, zero) = (self.builder.ins().f64const(0.0), self.int(0));
+        self.builder.def_var(compensation, zero_f);
+        self.builder.def_var(seen, zero);
+        let captures: Rc<[Var]> = comp.scope.captures.borrow().as_slice().into();
+        let (done, comp_err) = (self.builder.create_block(), self.builder.create_block());
+        let (outer_err, outer_line) = (self.err, self.line);
+        self.each(&source, |this, item, next| {
+            this.comp = Some((slot, item, captures.clone()));
+            (this.err, this.line) = (comp_err, comp.lines.0);
+            for cond in &clause.ifs {
+                let pass = this.builder.create_block();
+                let c = this.cond(cond)?;
+                this.builder.ins().brif(c, pass, &[], next, &[]);
+                this.builder.switch_to_block(pass);
+            }
+            let v = this.expr(&comp.elt)?;
+            this.comp = None;
+            (this.err, this.line) = (outer_err, outer_line);
+            if v.ty != elt_ty {
+                return Err(Reject);
+            }
+            this.accumulate(which, (acc, compensation, seen), v, (done, &comp.elt))
+        })?;
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(comp_err);
+        let line = self.builder.use_var(self.line_var);
+        let marker = self.int(GENEXPR);
+        self.helper(field::UNWIND, &[marker, line])?;
+        let line = self.int(i64::from(outer_line));
+        self.builder.def_var(self.line_var, line);
+        self.builder.ins().jump(outer_err, &[]);
+        self.builder.switch_to_block(done);
+        let total = self.builder.use_var(acc);
+        match which {
+            Builtin::Sum if ty == Ty::Float => {
+                // Like CPython, the compensation is added once at the end when it is finite and nonzero.
+                let c = self.builder.use_var(compensation);
+                let (diff, zero) = (self.builder.ins().fsub(c, c), self.builder.ins().f64const(0.0));
+                let finite = self.builder.ins().fcmp(FloatCC::Equal, diff, zero);
+                let nonzero = self.builder.ins().fcmp(FloatCC::NotEqual, c, zero);
+                let add = self.builder.ins().band(finite, nonzero);
+                let compensated = self.builder.ins().fadd(total, c);
+                Ok(V { v: self.builder.ins().select(add, compensated, total), ty })
+            }
+            Builtin::Min | Builtin::Max => {
+                let seen = self.builder.use_var(seen);
+                let empty = self.builder.ins().icmp_imm_s(IntCC::Equal, seen, 0);
+                self.fail_if(empty, if which == Builtin::Min { 5 } else { 6 })?;
+                Ok(V { v: total, ty })
+            }
+            _ => Ok(V { v: total, ty }),
+        }
+    }
+
+    /// The iterable of a reduced generator expression, evaluated in the enclosing scope.
+    fn source(&mut self, iter: &Expr) -> Res<Source> {
+        match iter {
+            Expr::Name(name) => {
+                if let Some((items, ty)) = self.sh.world.const_tuple(name) {
+                    let items = items.clone();
+                    let (data, len) = self.tuple_data(items)?;
+                    return Ok(Source::Tuple(data, len, ty));
+                }
+                let (Seq::List(ty), slot) = self.slot_of(iter)? else { return Err(Reject) };
+                self.present(slot)?;
+                Ok(Source::List(slot, ty))
+            }
+            Expr::Call(_, args) => Ok(Source::Range(self.range(args)?)),
+            _ => Err(Reject),
+        }
+    }
+
+    /// A constant tuple's item address and count. The tuple stays alive as long as the code.
+    fn tuple_data(&mut self, items: Rc<[Value]>) -> Res<(Cv, i64)> {
+        let len = i64::try_from(items.len()).map_err(|_| Reject)?;
+        let data = i64::try_from(items.as_ptr().expose_provenance()).map_err(|_| Reject)?;
+        self.sh.keep.push(Rc::new(Value::Tuple(items)));
+        Ok((self.int(data), len))
+    }
+
+    /// Item `i` of a constant tuple whose items all have type `ty`; `i` is in range.
+    fn tuple_item(&mut self, data: Cv, i: Cv, ty: Ty) -> V {
+        let size = self.int(layout::SIZE);
+        let offset = self.builder.ins().imul(i, size);
+        let at = self.builder.ins().iadd(data, offset);
+        let v = match ty {
+            Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, layout::BOOL_AT),
+            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, layout::NUMBER_AT),
+        };
+        V { v, ty }
+    }
+
+    /// `name[at]` for a constant tuple: its items never change, so only the index is checked.
+    fn tuple_get(&mut self, name: &Name, at: &Expr) -> Res<V> {
+        let (items, ty) = self.sh.world.const_tuple(name).ok_or(Reject)?;
+        let items = items.clone();
+        let (data, len) = self.tuple_data(items)?;
+        let i = self.index(at)?;
+        let wrapped = self.builder.ins().iadd_imm_s(i, len);
+        let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
+        let k = self.builder.ins().select(negative, wrapped, i);
+        let outside = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, len);
+        self.fail_if(outside, 7)?;
+        Ok(self.tuple_item(data, k, ty))
+    }
+
+    /// Runs `body` on each item of `source`; `body` gets the block that moves to the next item.
+    fn each(&mut self, source: &Source, mut body: impl FnMut(&mut Self, V, Block) -> Res<()>) -> Res<()> {
+        let cur = self.builder.declare_var(types::I64);
+        let start = if let Source::Range(range) = source { range.start } else { self.int(0) };
+        self.builder.def_var(cur, start);
+        let (header, inner, latch, next, after) = (
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+        );
+        self.builder.ins().jump(header, &[]);
+        self.builder.switch_to_block(header);
+        let i = self.builder.use_var(cur);
+        let active = match source {
+            Source::Range(range) => self.range_active(range, i),
+            Source::List(slot, _) => {
+                let len = self.cell(*slot, |c| c.len)?;
+                self.builder.ins().icmp(IntCC::SignedLessThan, i, len)
+            }
+            Source::Tuple(_, len, _) => self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, *len),
+        };
+        self.builder.ins().brif(active, inner, &[], after, &[]);
+        self.builder.switch_to_block(inner);
+        let item = match source {
+            Source::Range(_) => V { v: i, ty: Ty::Int },
+            Source::List(slot, ty) => self.element(*slot, i, *ty)?,
+            Source::Tuple(data, _, ty) => self.tuple_item(*data, i, *ty),
+        };
+        body(self, item, latch)?;
+        self.builder.ins().jump(latch, &[]);
+        self.builder.switch_to_block(latch);
+        let i = self.builder.use_var(cur);
+        let step = if let Source::Range(range) = source { range.step } else { self.int(1) };
+        let (n, overflow) = self.builder.ins().sadd_overflow(i, step);
+        self.builder.ins().brif(overflow, after, &[], next, &[]);
+        self.builder.switch_to_block(next);
+        self.builder.def_var(cur, n);
+        self.builder.ins().jump(header, &[]);
+        self.builder.switch_to_block(after);
+        Ok(())
+    }
+
+    /// Folds one item into a reduction's accumulator; `any` and `all` stop at `done`.
+    fn accumulate(
+        &mut self,
+        which: Builtin,
+        (acc, compensation, seen): (Variable, Variable, Variable),
+        v: V,
+        (done, elt): (Block, &Expr),
+    ) -> Res<()> {
+        match which {
+            Builtin::Sum if v.ty.int_like() => {
+                let total = V { v: self.builder.use_var(acc), ty: Ty::Int };
+                let sum = self.binop(BinOp::Add, total, v, elt)?;
+                self.builder.def_var(acc, sum.v);
+            }
+            Builtin::Sum => {
+                // Neumaier's compensated sum, as CPython's `sum` does for floats.
+                let (total, c) = (self.builder.use_var(acc), self.builder.use_var(compensation));
+                let sum = self.builder.ins().fadd(total, v.v);
+                let (size_total, size_item) = (self.builder.ins().fabs(total), self.builder.ins().fabs(v.v));
+                let big = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, size_total, size_item);
+                let lost_item = self.builder.ins().fsub(total, sum);
+                let lost_item = self.builder.ins().fadd(lost_item, v.v);
+                let lost_total = self.builder.ins().fsub(v.v, sum);
+                let lost_total = self.builder.ins().fadd(lost_total, total);
+                let lost = self.builder.ins().select(big, lost_item, lost_total);
+                let c = self.builder.ins().fadd(c, lost);
+                self.builder.def_var(compensation, c);
+                self.builder.def_var(acc, sum);
+            }
+            Builtin::Any | Builtin::All => {
+                let truth = self.truth(v);
+                let (stop, go) = (self.builder.create_block(), self.builder.create_block());
+                if which == Builtin::Any {
+                    self.builder.ins().brif(truth, stop, &[], go, &[]);
+                } else {
+                    self.builder.ins().brif(truth, go, &[], stop, &[]);
+                }
+                self.builder.switch_to_block(stop);
+                let result = self.int(i64::from(which == Builtin::Any));
+                self.builder.def_var(acc, result);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(go);
+            }
+            Builtin::Min | Builtin::Max => {
+                // The first item, then each item strictly better than the best so far.
+                let (best, first) = (self.builder.use_var(acc), self.builder.use_var(seen));
+                let better = if v.ty == Ty::Float {
+                    let cc = if which == Builtin::Min { FloatCC::LessThan } else { FloatCC::GreaterThan };
+                    self.builder.ins().fcmp(cc, v.v, best)
+                } else {
+                    let cc = if which == Builtin::Min { IntCC::SignedLessThan } else { IntCC::SignedGreaterThan };
+                    self.builder.ins().icmp(cc, v.v, best)
+                };
+                let first = self.builder.ins().icmp_imm_s(IntCC::Equal, first, 0);
+                let take = self.builder.ins().bor(first, better);
+                let best = self.builder.ins().select(take, v.v, best);
+                self.builder.def_var(acc, best);
+                let one = self.int(1);
+                self.builder.def_var(seen, one);
+            }
+            _ => return Err(Reject),
+        }
+        Ok(())
     }
 }

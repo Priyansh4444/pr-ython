@@ -2,7 +2,9 @@
 //! numeric arguments. Every name it uses natively must hold one of `int`, `float` or `bool`
 //! for the whole region; statements that cannot run natively call back into the interpreter.
 
-use super::super::ast::{Arg, BinOp, CmpOp, Expr, FuncDef, Module, Name, Stmt, StmtKind, UnaryOp, Var};
+use super::super::ast::{
+    Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, FuncDef, Module, Name, Stmt, StmtKind, UnaryOp, Var,
+};
 use super::super::interp::Interp;
 use super::super::value::{Function, Value};
 use cranelift_module::FuncId;
@@ -133,6 +135,9 @@ pub enum Builtin {
     Float,
     Range,
     Len,
+    Sum,
+    Any,
+    All,
 }
 
 pub enum Callee {
@@ -165,6 +170,15 @@ impl World<'_> {
     }
 
     /// A read-only global with a numeric value, embedded as a constant.
+    /// A global tuple bound once whose items all have one numeric type: never empty.
+    pub fn const_tuple(&self, name: &Name) -> Option<(&Rc<[Value]>, Ty)> {
+        let Var::Global(slot) = name.var.get() else { return None };
+        self.consts.get(index(slot)).filter(|c| **c)?;
+        let Some(Value::Tuple(items)) = self.global(slot) else { return None };
+        let ty = Ty::of(items.first()?)?;
+        items.iter().all(|v| Ty::of(v) == Some(ty)).then_some((items, ty))
+    }
+
     pub fn constant(&self, slot: u32) -> Option<&Value> {
         self.consts.get(index(slot)).filter(|c| **c)?;
         self.global(slot).filter(|v| Ty::of(v).is_some())
@@ -187,6 +201,9 @@ impl World<'_> {
                             "float" => Builtin::Float,
                             "range" => Builtin::Range,
                             "len" => Builtin::Len,
+                            "sum" => Builtin::Sum,
+                            "any" => Builtin::Any,
+                            "all" => Builtin::All,
                             _ => return Err(Reject),
                         };
                         Ok((Callee::Builtin(builtin), Guard::Undef(slot)))
@@ -225,7 +242,6 @@ pub fn eligible(func: &Function) -> bool {
         && def.vararg.is_none()
         && def.kwarg.is_none()
         && def.positional == def.params.len()
-        && def.scope.cells.borrow().is_empty()
 }
 
 /// The parameters a positional call with `given` arguments leaves to their defaults. Only
@@ -296,8 +312,49 @@ pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
         Callee::Builtin(Builtin::Int) => one().map(|_| Ty::Int)?,
         Callee::Builtin(Builtin::Float) => one().map(|_| Ty::Float)?,
         Callee::Math(_, ret, _) => one().map(|_| *ret)?,
-        Callee::Builtin(Builtin::Range | Builtin::Len) | Callee::Func(_) => return Err(Reject),
+        Callee::Builtin(Builtin::Range | Builtin::Len | Builtin::Sum | Builtin::Any | Builtin::All)
+        | Callee::Func(_) => return Err(Reject),
     }))
+}
+
+/// A generator expression a reduction runs as a native loop: one `for` over a name, on one
+/// line, capturing nothing. Returns the loop variable's slot in the expression's own scope.
+pub fn reducible(comp: &Comp) -> Res<(u32, &CompFor)> {
+    let [clause] = comp.fors.as_slice() else { return Err(Reject) };
+    let Expr::Name(target) = &clause.target else { return Err(Reject) };
+    let Var::Local(slot) = target.var.get() else { return Err(Reject) };
+    let simple = comp.kind == CompKind::Gen
+        && comp.value.is_none()
+        && comp.lines.0 == comp.lines.1
+        && comp.scope.cells.borrow().is_empty();
+    if simple { Ok((slot, clause)) } else { Err(Reject) }
+}
+
+/// The enclosing variable a name read inside a reduced generator expression refers to, or
+/// `None` for its loop variable. A captured variable is read directly: the expression runs to
+/// completion where it stands, and every other construct that captures stops native code.
+pub fn comp_var(var: Var, slot: u32, captures: &[Var]) -> Res<Option<Var>> {
+    match var {
+        Var::Local(local) if local == slot => Ok(None),
+        Var::Free(i) => match captures.get(index(i)) {
+            Some(outer @ Var::Local(_)) => Ok(Some(*outer)),
+            _ => Err(Reject),
+        },
+        Var::Global(_) => Ok(Some(var)),
+        Var::Local(_) | Var::Unresolved => Err(Reject),
+    }
+}
+
+/// The result type of `which` over items of type `elt`. A float `sum` of nothing is the int
+/// 0, so float sums need items that are certainly there.
+pub fn reduce_ty(which: Builtin, elt: Ty, nonempty: bool) -> Res<Ty> {
+    match which {
+        Builtin::Sum if elt.int_like() => Ok(Ty::Int),
+        Builtin::Sum if nonempty => Ok(Ty::Float),
+        Builtin::Any | Builtin::All => Ok(Ty::Bool),
+        Builtin::Min | Builtin::Max if elt != Ty::Bool => Ok(elt),
+        _ => Err(Reject),
+    }
 }
 
 pub const fn native_compare(op: CmpOp) -> bool {
@@ -323,6 +380,8 @@ pub struct Scope {
     pub item: Option<Ty>,
     /// Nested `for` loops over a sequence, each holding its list in a slot of its own.
     pub loops: Vec<usize>,
+    /// Generator expressions reduced natively: their item type, and whether they are never empty.
+    pub reductions: HashMap<usize, (Ty, bool)>,
 }
 
 /// A function compiled for one argument signature.
@@ -413,6 +472,9 @@ struct Typer<'a, 'w> {
     known: &'a KnownMap,
     strict: bool,
     changed: bool,
+    /// Inside a reduced generator expression: its loop variable's slot and type, and the
+    /// enclosing variables it captures.
+    comp: Option<(u32, Ty, Vec<Var>)>,
 }
 
 impl Typer<'_, '_> {
@@ -425,7 +487,7 @@ impl Typer<'_, '_> {
         strict: bool,
         mut pass: impl FnMut(&mut Typer) -> Res<()>,
     ) -> Res<bool> {
-        let mut t = Typer { session, w, scope, known, strict, changed: false };
+        let mut t = Typer { session, w, scope, known, strict, changed: false, comp: None };
         let mut any = false;
         loop {
             t.changed = false;
@@ -620,6 +682,9 @@ impl Typer<'_, '_> {
 
     /// The sequence `name` refers to, fixed by its value when the region is compiled.
     fn seq(&mut self, name: &Name) -> Res<Seq> {
+        if self.comp.is_some() && matches!(name.var.get(), Var::Local(_)) {
+            return Err(Reject);
+        }
         let key = seq_key(name).ok_or(Reject)?;
         if let Some(seq) = self.scope.seqs.get(&key) {
             return Ok(*seq);
@@ -698,7 +763,11 @@ impl Typer<'_, '_> {
     }
 
     const fn key(&self, name: &Name) -> Option<Key> {
-        match name.var.get() {
+        self.key_of(name.var.get())
+    }
+
+    const fn key_of(&self, var: Var) -> Option<Key> {
+        match var {
             Var::Local(slot) => Some((false, slot)),
             Var::Global(slot) if self.scope.module_level => Some((true, slot)),
             _ => None,
@@ -723,8 +792,15 @@ impl Typer<'_, '_> {
     }
 
     fn load(&mut self, name: &Name) -> Res<Option<Ty>> {
-        let Some(key) = self.key(name) else {
-            let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+        let var = match &self.comp {
+            Some((slot, ty, captures)) => match comp_var(name.var.get(), *slot, captures)? {
+                Some(var) => var,
+                None => return Ok(Some(*ty)),
+            },
+            None => name.var.get(),
+        };
+        let Some(key) = self.key_of(var) else {
+            let Var::Global(slot) = var else { return Err(Reject) };
             return self.w.constant(slot).and_then(Ty::of).map(Some).ok_or(Reject);
         };
         self.seed(key)?;
@@ -784,7 +860,10 @@ impl Typer<'_, '_> {
                 known.then_some(Ty::Bool)
             }
             Expr::Sub(target, at) => {
-                let elem = self.list(target)?;
+                let elem = match &**target {
+                    Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
+                    _ => self.list(target)?,
+                };
                 self.index(at)?;
                 Some(elem)
             }
@@ -795,6 +874,9 @@ impl Typer<'_, '_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<Option<Ty>> {
+        if let [Arg::Pos(Expr::Comp(comp))] = args {
+            return self.reduction(f, comp);
+        }
         if let [Arg::Pos(Expr::Name(n))] = args
             && self.w.is_len(f)
         {
@@ -823,6 +905,55 @@ impl Typer<'_, '_> {
                 Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
             }
             other => call_ty(&other, &tys),
+        }
+    }
+}
+
+impl Typer<'_, '_> {
+    /// `sum`, `any`, `all`, `min` or `max` of a generator expression, run as a native loop.
+    fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<Option<Ty>> {
+        let Callee::Builtin(which) = self.guard(f)? else { return Err(Reject) };
+        let (slot, clause) = reducible(comp)?;
+        if self.comp.is_some() {
+            return Err(Reject);
+        }
+        let (item, nonempty) = self.source(&clause.iter)?;
+        self.comp = Some((slot, item, comp.scope.captures.borrow().clone()));
+        let elt = clause.ifs.iter().try_for_each(|c| self.expr(c).map(drop)).and_then(|()| self.expr(&comp.elt));
+        self.comp = None;
+        let Some(elt) = elt? else { return Ok(None) };
+        let nonempty = nonempty && clause.ifs.is_empty();
+        self.scope.reductions.insert(addr(comp), (elt, nonempty));
+        reduce_ty(which, elt, nonempty).map(Some)
+    }
+
+    /// What a reduced generator expression iterates over: its item type, and whether it is
+    /// never empty. The iterable is evaluated in the enclosing scope.
+    fn source(&mut self, iter: &Expr) -> Res<(Ty, bool)> {
+        match iter {
+            Expr::Name(name) => {
+                if let Some((_, ty)) = self.w.const_tuple(name) {
+                    return Ok((ty, true));
+                }
+                match self.seq(name)? {
+                    Seq::List(ty) => Ok((ty, false)),
+                    Seq::Str => Err(Reject),
+                }
+            }
+            Expr::Call(f, args)
+                if matches!(self.w.callee(f), Ok((Callee::Builtin(Builtin::Range), _)))
+                    && (1..=3).contains(&args.len()) =>
+            {
+                self.guard(f)?;
+                for arg in args {
+                    let Arg::Pos(e) = arg else { return Err(Reject) };
+                    if self.expr(e)?.is_some_and(|t| !t.int_like()) {
+                        return Err(Reject);
+                    }
+                }
+                Ok((Ty::Int, false))
+            }
+            _ => Err(Reject),
         }
     }
 }
