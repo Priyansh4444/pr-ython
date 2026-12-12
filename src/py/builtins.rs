@@ -874,14 +874,34 @@ fn sum_items(
     Ok(result)
 }
 
+/// Compare only like scalar types while borrowing the input.
+/// A strict improvement keeps the first tie and never replaces a leading NaN.
+fn slice_extremum(items: &[Value], is_max: bool) -> Option<Value> {
+    let (mut best, rest) = items.split_first()?;
+    let better = if is_max { Ordering::Greater } else { Ordering::Less };
+    for item in rest {
+        let order = match (item, best) {
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+            _ => return None,
+        };
+        if order == Some(better) {
+            best = item;
+        }
+    }
+    Some(best.clone())
+}
+
 fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let name = if is_max { "max" } else { "min" };
     let key = take_kw(&mut kw, "key");
     let default = take_kw(&mut kw, "default");
     no_kw(&kw, name)?;
     let empty = || Interp::exc(ExcKind::ValueError, format!("{name}() iterable argument is empty"));
+    let plain = key.as_ref().is_none_or(|key| matches!(key, Value::None));
     if let [Value::Range(range)] = args.as_slice()
-        && key.as_ref().is_none_or(|key| matches!(key, Value::None))
+        && plain
     {
         let (start, end, step) = **range;
         if !range_nonempty(start, end, step) {
@@ -891,6 +911,16 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
             return py_int(range_value(start, step, range_len(start, end, step).saturating_sub(1)));
         }
         return Ok(Value::Int(start));
+    }
+    if plain {
+        let best = match args.as_slice() {
+            [Value::List(items)] => slice_extremum(&items.borrow(), is_max),
+            [Value::Tuple(items)] => slice_extremum(items, is_max),
+            _ => None,
+        };
+        if let Some(best) = best {
+            return Ok(best);
+        }
     }
     let op = if is_max { CmpOp::Gt } else { CmpOp::Lt };
     let mut best: Option<(Value, Value)> = None;
