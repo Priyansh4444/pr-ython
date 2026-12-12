@@ -181,6 +181,43 @@ fn warm_copies_behave_like_a_new_interpreter() {
     assert!(failures.is_empty(), "{failures}");
 }
 
+#[test]
+fn warm_matplotlib_matches_fresh_pngs_and_starts_without_figures() {
+    if confined() {
+        return;
+    }
+    let setting = Setting::new("plots");
+    let probe = setting
+        .reference()
+        .args(["-c", "import importlib.util; print(importlib.util.find_spec('matplotlib') is not None)"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    if probe.stdout == b"False\n" {
+        eprintln!("skipped: optional matplotlib unavailable");
+        return;
+    }
+    // Leave the figure open and change a global default. Neither should affect the next script.
+    let code = r"import matplotlib
+matplotlib.use('Agg')
+from matplotlib import pyplot as plt
+import hashlib, io, sys
+print(plt.get_fignums(), plt.rcParams['lines.linewidth'])
+plt.rcParams['lines.linewidth'] = float(sys.argv[1])
+fig, ax = plt.subplots(figsize=(3, 2), dpi=80)
+ax.plot([1, 3, 2])
+data = io.BytesIO()
+fig.savefig(data, format='png')
+print(hashlib.sha256(data.getvalue()).hexdigest())
+";
+    for width in ["2", "5", "2"] {
+        let args = ["-c", code, width];
+        let expected = finish(setting.reference().args(args), "");
+        assert!(expected.0.success(), "{expected:?}");
+        assert_eq!(setting.warm(&args, ""), expected);
+    }
+}
+
 fn first_line(child: &mut Child) -> String {
     let mut line = Vec::new();
     let mut byte = [0];

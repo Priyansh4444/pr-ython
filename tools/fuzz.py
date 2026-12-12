@@ -183,7 +183,11 @@ class Gen:
         self.emit("print(repr(x), repr(y), x == x, x < y)")
         self.emit("print(L[:50], M[:20], s)")
         self.emit("print(sorted(d.items(), key=repr)[:30], len(d))")
-        self.emit(self.pick("print(sorted(S, key=repr))", "print(S)", "print(len(S), sorted(S, key=repr)[:5])"))
+        # Strings and NaNs can hash differently across CPython processes. Keep exercising
+        # raw set repr where deterministic without forcing PYTHONHASHSEED (which disables
+        # automatic native dispatch).
+        raw_set = "print(sorted(S, key=repr) if len(S) > 1 and any(isinstance(v, str) or v != v for v in S) else S)"
+        self.emit(self.pick("print(sorted(S, key=repr))", raw_set, "print(len(S), sorted(S, key=repr)[:5])"))
         self.emit("print(sorted(set(errors)), len(errors))")
         if r.random() < 0.1:
             self.emit(self.pick("print(L[10**6])", "print(1 / (a - a))", "print(int(float('nan')))", "print({}['missing'])"))

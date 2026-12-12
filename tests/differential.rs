@@ -565,8 +565,8 @@ fn unreproducible_results_fall_back_to_cpython() {
     assert_same(code, &fixture.output(false, false, &["-c", code]), &fixture.output(true, true, &["-c", code]));
 }
 
-/// Random programs from tools/fuzz.py: every one pr-ython runs natively must match `CPython`
-/// exactly, and enough of them must run natively that the test means something. Set
+/// Every generated script must match `CPython` through the launcher, including scripts that
+/// need a handoff. Also require native parity and a minimum number of native runs. Set
 /// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to soak other programs.
 #[test]
 fn generated_programs_match_cpython() {
@@ -588,6 +588,8 @@ fn generated_programs_match_cpython() {
     for path in &programs {
         let path = path.to_str().unwrap();
         let expected = fixture.capped("python3", &[path]);
+        let automatic = fixture.capped(BIN, &["--as", "python3", path]);
+        assert_same(path, &expected, &automatic);
         let actual = fixture.capped(BIN, &["--native", path]);
         if actual.stderr.starts_with(b"error[PRY006]") {
             assert!(actual.stdout.is_empty(), "{path}: output before declining");
