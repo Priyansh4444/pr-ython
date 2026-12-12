@@ -75,6 +75,11 @@ pub enum Outcome {
     Fallback(String),
 }
 
+/// Whether scripts can import the module `name` without `CPython`.
+pub fn is_native_module(name: &str) -> bool {
+    modules::module_static(name).is_some()
+}
+
 /// A leading import of an external package can go straight to `CPython`.
 /// Continue across only complete, unaliased import lines so the scan cannot
 /// enter a multiline expression or string.

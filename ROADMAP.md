@@ -66,3 +66,7 @@ Next steps, in order of measured impact:
    configuration.
 6. **Carets in post-commit tracebacks**, so stderr matches CPython after a
    side effect too.
+7. **Warm copies** (`--warm`, done for Linux): a hand-off forks a CPython that
+   has made the script's imports. Next: more packages once checked (pandas,
+   SciPy), virtual environments, and Pillow's image plugins, which it loads at
+   the first save.

@@ -142,6 +142,43 @@ python3 -c 'import json; print(json.dumps({"ok": True}))'
 python3 report.py input.json
 ```
 
+## Libraries pr-ython does not run: `--warm`
+
+A script that uses NumPy, matplotlib, Pillow, `sqlite3` or `urllib.request` runs in CPython, and
+often spends more time importing than working. On Linux, pr-ython can keep a CPython that has
+already made those imports and run each script in a fork of it:
+
+```sh
+pr-ython --warm on       # also: off, status
+```
+
+| `python3 -c ...` (median of 31) | CPython 3.15 | warm |
+|---|---|---|
+| `import matplotlib.pyplot` with the Agg backend | 304 ms | 34 ms |
+| draw a four-line chart and save a PNG | 378 ms | 138 ms |
+| `import numpy`, sum an array | 87 ms | 14 ms |
+| `import urllib.request`, build a request | 40 ms | 11 ms |
+| `from PIL import Image`, save a PNG | 39 ms | 23 ms |
+| `import sqlite3`, run a query | 13 ms | 8 ms |
+
+It is off unless you turn it on, because it leaves processes running: up to six, of 15 to 75 MB
+each, that exit after five minutes without use. The first script with a given set of leading
+imports runs as usual and starts one; scripts after it are fast.
+
+The fork is made before CPython reaches the program, and goes through the rest of CPython's own
+startup with the script's arguments, environment, directory and streams. Of 1,787 recorded agent
+scripts that pr-ython hands to CPython, 1,753 were compared in a warm copy, and their output,
+errors and exit codes were all the same as from a new process; the rest change from run to run,
+take too long, or were left to a new CPython. pr-ython starts CPython as usual whenever it cannot promise that: at a terminal, in
+a virtual environment or a sandbox, under other resource limits, with other environment
+variables, after an imported file has changed, when a file beside the script shadows an import,
+and for scripts that mention `gc`, `weakref` or `__del__`.
+
+What a script can still notice: its parent process is the waiting interpreter, it is in a process
+group and session of its own, `time` does not count its CPU use, and scripts that share an
+interpreter share its hash seed, so sets of strings have the same order in each. Some builds of
+CPython also keep one more file open.
+
 ## Native Python
 
 Native execution includes common integer and string operations, collection
@@ -184,7 +221,8 @@ Native runs bypass CPython startup hooks. Virtual environments and
 `PYTHON*` environment settings select CPython in automatic mode. Native
 source is bounded to 8 MiB. Automatic native file reads use regular files
 up to 64 MiB. Matplotlib, NumPy, pandas, Pillow, and ReportLab use the
-selected CPython and its installed packages.
+selected CPython and its installed packages; `--warm` above makes starting
+them fast.
 
 ## Recover the CPython executable
 

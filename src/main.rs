@@ -1,5 +1,6 @@
 mod py;
 mod replay;
+mod warm;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -48,14 +49,19 @@ fn main() -> ExitCode {
         [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
         [flag, paths @ ..] if flag == "--check" => return check_files(paths),
         [flag, rest @ ..] if flag == "--native" => return run_native_strict(&interpreter, rest),
+        [flag, rest @ ..] if flag == "--warm" => return warm::command(rest),
         _ => {}
     }
     // Program text read from stdin, which CPython must receive again on hand-off.
     let mut consumed = None;
+    let mut imports = None;
     if let Some(invocation) = parse_invocation(args, false)
         && native_environment()
         && let Ok(request) = invocation.load(false, &mut consumed)
     {
+        if warm::enabled() {
+            imports = warm::imports(&request.source);
+        }
         if let Some(module) = py::leading_external_import(&request.source) {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                 eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");
@@ -74,7 +80,21 @@ fn main() -> ExitCode {
             }
         }
     }
-    let error = exec_python(&interpreter, args, consumed.as_ref());
+    if let Some(stdin) = consumed
+        && let Err(error) = stdin.replay()
+    {
+        return cannot_start(&error);
+    }
+    if let Some(imports) = imports
+        && let Some((path, false)) = reference(&interpreter)
+        && let Some(code) = warm::run(&path, args, &imports)
+    {
+        return code;
+    }
+    cannot_start(&exec_python(&interpreter, args))
+}
+
+fn cannot_start(error: &io::Error) -> ExitCode {
     eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
     eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
     ExitCode::from(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
@@ -370,12 +390,7 @@ fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
     }
 }
 
-fn exec_python(selection: &Interpreter<'_>, args: &[OsString], consumed: Option<&Consumed>) -> io::Error {
-    if let Some(stdin) = consumed
-        && let Err(error) = stdin.replay()
-    {
-        return error;
-    }
+fn exec_python(selection: &Interpreter<'_>, args: &[OsString]) -> io::Error {
     let lookup = env::current_exe()
         .and_then(fs::metadata)
         .and_then(|own_file| cpython_paths(selection, &own_file).map(|paths| (own_file, paths)));
