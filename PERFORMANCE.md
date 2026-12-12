@@ -14,6 +14,57 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Generated Python files
+
+The previous installed release ran 699 of the first 1,000 files from
+[the generator](tools/fuzz.py) natively. The updated release runs all 1,000.
+Of these, 896 exit successfully and 104 reproduce CPython's error output
+and failure status. Seed 91 also matched on 1,000 of 1,000 files. Both sets
+passed with and without the JIT, using `--native` with no Python on PATH.
+
+[The benchmark](benchmarks/interpreter/coverage.py) starts a fresh process per
+file, shuffles file and engine order, captures output and compares stdout,
+stderr and exit status. It times the two releases in automatic `python3` mode,
+including any handoff, and checks native coverage separately outside the timer.
+The [raw measurements](benchmarks/interpreter/coverage.csv) cover one pass
+on Linux x86-64, Core Ultra 7 255H, CPU 2, CPython 3.15.3, seed 0.
+
+| Total wall time, seconds | Previous | Updated | CPython |
+|---|---:|---:|---:|
+| 301 formerly delegated files | 11.270 | 2.066 | 9.852 |
+| 699 previously native files | 3.964 | 3.583 | 12.716 |
+| All 1,000 files | 15.234 | 5.649 | 22.567 |
+
+The updated build took 63% less time overall than the previous one and
+82% less on the 301 newly native files. For those 301 the median fell from
+26.41 to 4.26 ms. In the previously native group, total time fell but the
+median rose from 3.37 to 3.47 ms. Files 110 and 710 were still slower than
+CPython. Each file has one timing per engine, so small differences can be
+noise. Compare engines within the same run. CPU speed and system load
+varied substantially between development runs.
+
+In the first build with full native coverage, profiling file 375 with
+`perf record` attributed about 53% of user cycles to statement dispatch,
+block execution and cloning values. Simple arithmetic updates and list
+writes can now borrow their operands. Guards check for overflow, bad
+indexes and custom types before changing state. In seven shuffled runs,
+the median for file 375 fell from 869 to 264 ms between the two native
+builds. This separate experiment used the intermediate release at
+`16ce0aa` and the updated release at `5dc42cd`.
+
+Reproduce with the previous installed binary and the updated release.
+Use the real CPython executable to run the harness.
+
+```sh
+taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/coverage.py \
+    /path/to/previous /path/to/updated > coverage.csv
+```
+
+The default `cargo test --release --locked` includes the 1,000-file native
+regression check. Set `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to
+explore other programs. The generator exercises a bounded language subset.
+Its coverage does not measure arbitrary Python or third-party packages.
+
 ## Instance attributes and methods
 
 On an Intel Core Ultra 7 255H running Linux, I compared the previously installed

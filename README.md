@@ -65,6 +65,21 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `copy`, `base64`, `hashlib`, `types`, and `typing`. `yield`, `async`,
 `sqlite3`, NumPy and pandas, among others, run in CPython.
 
+Integers stay inline while they fit in 64 signed bits. Supported operations
+promote larger results to integers of up to 14,284 bits, then return to
+inline storage when possible. Operations beyond that limit can require
+CPython. The interpreter also handles NaN identity in containers and restores
+CPython's iteration order for numeric sets built by individual insertions
+on 64-bit systems.
+
+The [generated file benchmark](PERFORMANCE.md#generated-python-files)
+covers 1,000 synthetic scripts. The default differential test requires all
+1,000 to match CPython 3.15 in both automatic and strict native mode,
+including stdout, stderr and exit status. This includes scripts that raise
+exceptions. For supported single-frame file errors, pr-ython parses the
+failed line again to highlight the expression without executing it twice.
+Ambiguous tracebacks can still require CPython.
+
 ### Machine code for hot loops
 
 Loops and functions that work on `int`, `float` and `bool` compile to
