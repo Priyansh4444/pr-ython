@@ -755,6 +755,9 @@ impl Interp {
             if self.out.overflowed {
                 return unsupported("native output buffer limit exceeded");
             }
+            if self.simple_update(stmt, f).is_some() {
+                continue;
+            }
             match self.stmt(stmt, f) {
                 Ok(Flow::Normal) => {}
                 Ok(flow) => return Ok(flow),
@@ -769,6 +772,66 @@ impl Interp {
             }
         }
         Ok(Flow::Normal)
+    }
+
+    /// Borrow operands directly for updates that cannot call Python or raise.
+    /// All guards precede the store. If any fails, normal dispatch still has
+    /// the original operands, line information and exception handlers.
+    #[inline]
+    fn simple_update(&mut self, stmt: &Stmt, f: &mut Frame) -> Option<()> {
+        use BinOp::{Add, Mul, Sub};
+        let stmt = match &stmt.kind {
+            StmtKind::Try { body, orelse, finally, .. } if orelse.is_empty() && finally.is_empty() => {
+                let [inner] = body.as_slice() else { return None };
+                inner
+            }
+            _ => stmt,
+        };
+        match &stmt.kind {
+            StmtKind::AugAssign(Expr::Name(name), op @ (Add | Sub | Mul), rhs) => {
+                let a = self.direct_slot(name, f)?;
+                let b = self.simple_operand(rhs, f)?;
+                let result = if let (Some(a), Some(b)) = (int_like(a), int_like(b)) {
+                    Value::Int(match op {
+                        Add => a.checked_add(b)?,
+                        Sub => a.checked_sub(b)?,
+                        _ => a.checked_mul(b)?,
+                    })
+                } else {
+                    let float = |v: &Value| -> Option<f64> {
+                        match v {
+                            Value::Float(x) => Some(*x),
+                            _ => Some(int_like(v)?.as_()),
+                        }
+                    };
+                    let (a, b) = (float(a)?, float(b)?);
+                    Value::new_float(match op {
+                        Add => a + b,
+                        Sub => a - b,
+                        _ => a * b,
+                    })
+                };
+                self.store(name, result, f);
+            }
+            StmtKind::Assign(targets, rhs) => {
+                let [Expr::Sub(obj, index)] = targets.as_slice() else { return None };
+                let Value::List(items) = self.simple_operand(obj, f)? else { return None };
+                let index = usize::try_from(int_like(self.simple_operand(index, f)?)?).ok()?;
+                let value = self.simple_operand(rhs, f)?;
+                *items.borrow_mut().get_mut(index)? = value.clone();
+            }
+            _ => return None,
+        }
+        self.set_line(stmt.line);
+        Some(())
+    }
+
+    fn simple_operand<'a>(&'a self, expr: &'a Expr, f: &'a Frame) -> Option<&'a Value> {
+        match expr {
+            Expr::Const(value) => Some(value),
+            Expr::Name(name) => self.direct_slot(name, f).filter(|v| !matches!(v, Value::Undef | Value::Cell(_))),
+            _ => None,
+        }
     }
 
     /// Records where a new exception was raised and which one was being handled then.
