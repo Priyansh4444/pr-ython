@@ -1,20 +1,24 @@
 //! Runtime values with CPython-compatible equality, hashing, ordering and repr.
 
 use super::ast::FuncDef;
+use super::library::Trace;
 use indexmap::{Equivalent, IndexMap, IndexSet};
 use num_traits::ToPrimitive;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
 pub type Map = IndexMap<Key, Value, Hasher64>;
 pub type KeySet = IndexSet<Key, Hasher64>;
 
+/// A Python value. The tag fills a word, so that every payload starts at the next one: copies
+/// of a value then read whole the words that were written whole (see .cargo/config.toml).
 #[derive(Clone, Debug)]
-#[repr(u8)]
+#[repr(u64)]
 pub enum Value {
     None,
     Ellipsis,
@@ -321,10 +325,9 @@ pub struct ExcObj {
     pub suppress_context: std::cell::Cell<bool>,
     /// Overrides the `str()` text when it differs from args formatting.
     pub message: Option<Rc<str>>,
-    /// Whether `CPython`'s traceback would show frames pr-ython does not record: the exception
-    /// passed through a library function `CPython` writes in Python, or through a generator
-    /// expression spanning several lines.
-    pub foreign_frames: std::cell::Cell<bool>,
+    /// The frames `CPython`'s traceback would show below the program's own. They are unknown
+    /// too after a generator expression spanning several lines, whose line is not recorded.
+    pub library: std::cell::Cell<Trace>,
 }
 
 impl ExcObj {
@@ -358,21 +361,22 @@ impl ExcObj {
             cause: RefCell::new(None),
             suppress_context: std::cell::Cell::new(false),
             message: None,
-            foreign_frames: std::cell::Cell::new(false),
+            library: std::cell::Cell::new(Trace::None),
         }
     }
 
-    /// Whether `CPython` would print this exception's traceback, with its cause or context,
-    /// exactly as pr-ython does for a program read from standard input, which shows no source
-    /// lines.
-    pub fn reproducible_traceback(self: &Rc<Self>) -> bool {
+    /// Whether `CPython`, with its library in `library`, would print this exception's
+    /// traceback, with its cause or context, exactly as pr-ython does for a program read from
+    /// standard input, which shows no source lines.
+    pub fn reproducible_traceback(self: &Rc<Self>, library: Option<&Path>) -> bool {
         let mut seen: Vec<*const Self> = Vec::new();
         let mut next = Some(Rc::clone(self));
         while let Some(exc) = next {
             if seen.contains(&Rc::as_ptr(&exc)) {
                 break;
             }
-            if !exc.exact || exc.foreign_frames.get() || seen.len() > 64 {
+            let frames = exc.library.get().frames();
+            if !exc.exact || seen.len() > 64 || frames.is_none_or(|f| super::library::format(f, library).is_none()) {
                 return false;
             }
             seen.push(Rc::as_ptr(&exc));
@@ -417,6 +421,11 @@ impl Value {
 
     pub fn tuple(items: Vec<Self>) -> Self {
         Self::Tuple(Rc::from(items))
+    }
+
+    /// A pair, in one allocation.
+    pub fn pair(first: Self, second: Self) -> Self {
+        Self::Tuple(Rc::new([first, second]))
     }
 
     pub fn dict(map: Map) -> Self {

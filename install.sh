@@ -163,16 +163,18 @@ ensure_rust() {
     fi
 }
 
-# Rust flags for this machine: on Linux, link glibc statically (it starts about twice as fast)
+# Rust flags for this machine, as .cargo/config.toml explains: on Linux, link glibc statically (it starts about twice as fast)
 # when the C library ships its static archive; some distributions package it separately.
 link_flags() {
     [ "$(uname -s)" = Linux ] || return 0
+    cpu=
+    [ "$(uname -m)" != x86_64 ] || cpu=" -C target-cpu=nocona"
     archive=$(cc -print-file-name=libc.a 2> /dev/null || true)
     if [ -n "$archive" ] && [ "$archive" != libc.a ] && [ -f "$archive" ]; then
-        echo "-C target-feature=+crt-static"
+        echo "-C target-feature=+crt-static$cpu"
     else
         warn "no static C library (libc.a) found; building a dynamically linked pr-ython, which starts slower"
-        echo "-C target-feature=-crt-static"
+        echo "-C target-feature=-crt-static$cpu"
     fi
 }
 

@@ -39,9 +39,11 @@ Reproduce: `pr-ython --native benchmarks/startup/startup.py ~/.bun/bin/bun`.
 ### How it stays correct
 
 - **Fallback before output.** stdout and stderr are buffered until the first
-  external side effect. An unsupported construct or an uncaught exception
-  before that point discards the buffer and re-runs the program in CPython,
-  which prints the exact output and traceback.
+  external side effect. An unsupported construct before that point discards
+  the buffer and re-runs the program in CPython. So does an uncaught
+  exception whose traceback pr-ython could not reproduce exactly; for
+  programs on stdin it usually can, down to the frames of `pathlib`,
+  `subprocess` and `json`, which it reads from the installed library.
 - **Static checks first.** Unsupported imports, unknown attribute names,
   locally shadowed stdlib modules (a `json.py` next to the script),
   virtualenvs and `PYTHON*` settings all select CPython before anything runs.
@@ -89,21 +91,21 @@ messages and tracebacks match. `PR_YTHON_JIT=0` turns the tier off.
 
 | Script | CPython 3.15 | Tree-walker | Native tier |
 | --- | ---: | ---: | ---: |
-| `sum(range(10**8))` as a `for` loop | 3,356 ms | 3,076 ms | 52 ms |
-| Trial-division primes below 2M | 3,855 ms | 21,877 ms | 441 ms |
-| Recursive `fib(35)` | 435 ms | 3,872 ms | 64 ms |
-| Mandelbrot 400×400 | 284 ms | 1,945 ms | 45 ms |
-| 5M-step two-body simulation | 775 ms | 4,497 ms | 101 ms |
-| 2M-iteration loop with dict inserts | 132 ms | 174 ms | 11 ms |
-| LCS of two 1,200-character strings (list DP) | 70 ms | 375 ms | 27 ms |
-| Sieve of Eratosthenes to 2M, then `sum` | 131 ms | 339 ms | 75 ms |
+| `t += i` over `range(10**8)` | 3,382 ms | 1,482 ms | 49 ms |
+| Trial-division primes below 2M | 1,977 ms | 4,831 ms | 287 ms |
+| Recursive `fib(35)` | 450 ms | 1,400 ms | 67 ms |
+| Mandelbrot 400×400 | 382 ms | 457 ms | 25 ms |
+| 5M-step two-body simulation | 984 ms | 784 ms | 172 ms |
+| 2M-iteration loop with dict inserts | 112 ms | 84 ms | 90 ms |
+| LCS of two 1,200-character strings (list DP) | 146 ms | 171 ms | 18 ms |
+| Sieve of Eratosthenes to 2M, then `sum` | 119 ms | 201 ms | 58 ms |
 
 Times include process start (about 2 ms) and compilation (about 1 ms for
 the first region). A `for x in data` loop summing squares of 3M floats takes
-13 ms against CPython's 105 ms, measured inside the script. Building such a
-list with a comprehension still runs in the tree-walker, about 1.5-2x slower
-than CPython, as does object-heavy code (method calls, instances), which is
-about 2-3x slower.
+13 ms against CPython's 105 ms, measured inside the script. Code that stays
+in the tree-walker ranges from somewhat faster than CPython (building lists
+with comprehensions) to 2-3x slower (function calls, method calls and
+generator expressions over short lists).
 
 ## Install and enable
 

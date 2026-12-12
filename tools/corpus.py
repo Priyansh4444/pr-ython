@@ -47,8 +47,14 @@ def reference_python():
     sys.exit("no CPython python3 on PATH")
 
 
+def path_without_launchers():
+    """PATH without install.sh's shims, which the binary under test would take for CPython."""
+    entries = os.environ["PATH"].split(os.pathsep)
+    return os.pathsep.join(entry for entry in entries if Path(entry, "python3").resolve().name != "pr-ython")
+
+
 CPYTHON = reference_python()
-ENV = {"PATH": "/run/bin:" + os.environ["PATH"], "HOME": "/tmp", "LANG": "C.UTF-8", "TZ": "UTC"}
+ENV = {"PATH": "/run/bin:" + path_without_launchers(), "HOME": "/tmp", "LANG": "C.UTF-8", "TZ": "UTC"}
 
 
 def harvest():

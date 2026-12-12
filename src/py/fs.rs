@@ -2,6 +2,7 @@
 
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
+use super::library::{path_call, raised_in};
 use super::objects::{FileObj, LineEnd, Obj, Stat};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
@@ -810,7 +811,7 @@ pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value
         "relative_to" | "is_relative_to" => path_relative_to(p, name, args, kw),
         "stat" | "lstat" => {
             reject_kw(kw, name)?;
-            stat_at(p, name == "stat")
+            raised_in(stat_at(p, name == "stat"), path_call(name))
         }
         "samefile" => {
             let other = one_path(args, name)?;
@@ -835,12 +836,12 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
             check_encoding(encoding)?;
             let errors = errors_arg(errors)?;
             let translate = !matches!(&newline, Some(Value::Str(s)) if matches!(&**s, "" | "\n"));
-            let data = read_file(interp, path)?;
+            let data = raised_in(read_file(interp, path), path_call(name))?;
             Ok(Value::string(decode_text(data, errors.as_deref(), translate)?))
         }
         "read_bytes" => {
             reject_kw(kw, name)?;
-            Ok(Value::Bytes(Rc::from(read_file(interp, path)?)))
+            Ok(Value::Bytes(Rc::from(raised_in(read_file(interp, path), path_call(name))?)))
         }
         "open" => {
             let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
@@ -850,7 +851,7 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
                 Some(Value::Str(m)) => m,
                 Some(_) => return unsupported("open mode type"),
             };
-            open_path(interp, path, mode, encoding, errors, newline)
+            raised_in(open_path(interp, path, mode, encoding, errors, newline), path_call(name))
         }
         "write_text" | "write_bytes" => {
             let data = args.next().or_else(|| take_kw(&mut kw, "data"));
@@ -885,7 +886,8 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
                 _ => return Err(Interp::exc_inexact(ExcKind::TypeError, "missing data argument")),
             };
             let count = int_size(count)?;
-            let mut file = interp.commit_after(|| fs::File::create(path).map_err(|e| Interp::os_error(&e, path)))?;
+            let created = interp.commit_after(|| fs::File::create(path).map_err(|e| Interp::os_error(&e, path)));
+            let mut file = raised_in(created, path_call(name))?;
             file.write_all(&bytes).map_err(|e| Interp::os_error(&e, path))?;
             Ok(count)
         }
@@ -902,40 +904,45 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
             let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
             reject_kw(kw, name)?;
             let mode = mode_arg(mode.as_ref(), 0o777)?;
-            fs_change_at(interp, || path_mkdir(path, (mode, parents), exist_ok))
+            let result = fs_change_at(interp, || path_mkdir(path, (mode, parents), exist_ok));
+            // A parent that cannot be created fails in a nested call.
+            let nested = matches!(&result, Err(Ex::Py(exc)) if !matches!(exc.attr("filename"), Some(Value::Str(name)) if &*name == path));
+            if nested { result } else { raised_in(result, path_call(name)) }
         }
         "touch" => {
             let mut args = args.into_iter();
             let mode = mode_arg(args.next().or_else(|| take_kw(&mut kw, "mode")).as_ref(), 0o666)?;
             let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_none_or(|v| v.truthy());
             reject_kw(kw, name)?;
-            fs_change(interp, path, || touch(path, exist_ok, mode))
+            raised_in(fs_change(interp, path, || touch(path, exist_ok, mode)), path_call(name))
         }
         "unlink" => {
             let missing_ok =
                 args.into_iter().next().or_else(|| take_kw(&mut kw, "missing_ok")).is_some_and(|v| v.truthy());
             reject_kw(kw, name)?;
-            fs_change(interp, path, || match fs::remove_file(path) {
+            let removed = fs_change(interp, path, || match fs::remove_file(path) {
                 Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 result => result,
-            })
+            });
+            raised_in(removed, path_call(name))
         }
         "rmdir" => {
             reject_kw(kw, name)?;
-            fs_change(interp, path, || fs::remove_dir(path))
+            raised_in(fs_change(interp, path, || fs::remove_dir(path)), path_call(name))
         }
         "rename" | "replace" => {
             reject_kw(kw, name)?;
             let target = one_path(args, name)?;
-            rename(interp, path, &target)?;
+            raised_in(rename(interp, path, &target), path_call(name))?;
             Ok(path_value(&target))
         }
         "symlink_to" | "hardlink_to" => {
             let target = one_path(args, name)?;
-            interp.commit_after(|| {
+            let linked = interp.commit_after(|| {
                 let result = if name == "symlink_to" { symlink(&target, path) } else { fs::hard_link(&target, path) };
                 result.map(|()| Value::None).map_err(|e| Interp::os_error2(&e, &target, Some(path)))
-            })
+            });
+            raised_in(linked, path_call(name))
         }
         "chmod" => {
             let [mode] = exact_args(args, name)?;
@@ -967,7 +974,7 @@ fn touch(path: &str, exist_ok: bool, mode: u32) -> std::io::Result<()> {
 fn path_iter(root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let items = if name == "iterdir" {
         reject_kw(kw, name)?;
-        Vec::from_iter(list_dir(root)?.into_iter().map(|n| path_value(&join_raw(root, &n))))
+        Vec::from_iter(raised_in(list_dir(root), path_call(name))?.into_iter().map(|n| path_value(&join_raw(root, &n))))
     } else {
         let case_sensitive = take_kw(&mut kw, "case_sensitive");
         let recurse = flag(&mut kw, "recurse_symlinks", false);

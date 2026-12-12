@@ -1,0 +1,390 @@
+//! Traceback frames of library functions `CPython` writes in Python. Where each statement
+//! stands is read from the installed library itself, so a frame is shown only when that
+//! library has exactly the statement recorded here.
+
+use super::interp::{Ex, R};
+use super::value::ExcKind;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// The statement a library function was executing when an exception passed through it.
+#[derive(Debug)]
+pub struct Frame {
+    file: &'static str,
+    function: &'static str,
+    /// The statement's lines, without indentation.
+    statement: &'static str,
+    shown: Shown,
+}
+
+/// How a traceback shows the statement.
+#[derive(Debug)]
+enum Shown {
+    Statement,
+    /// With marks under the call that starts with this text.
+    Call(&'static str),
+    /// As these lines, for a statement of several lines.
+    Lines(&'static str),
+}
+
+/// Frames from the function the program called to the one that raised.
+pub type Frames = &'static [Frame];
+
+/// What is known of the library frames of an exception.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Trace {
+    /// It did not pass through a library function written in Python.
+    #[default]
+    None,
+    /// It was just raised in these frames, and is still inside the library.
+    Inside(Frames),
+    /// It left the library through these frames.
+    Known(Frames),
+    /// It has library frames that pr-ython does not know.
+    Unknown,
+}
+
+impl Trace {
+    /// The exception leaves a library function.
+    pub const fn leave(self) -> Self {
+        match self {
+            Self::Inside(frames) => Self::Known(frames),
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The frames to show, or `None` when they are unknown.
+    pub const fn frames(self) -> Option<Frames> {
+        match self {
+            Self::None => Some(&[]),
+            Self::Inside(frames) | Self::Known(frames) => Some(frames),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Records that an `OSError` in `result` was raised in `frames`.
+pub fn raised_in<T>(result: R<T>, frames: Frames) -> R<T> {
+    if let Err(Ex::Py(exc)) = &result
+        && exc.exact
+        && std::iter::successors(Some(exc.kind), |kind| kind.parent()).any(|kind| kind == ExcKind::OSError)
+        && !frames.is_empty()
+    {
+        exc.library.set(Trace::Inside(frames));
+    }
+    result
+}
+
+/// `error` as just raised in `frames`.
+pub fn inside(error: Ex, frames: Frames) -> Ex {
+    if let Ex::Py(exc) = &error {
+        exc.library.set(if frames.is_empty() { Trace::Unknown } else { Trace::Inside(frames) });
+    }
+    error
+}
+
+const PATHLIB: &str = "pathlib/__init__.py";
+const SUBPROCESS: &str = "subprocess.py";
+const JSON: &str = "json/__init__.py";
+const DECODER: &str = "json/decoder.py";
+
+const fn path(function: &'static str, statement: &'static str, shown: Shown) -> Frame {
+    Frame { file: PATHLIB, function, statement, shown }
+}
+
+const IO_OPEN: Frame =
+    path("open", "return io.open(self, mode, buffering, encoding, errors, newline)", Shown::Call("io.open("));
+
+/// `Path.NAME` failing in the one system call it makes.
+pub fn path_call(name: &str) -> Frames {
+    const OPEN: Frames = &[IO_OPEN];
+    const READ_TEXT: Frames = &[
+        path(
+            "read_text",
+            "with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:",
+            Shown::Call("self.open("),
+        ),
+        IO_OPEN,
+    ];
+    const WRITE_TEXT: Frames = &[
+        path(
+            "write_text",
+            "with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:",
+            Shown::Call("self.open("),
+        ),
+        IO_OPEN,
+    ];
+    const READ_BYTES: Frames =
+        &[path("read_bytes", "with self.open(mode='rb', buffering=0) as f:", Shown::Call("self.open(")), IO_OPEN];
+    const WRITE_BYTES: Frames =
+        &[path("write_bytes", "with self.open(mode='wb') as f:", Shown::Call("self.open(")), IO_OPEN];
+    const ITERDIR: Frames = &[path("iterdir", "with os.scandir(root_dir) as scandir_it:", Shown::Call("os.scandir("))];
+    const STAT: Frames =
+        &[path("stat", "return os.stat(self, follow_symlinks=follow_symlinks)", Shown::Call("os.stat("))];
+    const LSTAT: Frames = &[path("lstat", "return os.lstat(self)", Shown::Call("os.lstat("))];
+    const UNLINK: Frames = &[path("unlink", "os.unlink(self)", Shown::Call("os.unlink("))];
+    const RMDIR: Frames = &[path("rmdir", "os.rmdir(self)", Shown::Call("os.rmdir("))];
+    const RENAME: Frames = &[path("rename", "os.rename(self, target)", Shown::Call("os.rename("))];
+    const REPLACE: Frames = &[path("replace", "os.replace(self, target)", Shown::Call("os.replace("))];
+    const MKDIR: Frames = &[path("mkdir", "os.mkdir(self, mode)", Shown::Call("os.mkdir("))];
+    const TOUCH: Frames = &[path("touch", "fd = os.open(self, flags, mode)", Shown::Statement)];
+    const SYMLINK: Frames =
+        &[path("symlink_to", "os.symlink(target, self, target_is_directory)", Shown::Call("os.symlink("))];
+    match name {
+        "open" => OPEN,
+        "read_text" => READ_TEXT,
+        "write_text" => WRITE_TEXT,
+        "read_bytes" => READ_BYTES,
+        "write_bytes" => WRITE_BYTES,
+        "iterdir" => ITERDIR,
+        "stat" => STAT,
+        "lstat" => LSTAT,
+        "unlink" => UNLINK,
+        "rmdir" => RMDIR,
+        "rename" => RENAME,
+        "replace" => REPLACE,
+        "mkdir" => MKDIR,
+        "touch" => TOUCH,
+        "symlink_to" => SYMLINK,
+        _ => &[],
+    }
+}
+
+const RUN: Frame = Frame {
+    file: SUBPROCESS,
+    function: "run",
+    statement: "with Popen(*popenargs, **kwargs) as process:",
+    shown: Shown::Call("Popen("),
+};
+const POPEN: Frame = Frame {
+    file: SUBPROCESS,
+    function: "__init__",
+    statement: "self._execute_child(args, executable, preexec_fn, close_fds,
+pass_fds, cwd, env,
+startupinfo, creationflags, shell,
+p2cread, p2cwrite,
+c2pread, c2pwrite,
+errread, errwrite,
+restore_signals,
+gid, gids, uid, umask,
+start_new_session, process_group)",
+    shown: Shown::Lines(
+        "self._execute_child(args, executable, preexec_fn, close_fds,
+~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    pass_fds, cwd, env,
+                    ^^^^^^^^^^^^^^^^^^^
+...<5 lines>...
+                    gid, gids, uid, umask,
+                    ^^^^^^^^^^^^^^^^^^^^^^
+                    start_new_session, process_group)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+    ),
+};
+const EXECUTE: Frame = Frame {
+    file: SUBPROCESS,
+    function: "_execute_child",
+    statement: "raise child_exception_type(errno_num, err_msg, err_filename)",
+    shown: Shown::Statement,
+};
+
+const CHECK_OUTPUT: Frame = Frame {
+    file: SUBPROCESS,
+    function: "check_output",
+    statement: "return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
+**kwargs).stdout",
+    shown: Shown::Lines(
+        "return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
+       ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           **kwargs).stdout
+           ^^^^^^^^^",
+    ),
+};
+const CHECK_CALL: Frame = Frame {
+    file: SUBPROCESS,
+    function: "check_call",
+    statement: "retcode = call(*popenargs, **kwargs)",
+    shown: Shown::Statement,
+};
+
+/// `subprocess.FUNCTION` when the program could not be started.
+pub fn spawn(function: &str) -> Frames {
+    const CALL: Frame = Frame {
+        file: SUBPROCESS,
+        function: "call",
+        statement: "with Popen(*popenargs, **kwargs) as p:",
+        shown: Shown::Call("Popen("),
+    };
+    match function {
+        "run" => &[RUN, POPEN, EXECUTE],
+        "check_output" => &[CHECK_OUTPUT, RUN, POPEN, EXECUTE],
+        "call" => &[CALL, POPEN, EXECUTE],
+        "check_call" => &[CHECK_CALL, CALL, POPEN, EXECUTE],
+        _ => &[],
+    }
+}
+
+/// `subprocess.FUNCTION` when the program reported failure.
+pub fn failed(function: &str) -> Frames {
+    const RAISE: Frame = Frame {
+        file: SUBPROCESS,
+        function: "run",
+        statement: "raise CalledProcessError(retcode, process.args,
+output=stdout, stderr=stderr)",
+        shown: Shown::Lines(
+            "raise CalledProcessError(retcode, process.args,
+                         output=stdout, stderr=stderr)",
+        ),
+    };
+    const RAISE_CALL: Frame = Frame {
+        file: SUBPROCESS,
+        function: "check_call",
+        statement: "raise CalledProcessError(retcode, cmd)",
+        shown: Shown::Statement,
+    };
+    match function {
+        "run" => &[RAISE],
+        "check_output" => &[CHECK_OUTPUT, RAISE],
+        "check_call" => &[RAISE_CALL],
+        _ => &[],
+    }
+}
+
+const LOADS: Frame = Frame {
+    file: JSON,
+    function: "loads",
+    statement: "return _default_decoder.decode(s)",
+    shown: Shown::Call("_default_decoder.decode("),
+};
+const DECODE: Frame = Frame {
+    file: DECODER,
+    function: "decode",
+    statement: "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
+    shown: Shown::Call("self.raw_decode("),
+};
+
+/// `json.loads` failing with `message`, or `json.load` when the document came `from_file`.
+pub fn json_decode(message: &str, from_file: bool) -> Trace {
+    const LOAD: Frame = Frame {
+        file: JSON,
+        function: "load",
+        statement: "return loads(fp.read(),
+cls=cls, object_hook=object_hook,
+parse_float=parse_float, parse_int=parse_int,
+parse_constant=parse_constant, object_pairs_hook=object_pairs_hook,
+array_hook=array_hook, **kw)",
+        shown: Shown::Lines(
+            "return loads(fp.read(),
+    cls=cls, object_hook=object_hook,
+    parse_float=parse_float, parse_int=parse_int,
+    parse_constant=parse_constant, object_pairs_hook=object_pairs_hook,
+    array_hook=array_hook, **kw)",
+        ),
+    };
+    const EXTRA: Frame = Frame {
+        file: DECODER,
+        function: "decode",
+        statement: "raise JSONDecodeError(\"Extra data\", s, end)",
+        shown: Shown::Statement,
+    };
+    const VALUE: Frame = Frame {
+        file: DECODER,
+        function: "raw_decode",
+        statement: "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
+        shown: Shown::Statement,
+    };
+    const SCAN: Frame = Frame {
+        file: DECODER,
+        function: "raw_decode",
+        statement: "obj, end = self.scan_once(s, idx)",
+        shown: Shown::Call("self.scan_once("),
+    };
+    let frames: Frames = match message {
+        "Extra data" => &[LOAD, LOADS, EXTRA],
+        "Expecting value" => &[LOAD, LOADS, DECODE, VALUE],
+        _ if message.starts_with("Unexpected UTF-8 BOM") => return Trace::Unknown,
+        _ => &[LOAD, LOADS, DECODE, SCAN],
+    };
+    match frames {
+        [_, loads @ ..] if !from_file => Trace::Inside(loads),
+        _ => Trace::Inside(frames),
+    }
+}
+
+/// Where the parenthesis that closes a call is in the text after the one that opens it.
+fn closing_parenthesis(text: &str) -> Option<usize> {
+    let mut depth = 0_u32;
+    text.bytes().position(|byte| match byte {
+        b'(' => {
+            depth = depth.saturating_add(1);
+            false
+        }
+        b')' if depth == 0 => true,
+        b')' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        _ => false,
+    })
+}
+
+impl Frame {
+    /// The line where the only copy of this statement in this function starts.
+    fn locate(&self, source: &str) -> Option<usize> {
+        let lines = Vec::from_iter(source.lines().map(str::trim));
+        let statement = Vec::from_iter(self.statement.lines());
+        let mut found = None;
+        let mut inside = false;
+        for (index, window) in lines.windows(statement.len()).enumerate() {
+            if let Some(definition) = window.first().and_then(|line| line.strip_prefix("def ")) {
+                inside = definition.strip_prefix(self.function).is_some_and(|rest| rest.starts_with('('));
+            }
+            if inside && window == statement {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(index.saturating_add(1));
+            }
+        }
+        found
+    }
+
+    fn write(&self, library: &Path, out: &mut String) -> Option<()> {
+        let file = library.join(self.file);
+        let line = self.locate(&std::fs::read_to_string(&file).ok()?)?;
+        writeln!(out, "  File \"{}\", line {line}, in {}", file.to_str()?, self.function).ok()?;
+        match self.shown {
+            Shown::Statement => writeln!(out, "    {}", self.statement).ok()?,
+            Shown::Call(call) => {
+                let (before, rest) = self.statement.split_once(call)?;
+                let function = call.len().saturating_sub(1);
+                let arguments = closing_parenthesis(rest)?.saturating_add(2);
+                writeln!(out, "    {}", self.statement).ok()?;
+                writeln!(out, "    {:1$}{2:~<3$}{2:^<4$}", "", before.len(), "", function, arguments).ok()?;
+            }
+            Shown::Lines(lines) => {
+                for line in lines.lines() {
+                    writeln!(out, "    {line}").ok()?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The library directory of the `CPython` 3.15 that `interpreter` runs, as its tracebacks
+/// name it.
+pub fn directory(interpreter: &Path) -> Option<PathBuf> {
+    let program = std::fs::canonicalize(interpreter).ok()?;
+    let name = program.file_name().filter(|name| *name == "python3.15")?;
+    let library = program.parent()?.parent()?.join("lib").join(name);
+    library.join("os.py").is_file().then_some(library)
+}
+
+/// `frames` as a traceback shows them, or `None` when the library has other code.
+pub fn format(frames: Frames, library: Option<&Path>) -> Option<String> {
+    let mut out = String::new();
+    for frame in frames {
+        frame.write(library?, &mut out)?;
+    }
+    Some(out)
+}

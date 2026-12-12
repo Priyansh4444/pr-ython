@@ -76,6 +76,22 @@ impl Parser {
         self.token_at(0).line
     }
 
+    /// The current line, and whether the logical line it is in ends on a later one.
+    fn logical_line(&self) -> (u32, bool) {
+        let line = self.line();
+        let rest = self.tokens.get(self.pos..).unwrap_or_default();
+        let end = rest.iter().find(|token| token.tok == Tok::Newline).unwrap_or(&self.end);
+        (line, end.line != line)
+    }
+
+    /// Whether the coming expression starts on the line of the token before it, even if it is in
+    /// parentheses, whose contents may start on a later one.
+    fn starts_here(&self) -> bool {
+        let line = self.pos.checked_sub(1).and_then(|last| self.tokens.get(last)).map(|token| token.line);
+        let mut rest = self.tokens.get(self.pos..).unwrap_or_default().iter();
+        rest.find(|token| token.tok != Tok::Op("(")).map(|token| token.line) == line
+    }
+
     const fn advance(&mut self, n: usize) {
         self.pos = self.pos.saturating_add(n);
     }
@@ -170,7 +186,7 @@ impl Parser {
     // ---------------------------------------------------------------- statements
 
     fn statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
-        let line = self.line();
+        let (line, spans) = self.logical_line();
         let Tok::Name(word) = self.tok().clone() else {
             if self.at_op("@") {
                 return self.decorated(out);
@@ -206,7 +222,7 @@ impl Parser {
             }
             _ => return self.simple_statements(out),
         };
-        out.push(Stmt { line, kind });
+        out.push(Stmt { line, spans, kind });
         Ok(())
     }
 
@@ -226,7 +242,7 @@ impl Parser {
         } else {
             return self.err("decorators must precede def or class");
         };
-        out.push(Stmt { line, kind });
+        out.push(Stmt { line, spans: true, kind });
         Ok(())
     }
 
@@ -324,9 +340,9 @@ impl Parser {
         let cond = self.named_test()?;
         let body = self.block()?;
         let orelse = if self.at_kw("elif") {
-            let line = self.line();
+            let (line, spans) = self.logical_line();
             self.advance(1);
-            vec![Stmt { line, kind: self.if_rest()? }]
+            vec![Stmt { line, spans, kind: self.if_rest()? }]
         } else {
             self.else_block()?
         };
@@ -392,9 +408,9 @@ impl Parser {
 
     fn simple_statements(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
         loop {
-            let line = self.line();
+            let (line, spans) = self.logical_line();
             let kind = self.small_statement()?;
-            out.push(Stmt { line, kind });
+            out.push(Stmt { line, spans, kind });
             if !self.eat_op(";") || self.at(&Tok::Newline) {
                 break;
             }
@@ -500,6 +516,7 @@ impl Parser {
                 StmtKind::Del(targets)
             }
             "assert" => {
+                let starts_here = self.starts_here();
                 let test = self.test()?;
                 if matches!(&test, Expr::Tuple(items) if !items.is_empty()) {
                     return self.err("assertion on a tuple emits a SyntaxWarning");
@@ -510,6 +527,7 @@ impl Parser {
                         p.advance(1);
                         p.test()
                     })?,
+                    starts_here,
                 )
             }
             "import" => self.import()?,
@@ -703,8 +721,8 @@ impl Parser {
         if self.eat_kw("lambda") {
             let mut def = self.params(":", Rc::from("<lambda>"), true)?;
             self.expect_op(":")?;
-            let line = self.line();
-            def.body = vec![Stmt { line, kind: StmtKind::Return(Some(self.test()?)) }];
+            let (line, spans) = self.logical_line();
+            def.body = vec![Stmt { line, spans, kind: StmtKind::Return(Some(self.test()?)) }];
             return Ok(Expr::Lambda(Rc::new(def)));
         }
         let expr = self.or_test()?;
@@ -848,9 +866,12 @@ impl Parser {
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
+        let start = self.line();
         let mut expr = self.atom()?;
+        let mut named = start;
         loop {
             if self.eat_op(".") {
+                named = self.line();
                 let Tok::Name(name) = self.tok().clone() else { return self.err("expected attribute name") };
                 self.advance(1);
                 expr = Expr::Attr(boxed(expr), name);
@@ -867,7 +888,9 @@ impl Parser {
                 ) {
                     return self.err("calling a literal emits a SyntaxWarning");
                 }
-                expr = Expr::Call(boxed(expr), self.call_args()?);
+                // The name of a method on a later line counts, but not for every kind of call.
+                let line = if matches!(expr, Expr::Attr(..)) && named != start { 0 } else { start };
+                expr = Expr::Call(boxed(expr), self.call_args()?, line);
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;

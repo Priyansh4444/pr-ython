@@ -8,6 +8,7 @@ mod emit;
 
 use super::ast::{BinOp, CmpOp, Expr, FuncDef, Module, Stmt};
 use super::interp::{Ex, Flow, Frame, Interp, MAX_DEPTH, R};
+use super::library::Trace;
 use super::value::{ExcKind, Function, Value};
 use analyze::{Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
 use cranelift_codegen::ir::{AbiParam, types};
@@ -89,6 +90,8 @@ pub struct Ctx {
     held: Vec<Value>,
     /// Native function frames unwound by an error, innermost first.
     frames: Vec<(Rc<str>, u32)>,
+    /// The error is in a statement that spans several lines.
+    unclear: bool,
 }
 
 /// Field offsets in [`Ctx`] used by generated code.
@@ -144,6 +147,7 @@ impl Ctx {
             error: None,
             held: Vec::new(),
             frames: Vec::new(),
+            unclear: false,
         }
     }
 
@@ -171,16 +175,21 @@ impl Ctx {
             traceback.extend(self.frames.drain(..).rev());
             *exc.traceback.borrow_mut() = traceback;
         }
+        if let Ex::Py(exc) = &error
+            && self.unclear
+        {
+            exc.library.set(Trace::Unknown);
+        }
         error
     }
 }
 
-/// How a `Value` is laid out, which `#[repr(u8)]` fixes: a tag byte at offset 0, a `bool`
-/// payload at offset 1, and `int` and `float` payloads at offset 8. Compiled code reads and
+/// How a `Value` is laid out, which `#[repr(u64)]` fixes: a tag whose first byte tells the
+/// variants apart, and a `bool`, `int` or `float` payload at offset 8. Compiled code reads and
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
     pub const SIZE: i64 = 24;
-    pub const BOOL_AT: i32 = 1;
+    pub const BOOL_AT: i32 = 8;
     pub const NUMBER_AT: i32 = 8;
     pub const TAGS: [i64; 3] = [3, 4, 2];
 }
@@ -199,7 +208,7 @@ pub const fn value_tag(ty: Ty) -> i64 {
 /// Whether `Value` matches [`layout`]; the native tier stays off otherwise.
 pub fn layout_ok() -> bool {
     let tag = |v: &Value| {
-        // SAFETY: `Value` is `#[repr(u8)]`, so its first byte is the initialized tag.
+        // SAFETY: `Value` is `#[repr(u64)]`, so its first byte is part of the initialized tag.
         i64::from(unsafe { *std::ptr::from_ref(v).cast::<u8>() })
     };
     let (int, float, flag) = (Value::Int(-0x1234_5678_9abc_def0), Value::Float(-2.5), Value::Bool(true));
@@ -207,8 +216,8 @@ pub fn layout_ok() -> bool {
         // SAFETY: as above; bytes 8..16 are the payload of an `Int` or `Float`.
         unsafe { std::ptr::from_ref(v).cast::<u8>().add(8).cast::<[u8; 8]>().read() }
     };
-    // SAFETY: as above; byte 1 is the payload of a `Bool`.
-    let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(1).read() };
+    // SAFETY: as above; byte 8 is the payload of a `Bool`.
+    let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(8).read() };
     [tag(&int), tag(&float), tag(&flag)] == layout::TAGS
         && i64::from_ne_bytes(word(&int)) == -0x1234_5678_9abc_def0
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
@@ -778,7 +787,8 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
 extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
-    let line = u32::try_from(line).unwrap_or(0);
+    ctx.unclear |= line < 0;
+    let line = u32::try_from(line.unsigned_abs()).unwrap_or(0);
     if def == emit::GENEXPR {
         ctx.frames.push(("<genexpr>".into(), line));
         return 0;

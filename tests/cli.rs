@@ -450,9 +450,10 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
         "sysexit",
         "printed",
     ];
-    // CPython would show frames of json, pathlib, posixpath or collections, a multi-line
-    // generator expression reports the line of the part that failed, notes are not native, and
-    // keyword errors can carry qualified names and "Did you mean" hints.
+    // Frames of json and pathlib are read from CPython's library, which the last check hides.
+    // CPython would also show frames of posixpath or collections, a multi-line generator
+    // expression reports the line of the part that failed, notes are not native, and keyword
+    // errors can carry qualified names and "Did you mean" hints.
     let handed_off = ["json", "pathread", "ospath", "genmulti", "reraise", "counter", "note", "kwerr"];
     for case in native.iter().chain(&handed_off) {
         let expected = run_with_input(clean_command("python3").args(["-", case]), &program);
@@ -468,6 +469,39 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
             assert_same(&expected, &alone);
         }
     }
+}
+
+/// Frames of pathlib, subprocess and json, the line a traceback names, and what re-raising,
+/// `finally` and `__context__` do to it.
+#[test]
+fn uncaught_library_errors_match_cpython_and_stay_native() {
+    let programs =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/programs.txt"))
+            .unwrap();
+    let mut failures = String::new();
+    for program in programs.split("### ").skip(1) {
+        let (title, code) = program.split_once('\n').unwrap();
+        let run = |interpreter: &str, args: &[&str]| {
+            let fixture = Fixture::new();
+            let root = &fixture.0;
+            fs::create_dir(root.join("d")).unwrap();
+            fs::write(root.join("d/x"), "1").unwrap();
+            fs::write(root.join("f"), "not json").unwrap();
+            fs::write(root.join("bad"), "{\"a\": 1,\n \"b\" 2}").unwrap();
+            fs::write(root.join("bin"), b"\xff\xfe\x00abc").unwrap();
+            let output = run_with_input(clean_command(interpreter).args(args).current_dir(root), code.as_bytes());
+            let shown = String::from_utf8(output.stderr).unwrap().replace(root.to_str().unwrap(), "ROOT");
+            (output.status, output.stdout, shown)
+        };
+        let expected = run("python3", &["-"]);
+        for args in [["-"].as_slice(), &["--native", "-"]] {
+            let actual = run(BIN, args);
+            if actual != expected && !(args.len() == 2 && title.ends_with(" handoff")) {
+                writeln!(failures, "{title} {args:?}: {actual:?}\n  expected {expected:?}").unwrap();
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
 }
 
 #[test]

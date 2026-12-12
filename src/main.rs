@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     match args {
         [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
         [flag, paths @ ..] if flag == "--check" => return check_files(paths),
-        [flag, rest @ ..] if flag == "--native" => return run_native_strict(rest),
+        [flag, rest @ ..] if flag == "--native" => return run_native_strict(&interpreter, rest),
         _ => {}
     }
     // Program text read from stdin, which CPython must receive again on hand-off.
@@ -60,12 +60,15 @@ fn main() -> ExitCode {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                 eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");
             }
-        } else if !path_selects_venv(&interpreter) {
-            match py::run(request) {
-                py::Outcome::Exit(code) => return exit_status(code),
-                py::Outcome::Fallback(reason) => {
-                    if env::var_os("PR_YTHON_EXPLAIN").is_some() {
-                        eprintln!("  note: pr-ython native runtime declined: {reason}");
+        } else {
+            let selected = reference(&interpreter);
+            if !matches!(selected, Some((_, true))) {
+                match py::run(py::Request { cpython: selected.map(|(path, _)| path), ..request }) {
+                    py::Outcome::Exit(code) => return exit_status(code),
+                    py::Outcome::Fallback(reason) => {
+                        if env::var_os("PR_YTHON_EXPLAIN").is_some() {
+                            eprintln!("  note: pr-ython native runtime declined: {reason}");
+                        }
                     }
                 }
             }
@@ -135,7 +138,15 @@ impl Invocation {
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "expected bounded UTF-8 Python source"));
         }
-        Ok(py::Request { mode, source, argv: self.argv, optimize: self.optimize, check_only: false, strict })
+        Ok(py::Request {
+            mode,
+            source,
+            argv: self.argv,
+            optimize: self.optimize,
+            check_only: false,
+            strict,
+            cpython: None,
+        })
     }
 }
 
@@ -155,13 +166,13 @@ fn declares_other_encoding(source: &str) -> bool {
     })
 }
 
-fn run_native_strict(args: &[OsString]) -> ExitCode {
+fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> ExitCode {
     let Some(invocation) = parse_invocation(args, true) else {
         eprintln!("error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -");
         return ExitCode::from(2);
     };
     let request = match invocation.load(true, &mut None) {
-        Ok(request) => request,
+        Ok(request) => py::Request { cpython: reference(interpreter).map(|(path, _)| path), ..request },
         Err(error) => {
             eprintln!("error[PRY006]: could not load the program: {error}");
             return ExitCode::FAILURE;
@@ -192,6 +203,7 @@ fn check_files(paths: &[OsString]) -> ExitCode {
                     optimize: false,
                     check_only: true,
                     strict: false,
+                    cpython: None,
                 };
                 match py::run(request) {
                     py::Outcome::Exit(_) => {
@@ -309,25 +321,17 @@ fn is_other_executable(own_file: &Metadata, candidate: &Metadata) -> bool {
     candidate.is_file() && candidate.permissions().mode() & 0o111 != 0 && !same_file(own_file, candidate)
 }
 
-fn path_selects_venv(interpreter: &Interpreter<'_>) -> bool {
-    let Ok(own_file) = env::current_exe().and_then(fs::metadata) else {
-        return true;
-    };
-    let Ok(paths) = cpython_paths(interpreter, &own_file) else {
-        return true;
-    };
-    for path in paths {
-        let Ok(file) = fs::metadata(&path) else {
-            continue;
-        };
-        if !is_other_executable(&own_file, &file) {
-            continue;
-        }
-        return path.parent().is_some_and(|directory| {
-            directory.join("pyvenv.cfg").is_file() || directory.join("../pyvenv.cfg").is_file()
-        });
-    }
-    false
+/// The `CPython` a hand-off would run, and whether it belongs to a virtual environment.
+fn reference(interpreter: &Interpreter<'_>) -> Option<(PathBuf, bool)> {
+    let own_file = env::current_exe().and_then(fs::metadata).ok()?;
+    let path = cpython_paths(interpreter, &own_file)
+        .ok()?
+        .into_iter()
+        .find(|path| fs::metadata(path).is_ok_and(|file| is_other_executable(&own_file, &file)))?;
+    let venv = path
+        .parent()
+        .is_some_and(|directory| directory.join("pyvenv.cfg").is_file() || directory.join("../pyvenv.cfg").is_file());
+    Some((path, venv))
 }
 
 fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {

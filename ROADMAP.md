@@ -58,8 +58,8 @@ Next steps, in order of measured impact:
    those), now including lists of numbers, ASCII strings and `for x in xs`
    loops. Next: comprehensions compiled like loops, a real deoptimization path
    instead of handing off to CPython when a list's element type changes, and a
-   register VM with inline caches for object-heavy code, which the tree-walker
-   still runs about 2-3x slower than CPython 3.15.
+   register VM with inline caches for code heavy in calls and objects, which the
+   tree-walker still runs about 2-3x slower than CPython 3.15.
 5. **The allocator.** `simdutf8` and `memchr` now validate and scan text.
    mimalloc made JSON and text workloads 1.6-1.8x faster in a trial but added
    about 1 ms to every start (2.0 to 3.1 ms), so it waits on a lighter

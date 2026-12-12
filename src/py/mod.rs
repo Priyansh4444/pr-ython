@@ -30,6 +30,7 @@ mod fs;
 mod interp;
 mod json;
 mod lexer;
+mod library;
 mod modules;
 mod native;
 mod objects;
@@ -65,6 +66,8 @@ pub struct Request {
     /// Parse and statically check only; never execute.
     pub check_only: bool,
     pub strict: bool,
+    /// The interpreter that runs whatever pr-ython hands off.
+    pub cpython: Option<PathBuf>,
 }
 
 pub enum Outcome {
@@ -296,14 +299,18 @@ fn run_inner(request: Request) -> Outcome {
         Err(Ex::Py(exc)) => {
             // A program read from standard input shows no source lines in CPython's traceback,
             // so when no library frames would appear either, pr-ython's traceback is CPython's.
-            let reproducible = matches!(request.mode, Mode::Stdin) && exc.reproducible_traceback();
+            let library = request.cpython.as_deref().and_then(library::directory);
+            let reproducible = matches!(request.mode, Mode::Stdin)
+                && !colored_traceback()
+                && exc.reproducible_traceback(library.as_deref());
             if exc.kind == ExcKind::SystemExit {
                 system_exit(&mut interp, &exc)
             } else if !interp.out.committed() && !reproducible {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             } else {
                 let mut text = String::new();
-                format_exception(&mut interp, &mut text, &exc, &file, &request.source, &mut Vec::new());
+                let program = Program { file: &file, source: &request.source, library: library.as_deref() };
+                format_exception(&mut interp, &mut text, &exc, &program, &mut Vec::new());
                 // CPython flushes sys.stdout before it prints the traceback.
                 interp.out.flush_stdout();
                 interp.write_stderr(&text);
@@ -355,33 +362,47 @@ fn source_line(source: &str, line: u32) -> Option<&str> {
     source.lines().nth(usize::try_from(line.checked_sub(1)?).ok()?)
 }
 
+/// Whether `CPython` would color a traceback, which it decides from the environment first.
+fn colored_traceback() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !set("NO_COLOR") && (set("FORCE_COLOR") || std::io::IsTerminal::is_terminal(&std::io::stderr()))
+}
+
+/// What a traceback shows besides the exception.
+struct Program<'a> {
+    file: &'a str,
+    source: &'a str,
+    /// `CPython`'s library, when its frames can be shown.
+    library: Option<&'a Path>,
+}
+
 fn format_exception(
     interp: &mut Interp,
     out: &mut String,
     exc: &Rc<ExcObj>,
-    file: &str,
-    source: &str,
+    program: &Program<'_>,
     seen: &mut Vec<*const ExcObj>,
 ) {
     seen.push(Rc::as_ptr(exc));
     if let Some(cause) = exc.cause.borrow().as_ref() {
         if !seen.contains(&Rc::as_ptr(cause)) {
-            format_exception(interp, out, cause, file, source, seen);
+            format_exception(interp, out, cause, program, seen);
             out.push_str("\nThe above exception was the direct cause of the following exception:\n\n");
         }
     } else if !exc.suppress_context.get()
         && let Some(context) = exc.context.borrow().as_ref()
         && !seen.contains(&Rc::as_ptr(context))
     {
-        format_exception(interp, out, context, file, source, seen);
+        format_exception(interp, out, context, program, seen);
         out.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
     }
+    let Program { file, source, library } = program;
     let frames = exc.traceback.borrow();
     if !frames.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
         for (function, line) in frames.iter() {
             let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
-            if file != "<stdin>"
+            if *file != "<stdin>"
                 && let Some(text) = source_line(source, *line)
             {
                 let text = text.trim();
@@ -390,6 +411,8 @@ fn format_exception(
                 }
             }
         }
+        let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library));
+        out.push_str(&below.unwrap_or_default());
     }
     let message = if exc.class.is_some() {
         interp.str_value(&Value::Exc(exc.clone())).unwrap_or_else(|_| "<exception str() failed>".to_string())

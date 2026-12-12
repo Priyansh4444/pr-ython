@@ -264,10 +264,10 @@ fn implemented_in_c(module: &str, func: &str) -> bool {
 }
 
 /// Marks an exception leaving a library function `CPython` writes in Python: its traceback
-/// there would show the library's own frames.
+/// there shows the library's own frames.
 pub fn through_library<T>(result: R<T>) -> R<T> {
     if let Err(Ex::Py(exc)) = &result {
-        exc.foreign_frames.set(true);
+        exc.library.set(exc.library.get().leave());
     }
     result
 }

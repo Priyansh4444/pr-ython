@@ -1,8 +1,14 @@
 # Linux builds link glibc statically. With no dynamic loader and no shared libraries to map
 # and relocate, the binary starts in about half the time, and startup is most of what a short
 # script costs. install.sh drops the flag where the C library has no static archive.
+#
+# nocona is the first 64-bit Intel CPU, so any x86-64 machine runs the result. It is named for
+# what it makes the compiler avoid: copying Python values with 16-byte moves. Reading back in
+# one piece what was just written as a separate tag and payload stalls current CPUs for about
+# 15 cycles, and the interpreter copies values constantly; without the stalls it is about
+# twice as fast. install.sh repeats these flags, since RUSTFLAGS replaces them.
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=nocona"]
 
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+crt-static"]

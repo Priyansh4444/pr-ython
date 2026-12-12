@@ -23,35 +23,39 @@ pub fn translate(src: &str, flags: i64) -> Result<String, String> {
             prefix.push(letter);
         }
     }
-    let mut chars = src.chars();
-    while let Some(inner) = chars.as_str().strip_prefix("(?")
-        && inner.starts_with(|c: char| c.is_ascii_lowercase())
-    {
-        let suffix = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let Some(rest) = suffix.strip_prefix(')') else { break };
-        for letter in inner.get(..inner.len().saturating_sub(suffix.len())).unwrap_or_default().chars() {
-            match letter {
-                'i' | 'm' | 's' => prefix.push(letter),
-                'u' => {}
-                _ => return Err(format!("inline flag {letter}")),
-            }
-        }
-        chars = rest.chars();
-    }
+    let mut chars = leading_flags(src, &mut prefix)?;
     let multiline = prefix.contains('m');
     if !prefix.is_empty() {
         out.push_str("(?");
         out.push_str(&prefix);
         out.push(')');
     }
+    let mut groups = Groups::default();
+    let mut repeat = Repeat::None;
     while let Some(c) = chars.next() {
+        let bounds = if c == '{' { repeat_bounds(chars.as_str()) } else { None };
+        repeat = repeat.then(if bounds.is_some() {
+            '{'
+        } else if c == '{' {
+            ' '
+        } else {
+            c
+        })?;
         match c {
             '[' => character_class(&mut chars, &mut out)?,
-            '\\' => pattern_escape(&mut chars, &mut out, false)?,
+            '\\' => {
+                let mut ahead = chars.as_str().chars();
+                if let Some(number @ 1..) = ahead.next().and_then(|c| c.to_digit(10)) {
+                    if prefix.contains('i') {
+                        return Err("case-insensitive backreference".into());
+                    }
+                    groups.refer(|group| group.number == number)?;
+                }
+                pattern_escape(&mut chars, &mut out, false)?;
+            }
             '$' => out.push_str(if multiline { "(?:$)" } else { "(?=\\n?\\z)" }),
             '{' => {
-                let rest = chars.as_str();
-                if let Some((bounds, tail)) = repeat_bounds(rest) {
+                if let Some((bounds, tail)) = bounds {
                     out.push_str(if bounds.starts_with(',') { "{0" } else { "{" });
                     out.push_str(bounds);
                     out.push('}');
@@ -65,31 +69,121 @@ pub fn translate(src: &str, flags: i64) -> Result<String, String> {
                 let rest = chars.as_str();
                 if let Some(name) = rest.strip_prefix("?P=") {
                     let (name, tail) = name.split_once(')').unwrap_or((name, ""));
+                    if prefix.contains('i') {
+                        return Err("case-insensitive backreference".into());
+                    }
+                    groups.refer(|group| group.name == Some(name))?;
                     out.push_str("\\k<");
                     out.push_str(name);
                     out.push('>');
                     chars = tail.chars();
                 } else {
                     if let Some(rest) = rest.strip_prefix("?P<") {
+                        groups.open(Some(rest.split_once('>').map_or("", |(name, _)| name)))?;
                         out.push_str("(?P<");
                         chars = rest.chars();
                         continue;
                     }
                     if let Some(group) = rest.strip_prefix('?') {
+                        groups.open.push(None);
                         match group.chars().next() {
-                            Some(':' | '=' | '!' | '>' | '<') => {}
+                            Some(':' | '=' | '!' | '>') => {}
+                            Some('<') if group.starts_with("<=") || group.starts_with("<!") => {}
                             Some('#') => return Err("comment group".into()),
                             Some('(') => return Err("conditional group".into()),
                             _ => return Err("inline flag group".into()),
                         }
+                    } else {
+                        groups.open(None)?;
                     }
                     out.push('(');
                 }
+            }
+            ')' => {
+                groups.closed.extend(groups.open.pop().flatten());
+                out.push(')');
             }
             other => out.push(other),
         }
     }
     Ok(out)
+}
+
+/// Adds the flags of the `(?i)` groups `src` starts with to `flags`, and returns the rest.
+fn leading_flags<'a>(src: &'a str, flags: &mut String) -> Result<Chars<'a>, String> {
+    let mut chars = src.chars();
+    while let Some(inner) = chars.as_str().strip_prefix("(?")
+        && inner.starts_with(|c: char| c.is_ascii_lowercase())
+    {
+        let suffix = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let Some(rest) = suffix.strip_prefix(')') else { break };
+        for letter in inner.get(..inner.len().saturating_sub(suffix.len())).unwrap_or_default().chars() {
+            match letter {
+                'i' | 'm' | 's' => flags.push(letter),
+                'u' => {}
+                _ => return Err(format!("inline flag {letter}")),
+            }
+        }
+        chars = rest.chars();
+    }
+    Ok(chars)
+}
+
+/// The groups of a pattern read so far.
+#[derive(Default)]
+struct Groups<'a> {
+    count: u32,
+    /// The parentheses still open, `None` for those that do not capture.
+    open: Vec<Option<Group<'a>>>,
+    closed: Vec<Group<'a>>,
+}
+
+struct Group<'a> {
+    number: u32,
+    name: Option<&'a str>,
+}
+
+impl<'a> Groups<'a> {
+    fn open(&mut self, name: Option<&'a str>) -> Result<(), String> {
+        if let Some(name) = name {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            if !name.starts_with(|c: char| word(c) && !c.is_ascii_digit()) || !name.chars().all(word) {
+                return Err("group name".into());
+            }
+            if self.open.iter().flatten().chain(&self.closed).any(|group| group.name == Some(name)) {
+                return Err("redefined group name".into());
+            }
+        }
+        self.count = self.count.saturating_add(1);
+        self.open.push(Some(Group { number: self.count, name }));
+        Ok(())
+    }
+
+    /// `CPython` rejects a reference to a group that has not ended.
+    fn refer(&self, to: impl FnMut(&Group<'a>) -> bool) -> Result<(), String> {
+        if self.closed.iter().any(to) { Ok(()) } else { Err("reference to an unfinished group".into()) }
+    }
+}
+
+/// Whether the pattern read so far ends in a quantifier, which `CPython` does not let another
+/// follow.
+#[derive(Clone, Copy)]
+enum Repeat {
+    None,
+    /// A `?` or `+` may still make it lazy or possessive.
+    Plain,
+    Suffixed,
+}
+
+impl Repeat {
+    fn then(self, next: char) -> Result<Self, String> {
+        match (self, next) {
+            (Self::None, '*' | '+' | '?' | '{') => Ok(Self::Plain),
+            (Self::Plain, '?' | '+') => Ok(Self::Suffixed),
+            (_, '*' | '+' | '?' | '{') => Err("multiple repeat".into()),
+            _ => Ok(Self::None),
+        }
+    }
 }
 
 fn repeat_bounds(rest: &str) -> Option<(&str, &str)> {
@@ -190,21 +284,11 @@ fn cached_pattern(interp: &mut Interp, source: &Rc<str>, flags: i64, anchor: Opt
         return unsupported("case-insensitive non-ASCII pattern");
     }
 
-    let mut translated = translate(source, flags).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
-    if let Some(full) = anchor {
-        let (prefix, body) = split_flag_prefix(&translated);
-        let end = if full { "\\z" } else { "" };
-        translated = format!("{prefix}\\A(?:{body}){end}");
-    }
-    let regex = fancy_regex::RegexBuilder::new(&translated)
-        .backtrack_limit(10_000_000)
-        .build()
-        .map_err(|error| Ex::Unsupported(format!("regex compile: {error}")))?;
-    let group_names = regex.capture_names().map(|n| n.map(Rc::from)).collect();
+    let translated = translate(source, flags).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
     let prefix = if anchor.is_none() { literal_prefix(source, flags) } else { None };
-    let prefix = prefix.map(|text| memchr::memmem::Finder::new(text.as_bytes()).into_owned());
-    let pattern =
-        Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, regex, group_names, prefix });
+    let matcher = Matcher::new(&translated, anchor, prefix.as_deref())?;
+    let group_names = matcher.group_names();
+    let pattern = Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, matcher, group_names });
     interp.regex_cache.insert(key, pattern.clone());
     Ok(pattern)
 }
@@ -242,26 +326,181 @@ fn literal_prefix(source: &str, flags: i64) -> Option<String> {
     (!prefix.is_empty()).then_some(prefix)
 }
 
-fn capture_match(
-    regex: &fancy_regex::Regex,
-    pattern: &Rc<Pattern>,
-    text: &Rc<str>,
-    start: usize,
-) -> R<Option<MatchObj>> {
-    let start = match &pattern.prefix {
-        // Every match begins with the prefix, so none starts before its next occurrence.
-        Some(finder) => match text.as_bytes().get(start..).and_then(|tail| finder.find(tail)) {
-            Some(offset) => start.saturating_add(offset),
-            None => return Ok(None),
-        },
-        None => start,
-    };
-    let captures = regex.captures_from_pos(text, start).map_err(|e| Ex::Unsupported(format!("regex runtime: {e}")))?;
-    Ok(captures.map(|caps| MatchObj {
-        text: text.clone(),
-        groups: caps.iter().map(|capture| capture.map(|m| (m.start(), m.end()))).collect(),
-        pattern: pattern.clone(),
-    }))
+/// Byte spans of a match's groups, the whole match first.
+type Spans = Vec<Option<(usize, usize)>>;
+
+/// A compiled pattern.
+#[derive(Debug)]
+pub enum Matcher {
+    /// Without lookaround, backreferences or possessive repeats: matched in linear time.
+    Regular(regex::Regex),
+    /// Matched by backtracking from each position in turn.
+    Backtracking(fancy_regex::Regex),
+    /// Matched by backtracking from one position. An extra last group takes part instead when
+    /// the pattern does not match there, which stops the search from trying later positions.
+    Anchored(fancy_regex::Regex, Option<Box<memchr::memmem::Finder<'static>>>),
+}
+
+impl Matcher {
+    /// `anchor` is whether a match must also end at the end of the text, for patterns that
+    /// must match at its start. Every match starts with `prefix`.
+    fn new(translated: &str, anchor: Option<bool>, prefix: Option<&str>) -> R<Self> {
+        let (flags, body) = split_flag_prefix(translated);
+        let end = if anchor == Some(true) { "\\z" } else { "" };
+        let tree = fancy_regex::Expr::parse_tree(translated).map_err(|e| failure(&e))?;
+        if !agrees(&tree.expr) {
+            return unsupported("regex: repeated empty group or lookbehind of varying width");
+        }
+        if regular(&tree.expr) {
+            let compiled = match anchor {
+                Some(_) => regex::Regex::new(&format!("{flags}\\A(?:{body}){end}")),
+                None => regex::Regex::new(translated),
+            };
+            if let Ok(regex) = compiled {
+                return Ok(Self::Regular(regex));
+            }
+        }
+        let build = |text: &str| {
+            fancy_regex::RegexBuilder::new(text).backtrack_limit(10_000_000).build().map_err(|e| failure(&e))
+        };
+        if anchor.is_none() && prefix.is_none() {
+            return build(translated).map(Self::Backtracking);
+        }
+        let finder = prefix.map(|text| Box::new(memchr::memmem::Finder::new(text.as_bytes()).into_owned()));
+        build(&format!("{flags}\\G(?:(?:{body}){end}|())")).map(|regex| Self::Anchored(regex, finder))
+    }
+
+    fn group_names(&self) -> Vec<Option<Rc<str>>> {
+        let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Rc::from)));
+        match self {
+            Self::Regular(regex) => regex.capture_names().map(|name| name.map(Rc::from)).collect(),
+            Self::Backtracking(regex) => names(regex),
+            Self::Anchored(regex, _) => {
+                let mut names = names(regex);
+                names.pop();
+                names
+            }
+        }
+    }
+
+    /// The first match in `text` at or after `start`.
+    fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
+        match self {
+            Self::Regular(regex) if regex.captures_len() == 1 => {
+                Ok(regex.find_at(text, start).map(|m| vec![Some((m.start(), m.end()))]))
+            }
+            Self::Regular(regex) => Ok(regex
+                .captures_at(text, start)
+                .map(|captures| captures.iter().map(|group| group.map(|m| (m.start(), m.end()))).collect())),
+            Self::Backtracking(regex) => {
+                Ok(regex.captures_from_pos(text, start).map_err(|e| failure(&e))?.map(|captures| spans(&captures)))
+            }
+            Self::Anchored(regex, None) => at(regex, text, start),
+            Self::Anchored(regex, Some(finder)) => {
+                while let Some(offset) = text.as_bytes().get(start..).and_then(|tail| finder.find(tail)) {
+                    start = start.saturating_add(offset);
+                    if let Some(found) = at(regex, text, start)? {
+                        return Ok(Some(found));
+                    }
+                    // The prefix is ASCII, so the next byte starts a character.
+                    start = start.saturating_add(1);
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn failure(error: &fancy_regex::Error) -> Ex {
+    Ex::Unsupported(format!("regex: {error}"))
+}
+
+/// Whether the pattern needs no backtracking, so the regex crate can match it.
+fn regular(expr: &fancy_regex::Expr) -> bool {
+    use fancy_regex::Expr;
+    match expr {
+        Expr::Empty | Expr::Any { .. } | Expr::Assertion(_) | Expr::Literal { .. } | Expr::Delegate { .. } => true,
+        Expr::Concat(parts) | Expr::Alt(parts) => parts.iter().all(regular),
+        Expr::Group(child) | Expr::Repeat { child, .. } => regular(child),
+        _ => false,
+    }
+}
+
+/// Whether matching the pattern gives `CPython`'s result. Three things differ: lookbehinds of
+/// varying width are accepted, a repeated lookaround is skipped with the group around it, and
+/// a repeated group that can match nothing does not end on an empty turn.
+fn agrees(expr: &fancy_regex::Expr) -> bool {
+    use fancy_regex::{Expr, LookAround};
+    match expr {
+        Expr::Concat(parts) | Expr::Alt(parts) => parts.iter().all(agrees),
+        Expr::Repeat { child, hi, .. } => {
+            let same_groups = !captures(child) || (least(child) > 0 || *hi <= 1 && !matches!(width(child), Some(0)));
+            same_groups && agrees(child)
+        }
+        Expr::LookAround(child, LookAround::LookBehind | LookAround::LookBehindNeg) => {
+            width(child).is_some() && agrees(child)
+        }
+        Expr::Group(child) | Expr::LookAround(child, _) | Expr::AtomicGroup(child) => agrees(child),
+        _ => true,
+    }
+}
+
+fn captures(expr: &fancy_regex::Expr) -> bool {
+    use fancy_regex::Expr;
+    match expr {
+        Expr::Concat(parts) | Expr::Alt(parts) => parts.iter().any(captures),
+        Expr::Repeat { child, .. } | Expr::LookAround(child, _) | Expr::AtomicGroup(child) => captures(child),
+        Expr::Group(_) => true,
+        _ => false,
+    }
+}
+
+/// A lower bound on the number of characters a match of the pattern has.
+fn least(expr: &fancy_regex::Expr) -> usize {
+    use fancy_regex::Expr;
+    match expr {
+        Expr::Concat(parts) => parts.iter().map(least).fold(0, usize::saturating_add),
+        Expr::Alt(parts) => parts.iter().map(least).min().unwrap_or_default(),
+        Expr::Repeat { child, lo, .. } => least(child).saturating_mul(*lo),
+        Expr::Group(child) | Expr::AtomicGroup(child) => least(child),
+        _ => width(expr).unwrap_or_default(),
+    }
+}
+
+/// How many characters every match of the pattern has, if that is always the same.
+fn width(expr: &fancy_regex::Expr) -> Option<usize> {
+    use fancy_regex::Expr;
+    match expr {
+        Expr::Empty | Expr::Assertion(_) | Expr::LookAround(..) => Some(0),
+        Expr::Any { .. } => Some(1),
+        Expr::Delegate { size, .. } => Some(*size),
+        Expr::Literal { val, .. } => Some(val.chars().count()),
+        Expr::Concat(parts) => parts.iter().try_fold(0_usize, |sum, part| sum.checked_add(width(part)?)),
+        Expr::Alt(parts) => {
+            let (first, rest) = parts.split_first()?;
+            let size = width(first)?;
+            rest.iter().all(|part| width(part) == Some(size)).then_some(size)
+        }
+        Expr::Repeat { child, lo, hi, .. } if lo == hi => width(child)?.checked_mul(*lo),
+        Expr::Group(child) | Expr::AtomicGroup(child) => width(child),
+        _ => None,
+    }
+}
+
+fn spans(captures: &fancy_regex::Captures<'_>) -> Spans {
+    captures.iter().map(|group| group.map(|m| (m.start(), m.end()))).collect()
+}
+
+/// The match of an anchored pattern at `start`.
+fn at(regex: &fancy_regex::Regex, text: &str, start: usize) -> R<Option<Spans>> {
+    let Some(captures) = regex.captures_from_pos(text, start).map_err(|e| failure(&e))? else { return Ok(None) };
+    let mut groups = spans(&captures);
+    Ok(if groups.pop().flatten().is_some() { None } else { Some(groups) })
+}
+
+fn capture_match(pattern: &Rc<Pattern>, text: &Rc<str>, start: usize) -> R<Option<MatchObj>> {
+    let found = pattern.matcher.find(text, start)?;
+    Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone() }))
 }
 
 fn whole_match(m: &MatchObj) -> R<(usize, usize)> {
@@ -307,7 +546,7 @@ impl Scan {
 
     pub fn next_match(&mut self) -> R<Option<MatchObj>> {
         while !self.done {
-            let Some(m) = capture_match(&self.pattern.regex, &self.pattern, &self.text, self.pos)? else { break };
+            let Some(m) = capture_match(&self.pattern, &self.text, self.pos)? else { break };
             let (start, end) = whole_match(&m)?;
             if self.must_advance && start == self.pos && end == self.pos {
                 if !empty_retry_safe(&self.pattern) {
@@ -435,11 +674,11 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             let string = string.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "missing string"))?;
             let text = text_arg(&string)?;
             let found = if name == "search" {
-                capture_match(&p.regex, p, &text, 0)?
+                capture_match(p, &text, 0)?
             } else {
                 let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
                 let cached = cached_pattern(interp, source, p.flags, Some(name == "fullmatch"))?;
-                capture_match(&cached.regex, p, &text, 0)?
+                capture_match(&cached, &text, 0)?
             };
             Ok(found.map_or(Value::None, make_match))
         }

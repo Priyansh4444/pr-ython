@@ -180,7 +180,7 @@ impl Bindings {
                 StmtKind::Expr(e)
                 | StmtKind::Return(Some(e))
                 | StmtKind::Raise(Some(e), _)
-                | StmtKind::Assert(e, _) => {
+                | StmtKind::Assert(e, ..) => {
                     walrus_bindings(e, &mut self.names)?;
                 }
                 _ => {}
@@ -249,7 +249,7 @@ fn visit_children<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> Result
                 visit(e)?;
             }
         }
-        Expr::Call(func, args) => {
+        Expr::Call(func, args, _) => {
             visit(func)?;
             for arg in args {
                 match arg {
@@ -560,7 +560,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),
-            StmtKind::Assert(test, msg) => {
+            StmtKind::Assert(test, msg, _) => {
                 self.expr(test)?;
                 if let Some(m) = msg {
                     self.expr(m)?;
@@ -644,7 +644,7 @@ impl<'a> Resolver<'a> {
             Expr::Lambda(def) => return self.function(def),
             Expr::Comp(comp) => return self.comprehension(comp),
             // __import__("name") checks like `import name`.
-            Expr::Call(func, args)
+            Expr::Call(func, args, _)
                 if matches!(&**func, Expr::Name(name) if &*name.id == "__import__")
                     && let [Arg::Pos(Expr::Const(super::value::Value::Str(module)))] = args.as_slice() =>
             {

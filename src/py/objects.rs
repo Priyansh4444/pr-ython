@@ -78,10 +78,8 @@ pub struct FileObj {
 pub struct Pattern {
     pub source: Value,
     pub flags: i64,
-    pub regex: fancy_regex::Regex,
+    pub matcher: super::re::Matcher,
     pub group_names: Vec<Option<Rc<str>>>,
-    /// Text every match starts with, so a search can skip to its occurrences.
-    pub prefix: Option<memchr::memmem::Finder<'static>>,
 }
 
 #[derive(Debug)]
@@ -94,7 +92,7 @@ pub struct MatchObj {
 
 impl MatchObj {
     pub fn char_pos(&self, byte: usize) -> usize {
-        if self.text.is_ascii() { byte } else { self.text.get(..byte).map_or(0, |prefix| prefix.chars().count()) }
+        super::strindex::char_index(&self.text, byte)
     }
 
     pub fn group(&self, index: usize) -> Value {

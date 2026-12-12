@@ -261,6 +261,7 @@ fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
         ("lineno", int(lineno)),
         ("colno", int(colno)),
     ];
+    obj.library.set(super::library::json_decode(message, false));
     Ex::Py(Rc::new(obj))
 }
 
@@ -653,5 +654,11 @@ pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "load() missing 1 required positional argument: 'fp'"));
     };
     let text = call_method(interp, fp, "read", Vec::new(), Vec::new())?;
-    loads(vec![text], kw)
+    let result = loads(vec![text], kw);
+    if let Err(Ex::Py(exc)) = &result
+        && let Some(Value::Str(message)) = exc.attr("msg")
+    {
+        exc.library.set(super::library::json_decode(&message, true));
+    }
+    result
 }

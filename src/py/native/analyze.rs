@@ -560,7 +560,7 @@ impl Typer<'_, '_> {
                 self.block(body)?;
                 self.block(orelse)
             }
-            StmtKind::For(Expr::Name(name), Expr::Call(f, args), body, orelse) => {
+            StmtKind::For(Expr::Name(name), Expr::Call(f, args, _), body, orelse) => {
                 if !matches!(self.w.callee(f)?, (Callee::Builtin(Builtin::Range), _))
                     || args.is_empty()
                     || args.len() > 3
@@ -583,20 +583,29 @@ impl Typer<'_, '_> {
             | StmtKind::Pass
             | StmtKind::AnnAssign(_, None, _)
             | StmtKind::Expr(Expr::Const(_)) => Ok(()),
-            StmtKind::Return(Some(value)) if !self.scope.module_level => {
-                let ty = self.expr(value)?;
-                match (ty, self.scope.ret) {
-                    (Some(t), Some(r)) if t != r => Err(Reject),
-                    (Some(t), None) => {
-                        self.scope.ret = Some(t);
-                        self.changed = true;
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                }
-            }
+            StmtKind::Return(Some(value)) if !self.scope.module_level => self.returned(value),
             StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout(s),
             _ => Err(Reject),
+        }
+    }
+
+    /// The branches of a returned conditional count as returns of their own: in a recursive
+    /// function one of them is what gives the other its type.
+    fn returned(&mut self, value: &Expr) -> Res<()> {
+        if let Expr::IfExp(cond, then, other) = value {
+            self.expr(cond)?;
+            self.returned(then)?;
+            return self.returned(other);
+        }
+        let ty = self.expr(value)?;
+        match (ty, self.scope.ret) {
+            (Some(t), Some(r)) if t != r => Err(Reject),
+            (Some(t), None) => {
+                self.scope.ret = Some(t);
+                self.changed = true;
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -867,7 +876,7 @@ impl Typer<'_, '_> {
                 self.index(at)?;
                 Some(elem)
             }
-            Expr::Call(callee, args) => self.call(callee, args)?,
+            Expr::Call(callee, args, _) => self.call(callee, args)?,
             _ => return Err(Reject),
         };
         self.known(ty)
@@ -940,7 +949,7 @@ impl Typer<'_, '_> {
                     Seq::Str => Err(Reject),
                 }
             }
-            Expr::Call(f, args)
+            Expr::Call(f, args, _)
                 if matches!(self.w.callee(f), Ok((Callee::Builtin(Builtin::Range), _)))
                     && (1..=3).contains(&args.len()) =>
             {
@@ -1016,7 +1025,7 @@ fn visit(expr: &Expr, visitor: &mut dyn FnMut(&Expr)) {
                 go(bound);
             }
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args, _) => {
             go(callee);
             for arg in args {
                 let (Arg::Pos(value) | Arg::Star(value) | Arg::Kw(_, value) | Arg::StarStar(value)) = arg;
@@ -1194,7 +1203,7 @@ fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
         StmtKind::Import(names) => names.iter().for_each(|(_, n, _)| f(n)),
         StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| f(n)),
         StmtKind::Del(ts) => ts.iter().for_each(|t| targets(t, f)),
-        StmtKind::Assert(a, b) => {
+        StmtKind::Assert(a, b, _) => {
             count_expr(a, f);
             if let Some(b) = b {
                 count_expr(b, f);

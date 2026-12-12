@@ -535,6 +535,16 @@ fn unreproducible_results_fall_back_to_cpython() {
         "x = float('nan'); s = {x}; s.add(x); print(len(s))",
         "x = float('nan'); print({1: x} == {1: x}, (1, x) in {1: x}.items(), x in iter([x]))",
         "x = float('nan'); L = [x]; L.remove(x); print(L, [[x]] == [[x]])",
+        // Patterns the regex crates read differently, or accept although CPython does not.
+        "import re; print(re.findall(r'(a*)+', 'aab'))",
+        "import re; print(re.findall(r'((?!x))*', 'ab'))",
+        "import re; print(re.findall(r'(?i)(a)\\1', 'aA'))",
+        "import re; re.search(r'(a\\1)', 'aa')",
+        "import re; re.search(r'(?<=a|bc)x', 'ax')",
+        "import re; re.search(r'a{2}{3}', 'aa')",
+        "import re; re.search(r'(?P<q>a)(?P<q>b)', 'ab')",
+        "import re; re.search(r'(?P<1a>a)', 'ab')",
+        "import re; re.search(r'(?<name>a)', 'ab')",
     ] {
         let expected = fixture.output(false, false, &["-c", code]);
         assert_same(code, &expected, &fixture.output(true, false, &["-c", code]));

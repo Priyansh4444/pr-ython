@@ -1,0 +1,818 @@
+Programs that end in an uncaught exception, each run from standard input in a fresh directory
+holding `f` (not JSON), `bad` (broken JSON), `bin` (not UTF-8) and the directory `d` with a file
+`x`. The ones marked `handoff` end in a traceback pr-ython leaves to CPython: a statement on
+several lines that may name any of them, or a library function it has no frames for.
+### read_text
+from pathlib import Path
+Path('no').read_text()
+### read_bytes
+from pathlib import Path
+Path('no').read_bytes()
+### open
+from pathlib import Path
+Path('no').open()
+### open_w
+from pathlib import Path
+Path('no/x').open('w')
+### write_text
+from pathlib import Path
+Path('no/x').write_text('a')
+### write_bytes
+from pathlib import Path
+Path('no/x').write_bytes(b'a')
+### read_dir
+from pathlib import Path
+Path('d').read_text()
+### iterdir
+from pathlib import Path
+list(Path('no').iterdir())
+### iterdir2
+from pathlib import Path
+for p in Path('f').iterdir(): print(p)
+### stat
+from pathlib import Path
+Path('no').stat()
+### lstat
+from pathlib import Path
+Path('no').lstat()
+### unlink
+from pathlib import Path
+Path('no').unlink()
+### rmdir
+from pathlib import Path
+Path('no').rmdir()
+### rmdir_full
+from pathlib import Path
+Path('d').rmdir()
+### rename
+from pathlib import Path
+Path('no').rename('x')
+### replace
+from pathlib import Path
+Path('no').replace(Path('x'))
+### mkdir
+from pathlib import Path
+Path('d').mkdir()
+### mkdir2
+from pathlib import Path
+Path('no/x').mkdir()
+### mkdirp
+from pathlib import Path
+Path('f/x/y').mkdir(parents=True)
+### mkdirp2
+from pathlib import Path
+Path('f').mkdir(parents=True, exist_ok=True)
+### touch
+from pathlib import Path
+Path('no/x').touch()
+### touch2
+from pathlib import Path
+Path('f').touch(exist_ok=False)
+### symlink
+from pathlib import Path
+Path('f').symlink_to('q')
+### hardlink handoff
+from pathlib import Path
+Path('f').hardlink_to('d')
+### chmod handoff
+from pathlib import Path
+Path('no').chmod(0o644)
+### resolve handoff
+from pathlib import Path
+Path('no').resolve(strict=True)
+### samefile handoff
+from pathlib import Path
+Path('no').samefile('f')
+### binary handoff
+from pathlib import Path
+Path('bin').read_text()
+### binary_open handoff
+f = open('bin')
+x = 1
+print(f.read())
+### binary_popen handoff
+from pathlib import Path
+f = Path('bin').open()
+x = 1
+f.read()
+### open_kw handoff
+from pathlib import Path
+Path('f').open('rb', encoding='utf-8')
+### write_type handoff
+from pathlib import Path
+Path('f').write_text(3)
+### fn
+from pathlib import Path
+def a(p):
+    return Path(p).read_text()
+def b():
+    x = 1
+    return a('no')
+b()
+### printed
+from pathlib import Path
+print('hi')
+Path('no').read_text()
+### written
+from pathlib import Path
+Path('out').write_text('x')
+print('a')
+Path('no').read_text()
+### listcomp
+from pathlib import Path
+[Path(p).read_text() for p in ['f','no']]
+### genexp
+from pathlib import Path
+print(sum(len(Path(p).read_text()) for p in ['f','no']))
+### map
+from pathlib import Path
+list(map(Path.read_text, [Path('no')]))
+### lambda
+from pathlib import Path
+sorted(['no'], key=lambda p: Path(p).read_text())
+### context
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError:
+    raise ValueError('x')
+### from
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError as e:
+    raise ValueError('x') from e
+### fromnone
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError as e:
+    raise ValueError('x') from None
+### reraise
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError:
+    print('r')
+    raise
+### raise_e
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError as e:
+    raise e
+### raise_e_fn
+from pathlib import Path
+def f():
+    try:
+        Path('no').read_text()
+    except OSError as e:
+        raise e
+f()
+### raise_later
+from pathlib import Path
+def f():
+    try:
+        Path('no').read_text()
+    except OSError as e:
+        return e
+e = f()
+raise e
+### two
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError:
+    Path('no2').read_text()
+### finally
+from pathlib import Path
+try:
+    Path('no').read_text()
+finally:
+    print('x')
+### finally_err
+from pathlib import Path
+try:
+    Path('no').read_text()
+finally:
+    Path('no3').unlink()
+### note handoff
+from pathlib import Path
+try:
+    Path('no').read_text()
+except OSError as e:
+    e.add_note('hm')
+    raise
+### with
+from pathlib import Path
+with Path('no').open() as f:
+    pass
+### multiline handoff
+from pathlib import Path
+x = (Path('no')
+  .read_text())
+### cache
+from pathlib import Path
+import functools
+@functools.lru_cache
+def f(p): return Path(p).read_text()
+f('no')
+### cached_prop handoff
+from pathlib import Path
+import functools
+class C:
+    @functools.cached_property
+    def t(self): return Path('no').read_text()
+C().t
+### reduce
+from pathlib import Path
+import functools
+functools.reduce(lambda a, b: Path(b).read_text(), ['a','no'])
+### counter handoff
+from pathlib import Path
+import collections
+collections.Counter(Path(p).read_text() for p in ['no'])
+### dataclass handoff
+from pathlib import Path
+import dataclasses
+@dataclasses.dataclass
+class D:
+    x: str = dataclasses.field(default_factory=lambda: Path('no').read_text())
+D()
+### resub handoff
+from pathlib import Path
+import re
+re.sub('a', lambda m: Path('no').read_text(), 'a')
+### cb_json handoff
+from pathlib import Path
+import json
+class W:
+    def read(self): return Path('no').read_text()
+json.load(W())
+### class
+from pathlib import Path
+class C:
+    def __init__(self): self.t = Path('no').read_text()
+C()
+### j1
+import json
+json.loads('')
+### j2
+import json
+json.loads('{')
+### j3
+import json
+json.loads('[1,')
+### j4
+import json
+json.loads('[1,]')
+### j5
+import json
+json.loads('{"a":}')
+### j6
+import json
+json.loads('{"a" 1}')
+### j7
+import json
+json.loads('1 2')
+### j8
+import json
+json.loads('"abc')
+### j9
+import json
+json.loads('"a\\x"')
+### j10
+import json
+json.loads('"\x01"')
+### j11
+import json
+json.loads('nul')
+### j12
+import json
+json.loads('{"a":1,}')
+### j13 handoff
+import json
+json.loads('\ufeff1')
+### j14
+import json
+json.loads(b'{')
+### j15 handoff
+import json
+json.loads(None)
+### j16
+import json
+json.loads('[1 2]')
+### j17
+import json
+json.loads('{"a":1 "b"}')
+### j18
+import json
+json.loads('"\\u12"')
+### j19
+import json
+json.loads('[')
+### j20
+import json
+json.loads('  ')
+### j21
+import json
+json.loads('{1:2}')
+### j22
+import json
+json.loads('-')
+### j23
+import json
+json.loads('[1,\n2,\n}')
+### jf1
+import json
+json.load(open('f'))
+### jf2
+import json
+with open('bad') as f:
+    d = json.load(f)
+### jp
+from pathlib import Path
+import json
+json.loads(Path('f').read_text())
+### jw
+from pathlib import Path
+import json
+Path('o2').write_text('x')
+json.loads('{')
+### jctx
+import json
+try:
+    json.loads('')
+except json.JSONDecodeError as e:
+    raise SystemExit(str(e))
+### jctx2
+import json
+try:
+    json.loads('')
+except ValueError as e:
+    raise KeyError('a')
+### sp1
+import subprocess
+subprocess.run(['nope-x'])
+### sp2
+import subprocess
+subprocess.check_output(['nope-x'], text=True)
+### sp3
+import subprocess
+subprocess.run(['nope-x'], cwd='/none')
+### sp4
+import subprocess
+subprocess.run(['ls'], cwd='/none')
+### sp6
+import subprocess
+subprocess.run(['false'], check=True)
+### sp7
+import subprocess
+subprocess.check_output(['false'])
+### sp8
+import subprocess
+subprocess.run('exit 3', shell=True, check=True, capture_output=True)
+### sp10
+import subprocess
+subprocess.check_call(['false'])
+### sp11
+import subprocess
+subprocess.call(['nope-x'])
+### sp12
+import subprocess
+subprocess.run(['d'])
+### r1
+try: {}['a']
+except KeyError as e: raise e
+### r2
+def f():
+    try: g()
+    except KeyError as e:
+        raise e
+def g(): return {}['a']
+f()
+### r3
+def f():
+    try: g()
+    except KeyError:
+        raise ValueError('v')
+def g(): return {}['a']
+f()
+### r4
+def f():
+    try: g()
+    except KeyError:
+        raise
+def g(): return {}['a']
+f()
+### r5
+def h(): raise
+def f():
+    try: g()
+    except KeyError:
+        x = 1
+        h()
+def g(): return {}['a']
+f()
+### r6
+try:
+    {}['a']
+except KeyError:
+    try:
+        [][1]
+    except IndexError:
+        1/0
+### r7
+try:
+    {}['a']
+finally:
+    1/0
+### r8
+def f():
+    try: g()
+    finally: print('fin')
+def g(): return {}['a']
+f()
+### r9
+def f():
+    try:
+        try: g()
+        finally: print('fin')
+    except ValueError: pass
+def g(): return {}['a']
+try: f()
+except KeyError as e: k = e
+raise k
+### r10
+def f():
+    try: g()
+    except KeyError as e:
+        raise ValueError('x') from e
+def g(): return {}['a']
+def m():
+    try: f()
+    except ValueError as e:
+        raise RuntimeError('y') from e
+m()
+### r11
+class C:
+    def __enter__(self): return self
+    def __exit__(self, *a):
+        print('exit'); return False
+with C():
+    x = 1
+    [][0]
+### r12
+class C:
+    def __enter__(self): return self
+    def __exit__(self, *a): 1/0
+with C():
+    x = 1
+    [][0]
+### r13
+class C:
+    def __enter__(self): return self
+    def __exit__(self, *a): 1/0
+with C():
+    x = 1
+    x = 2
+### r14
+def f(n):
+    if n == 0: raise ValueError(n)
+    try: f(n-1)
+    except ValueError as e: raise KeyError(n) from e
+f(3)
+### r15
+es = []
+for i in range(3):
+    try: raise ValueError(i)
+    except ValueError as e: es.append(e)
+raise es[1]
+### r16
+e = ValueError('q')
+try: raise e
+except ValueError: pass
+try: raise e
+except ValueError: pass
+raise e
+### r17
+a = ValueError('a')
+try:
+    raise a
+except ValueError:
+    try:
+        raise KeyError('b')
+    except KeyError as b:
+        raise a
+### r18
+def f():
+    try:
+        return 1
+    finally:
+        [][0]
+f()
+### r19
+try:
+    int('x')
+except (KeyError, ValueError):
+    int('y')
+### r20
+try:
+    1/0
+except KeyError:
+    pass
+### l1
+for x in (1/v for v in [1,0]):
+    y = x
+    z = y
+### l2
+i = 3
+while 1/i:
+    i -= 1
+    pass
+### l3
+for a, b in [(1,2),(3,)]:
+    x = a
+    y = b
+### l4
+def g():
+    for k, v in {1:2}.items():
+        x = k
+        if x: raise ValueError
+g()
+### l5 handoff
+x = [1,2]
+y = (x[0] +
+     x[5])
+### l6 handoff
+print('a',
+      [][0])
+### l7 handoff
+d = {
+ 'a': 1,
+ 'b': 1/0,
+}
+### l8 handoff
+x = """a
+b""".index('z')
+### l9 handoff
+s = [1,2,3]
+if (s[0] and
+    s[9]):
+    pass
+### l10
+def f(a,
+      b):
+    return a/b
+f(1, 0)
+### l11 handoff
+def f(a, b):
+    return a/b
+f(1,
+  0)
+### l12
+xs = list(range(400)) + [0]
+i = 0
+t = 0
+while xs[i] < 1000:
+    t += 1
+    i = i + 1
+print(t)
+### l13
+t = 0
+for i in range(1000, -1, -1):
+    t += 10 // i
+print(t)
+### l14 handoff
+t = 0
+for i in range(1000, -1, -1):
+    t += (10 //
+      i)
+print(t)
+### l15 handoff
+def f(a, b):
+    c = a + b
+    return (c
+        // b)
+t = 0
+for i in range(1000, -1, -1):
+    t += f(1, i)
+### l16
+def f(a, b):
+    c = a + b
+    return c // b
+t = 0
+for i in range(1000, -1, -1):
+    t += f(1, i)
+### l17
+def f(a, b):
+    return a // b
+t = 0
+for i in range(1000, -1, -1):
+    try:
+        t += f(1, i)
+    except ZeroDivisionError as e:
+        raise KeyError(i)
+### l18 handoff
+if 0: pass
+elif (1 and
+  [][0]): pass
+### l19 handoff
+f = lambda x: (x
+  / 0)
+f(1)
+### l20
+x = 1; y = [][0]
+### l21
+if 1: [][0]
+### l22 handoff
+def d(f): return 1/0
+@d
+def g(): pass
+### l23
+def g(a=[][0]): pass
+### l24
+class A:
+    x = 1
+    y = [][0]
+### l25 handoff
+a = 1 + \
+  [][0]
+### a1
+s = 'x'
+assert 'y' in s, (
+  'no', s)
+### a2
+s = 'x'
+assert ('y' in s and
+  s), 'm'
+### a3 handoff
+s = 'x'
+assert (
+  'y' in s), 'm'
+### a4
+s = 'x'
+assert 'x' in s and \
+  'y' in s
+### a5
+def f(s):
+    assert s.index(
+       'x') == 3
+f('x')
+### a6
+raise ValueError(
+  'a'
+  'b')
+### a7
+raise (
+  ValueError('a'))
+### a8
+try: {}['a']
+except KeyError as e:
+    raise RuntimeError(
+  'a') from e
+### a9 handoff
+raise ValueError(
+  [][0])
+### a10 handoff
+assert (
+  1) == 2
+### a11 handoff
+assert \
+  1 == 2
+### a12
+assert [
+ 1] == 2, 'q'
+### a13
+def f(x):
+    if x > 900:
+        raise ValueError(
+            x)
+    return x
+t = 0
+for i in range(1000): t += f(i)
+### a14
+t = 0
+for i in range(1000):
+    assert i < 900, (
+        'x', i)
+    t += i
+### a15
+assert not (
+ 1), 'x'
+### a16
+assert [].append(
+ 1)
+### a17 handoff
+assert 1 > \
+ 2, [][0]
+### l26
+xs = [5]*300 + ['a']
+t = 0
+for x in xs:
+    t += x
+print(t)
+### sp_cwd_path
+import subprocess
+from pathlib import Path
+subprocess.run(['ls'], cwd=Path('none'))
+### sp_cwd_file
+import subprocess
+from pathlib import Path
+subprocess.run(['ls'], cwd=Path('f'))
+### sp_program_path
+import subprocess
+from pathlib import Path
+subprocess.run([Path('./none'), 'x'])
+### sp_shell_cwd
+import subprocess
+subprocess.run('ls', shell=True, cwd='none')
+### call_lines
+def edit(path, pairs):
+    raise ValueError(path)
+edit("a", [
+    ("b",
+     "c"),
+])
+### call_in_argument
+def g(x):
+    return x["k"]
+def f(x):
+    return x
+y = f(
+    g({}))
+### call_method_lines
+class C:
+    def m(self, *a):
+        return a[3]
+x = C().m(1,
+          2)
+### call_method_later_line handoff
+class C:
+    def m(self, *a):
+        return a[3]
+x = (C()
+     .m(1))
+### call_then_operator handoff
+def f(x):
+    return x
+y = (f(1) +
+     f(2) + "a")
+### call_caught_then_operator handoff
+class C:
+    @property
+    def p(self):
+        return int("x" if 0 else "1") // 0
+def f(x):
+    try:
+        return x.p
+    except ZeroDivisionError:
+        return 0
+y = (f(C()) /
+     0)
+### call_hasattr_then_operator handoff
+class C:
+    @property
+    def p(self):
+        raise AttributeError("p")
+y = ([hasattr(C(), "p"), getattr(C(), "p", 1)] /
+     0)
+### call_builtin_lines
+int(
+    "x")
+### call_generator
+def f(x):
+    return 1 // x
+y = sum(f(x)
+        for x in [1, 0])
+### call_generator_operator handoff
+y = sum(1 // x
+        for x in [1, 0])
+### call_parenthesized
+def f(x):
+    return 1 // x
+y = (
+    f)(0)
+### call_keyword
+def f(*, x):
+    return 1 // x
+y = f(
+    x=0)
+### call_star
+def f(*x):
+    return 1 // x[0]
+y = f(
+    *[0],
+    **{})
+### call_with handoff
+def f(x):
+    return 1 // x
+with f(
+        0):
+    pass
+### call_condition
+def f(x):
+    return 1 // x
+if (1 and
+        f(0)):
+    pass

@@ -150,7 +150,9 @@ pub enum Expr {
     Attr(Box<Self>, Rc<str>),
     Sub(Box<Self>, Box<Self>),
     Slice(Option<Box<Self>>, Option<Box<Self>>, Option<Box<Self>>),
-    Call(Box<Self>, Vec<Arg>),
+    /// The last field is the line `CPython` names for an error out of the call, or 0 where
+    /// that is not simply the line the call starts on.
+    Call(Box<Self>, Vec<Arg>, u32),
     Bin(BinOp, Box<Self>, Box<Self>),
     Unary(UnaryOp, Box<Self>),
     And(Box<Self>, Box<Self>),
@@ -209,7 +211,8 @@ pub enum StmtKind {
     Global(Vec<Rc<str>>),
     Nonlocal(Vec<Rc<str>>),
     Del(Vec<Expr>),
-    Assert(Expr, Option<Expr>),
+    /// The last field is set if the condition starts on the statement's first line.
+    Assert(Expr, Option<Expr>, bool),
 }
 
 #[derive(Debug)]
@@ -231,6 +234,9 @@ pub struct ClassDef {
 #[derive(Debug)]
 pub struct Stmt {
     pub line: u32,
+    /// Its logical line (for a compound statement, its header) spans several lines, so
+    /// `CPython` may name another of them in a traceback.
+    pub spans: bool,
     pub kind: StmtKind,
 }
 

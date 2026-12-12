@@ -99,7 +99,8 @@ struct Spec {
     stdout: Target,
     stderr: Target,
     shell: bool,
-    cwd: Option<String>,
+    /// The directory, and the object naming it, which errors show.
+    cwd: Option<(String, Value)>,
     timeout: Option<f64>,
     text: bool,
     env: Option<Vec<(String, String)>>,
@@ -140,7 +141,7 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     }
     let text = text || encoding.is_some();
     let shell = take_kw(kw, "shell").is_some_and(|v| v.truthy());
-    let cwd = optional_kw(kw, "cwd").map(|v| fspath(&v)).transpose()?;
+    let cwd = optional_kw(kw, "cwd").map(|v| fspath(&v).map(|path| (path, v))).transpose()?;
     let timeout = match optional_kw(kw, "timeout") {
         None => None,
         Some(Value::Int(i)) => Some(i.as_()),
@@ -284,11 +285,11 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
     let (program, arguments) = command_line.split_first().ok_or_else(|| Ex::Unsupported("empty argv".into()))?;
     let mut command = Command::new(program);
     command.args(arguments).env_clear().envs(spec.env.unwrap_or_else(|| environ_pairs(interp)));
-    if let Some(cwd) = spec.cwd {
-        let metadata = std::fs::metadata(&cwd).map_err(|e| Interp::os_error(&e, &cwd))?;
-        if !metadata.is_dir() {
-            return Err(Interp::os_error(&std::io::Error::from_raw_os_error(libc::ENOTDIR), &cwd));
-        }
+    if let Some((cwd, named)) = spec.cwd {
+        let directory = std::fs::metadata(&cwd).and_then(|found| {
+            if found.is_dir() { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)) }
+        });
+        directory.map_err(|e| Interp::os_error_value(&e, named, None))?;
         command.current_dir(cwd);
     }
     let deadline = spec
@@ -299,7 +300,15 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
     interp.commit()?;
     command.stdin(stdio(spec.stdin)?);
     let merged = redirect_output(&mut command, spec.stdout, spec.stderr)?;
-    let mut child = command.spawn().map_err(|e| Interp::os_error(&e, program))?;
+    let mut child = command.spawn().map_err(|e| {
+        let first = match &args {
+            Value::List(items) if !spec.shell => items.borrow().first().cloned(),
+            Value::Tuple(items) if !spec.shell => items.first().cloned(),
+            Value::Obj(_) => Some(args.clone()),
+            _ => None,
+        };
+        Interp::os_error_value(&e, first.unwrap_or_else(|| Value::str(program)), None)
+    })?;
     drop(command);
     let writer = child.stdin.take().zip(spec.input).map(|(mut stdin, data)| {
         std::thread::spawn(move || {
@@ -375,15 +384,11 @@ pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
     } else {
         return unsupported(format!("subprocess.{name}"));
     };
-    let completed = execute(interp, cmd, spec)?;
+    let completed = super::library::raised_in(execute(interp, cmd, spec), super::library::spawn(name))?;
     if check && completed.returncode != 0 {
-        return Err(called_process_error(
-            interp,
-            completed.returncode,
-            completed.args,
-            completed.stdout,
-            completed.stderr,
-        )?);
+        let Completed { returncode, args, stdout, stderr } = completed;
+        let error = called_process_error(interp, returncode, args, stdout, stderr)?;
+        return Err(super::library::inside(error, super::library::failed(name)));
     }
     Ok(match name {
         "run" => Value::Obj(Rc::new(Obj::Completed(completed))),

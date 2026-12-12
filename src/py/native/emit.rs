@@ -97,7 +97,8 @@ pub struct Emitter<'a, 'w, 'f> {
     loops: Vec<(Block, Block)>,
     err: Block,
     line_var: Variable,
-    line: u32,
+    /// The line being compiled, negative when the statement spans several.
+    line: i64,
     sigs: HashMap<usize, SigRef>,
     mode: Mode,
     /// Inside a reduced generator expression: its loop variable's slot, variable and type, and
@@ -130,7 +131,7 @@ pub fn loop_region(
     );
     emitter.reload(true);
     emitter.refresh_seqs()?;
-    emitter.line = stmt.line;
+    emitter.line = line_of(stmt);
     match &stmt.kind {
         StmtKind::For(Expr::Name(name), _, body, orelse) => {
             let at = |i: usize| i32::try_from(i.saturating_mul(8)).map_err(|_| Reject);
@@ -262,7 +263,7 @@ pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()
             emitter.builder.def_var(flag, one);
         }
     }
-    emitter.line = plan.def.body.first().map_or(0, |s| s.line);
+    emitter.line = plan.def.body.first().map_or(0, line_of);
     // Depth check against the interpreter's recursion limit.
     let depth = emitter.builder.ins().load(types::I64, MemFlagsData::trusted(), ctx, field::DEPTH);
     let depth = emitter.builder.ins().iadd_imm_s(depth, 1);
@@ -279,6 +280,12 @@ pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()
     emitter.zero_return(ret);
     emitter.finish();
     Ok(())
+}
+
+/// The line to report for an error in `stmt`, negative when its statement spans several.
+fn line_of(stmt: &Stmt) -> i64 {
+    let line = i64::from(stmt.line);
+    if stmt.spans { line.saturating_neg() } else { line }
 }
 
 /// Calls the native function `callee` with arguments from an array: `fn(ctx, args) -> bits`.
@@ -394,7 +401,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     /// Branches to the error exit when a helper reported an error.
     fn check(&mut self) {
         let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
-        let line = self.builder.ins().iconst(types::I64, i64::from(self.line));
+        let line = self.builder.ins().iconst(types::I64, self.line);
         self.builder.def_var(self.line_var, line);
         let ok = self.builder.create_block();
         self.builder.ins().brif(err, self.err, &[], ok, &[]);
@@ -408,7 +415,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.builder.switch_to_block(bad);
         let code = self.builder.ins().iconst(types::I64, code);
         self.helper(field::FAIL, &[code])?;
-        let line = self.builder.ins().iconst(types::I64, i64::from(self.line));
+        let line = self.builder.ins().iconst(types::I64, self.line);
         self.builder.def_var(self.line_var, line);
         self.builder.ins().jump(self.err, &[]);
         self.builder.switch_to_block(ok);
@@ -638,7 +645,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let (changed, range) = (self.int(4), self.int(3));
         let code = self.builder.ins().select(gone, changed, range);
         self.helper(field::FAIL, &[code])?;
-        let line = self.int(i64::from(self.line));
+        let line = self.int(self.line);
         self.builder.def_var(self.line_var, line);
         self.builder.ins().jump(self.err, &[]);
         self.builder.switch_to_block(ok);
@@ -722,7 +729,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
-        self.line = s.line;
+        self.line = line_of(s);
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) => {
@@ -754,7 +761,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             StmtKind::For(Expr::Name(name), seq @ Expr::Name(_), body, orelse) => {
                 self.seq_loop(s, name, seq, body, orelse)
             }
-            StmtKind::For(Expr::Name(name), Expr::Call(_, args), body, orelse) => {
+            StmtKind::For(Expr::Name(name), Expr::Call(_, args, _), body, orelse) => {
                 let range = self.range(args)?;
                 self.for_loop(name, &range, body, orelse)
             }
@@ -1138,7 +1145,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.builder.switch_to_block(done);
                 Ok(V { v: self.builder.use_var(result), ty: then_value.ty })
             }
-            Expr::Call(callee, args) => self.call(callee, args),
+            Expr::Call(callee, args, _) => self.call(callee, args),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
                 _ => self.list_get(target, at),
@@ -1450,7 +1457,7 @@ impl Emitter<'_, '_, '_> {
         let (outer_err, outer_line) = (self.err, self.line);
         self.each(&source, |this, item, next| {
             this.comp = Some((slot, item, captures.clone()));
-            (this.err, this.line) = (comp_err, comp.lines.0);
+            (this.err, this.line) = (comp_err, i64::from(comp.lines.0));
             for cond in &clause.ifs {
                 let pass = this.builder.create_block();
                 let c = this.cond(cond)?;
@@ -1470,7 +1477,7 @@ impl Emitter<'_, '_, '_> {
         let line = self.builder.use_var(self.line_var);
         let marker = self.int(GENEXPR);
         self.helper(field::UNWIND, &[marker, line])?;
-        let line = self.int(i64::from(outer_line));
+        let line = self.int(outer_line);
         self.builder.def_var(self.line_var, line);
         self.builder.ins().jump(outer_err, &[]);
         self.builder.switch_to_block(done);
@@ -1509,7 +1516,7 @@ impl Emitter<'_, '_, '_> {
                 self.present(slot)?;
                 Ok(Source::List(slot, ty))
             }
-            Expr::Call(_, args) => Ok(Source::Range(self.range(args)?)),
+            Expr::Call(_, args, _) => Ok(Source::Range(self.range(args)?)),
             _ => Err(Reject),
         }
     }
