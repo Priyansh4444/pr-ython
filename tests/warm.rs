@@ -66,18 +66,24 @@ impl Setting {
         self.command(String::from_utf8(path).unwrap().trim_end())
     }
 
-    /// Runs `args` until a warm copy does it. `None` if that never happens.
-    fn warm(&self, args: &[&str], input: &str) -> Option<(ExitStatus, String, String)> {
+    /// Runs `args` until a warm copy does it.
+    fn warm(&self, args: &[&str], input: &str) -> (ExitStatus, String, String) {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(60) {
+        loop {
             let (status, stdout, stderr) = finish(self.launcher().args(args), input);
             if stderr.contains(NOTE) {
                 let script = stderr.split_inclusive('\n').filter(|line| !line.starts_with("  note: "));
-                return Some((status, stdout, script.collect()));
+                return (status, stdout, script.collect());
             }
+            assert!(start.elapsed() < Duration::from_secs(30), "no warm copy: {stderr}\n{}", self.leftovers());
             sleep(Duration::from_millis(50));
         }
-        None
+    }
+
+    /// What interpreters that could not be prepared wrote.
+    fn leftovers(&self) -> String {
+        let files = fs::read_dir(self.0.join("run/pr-ython")).into_iter().flatten().flatten().map(|entry| entry.path());
+        files.map(|path| format!("{}: {:?}\n", path.display(), fs::read_to_string(&path))).collect()
     }
 }
 
@@ -162,7 +168,7 @@ fn warm_copies_behave_like_a_new_interpreter() {
         for (args, input) in forms {
             let expected = finish(setting.reference().args(args), input);
             let actual = setting.warm(args, input);
-            if actual.as_ref() != Some(&expected) {
+            if actual != expected {
                 writeln!(failures, "{args:?} {code}\n     warm {actual:?}\n expected {expected:?}").unwrap();
             }
         }
@@ -188,7 +194,7 @@ fn signals_reach_the_script() {
     let code = "import sqlite3, signal, sys, time, os\n\
                 signal.signal(signal.SIGUSR1, lambda *_: sys.exit(5))\n\
                 print(os.getpid(), flush=True)\ntime.sleep(30)\n";
-    assert!(setting.warm(&["-c", &code.replace("30", "0")], "").is_some());
+    setting.warm(&["-c", &code.replace("30", "0")], "");
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1] {
         let outcome = |mut command: Command| {
             let mut child = command.args(["-c", code]).spawn().unwrap();
@@ -218,13 +224,13 @@ fn files_that_change_what_is_imported_are_noticed() {
     }
     let setting = Setting::new("shadow");
     let args = ["-c", "import sqlite3, json\nprint(json.__file__[-12:])\n"];
-    assert!(setting.warm(&args, "").is_some());
+    setting.warm(&args, "");
     let shadow = setting.0.join("work/json.py");
     fs::write(&shadow, "print('mine')\n").unwrap();
     let (_, stdout, stderr) = finish(setting.launcher().args(args), "");
     assert!(stdout.starts_with("mine\n") && !stderr.contains(NOTE), "{stdout} {stderr}");
     fs::remove_file(shadow).unwrap();
-    assert!(setting.warm(&args, "").is_some());
+    setting.warm(&args, "");
     // Other imports, or another environment, must not meet the same copy.
     let (_, _, stderr) = finish(setting.launcher().args(args).env("LANG", "C"), "");
     assert!(!stderr.contains(NOTE), "{stderr}");
@@ -239,9 +245,7 @@ fn copies_do_not_share_random_state() {
     let code = "import random, sqlite3, tempfile, uuid, os\n\
                 print(random.random(), tempfile.mktemp(), uuid.uuid4(), os.urandom(4), sep='\\n')\n";
     let args = ["-c", code];
-    let (Some((_, first, _)), Some((_, second, _))) = (setting.warm(&args, ""), setting.warm(&args, "")) else {
-        panic!("no warm copy");
-    };
+    let ((_, first, _), (_, second, _)) = (setting.warm(&args, ""), setting.warm(&args, ""));
     assert_eq!(first.lines().count(), 4);
     assert!(first.lines().zip(second.lines()).all(|(one, other)| one != other), "{first}{second}");
 }
