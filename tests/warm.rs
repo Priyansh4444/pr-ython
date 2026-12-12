@@ -30,7 +30,8 @@ impl Setting {
         setting
     }
 
-    /// `program` with the same environment and, like an agent's commands, no terminal.
+    /// `program` with the same environment and, like an agent's commands, no terminal. It does
+    /// not inherit the files that some test runners leave open, which rule out a warm copy.
     fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
         command
@@ -43,10 +44,11 @@ impl Setting {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: `setsid` may be called between fork and exec.
+        // SAFETY: both may be called between fork and exec.
         unsafe {
             command.pre_exec(|| {
                 libc::setsid();
+                libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC);
                 Ok(())
             })
         };
@@ -108,7 +110,7 @@ fn finish(command: &mut Command, input: &str) -> (ExitStatus, String, String) {
 /// Warm copies refuse confined processes, which a test run in a container is, and those that
 /// were started with signals ignored, other than SIGPIPE.
 fn confined() -> bool {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
     let signals = |name| {
         let mask = status.lines().find_map(|line| line.strip_prefix(name)).unwrap();
         u64::from_str_radix(mask.trim(), 16).unwrap() & !(1 << 12)
