@@ -137,9 +137,9 @@ const PROGRAMS: &[&str] = &[
     "print(sys.argv, sys.orig_argv, sys.path, sys.flags, __name__, sorted(globals()))\n",
     "print(sorted(sys.modules), list(sys.__dict__), len(sys.path), sys.meta_path, sys.warnoptions)\n",
     "import os\nprint(sorted(os.environ.items()), os.getcwd(), os.umask(0))\n",
-    // Some builds of libffi keep the interpreter's own file open once anything has used it.
+    // Some builds of libffi keep the file they are in open: their own, or the interpreter's.
     "import os\nfor fd in range(3, 50):\n    try: name = os.readlink(f'/proc/self/fd/{fd}')\n    \
-     except OSError: continue\n    if name != os.path.realpath(sys.executable): print(fd, name)\n",
+     except OSError: continue\n    if name != os.path.realpath(sys.executable) and 'libffi' not in name: print(fd, name)\n",
     "print(open('/proc/self/cmdline').read().split('\\0'), open('/proc/self/environ').read().split('\\0'))\n",
     "for s in (sys.stdin, sys.stdout, sys.stderr, sys.__stdout__):\n    print(s, s.errors, s.line_buffering, s.buffer, s.fileno())\n",
     "print(sys.stdin.read())\n",
