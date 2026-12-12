@@ -62,6 +62,7 @@ type ListGet = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type ListSet = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
 type Seqs = extern "C" fn(*mut Ctx, *mut i64) -> i64;
 type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
+type NewNan = extern "C" fn(*mut Ctx, i64) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
 /// State shared between native code and its helpers.
@@ -82,10 +83,12 @@ pub struct Ctx {
     list_set: ListSet,
     seqs: Seqs,
     hold: Hold,
+    new_nan: NewNan,
     interp: *mut Interp,
     frame: *mut Frame,
     region: *const Region,
     error: Option<Ex>,
+    promoted: bool,
     /// The region's sequences, held so their storage outlives every native access.
     held: Vec<Value>,
     /// Native function frames unwound by an error, innermost first.
@@ -111,6 +114,7 @@ pub mod field {
     pub const LIST_SET: i32 = 96;
     pub const SEQS: i32 = 104;
     pub const HOLD: i32 = 112;
+    pub const NEW_NAN: i32 = 120;
 }
 
 const _: () = {
@@ -120,6 +124,7 @@ const _: () = {
     assert!(offset_of!(Ctx, call1) == 56 && offset_of!(Ctx, callout) == 64 && offset_of!(Ctx, fail) == 72);
     assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
     assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
+    assert!(offset_of!(Ctx, new_nan) == 120);
 };
 
 impl Ctx {
@@ -141,10 +146,12 @@ impl Ctx {
             list_set: h_list_set,
             seqs: h_seqs,
             hold: h_hold,
+            new_nan: h_new_nan,
             interp: std::ptr::from_mut(interp),
             frame,
             region,
             error: None,
+            promoted: false,
             held: Vec::new(),
             frames: Vec::new(),
             unclear: false,
@@ -160,7 +167,10 @@ impl Ctx {
     fn finish(&mut self, result: R<Value>, ty: i64) -> i64 {
         match result {
             Ok(value) if Ty::of(&value) == untag(ty) => to_bits(&value).0,
-            Ok(_) => self.set_error(Ex::Unsupported("native result type".into())),
+            Ok(value) => {
+                self.promoted = matches!(value, Value::BigInt(_));
+                self.set_error(Ex::Unsupported("native result type".into()))
+            }
             Err(error) => self.set_error(error),
         }
     }
@@ -665,6 +675,13 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
     let mut ctx = Ctx::new(interp, std::ptr::null_mut(), std::ptr::null());
     // SAFETY: the trampoline reads exactly `bits.len()` arguments of the compiled signature.
     let result = unsafe { (entry.code)(&raw mut ctx, bits.as_mut_ptr()) };
+    if ctx.promoted {
+        // Compiled function bodies have only scalar locals, with no list stores,
+        // global writes or interpreter callouts. Retry with the original arguments
+        // in the interpreter. Never restart a loop region, which can have effects.
+        func.def.native_calls.set(REJECTED);
+        return None;
+    }
     Some(if ctx.err == 0 { Ok(from_bits(result, Some(entry.ret))) } else { Err(ctx.take_error(interp)) })
 }
 
@@ -766,6 +783,10 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
         }
     }
     result
+}
+
+extern "C" fn h_new_nan(_: *mut Ctx, bits: i64) -> i64 {
+    super::value::fresh_nan(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed()
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {

@@ -373,7 +373,7 @@ fn call(interp: &mut Interp, source: &Source, name: &str, args: &[Value], mut kw
             let z = if name == "gauss" { source.draw(interp, gauss)? } else { source.draw(interp, normal)? };
             // Rounded twice, as CPython computes mu + z * sigma.
             let spread = z * sigma;
-            Ok(Value::Float(mu + spread))
+            Ok(Value::new_float(mu + spread))
         }
         "expovariate" => {
             let [lambd] = <[Option<Value>; 1]>::try_from(positional(args, &mut kw, &["lambd"], 0, name)?)
@@ -383,7 +383,7 @@ fn call(interp: &mut Interp, source: &Source, name: &str, args: &[Value], mut kw
                 return unsupported("expovariate with zero rate");
             }
             let u = source.draw(interp, Mt::random)?;
-            Ok(Value::Float(-(1.0 - u).ln() / lambd))
+            Ok(Value::new_float(-(1.0 - u).ln() / lambd))
         }
         _ => unsupported(format!("random.{name}")),
     }

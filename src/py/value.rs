@@ -3,7 +3,7 @@
 use super::ast::FuncDef;
 use super::attrs::{AttrMap, Found};
 use super::library::Trace;
-use indexmap::{Equivalent, IndexMap, IndexSet};
+use indexmap::{Equivalent, IndexMap};
 use num_traits::ToPrimitive;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
 pub type Map = IndexMap<Key, Value, Hasher64>;
-pub type KeySet = IndexSet<Key, Hasher64>;
+mod set_order;
+pub use set_order::KeySet;
 
 /// A Python value. The tag fills a word, so that every payload starts at the next one: copies
 /// of a value then read whole the words that were written whole (see .cargo/config.toml).
@@ -54,6 +55,8 @@ pub enum Value {
     Cell(Rc<RefCell<Self>>),
     /// Unbound slot marker; never visible to Python code.
     Undef,
+    /// Always outside i64. Arithmetic narrows results back to Int whenever possible.
+    BigInt(Rc<num_bigint::BigInt>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +409,11 @@ impl ExcObj {
 // ------------------------------------------------------------------ helpers
 
 impl Value {
+    /// Use for newly computed floats. Copying a value instead preserves NaN identity.
+    pub fn new_float(value: f64) -> Self {
+        Self::Float(if value.is_nan() { fresh_nan(value) } else { value })
+    }
+
     pub fn str(text: &str) -> Self {
         Self::Str(Rc::from(text))
     }
@@ -440,7 +448,7 @@ impl Value {
             Self::None => "NoneType",
             Self::Ellipsis => "ellipsis",
             Self::Bool(_) => "bool",
-            Self::Int(_) => "int",
+            Self::Int(_) | Self::BigInt(_) => "int",
             Self::Float(_) => "float",
             Self::Str(_) => "str",
             Self::Bytes(_) => "bytes",
@@ -494,6 +502,8 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             // Small ints are cached by CPython; larger ones are identity-ambiguous.
             (Self::Int(a), Self::Int(b)) => a == b && (-5..=256).contains(a),
+            (Self::BigInt(a), Self::BigInt(b)) => Rc::ptr_eq(a, b),
+            (Self::Float(a), Self::Float(b)) => a.is_nan() && a.to_bits() == b.to_bits(),
             (Self::Str(a), Self::Str(b)) => Rc::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
             (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
             (Self::Dict(a), Self::Dict(b)) => Rc::ptr_eq(a, b),
@@ -537,6 +547,7 @@ impl Value {
             Self::Ellipsis => out.push_str("Ellipsis"),
             Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
             Self::Int(i) => out.push_str(itoa::Buffer::new().format(*i)),
+            Self::BigInt(i) => out.push_str(&i.to_str_radix(10)),
             Self::Float(f) => float_repr(*f, out),
             Self::Str(s) => str_repr(s, out),
             Self::Bytes(b) => bytes_repr(b, out),
@@ -698,10 +709,13 @@ fn set_repr(set: &KeySet, out: &mut String, depth: usize, frozen: bool) {
 
 thread_local! {
     /// Why some result computed so far may differ from `CPython`'s: a set displayed in an order
-    /// `CPython` might not produce, or a comparison that depends on float object identity. Output
+    /// `CPython` might not produce, or an exhausted NaN identity space. Output
     /// and side effects check it, so such a run hands off to `CPython` instead of printing a
     /// wrong answer.
     static UNREPRODUCIBLE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    // Values never cross threads. The two module singletons math.nan and JSON's NaN
+    // use quiet-NaN payloads 0 and 1 respectively.
+    static NEXT_NAN: Cell<u64> = const { Cell::new(2) };
     /// Whether `PYTHONHASHSEED` pins string hashes, which makes `CPython`'s string set order fixed.
     static SEEDED: bool = std::env::var_os("PYTHONHASHSEED").is_some_and(|v| v != "random");
 }
@@ -715,18 +729,21 @@ fn mark_unreproducible(reason: &'static str) {
     UNREPRODUCIBLE.with(|flag| flag.set(Some(reason)));
 }
 
-/// `a is b or a == b`, the equality `CPython` containers use (`in`, `count`, `index`, `==` on
-/// sequences and dicts, dict and set keys). For two NaN floats the answer depends on whether
-/// they are the same object, which pr-ython does not track, so the run is marked
-/// unreproducible.
-pub fn same_or_eq(a: &Value, b: &Value) -> bool {
-    if let (Value::Float(x), Value::Float(y)) = (a, b)
-        && x.is_nan()
-        && y.is_nan()
-    {
-        mark_unreproducible("NaN compared by identity");
-        return false;
+/// NaN compares unequal even to itself, but container lookups test identity first.
+/// Use the 51 quiet-NaN payload bits to distinguish allocations. Preserve the sign
+/// for copysign and never depend on an FPU preserving payloads through arithmetic.
+#[cold]
+pub(super) fn fresh_nan(value: f64) -> f64 {
+    let id = NEXT_NAN.with(|next| next.replace(next.get().saturating_add(1)));
+    if id >= 1 << 51 {
+        mark_unreproducible("NaN identity space exhausted");
+        return value;
     }
+    f64::from_bits(f64::NAN.copysign(value).to_bits() | id)
+}
+
+/// `a is b or a == b`, the equality `CPython` containers use for elements and keys.
+pub fn same_or_eq(a: &Value, b: &Value) -> bool {
     a.is(b) || py_eq(a, b)
 }
 
@@ -753,7 +770,7 @@ pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
         sorted.sort_by_key(small_int);
         return Some(sorted);
     }
-    None
+    set.numeric_order()
 }
 
 fn set_order(set: &KeySet) -> Vec<Value> {
@@ -885,6 +902,10 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         (Value::None, Value::None) | (Value::Ellipsis, Value::Ellipsis) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::BigInt(x), Value::BigInt(y)) => x == y,
+        (Value::BigInt(x), Value::Float(y)) | (Value::Float(y), Value::BigInt(x)) => {
+            super::bigint::compare_float(x, *y) == Some(Ordering::Equal)
+        }
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y) == Some(Ordering::Equal),
         (Value::Bool(x), Value::Int(y)) | (Value::Int(y), Value::Bool(x)) => i64::from(*x) == *y,
         (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => int_float_eq(*x, *y),
@@ -1031,12 +1052,15 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
         Value::None => state.write_u8(0),
         Value::Bool(b) => state.write_i64(i64::from(*b)),
         Value::Int(i) => state.write_i64(*i),
+        // Equal numeric keys must hash alike, including integral floats outside i64.
+        Value::BigInt(i) => i.hash(state),
         Value::Float(f) => {
-            if f.fract().partial_cmp(&0.0) == Some(Ordering::Equal)
-                && f.abs() < 9.2e18
-                && let Some(int) = f.to_i64()
-            {
-                state.write_i64(int);
+            if f.fract().partial_cmp(&0.0) == Some(Ordering::Equal) {
+                if let Some(int) = f.to_i64() {
+                    state.write_i64(int);
+                } else if let Some(int) = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(*f) {
+                    int.hash(state);
+                }
             } else {
                 state.write_u64(f.to_bits());
             }

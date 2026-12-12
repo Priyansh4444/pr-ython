@@ -463,7 +463,11 @@ fn interpreter_fast_paths_match_cpython_without_fallback() {
 fn fixtures_match_cpython(group: &str) {
     let fixture = Fixture::new();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(group);
-    let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "py"))
+        .collect();
     names.sort();
     assert_ne!(names.len(), 0);
     for path in names {
@@ -524,10 +528,9 @@ fn filesystem_operations_match_cpython() {
     }
 }
 
-/// Results pr-ython cannot reproduce exactly, because they depend on float object identity or
-/// on a set order `CPython` picks, must hand off to `CPython` before printing anything.
+/// Containers compare by identity first even when the value is not equal to itself.
 #[test]
-fn unreproducible_results_fall_back_to_cpython() {
+fn nan_identity_in_containers_matches_cpython_without_fallback() {
     let fixture = Fixture::new();
     for code in [
         "x = float('nan'); print(x in [x], [x] == [x], (x,) == (x,), [x].count(x))",
@@ -535,6 +538,17 @@ fn unreproducible_results_fall_back_to_cpython() {
         "x = float('nan'); s = {x}; s.add(x); print(len(s))",
         "x = float('nan'); print({1: x} == {1: x}, (1, x) in {1: x}.items(), x in iter([x]))",
         "x = float('nan'); L = [x]; L.remove(x); print(L, [[x]] == [[x]])",
+        "x = float('nan'); print(x == x, x != x, [x][0] == x, [x], 1.0 in [x, 1.0])",
+    ] {
+        assert_same(code, &fixture.output(false, false, &["-c", code]), &fixture.output(true, true, &["-c", code]));
+    }
+}
+
+/// Unreproducible results must hand off to `CPython` before printing anything.
+#[test]
+fn unreproducible_results_fall_back_to_cpython() {
+    let fixture = Fixture::new();
+    for code in [
         // CPython 3.15.3 reworded these errors.
         "x = {1: 2}; x *= 'a'",
         "x = {1}; x *= [1]",
@@ -560,9 +574,33 @@ fn unreproducible_results_fall_back_to_cpython() {
     for code in ["print({2, 'a', 1})", "print({1.5, 'b', 3})", "print(sorted({2, 'a'}, key=str), {2, 'a'})"] {
         assert_delegates(code, &fixture.output(true, true, &["-c", code]));
     }
-    // Identity does not matter here, so these stay native.
-    let code = "x = float('nan'); print(x == x, x != x, [x][0] == x, [x], 1.0 in [x, 1.0])";
-    assert_same(code, &fixture.output(false, false, &["-c", code]), &fixture.output(true, true, &["-c", code]));
+}
+
+#[test]
+fn file_errors_match_cpython_without_handoff() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("fail.py");
+    let file = path.to_str().unwrap();
+    for code in [
+        "print('before')\nprint([][0])",
+        "x = {}['missing']",
+        "v = 0\nx = 1 / v / 2",
+        "n = (int('bad'))",
+        "n = int(float('nan'))",
+        "x = (float(2**1024) + 1)",
+        "n = 1\nn |= 0.5",
+        "d = {}\nd[str(1)] = (1.5 ^ 3)",
+        "print((2**64) % 0)",
+    ] {
+        fs::write(&path, code).unwrap();
+        let expected = fixture.output(false, false, &[file]);
+        assert!(!expected.status.success(), "{code}");
+        assert_same(code, &expected, &fixture.output(true, true, &[file]));
+    }
+    // Multiple possible source spans must still delegate before printing.
+    fs::write(&path, "print('before')\na = []\nprint(a[0], a[1])").unwrap();
+    assert_delegates("ambiguous index error", &fixture.output(true, true, &[file]));
+    assert_same("ambiguous index error", &fixture.output(false, false, &[file]), &fixture.output(true, false, &[file]));
 }
 
 /// Every generated script must match `CPython` through the launcher, including scripts that
@@ -572,7 +610,7 @@ fn unreproducible_results_fall_back_to_cpython() {
 fn generated_programs_match_cpython() {
     let fixture = Fixture::new();
     let seed = env::var("PR_YTHON_FUZZ_SEED").unwrap_or_else(|_| "0".into());
-    let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(120, |n| n.parse().unwrap());
+    let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(1000, |n| n.parse().unwrap());
     let dir = fixture.0.join("fuzz");
     let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz.py");
     let made = fixture.output(
@@ -585,13 +623,18 @@ fn generated_programs_match_cpython() {
     programs.sort();
     assert_eq!(programs.len(), count);
     let mut native = 0;
-    for path in &programs {
+    for (index, path) in programs.iter().enumerate() {
         let path = path.to_str().unwrap();
         let expected = fixture.capped("python3", &[path]);
         let automatic = fixture.capped(BIN, &["--as", "python3", path]);
         assert_same(path, &expected, &automatic);
         let actual = fixture.capped(BIN, &["--native", path]);
         if actual.stderr.starts_with(b"error[PRY006]") {
+            assert!(
+                seed != "0" || index >= 1000,
+                "{path}: native regression: {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
             assert!(actual.stdout.is_empty(), "{path}: output before declining");
             continue;
         }

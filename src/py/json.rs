@@ -82,7 +82,8 @@ impl<'a> Decoder<'a> {
             Some(b'n') => ("null", Value::None),
             Some(b't') => ("true", Value::Bool(true)),
             Some(b'f') => ("false", Value::Bool(false)),
-            Some(b'N') => ("NaN", Value::Float(f64::NAN)),
+            // json.loads reuses one NaN distinct from math.nan.
+            Some(b'N') => ("NaN", Value::Float(f64::from_bits(f64::NAN.to_bits() | 1))),
             Some(b'I') => ("Infinity", Value::Float(f64::INFINITY)),
             Some(b'-') if self.tail.starts_with(b"-Infinity") => ("-Infinity", Value::Float(f64::NEG_INFINITY)),
             Some(b'-' | b'0'..=b'9') => return self.number(),
@@ -118,7 +119,7 @@ impl<'a> Decoder<'a> {
         self.tail = end;
         let token = self.text(text, end)?;
         if integral.len() == end.len() {
-            token.parse::<i64>().map(Value::Int).map_err(|_| Ex::Unsupported("integer beyond 64 bits".into()))
+            token.parse::<i64>().map_or_else(|_| super::bigint::parse(token, 10, false), |n| Ok(Value::Int(n)))
         } else {
             token.parse::<f64>().map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
         }
@@ -385,6 +386,9 @@ fn literal(value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
         Value::None => out.push_str("null"),
         Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Value::Int(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::BigInt(value) => {
             let _ = write!(out, "{value}");
         }
         Value::Float(value) if value.is_finite() => float_repr(*value, out),

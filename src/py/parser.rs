@@ -9,6 +9,7 @@ use super::attrs::AttrName;
 use super::lexer::{StrTok, Tok, Token, tokenize, unescape};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 pub type ParseResult<T> = Result<T, (u32, String)>;
@@ -49,6 +50,31 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     end: Token,
+    locations: Option<Box<Locations>>,
+}
+
+/// Only populated when reparsing a failed statement for a file traceback.
+#[derive(Default)]
+struct Locations {
+    tokens: Vec<Range<usize>>,
+    sites: Vec<Site>,
+}
+
+pub struct Site {
+    pub expression: Range<usize>,
+    pub operator: Range<usize>,
+}
+
+pub fn statement_sites(text: &str) -> Option<(StmtKind, Vec<Site>)> {
+    let mut locations = Box::<Locations>::default();
+    let tokens = super::lexer::tokenize_with(text, |range| locations.tokens.push(range)).ok()?;
+    let mut parser = Parser::new(tokens);
+    parser.locations = Some(locations);
+    let statement = parser.small_statement().ok()?;
+    if !parser.at(&Tok::Newline) {
+        return None;
+    }
+    Some((statement, parser.locations?.sites))
 }
 
 fn is_keyword(name: &str) -> bool {
@@ -62,7 +88,17 @@ fn boxed(e: Expr) -> Box<Expr> {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
         let line = tokens.last().map_or(1, |t| t.line);
-        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line } }
+        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line }, locations: None }
+    }
+
+    fn site(&mut self, start: usize, op: usize) {
+        if let Some(locations) = &mut self.locations
+            && let Some(first) = locations.tokens.get(start)
+            && let Some(operator) = locations.tokens.get(op)
+            && let Some(last) = locations.tokens.get(self.pos.saturating_sub(1))
+        {
+            locations.sites.push(Site { expression: first.start..last.end, operator: operator.clone() });
+        }
     }
 
     fn token_at(&self, offset: usize) -> &Token {
@@ -420,6 +456,7 @@ impl Parser {
     }
 
     fn small_statement(&mut self) -> ParseResult<StmtKind> {
+        let start = self.pos;
         if let Tok::Name(word) = self.tok().clone()
             && let Some(kind) = self.keyword_statement(&word)?
         {
@@ -431,12 +468,15 @@ impl Parser {
             _ => "",
         };
         if let Some((_, aug)) = AUG_OPS.iter().find(|(text, _)| *text == op) {
+            let operator = self.pos;
             self.advance(1);
             self.check(&first, false)?;
             if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
                 return self.err("illegal expression for augmented assignment");
             }
-            return Ok(StmtKind::AugAssign(first, *aug, self.star_expressions()?));
+            let right = self.star_expressions()?;
+            self.site(start, operator);
+            return Ok(StmtKind::AugAssign(first, *aug, right));
         }
         match op {
             ":" => {
@@ -806,10 +846,13 @@ impl Parser {
     }
 
     fn binary_level(&mut self, ops: &[(&str, BinOp)], next: fn(&mut Self) -> ParseResult<Expr>) -> ParseResult<Expr> {
+        let start = self.pos;
         let mut left = next(self)?;
         while let Some((_, op)) = ops.iter().find(|(text, _)| self.at_op(text)) {
+            let operator = self.pos;
             self.advance(1);
             left = Expr::Bin(*op, boxed(left), boxed(next(self)?));
+            self.site(start, operator);
         }
         Ok(left)
     }
@@ -867,10 +910,12 @@ impl Parser {
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
+        let position = self.pos;
         let start = self.line();
         let mut expr = self.atom()?;
         let mut named = start;
         loop {
+            let operator = self.pos;
             if self.eat_op(".") {
                 named = self.line();
                 let Tok::Name(name) = self.tok().clone() else { return self.err("expected attribute name") };
@@ -892,10 +937,12 @@ impl Parser {
                 // The name of a method on a later line counts, but not for every kind of call.
                 let line = if matches!(expr, Expr::Attr(..)) && named != start { 0 } else { start };
                 expr = Expr::Call(boxed(expr), self.call_args()?, line);
+                self.site(position, operator);
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;
                 expr = Expr::Sub(boxed(expr), boxed(index));
+                self.site(position, operator);
             } else {
                 return Ok(expr);
             }
@@ -950,6 +997,7 @@ impl Parser {
     fn atom(&mut self) -> ParseResult<Expr> {
         let expr = match self.tok().clone() {
             Tok::Int(v) => Expr::Const(Value::Int(v)),
+            Tok::BigInt(v) => Expr::Const(Value::BigInt(v)),
             Tok::Float(v) => Expr::Const(Value::Float(v)),
             Tok::Str(_) => return self.strings(),
             Tok::Name(n) => match &*n {

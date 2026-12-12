@@ -8,6 +8,7 @@ use std::rc::Rc;
 pub enum Tok {
     Name(Rc<str>),
     Int(i64),
+    BigInt(Rc<num_bigint::BigInt>),
     Float(f64),
     Str(StrTok),
     Op(&'static str),
@@ -44,6 +45,11 @@ const OPS: [&str; 47] = [
 ];
 
 pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
+    tokenize_with(source, |_| {})
+}
+
+/// Observe token boundaries on a single line. Parsing a program needs no offset table.
+pub fn tokenize_with(source: &str, mut observe: impl FnMut(std::ops::Range<usize>)) -> LexResult<Vec<Token>> {
     let mut lexer = Lexer {
         rest: source.strip_prefix('\u{feff}').unwrap_or(source),
         line: 1,
@@ -52,7 +58,7 @@ pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
         indents: vec![0],
         depth: 0,
     };
-    lexer.run()?;
+    lexer.run(|before, after| observe(source.len().saturating_sub(before)..source.len().saturating_sub(after)))?;
     Ok(lexer.tokens)
 }
 
@@ -101,7 +107,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn run(&mut self) -> LexResult<()> {
+    fn run(&mut self, mut observe: impl FnMut(usize, usize)) -> LexResult<()> {
         let mut at_line_start = true;
         loop {
             if at_line_start && self.depth == 0 {
@@ -116,6 +122,8 @@ impl<'a> Lexer<'a> {
                 }
             }
             let Some(c) = self.rest.chars().next() else { break };
+            let before = self.rest.len();
+            let count = self.tokens.len();
             match c {
                 ' ' | '\t' | '\x0c' | '\r' => {
                     self.take(1);
@@ -144,6 +152,9 @@ impl<'a> Lexer<'a> {
                 '"' | '\'' => self.string("")?,
                 c if c.is_alphabetic() || c == '_' => self.word()?,
                 _ => self.operator()?,
+            }
+            if count != self.tokens.len() {
+                observe(before, self.rest.len());
             }
         }
         if self.depth != 0 {
@@ -229,6 +240,17 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    fn integer(&mut self, digits: &str, radix: u32) -> LexResult<()> {
+        if let Ok(value) = i64::from_str_radix(digits, radix) {
+            self.push(Tok::Int(value));
+        } else if let Ok(super::value::Value::BigInt(value)) = super::bigint::parse(digits, radix, false) {
+            self.push(Tok::BigInt(value));
+        } else {
+            return self.err("invalid or oversized integer literal");
+        }
+        Ok(())
+    }
+
     fn number(&mut self) -> LexResult<()> {
         let radix = match (self.peek(0), self.peek(1) | 0x20) {
             (b'0', b'x') => 16,
@@ -239,10 +261,7 @@ impl<'a> Lexer<'a> {
         if radix != 10 {
             self.take(2);
             let digits = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_').replace('_', "");
-            let value = i64::from_str_radix(&digits, radix)
-                .map_err(|_| (self.line, "integer literal outside the native range".to_string()))?;
-            self.push(Tok::Int(value));
-            return Ok(());
+            return self.integer(&digits, radix);
         }
         let start = self.rest;
         let mut is_float = false;
@@ -273,9 +292,7 @@ impl<'a> Lexer<'a> {
         if text.len() > 1 && text.starts_with('0') && text.bytes().any(|b| b != b'0') {
             return self.err("leading zeros in decimal integer literals are not permitted");
         }
-        let value = text.parse().map_err(|_| (self.line, "integer literal outside the native range".to_string()))?;
-        self.push(Tok::Int(value));
-        Ok(())
+        self.integer(&text, 10)
     }
 
     fn string(&mut self, prefix: &str) -> LexResult<()> {

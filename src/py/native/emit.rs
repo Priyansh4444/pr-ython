@@ -1154,6 +1154,24 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
+    /// Only arithmetic creates a fresh float. Loads, min/max and unary plus
+    /// preserve an existing NaN's identity by passing its bits through.
+    fn new_float(&mut self, v: Cv) -> Res<V> {
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, v, v);
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let done = self.builder.create_block();
+        let result = self.builder.append_block_param(done, types::F64);
+        self.builder.ins().brif(nan, slow, &[], done, &[v.into()]);
+        self.builder.switch_to_block(slow);
+        let bits = self.bits(V { v, ty: Ty::Float });
+        let tagged = self.helper(field::NEW_NAN, &[bits])?;
+        let fresh = self.decode(tagged, Ty::Float);
+        self.builder.ins().jump(done, &[fresh.v.into()]);
+        self.builder.switch_to_block(done);
+        Ok(V { v: result, ty: Ty::Float })
+    }
+
     fn unary(&mut self, op: UnaryOp, x: V) -> Res<V> {
         let ty = unary_ty(op, x.ty)?;
         let v = match (op, x.ty) {
@@ -1162,7 +1180,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let c = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
                 self.builder.ins().uextend(types::I64, c)
             }
-            (UnaryOp::Neg, Ty::Float) => self.builder.ins().fneg(x.v),
+            (UnaryOp::Neg, Ty::Float) => {
+                let value = self.builder.ins().fneg(x.v);
+                return self.new_float(value);
+            }
             (UnaryOp::Neg, _) => {
                 let zero = V { v: self.int(0), ty: Ty::Int };
                 return self.binop(BinOp::Sub, zero, x, &Expr::Const(Value::None));
@@ -1265,18 +1286,18 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             }
         } else if left.ty == Ty::Float && right.ty == Ty::Float {
             let (lhs, rhs_value) = (left.v, right.v);
-            match op {
-                Add => return Ok(V { v: self.builder.ins().fadd(lhs, rhs_value), ty }),
-                Sub => return Ok(V { v: self.builder.ins().fsub(lhs, rhs_value), ty }),
-                Mul => return Ok(V { v: self.builder.ins().fmul(lhs, rhs_value), ty }),
+            let result = match op {
+                Add => self.builder.ins().fadd(lhs, rhs_value),
+                Sub => self.builder.ins().fsub(lhs, rhs_value),
+                Mul => self.builder.ins().fmul(lhs, rhs_value),
                 Div => {
                     let zero = self.builder.ins().f64const(0.0);
                     let bad = self.builder.ins().fcmp(FloatCC::Equal, rhs_value, zero);
-                    return self
-                        .guarded(bad, op, left, right, ty, |emitter| emitter.builder.ins().fdiv(lhs, rhs_value));
+                    self.guarded(bad, op, left, right, ty, |emitter| emitter.builder.ins().fdiv(lhs, rhs_value))?.v
                 }
-                _ => {}
-            }
+                _ => return Ok(V { v: self.slow_binop(op, left, right, ty)?, ty }),
+            };
+            return self.new_float(result);
         }
         let value = self.slow_binop(op, left, right, ty)?;
         Ok(V { v: value, ty })
@@ -1329,7 +1350,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             Callee::Builtin(Builtin::Abs) => {
                 let [x] = values.as_slice() else { return Err(Reject) };
                 if x.ty == Ty::Float {
-                    return Ok(V { v: self.builder.ins().fabs(x.v), ty: Ty::Float });
+                    let value = self.builder.ins().fabs(x.v);
+                    return self.new_float(value);
                 }
                 let zero = V { v: self.int(0), ty: Ty::Int };
                 let neg = self.binop(BinOp::Sub, zero, *x, &Expr::Const(Value::None))?;
@@ -1381,8 +1403,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let x = *x;
         let zero = self.builder.ins().f64const(0.0);
         let (bad, fast) = match name {
-            "fabs" => return Ok(V { v: self.builder.ins().fabs(x.v), ty: Ty::Float }),
-            "sqrt" => (self.builder.ins().fcmp(FloatCC::LessThan, x.v, zero), self.builder.ins().sqrt(x.v)),
+            "fabs" => {
+                let value = self.builder.ins().fabs(x.v);
+                return self.new_float(value);
+            }
+            "sqrt" => (self.builder.ins().fcmp(FloatCC::UnorderedOrLessThan, x.v, zero), self.builder.ins().sqrt(x.v)),
             "floor" | "ceil" | "trunc" => {
                 let rounded = match name {
                     "floor" => self.builder.ins().floor(x.v),
@@ -1491,7 +1516,8 @@ impl Emitter<'_, '_, '_> {
                 let nonzero = self.builder.ins().fcmp(FloatCC::NotEqual, c, zero);
                 let add = self.builder.ins().band(finite, nonzero);
                 let compensated = self.builder.ins().fadd(total, c);
-                Ok(V { v: self.builder.ins().select(add, compensated, total), ty })
+                let result = self.builder.ins().select(add, compensated, total);
+                self.new_float(result)
             }
             Builtin::Min | Builtin::Max => {
                 let seen = self.builder.use_var(seen);

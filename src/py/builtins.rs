@@ -101,6 +101,7 @@ pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Rc<str>> {
 pub fn expect_int(v: &Value, what: &str) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
+        Value::BigInt(_) => unsupported(format!("{what} outside the machine integer range")),
         Value::Bool(b) => Ok(i64::from(*b)),
         other => Err(Interp::exc_inexact(
             ExcKind::TypeError,
@@ -391,9 +392,12 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
     let ([value], _) = positional(args, 1, name)?;
     match name {
         "abs" => match value {
-            Value::Int(n) => n.checked_abs().map(Value::Int).ok_or_else(integer_overflow),
+            Value::Int(n) => {
+                n.checked_abs().map_or_else(|| super::bigint::promote(BinOp::Sub, 0, *n), |v| Ok(Value::Int(v)))
+            }
+            Value::BigInt(n) => super::bigint::narrow(num_traits::Signed::abs(&**n)),
             Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
-            Value::Float(n) => Ok(Value::Float(n.abs())),
+            Value::Float(n) => Ok(Value::new_float(n.abs())),
             other => Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name()))),
         },
         "ord" => match value {
@@ -421,6 +425,15 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             }
         }
         "hex" | "oct" | "bin" => {
+            if let Value::BigInt(n) = value {
+                let sign = if num_traits::Signed::is_negative(&**n) { "-" } else { "" };
+                let magnitude = n.magnitude();
+                return Ok(Value::string(match name {
+                    "hex" => format!("{sign}0x{magnitude:x}"),
+                    "oct" => format!("{sign}0o{magnitude:o}"),
+                    _ => format!("{sign}0b{magnitude:b}"),
+                }));
+            }
             let value = expect_int(value, name)?;
             let sign = if value < 0 { "-" } else { "" };
             let magnitude = value.unsigned_abs();
@@ -631,10 +644,10 @@ fn float_to_int(value: f64) -> R<Value> {
         Err(Interp::exc(ExcKind::ValueError, "cannot convert float NaN to integer"))
     } else if value.is_infinite() {
         Err(Interp::exc(ExcKind::OverflowError, "cannot convert float infinity to integer"))
-    } else if value.abs() >= 9.2e18 {
-        unsupported("large integer")
+    } else if let Some(n) = value.to_i64() {
+        Ok(Value::Int(n))
     } else {
-        value.to_i64().map(Value::Int).ok_or_else(integer_overflow)
+        super::bigint::from_float(value)
     }
 }
 
@@ -644,6 +657,12 @@ fn round(args: &[Value], mut kw: Kw) -> R<Value> {
     let ([value], tail) = positional(args, 2, "round")?;
     let digits = tail.first().or(ndigits.as_ref()).filter(|v| !matches!(v, Value::None));
     match value {
+        Value::BigInt(_) => {
+            if digits.map_or(Ok(0), |n| expect_int(n, "ndigits"))? < 0 {
+                return unsupported("rounding a large integer to negative digits");
+            }
+            Ok(value.clone())
+        }
         Value::Int(_) | Value::Bool(_) => {
             let value = as_int(value);
             let digits = digits.map_or(Ok(0), |n| expect_int(n, "ndigits"))?;
@@ -667,7 +686,7 @@ fn round(args: &[Value], mut kw: Kw) -> R<Value> {
             };
             let digits = expect_int(digits, "ndigits")?;
             if !value.is_finite() {
-                return Ok(Value::Float(*value));
+                return Ok(Value::new_float(*value));
             }
             let Ok(digits @ 0..=300) = usize::try_from(digits) else {
                 return unsupported("round() with extreme ndigits");
@@ -737,7 +756,11 @@ fn sum_items(
         loop {
             match next(interp)? {
                 Some(v @ (Value::Int(_) | Value::Bool(_))) => {
-                    total = total.checked_add(as_int(&v)).ok_or_else(integer_overflow)?;
+                    let Some(sum) = total.checked_add(as_int(&v)) else {
+                        result = super::bigint::promote(BinOp::Add, total, as_int(&v))?;
+                        break;
+                    };
+                    total = sum;
                 }
                 Some(other) => {
                     result = interp.binop(BinOp::Add, Value::Int(total), other)?;
@@ -760,7 +783,7 @@ fn sum_items(
                     if compensation.is_finite() && !matches!(compensation.classify(), std::num::FpCategory::Zero) {
                         total += compensation;
                     }
-                    let total = Value::Float(total);
+                    let total = Value::new_float(total);
                     match other {
                         Some(other) => result = interp.binop(BinOp::Add, total, other)?,
                         None => return Ok(total),
@@ -801,9 +824,6 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
     let mut best: Option<(Value, Value)> = None;
     let mut visit = |interp: &mut Interp, item: Value| {
         let item_key = sort_key(interp, key.as_ref().filter(|v| !matches!(v, Value::None)), &item)?;
-        if matches!(&item_key, Value::Float(value) if value.is_nan()) {
-            return unsupported("NaN in min/max");
-        }
         match &best {
             Some((best_key, _)) if !interp.compare(op, &item_key, best_key)? => {}
             _ => best = Some((item_key, item)),
@@ -815,6 +835,11 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
         [source @ (Value::Set(_) | Value::FrozenSet(_))] => {
             let items =
                 if key.is_some() { interp.collect_values(source)? } else { interp.collect_unordered(source)? };
+            // A leading NaN stays the winner while a later one loses. For a set the
+            // first item can depend on an address-based hash in CPython.
+            if items.len() > 1 && items.iter().any(has_nan) {
+                return unsupported("min/max of a set containing NaN");
+            }
             for item in items {
                 visit(interp, item)?;
             }
@@ -874,8 +899,14 @@ pub fn sort_values(
         merge_sort(interp, pairs)?
     };
     if from_set && key.is_some() {
-        // Equal keys would expose the set's internal order.
-        for ((left, _), (right, _)) in sorted.iter().zip(sorted.iter().skip(1)) {
+        // Equal keys normally expose the set's internal order. Distinct NaNs
+        // have address-dependent order and identical repr. Keep every object.
+        for ((left, a), (right, b)) in sorted.iter().zip(sorted.iter().skip(1)) {
+            if matches!(key, Some(Value::Builtin("repr")))
+                && matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
+            {
+                continue;
+            }
             if !interp.compare(CmpOp::Lt, left, right)? && !interp.compare(CmpOp::Lt, right, left)? {
                 return unsupported("sorting a set with tied keys");
             }
@@ -965,7 +996,7 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
             Ok(false)
         }
         Value::Type(TypeKind::Object) => Ok(true),
-        Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::Bool(_))),
+        Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
         Value::Type(kind) => Ok(builtin_type(v) == Some(*kind)),
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
@@ -1006,7 +1037,7 @@ pub fn type_of(v: &Value) -> R<Value> {
 
 fn builtin_type(v: &Value) -> Option<TypeKind> {
     Some(match v {
-        Value::Int(_) => TypeKind::Int,
+        Value::Int(_) | Value::BigInt(_) => TypeKind::Int,
         Value::Bool(_) => TypeKind::Bool,
         Value::Float(_) => TypeKind::Float,
         Value::Str(_) => TypeKind::Str,
@@ -1081,7 +1112,7 @@ pub(super) fn str_from_value(interp: &mut Interp, value: &Value) -> R<Value> {
 
 pub(super) fn float_from_value(value: &Value) -> R<Value> {
     match value {
-        Value::Float(_) | Value::Int(_) | Value::Bool(_) => as_float(value).map(Value::Float),
+        Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_) => as_float(value).map(Value::Float),
         Value::Str(s) => parse_float(s),
         other => Err(Interp::type_error(format!(
             "float() argument must be a string or a real number, not '{}'",
@@ -1107,6 +1138,7 @@ fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
 
 pub(super) fn int_from_value(value: &Value) -> R<Value> {
     match value {
+        Value::BigInt(_) => Ok(value.clone()),
         Value::Int(_) | Value::Bool(_) => Ok(Value::Int(as_int(value))),
         Value::Float(value) => float_to_int(value.trunc()),
         Value::Str(s) => parse_int(s, 10),
@@ -1136,7 +1168,7 @@ fn construct_collection(interp: &mut Interp, kind: TypeKind, args: &[Value], kw:
             Ok(if kind == TypeKind::List { Value::list(items) } else { Value::tuple(items) })
         }
         TypeKind::Set | TypeKind::FrozenSet => {
-            let set = source.map_or_else(|| Ok(KeySet::default()), |value| collect_set(interp, value))?;
+            let set = source.map_or_else(|| Ok(KeySet::incremental(0)), |value| collect_set(interp, value))?;
             Ok(if kind == TypeKind::Set { Value::set(set) } else { Value::FrozenSet(Rc::new(set)) })
         }
         _ => unsupported(format!("{name}() constructor")),
@@ -1158,7 +1190,7 @@ fn collect_set(interp: &mut Interp, value: &Value) -> R<KeySet> {
 }
 
 fn set_from_slice(items: &[Value]) -> R<KeySet> {
-    let mut set = KeySet::with_capacity_and_hasher(items.len().min(1_000_000), super::value::Hasher64::default());
+    let mut set = KeySet::incremental(items.len().min(1_000_000));
     for item in items {
         let key = match item {
             Value::Int(n) => Key(Value::Int(*n)),
@@ -1308,7 +1340,7 @@ pub fn parse_int(s: &str, base: i64) -> R<Value> {
         Ok(v) if negative => v.checked_neg().map(Value::Int).ok_or_else(integer_overflow),
         Ok(v) => Ok(Value::Int(v)),
         Err(e) if matches!(e.kind(), std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow) => {
-            unsupported("integer overflow")
+            super::bigint::parse(&clean, base, negative)
         }
         Err(_) => Err(invalid()),
     }
@@ -1327,7 +1359,7 @@ pub fn parse_float(s: &str) -> R<Value> {
         return Ok(Value::Float(if negative { f64::NEG_INFINITY } else { f64::INFINITY }));
     }
     if unsigned.eq_ignore_ascii_case("nan") {
-        return Ok(Value::Float(if negative { -f64::NAN } else { f64::NAN }));
+        return Ok(Value::new_float(if negative { -f64::NAN } else { f64::NAN }));
     }
     let valid_underscores = !t.starts_with('_')
         && !t.ends_with('_')
@@ -2015,16 +2047,17 @@ fn set_method(
             let mut set = set.borrow_mut();
             if name == "add" {
                 set.insert(key);
-            } else if !set.shift_remove(&key) && name == "remove" {
+            } else if !set.untracked_mut().shift_remove(&key) && name == "remove" {
                 return Err(missing_key(value));
             }
         }
         "update" | "intersection_update" | "difference_update" => {
             let sources = args.iter().map(|arg| collect_set(interp, arg)).collect::<R<Vec<_>>>()?;
             let mut set = set.borrow_mut();
+            let set = set.untracked_mut();
             for other in sources {
                 match name {
-                    "update" => set.extend(other),
+                    "update" => set.extend(other.into_keys()),
                     "intersection_update" => set.retain(|key| other.contains(key)),
                     _ => set.retain(|key| !other.contains(key)),
                 }
@@ -2054,7 +2087,7 @@ fn set_method(
             }));
         }
         "copy" => return Ok(Value::set(set.borrow().clone())),
-        "clear" => set.borrow_mut().clear(),
+        "clear" => *set.borrow_mut() = KeySet::incremental(0),
         "pop" => return unsupported("set.pop order"),
         _ => return no_method(interp, receiver, name),
     }

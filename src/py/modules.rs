@@ -685,7 +685,7 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
             let [value] = exact_args(args, name)?;
             if name == "fsum" {
                 let values = interp.collect_values(value)?.iter().map(num).collect::<R<Vec<_>>>()?;
-                return exact_ratio_to_f64(&values, 1).map(Value::Float);
+                return exact_ratio_to_f64(&values, 1).map(Value::new_float);
             }
             math_unary(name, value)
         }
@@ -736,8 +736,8 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
             }
             x.sqrt()
         }
-        "degrees" => return Ok(Value::Float(x * (180.0 / std::f64::consts::PI))),
-        "radians" => return Ok(Value::Float(x * (std::f64::consts::PI / 180.0))),
+        "degrees" => return Ok(Value::new_float(x * (180.0 / std::f64::consts::PI))),
+        "radians" => return Ok(Value::new_float(x * (std::f64::consts::PI / 180.0))),
         "isnan" => return Ok(Value::Bool(x.is_nan())),
         "isinf" => return Ok(Value::Bool(x.is_infinite())),
         "isfinite" => return Ok(Value::Bool(x.is_finite())),
@@ -766,7 +766,7 @@ fn checked(result: f64, finite_inputs: bool) -> R<Value> {
     if finite_inputs && result.is_infinite() {
         return Err(Interp::exc(ExcKind::OverflowError, "math range error"));
     }
-    Ok(Value::Float(result))
+    Ok(Value::new_float(result))
 }
 
 fn math_binary(name: &str, args: &[Value]) -> R<Value> {
@@ -782,7 +782,7 @@ fn math_binary(name: &str, args: &[Value]) -> R<Value> {
             if x <= 0.0 { Err(Interp::exc(ExcKind::ValueError, "expected a positive input")) } else { Ok(x) }
         };
         let x = positive(value)?;
-        return Ok(Value::Float(match name {
+        return Ok(Value::new_float(match name {
             "log2" => x.log2(),
             "log10" => x.log10(),
             _ => {
@@ -1026,9 +1026,9 @@ fn statistics_mean(name: &str, data: &[Value]) -> R<Value> {
         .collect::<R<Vec<_>>>()?;
     if name == "fmean" {
         let count: f64 = n.as_();
-        return Ok(Value::Float(exact_ratio_to_f64(&floats, 1)? / count));
+        return Ok(Value::new_float(exact_ratio_to_f64(&floats, 1)? / count));
     }
-    exact_ratio_to_f64(&floats, n).map(Value::Float)
+    exact_ratio_to_f64(&floats, n).map(Value::new_float)
 }
 
 // ------------------------------------------------------------------ itertools

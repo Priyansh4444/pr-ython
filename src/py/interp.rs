@@ -1685,13 +1685,13 @@ impl Interp {
                 feedback!("binop {op:?} {} {}", shape!(&a), shape!(&b));
                 match (op, a, b) {
                     (BinOp::Add, Value::Int(a), Value::Int(b)) => {
-                        a.checked_add(b).map(Value::Int).ok_or_else(integer_overflow)
+                        a.checked_add(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
                     }
                     (BinOp::Sub, Value::Int(a), Value::Int(b)) => {
-                        a.checked_sub(b).map(Value::Int).ok_or_else(integer_overflow)
+                        a.checked_sub(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
                     }
                     (BinOp::Mul, Value::Int(a), Value::Int(b)) => {
-                        a.checked_mul(b).map(Value::Int).ok_or_else(integer_overflow)
+                        a.checked_mul(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
                     }
                     (op, a, b) => self.binop(*op, a, b),
                 }
@@ -1731,7 +1731,7 @@ impl Interp {
             }
             Expr::Dict(items) => self.eval_dict(items, f),
             Expr::Starred(_) => unsupported("starred expression"),
-            Expr::Comp(comp) => self.eval_comp(comp, f),
+            Expr::Comp(comp) => self.eval_comp(comp, f, false),
             Expr::FStr(parts) => {
                 let mut out = FString::default();
                 self.fstring(parts, f, &mut out)?;
@@ -1750,10 +1750,12 @@ impl Interp {
         use Value::{Bool, Float, Int};
         match (op, value) {
             (Not, value) => Ok(Bool(!self.truthy(&value)?)),
-            (Neg, Int(n)) => n.checked_neg().map(Int).ok_or_else(integer_overflow),
+            (Neg, Int(n)) => n.checked_neg().map_or_else(|| super::bigint::promote(BinOp::Sub, 0, n), |v| Ok(Int(v))),
+            (Neg, Value::BigInt(n)) => super::bigint::narrow(std::ops::Neg::neg(&*n)),
+            (Invert, Value::BigInt(n)) => super::bigint::narrow(!&*n),
             (Neg, Bool(b)) => Ok(Int(if b { -1 } else { 0 })),
-            (Neg, Float(n)) => Ok(Float(-n)),
-            (Pos, value @ (Int(_) | Float(_))) => Ok(value),
+            (Neg, Float(n)) => Ok(Value::new_float(-n)),
+            (Pos, value @ (Int(_) | Value::BigInt(_) | Float(_))) => Ok(value),
             (Pos, Bool(b)) => Ok(Int(i64::from(b))),
             (Invert, Int(n)) => Ok(Int(!n)),
             (Invert, Bool(b)) => Ok(Int(!i64::from(b))),
@@ -1991,7 +1993,10 @@ impl Interp {
         }
         let callee = self.eval(func, f)?;
         if let [Arg::Pos(arg)] = args {
-            let value = self.eval(arg, f)?;
+            let value = match (&callee, arg) {
+                (Value::Builtin("any" | "all"), Expr::Comp(comp)) => self.eval_comp(comp, f, true)?,
+                _ => self.eval(arg, f)?,
+            };
             return self.invocation(line, |this| this.call_one(callee, value));
         }
         if let (Value::Builtin(name @ ("min" | "max")), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args) {
@@ -2128,12 +2133,52 @@ impl Interp {
 
     // -------------------------------------------------------------- comprehension & iteration
 
-    fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
+    /// Only a generator immediately consumed by any/all may ignore the set's iteration
+    /// order. The target and predicates must be free of effects and unable to raise.
+    fn unordered_reduction(&self, comp: &Comp, frame: &Frame, source: &Value) -> bool {
+        let [clause] = comp.fors.as_slice() else { return false };
+        let Expr::Name(target) = &clause.target else { return false };
+        let scalar_set = |set: &KeySet| set.iter().all(|key| scalar_key(&key.0));
+        match source {
+            Value::Set(set) if scalar_set(&set.borrow()) => {}
+            Value::FrozenSet(set) if scalar_set(set) => {}
+            _ => return false,
+        }
+        let pure = |expr| self.scalar_predicate(expr, target.var.get(), frame);
+        matches!(target.var.get(), Var::Local(_)) && pure(&comp.elt) && clause.ifs.iter().all(pure)
+    }
+
+    fn scalar_predicate(&self, expr: &Expr, target: Var, frame: &Frame) -> bool {
+        let simple = |expr| self.scalar_predicate(expr, target, frame);
+        match expr {
+            Expr::Const(value) => scalar_key(value),
+            Expr::Name(name) => name.var.get() == target,
+            Expr::And(a, b) | Expr::Or(a, b) => simple(a) && simple(b),
+            Expr::Unary(UnaryOp::Not, arg) => simple(arg),
+            Expr::Compare(first, rest) => {
+                simple(first) && rest.iter().all(|(op, arg)| matches!(op, CmpOp::Eq | CmpOp::Ne) && simple(arg))
+            }
+            Expr::Call(func, args, _) => {
+                let Expr::Name(func) = &**func else { return false };
+                let [Arg::Pos(arg), Arg::Pos(Expr::Name(kind))] = args.as_slice() else { return false };
+                matches!(self.load(func, frame), Ok(Value::Builtin("isinstance")))
+                    && matches!(self.load(kind, frame), Ok(Value::Type(_)))
+                    && simple(arg)
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame, boolean_reduction: bool) -> R<Value> {
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let iterable = self.eval(&first.iter, f)?;
         let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
         if comp.kind == CompKind::Gen {
-            let cursor = self.cursor(&iterable)?;
+            let cursor = if boolean_reduction && self.unordered_reduction(comp, &frame, &iterable) {
+                Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter()))
+            } else {
+                self.cursor(&iterable)?
+            };
             let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
             return Ok(Self::make_iter(Iter::Gen(Box::new(state))));
         }
@@ -2775,6 +2820,12 @@ impl Interp {
                 Self::int_binop(op, lhs, rhs)
             };
         }
+        if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+            if matches!(left, Float(_)) || matches!(right, Float(_)) {
+                return Self::float_binop(op, &left, &right);
+            }
+            return super::bigint::calculate(op, super::bigint::integer(&left)?, super::bigint::integer(&right)?);
+        }
         if matches!(left, Int(_) | Bool(_) | Float(_)) && matches!(right, Int(_) | Bool(_) | Float(_)) {
             return Self::float_binop(op, &left, &right);
         }
@@ -2852,7 +2903,7 @@ impl Interp {
             FloorDiv | Mod => floor_divmod(lhs, rhs).map(|(q, r)| if op == FloorDiv { q } else { r }),
             Div => {
                 if !exact_float_int(lhs) || !exact_float_int(rhs) {
-                    return unsupported("inexact integer true division");
+                    return super::bigint::promote(op, lhs, rhs);
                 }
                 let lhs: f64 = lhs.as_();
                 let rhs: f64 = rhs.as_();
@@ -2887,7 +2938,7 @@ impl Interp {
             BitXor => Some(lhs ^ rhs),
             MatMul => return unsupported("invalid integer operation"),
         };
-        value.map(Value::Int).ok_or_else(integer_overflow)
+        value.map_or_else(|| super::bigint::promote(op, lhs, rhs), |n| Ok(Value::Int(n)))
     }
 
     fn float_binop(op: BinOp, left: &Value, right: &Value) -> R<Value> {
@@ -2921,7 +2972,7 @@ impl Interp {
             }
             _ => return Err(Self::binop_type_error(binop_symbol(op), left, right)),
         };
-        Ok(Value::Float(value))
+        Ok(Value::new_float(value))
     }
 
     fn binop_type_error(symbol: &str, a: &Value, b: &Value) -> Ex {
@@ -3019,6 +3070,12 @@ impl Interp {
         }
         match (a, b) {
             (Int(lhs), Int(rhs)) => Ok(Some(lhs.cmp(rhs))),
+            (Value::BigInt(n), Int(_) | Bool(_) | Float(_) | Value::BigInt(_)) => Ok(super::bigint::compare(n, b)),
+            (Int(_) | Bool(_) | Float(_), Value::BigInt(n)) => Ok(super::bigint::compare(n, a).map(Ordering::reverse)),
+            (Int(n), Float(f)) if !exact_float_int(*n) => Ok(super::bigint::compare_float(&(*n).into(), *f)),
+            (Float(f), Int(n)) if !exact_float_int(*n) => {
+                Ok(super::bigint::compare_float(&(*n).into(), *f).map(Ordering::reverse))
+            }
             (Int(_) | Bool(_) | Float(_), Int(_) | Bool(_) | Float(_)) => {
                 if let (Some(lhs), Some(rhs)) = (int_like(a), int_like(b)) {
                     return Ok(Some(lhs.cmp(&rhs)));
@@ -3502,6 +3559,10 @@ fn dict_iter(dict: &Rc<RefCell<Dict>>, kind: ViewKind) -> Iter {
     Iter::Dict(dict.clone(), 0, dict.borrow().map.len(), kind)
 }
 
+const fn scalar_key(value: &Value) -> bool {
+    matches!(value, Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bytes(_))
+}
+
 fn set_iter(set: &KeySet) -> R<Iter> {
     set_order_checked(set)
         .map(|items| Iter::Values(items.into_iter()))
@@ -3606,10 +3667,13 @@ const fn range_active(current: i64, end: i64, step: i64) -> bool {
 
 fn identity(a: &Value, b: &Value) -> R<bool> {
     match (a, b) {
+        (Value::BigInt(x), Value::BigInt(y)) if !Rc::ptr_eq(x, y) && x == y => {
+            unsupported("identity of equal integers")
+        }
         (Value::Int(x), Value::Int(y)) if x == y && !(-5..=256).contains(x) => {
             unsupported("identity of large integers")
         }
-        (Value::Float(_), Value::Float(_)) => unsupported("identity of floats"),
+        (Value::Float(x), Value::Float(y)) if !x.is_nan() && !y.is_nan() => unsupported("identity of floats"),
         (Value::Str(x), Value::Str(y)) if !Rc::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
         (Value::Tuple(x), Value::Tuple(y)) if !Rc::ptr_eq(x, y) && !x.is_empty() => {
             if py_eq(a, b) {
@@ -3637,8 +3701,8 @@ fn int_like(v: &Value) -> Option<i64> {
 pub fn as_float(v: &Value) -> R<f64> {
     match v {
         Value::Float(value) => Ok(*value),
-        Value::Int(value) if exact_float_int(*value) => Ok(value.as_()),
-        Value::Int(_) => unsupported("inexact int to float conversion"),
+        Value::Int(value) => Ok(value.as_()),
+        Value::BigInt(value) => super::bigint::to_float(value),
         Value::Bool(value) => Ok(f64::from(u8::from(*value))),
         _ => unsupported("float conversion"),
     }

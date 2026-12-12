@@ -19,6 +19,7 @@ macro_rules! shape {
 
 mod ast;
 mod attrs;
+mod bigint;
 mod builtins;
 mod classes;
 mod counter;
@@ -43,6 +44,7 @@ mod resolve;
 mod strindex;
 mod strings;
 mod tempfile;
+mod traceback;
 mod value;
 
 use interp::{Ex, Interp};
@@ -302,26 +304,14 @@ fn run_inner(request: Request) -> Outcome {
             interp.out.finish();
             return Outcome::Exit(1);
         }
+        Err(Ex::Py(exc)) if exc.kind == ExcKind::SystemExit => system_exit(&mut interp, &exc),
         Err(Ex::Py(exc)) => {
-            // A program read from standard input shows no source lines in CPython's traceback,
-            // so when no library frames would appear either, pr-ython's traceback is CPython's.
             let library = request.cpython.as_deref().and_then(library::directory);
-            let reproducible = matches!(request.mode, Mode::Stdin)
-                && !colored_traceback()
-                && exc.reproducible_traceback(library.as_deref());
-            if exc.kind == ExcKind::SystemExit {
-                system_exit(&mut interp, &exc)
-            } else if !interp.out.committed() && !reproducible {
+            let program = Program { file: &file, source: &request.source, library: library.as_deref(), marker: None };
+            if !report_exception(&mut interp, &exc, &request.mode, program) {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
-            } else {
-                let mut text = String::new();
-                let program = Program { file: &file, source: &request.source, library: library.as_deref() };
-                format_exception(&mut interp, &mut text, &exc, &program, &mut Vec::new());
-                // CPython flushes sys.stdout before it prints the traceback.
-                interp.out.flush_stdout();
-                interp.write_stderr(&text);
-                1
             }
+            1
         }
     };
     interp.finalize();
@@ -353,6 +343,7 @@ fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
             let [low, mid_low, mid_high, high, ..] = status.to_le_bytes();
             i32::from_le_bytes([low, mid_low, mid_high, high])
         }
+        Value::BigInt(_) => -1,
         Value::Bool(b) => i32::from(b),
         other => {
             let text = interp.str_value(&other).unwrap_or_else(|_| other.str_string());
@@ -380,6 +371,26 @@ struct Program<'a> {
     source: &'a str,
     /// `CPython`'s library, when its frames can be shown.
     library: Option<&'a Path>,
+    marker: Option<String>,
+}
+
+/// Standard input has no source lines. A file also needs the failing expression's exact range.
+fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut program: Program<'_>) -> bool {
+    if matches!(mode, Mode::File(_)) {
+        program.marker = traceback::file_marker(program.source, exc);
+    }
+    let reproducible = (matches!(mode, Mode::Stdin) || program.marker.is_some())
+        && !colored_traceback()
+        && exc.reproducible_traceback(program.library);
+    if !interp.out.committed() && !reproducible {
+        return false;
+    }
+    let mut text = String::new();
+    format_exception(interp, &mut text, exc, &program, &mut Vec::new());
+    // CPython flushes sys.stdout before it prints the traceback.
+    interp.out.flush_stdout();
+    interp.write_stderr(&text);
+    true
 }
 
 fn format_exception(
@@ -402,7 +413,7 @@ fn format_exception(
         format_exception(interp, out, context, program, seen);
         out.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
     }
-    let Program { file, source, library } = program;
+    let Program { file, source, library, marker } = program;
     let frames = exc.traceback.borrow();
     if !frames.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
@@ -414,6 +425,9 @@ fn format_exception(
                 let text = text.trim();
                 if !text.is_empty() {
                     let _ = writeln!(out, "    {text}");
+                    if let Some(mark) = marker {
+                        out.push_str(mark);
+                    }
                 }
             }
         }
