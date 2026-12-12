@@ -7,6 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -193,13 +194,24 @@ fn copied_shims_continue_forward_and_the_path_query_skips_identical_copies() {
     assert!(resolved.status.success());
     let resolved = String::from_utf8(resolved.stdout).unwrap();
     assert!(!Path::new(resolved.trim_end_matches('\n')).starts_with(&fixture.0));
-    let fallback = clean_command("timeout")
-        .arg("5s")
-        .arg(a)
+    // Shims that kept forwarding to each other would never finish.
+    let mut fallback = clean_command(&a)
         .env("PATH", path)
         .args(["-c", "import sys; print(sys.version_info.major)"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let start = Instant::now();
+    while fallback.try_wait().unwrap().is_none() {
+        if start.elapsed() >= Duration::from_secs(5) {
+            fallback.kill().unwrap();
+            let output = fallback.wait_with_output().unwrap();
+            panic!("copied shims failed to reach CPython in five seconds: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let fallback = fallback.wait_with_output().unwrap();
     assert!(fallback.status.success(), "{fallback:?}");
     assert_eq!(fallback.stdout, b"3\n");
 }
