@@ -1,5 +1,6 @@
 //! Syntax tree for the supported Python subset. Names are resolved to slots after parsing.
 
+use super::attrs::AttrName;
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -147,7 +148,7 @@ pub struct FuncDef {
 pub enum Expr {
     Const(Value),
     Name(Name),
-    Attr(Box<Self>, Rc<str>),
+    Attr(Box<Self>, Box<AttrName>),
     Sub(Box<Self>, Box<Self>),
     Slice(Option<Box<Self>>, Option<Box<Self>>, Option<Box<Self>>),
     /// The last field is the line `CPython` names for an error out of the call, or 0 where

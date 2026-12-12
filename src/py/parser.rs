@@ -5,6 +5,7 @@ use super::ast::{
     Arg, BinOp, ClassDef, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, Param,
     ScopeInfo, Stmt, StmtKind, UnaryOp,
 };
+use super::attrs::AttrName;
 use super::lexer::{StrTok, Tok, Token, tokenize, unescape};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
@@ -874,7 +875,7 @@ impl Parser {
                 named = self.line();
                 let Tok::Name(name) = self.tok().clone() else { return self.err("expected attribute name") };
                 self.advance(1);
-                expr = Expr::Attr(boxed(expr), name);
+                expr = Expr::Attr(boxed(expr), Box::new(AttrName::new(name)));
             } else if self.eat_op("(") {
                 if matches!(
                     expr,
@@ -1147,7 +1148,7 @@ fn special_annotation(expr: &Expr) -> bool {
     let base = if let Expr::Sub(base, _) = expr { base } else { expr };
     match base {
         Expr::Name(n) => matches!(&*n.id, "ClassVar" | "InitVar"),
-        Expr::Attr(_, attr) => matches!(&**attr, "ClassVar" | "InitVar"),
+        Expr::Attr(_, attr) => matches!(&*attr.id, "ClassVar" | "InitVar"),
         _ => false,
     }
 }

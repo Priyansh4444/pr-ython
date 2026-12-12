@@ -5,6 +5,7 @@ use super::ast::{
     Arg, BinOp, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt,
     StmtKind, UnaryOp, Var,
 };
+use super::attrs::AttrName;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::value::{
@@ -688,7 +689,7 @@ impl Interp {
         let Expr::Call(method, args, _) = &**call else { return None };
         let Expr::Attr(receiver, method) = &**method else { return None };
         let Expr::Name(receiver) = &**receiver else { return None };
-        if &**method != "get" || receiver.var.get() != dest.var.get() {
+        if &*method.id != "get" || receiver.var.get() != dest.var.get() {
             return None;
         }
         let [Arg::Pos(lookup), Arg::Pos(Expr::Const(Value::Int(default)))] = args.as_slice() else { return None };
@@ -1285,7 +1286,7 @@ impl Interp {
         self.invoke(func, None, args, kwargs)
     }
 
-    fn invoke(
+    pub(super) fn invoke(
         &mut self,
         func: &Function,
         receiver: Option<Value>,
@@ -1405,7 +1406,7 @@ impl Interp {
             }
             Expr::Attr(obj, name) => {
                 let obj = self.eval(obj, f)?;
-                super::builtins::set_attr(self, &obj, name, value)
+                self.write_attr(&obj, name, value)
             }
             _ => unsupported("assignment target"),
         }
@@ -1473,10 +1474,10 @@ impl Interp {
             }
             Expr::Attr(obj, name) => {
                 let obj = self.eval(obj, f)?;
-                let current = self.get_attr(&obj, name)?;
+                let current = self.read_attr(&obj, name)?;
                 let rhs = self.eval(value, f)?;
                 let result = self.inplace(op, current, rhs)?;
-                super::builtins::set_attr(self, &obj, name, result)?;
+                self.write_attr(&obj, name, result)?;
             }
             _ => return unsupported("augmented assignment target"),
         }
@@ -1651,7 +1652,7 @@ impl Interp {
             Expr::Name(name) => self.load(name, f),
             Expr::Attr(obj, name) => {
                 let obj = self.eval(obj, f)?;
-                self.get_attr(&obj, name)
+                self.read_attr(&obj, name)
             }
             Expr::Sub(obj, index) => {
                 if let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**index)
@@ -1783,7 +1784,7 @@ impl Interp {
         if sep.is_empty() {
             return None;
         }
-        let pair = match &**name {
+        let pair = match &*name.id {
             "split" => text.split_once(&**sep),
             "rsplit" => text.rsplit_once(&**sep),
             _ => return None,
@@ -1905,15 +1906,16 @@ impl Interp {
         let Expr::Call(method, args, _) = expr else { return None };
         let Expr::Attr(receiver, name) = &**method else { return None };
         let Expr::Name(receiver) = &**receiver else { return None };
-        if !args.is_empty() || !matches!(&**name, "strip" | "lstrip" | "rstrip") {
+        if !args.is_empty() || !matches!(&*name.id, "strip" | "lstrip" | "rstrip") {
             return None;
         }
         let Value::Str(text) = self.direct_slot(receiver, frame)? else { return None };
-        Some(super::strings::trim(text, name, super::builtins::py_isspace))
+        Some(super::strings::trim(text, &name.id, super::builtins::py_isspace))
     }
 
     fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
-        if let Expr::Attr(obj, name) = func {
+        if let Expr::Attr(obj, attr) = func {
+            let name = &attr.id;
             if args.is_empty()
                 && &**name == "lower"
                 && let Some(text) = self.trimmed_str(obj, f)
@@ -1952,18 +1954,25 @@ impl Interp {
                     super::builtins::method_result(name, result)
                 });
             }
-            if let Value::Module(module) = receiver {
-                let callee = super::modules::module_attr(self, module, name)?;
-                let (pos, kw) = self.eval_args(args, f)?;
-                return self.invocation(line, |this| this.call(callee, pos, kw));
-            }
             if let Value::Instance(inst) = &receiver
-                && !inst.dict.borrow().contains_key(&**name)
-                && let Some(Value::Func(method)) = inst.class.lookup(name)
+                && !inst.dict.borrow().contains_key(name)
+                && let Some(Value::Func(method)) = inst.class.lookup_name(attr)
             {
                 // Plain method call: skip creating a bound method.
+                if let [Arg::Pos(arg)] = args {
+                    let value = self.eval(arg, f)?;
+                    return self.invocation(line, |this| this.invoke(&method, Some(receiver), [value], Vec::new()));
+                }
                 let (pos, kw) = self.eval_args(args, f)?;
                 return self.invocation(line, |this| this.invoke(&method, Some(receiver), pos, kw));
+            }
+            // Descriptors can run code and arguments can rebind the method.
+            if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
+                || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
+            {
+                let callee = self.read_attr(&receiver, attr)?;
+                let (pos, kw) = self.eval_args(args, f)?;
+                return self.invocation(line, |this| this.call(callee, pos, kw));
             }
             let (pos, kw) = self.eval_args(args, f)?;
             return self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw));
@@ -2252,7 +2261,7 @@ impl Interp {
                     if !is_target(receiver) {
                         return None;
                     }
-                    match &**name {
+                    match &*name.id {
                         "startswith" => count_strings(items, |text| text.starts_with(&**needle))?,
                         "endswith" => count_strings(items, |text| text.ends_with(&**needle))?,
                         _ => return None,
@@ -3403,6 +3412,23 @@ impl Interp {
             list.remove(i);
         }
         Ok(())
+    }
+
+    /// `get_attr` for a name spelled out in the program.
+    fn read_attr(&mut self, obj: &Value, name: &AttrName) -> R<Value> {
+        if let Value::Instance(inst) = obj {
+            feedback!("attr {}.{}", obj.type_name(), name.id);
+            return super::classes::read_attr(self, obj, inst, name);
+        }
+        self.get_attr(obj, &name.id)
+    }
+
+    /// `set_attr` for a name spelled out in the program.
+    fn write_attr(&mut self, obj: &Value, name: &AttrName, value: Value) -> R<()> {
+        if let Value::Instance(inst) = obj {
+            return super::classes::write_attr(self, inst, obj, name, value);
+        }
+        super::builtins::set_attr(self, obj, &name.id, value)
     }
 
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {

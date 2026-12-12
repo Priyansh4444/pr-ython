@@ -1600,7 +1600,7 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     }
 }
 
-pub fn set_attr(interp: &mut Interp, obj: &Value, name: &str, value: Value) -> R<()> {
+pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Rc<str>, value: Value) -> R<()> {
     match obj {
         Value::Instance(inst) => {
             let inst = inst.clone();
@@ -1611,9 +1611,9 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &str, value: Value) -> R
         Value::Obj(o) => match &**o {
             Obj::Namespace(fields) => {
                 let mut fields = fields.borrow_mut();
-                match fields.iter_mut().find(|(k, _)| &**k == name) {
+                match fields.iter_mut().find(|(k, _)| k == name) {
                     Some(slot) => slot.1 = value,
-                    None => fields.push((Rc::from(name), value)),
+                    None => fields.push((name.clone(), value)),
                 }
                 Ok(())
             }

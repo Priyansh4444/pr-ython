@@ -18,6 +18,7 @@ macro_rules! shape {
 }
 
 mod ast;
+mod attrs;
 mod builtins;
 mod classes;
 mod counter;

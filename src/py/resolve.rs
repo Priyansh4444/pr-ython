@@ -619,8 +619,8 @@ impl<'a> Resolver<'a> {
             }
             Expr::Starred(inner) => self.target(inner),
             Expr::Attr(obj, attr) => {
-                self.attrs.insert(attr.clone());
-                self.user_attrs.insert(attr.clone());
+                self.attrs.insert(attr.id.clone());
+                self.user_attrs.insert(attr.id.clone());
                 self.expr(obj)
             }
             Expr::Sub(obj, index) => {
@@ -635,7 +635,7 @@ impl<'a> Resolver<'a> {
         match expr {
             Expr::Name(name) => return self.load_name(name),
             Expr::Attr(_, attr) => {
-                self.attrs.insert(attr.clone());
+                self.attrs.insert(attr.id.clone());
             }
             Expr::Walrus(name, value) => {
                 self.expr(value)?;

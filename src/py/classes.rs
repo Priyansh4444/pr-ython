@@ -2,14 +2,15 @@
 //! exceptions subclasses, `super()`, and dataclasses.
 
 use super::ast::{BinOp, ClassDef, CmpOp};
+use super::attrs::{AttrMap, AttrName};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
 use super::objects::Obj;
 use super::value::{
-    AttrMap, ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Instance, Key,
-    Map, TypeKind, Value, intern_type_name, is_hashable, repr_separator,
+    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Instance, Key, Map,
+    TypeKind, Value, intern_type_name, is_hashable, repr_separator,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Special methods whose semantics the runtime does not model.
@@ -116,12 +117,15 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
 
     let dict = class_dict(interp, def, f)?;
     let class = Rc::new(ClassObj {
+        id: super::attrs::next_class_id(),
         name: def.name.clone(),
         type_name: intern_type_name(&def.name),
         qualname: (!def.nested.get()).then(|| def.name.clone()),
         mro,
         annotations: def.fields.clone(),
         dict: RefCell::new(dict),
+        init: Cell::default(),
+        instance_size: Cell::new(0),
         exc_base,
         dataclass: RefCell::new(None),
     });
@@ -154,7 +158,7 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
             v => v.clone(),
         };
         if !matches!(value, Value::Undef) {
-            dict.insert(name.clone(), value);
+            dict.insert(name, value);
         }
     }
     for name in dict.keys() {
@@ -185,7 +189,7 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
 // ------------------------------------------------------------------ instantiation
 
 pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, kw: Kw) -> R<Value> {
-    let init = class.lookup("__init__");
+    let init = class.lookup_cached("__init__", &class.init);
     if let Some(kind) = class.exc_base {
         if init.is_none() && !kw.is_empty() {
             return unsupported("exception keyword arguments");
@@ -198,7 +202,10 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
         }
         return Ok(receiver);
     }
-    let instance = Rc::new(Instance { class: class.clone(), dict: RefCell::new(AttrMap::default()) });
+    let instance = Rc::new(Instance {
+        class: class.clone(),
+        dict: RefCell::new(AttrMap::with_capacity(class.instance_size.get())),
+    });
     let receiver = Value::Instance(instance.clone());
     if let Some(init) = init {
         run_init(interp, init, &receiver, args, kw)?;
@@ -207,13 +214,19 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
     } else if !args.is_empty() || !kw.is_empty() {
         return Err(Interp::exc(ExcKind::TypeError, format!("{}() takes no arguments", class.name)));
     }
+    class.instance_size.set(instance.dict.borrow().len());
     Ok(receiver)
 }
 
 fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
-    let mut call_args = vec![receiver.clone()];
-    call_args.extend(args);
-    let result = interp.call(init, call_args, kw)?;
+    let result = if let Value::Func(func) = init {
+        interp.invoke(&func, Some(receiver.clone()), args, kw)?
+    } else {
+        let mut call_args = Vec::with_capacity(args.len().saturating_add(1));
+        call_args.push(receiver.clone());
+        call_args.extend(args);
+        interp.call(init, call_args, kw)?
+    };
     if matches!(result, Value::None) {
         Ok(())
     } else {
@@ -241,15 +254,38 @@ fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: 
 
 pub fn instance_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, name: &str) -> R<Value> {
     let class_attr = inst.class.lookup(name);
-    if let Some(attr) = &class_attr
-        && let Value::Obj(o) = attr
-        && matches!(&**o, Obj::Property(..))
+    if !is_property(class_attr.as_ref())
+        && let Some(value) = inst.dict.borrow().get(name)
     {
-        return bind_descriptor(attr.clone(), Some((interp, receiver)), &inst.class);
+        return Ok(value.clone());
     }
-    if let Some(v) = inst.dict.borrow().get(name) {
-        return Ok(v.clone());
+    inherited_attr(interp, receiver, inst, name, class_attr)
+}
+
+/// `instance_attr` for a name spelled out in the program.
+pub fn read_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, name: &AttrName) -> R<Value> {
+    let class_attr = inst.class.lookup_name(name);
+    if !is_property(class_attr.as_ref())
+        && let Some(value) = inst.dict.borrow().get_hinted(name)
+    {
+        return Ok(value.clone());
     }
+    inherited_attr(interp, receiver, inst, &name.id, class_attr)
+}
+
+/// Properties go ahead of an instance's own attributes.
+fn is_property(attr: Option<&Value>) -> bool {
+    matches!(attr, Some(Value::Obj(obj)) if matches!(&**obj, Obj::Property(..)))
+}
+
+/// An attribute the instance itself does not have, or that its class has a property for.
+fn inherited_attr(
+    interp: &mut Interp,
+    receiver: &Value,
+    inst: &Rc<Instance>,
+    name: &str,
+    class_attr: Option<Value>,
+) -> R<Value> {
     if let Some(attr) = class_attr {
         return bind_descriptor(attr, Some((interp, receiver)), &inst.class);
     }
@@ -306,12 +342,41 @@ pub fn set_instance_attr(
     interp: &mut Interp,
     inst: &Rc<Instance>,
     receiver: &Value,
-    name: &str,
+    name: &Rc<str>,
     value: Value,
 ) -> R<()> {
-    if let Some(attr) = inst.class.lookup(name)
-        && let Value::Obj(o) = &attr
-        && let Obj::Property(_, setter) = &**o
+    let class_attr = inst.class.lookup(name);
+    if is_property(class_attr.as_ref()) || is_special(name) {
+        return set_unusual_attr(interp, inst, receiver, name, value, class_attr.as_ref());
+    }
+    inst.dict.borrow_mut().insert(name, value);
+    Ok(())
+}
+
+/// `set_instance_attr` for a name spelled out in the program.
+pub fn write_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &AttrName, value: Value) -> R<()> {
+    let class_attr = inst.class.lookup_name(name);
+    if is_property(class_attr.as_ref()) || is_special(&name.id) {
+        return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
+    }
+    inst.dict.borrow_mut().insert_hinted(name, value);
+    Ok(())
+}
+
+fn is_special(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
+fn set_unusual_attr(
+    interp: &mut Interp,
+    inst: &Instance,
+    receiver: &Value,
+    name: &str,
+    value: Value,
+    class_attr: Option<&Value>,
+) -> R<()> {
+    if let Some(Value::Obj(obj)) = class_attr
+        && let Obj::Property(_, setter) = &**obj
     {
         return setter.as_ref().map_or_else(
             || {
@@ -323,33 +388,29 @@ pub fn set_instance_attr(
             |s| interp.call(s.clone(), vec![receiver.clone(), value], Vec::new()).map(|_| ()),
         );
     }
-    if name.starts_with("__") && name.ends_with("__") {
-        return unsupported(format!("assigning {name}"));
-    }
-    inst.dict.borrow_mut().insert(Rc::from(name), value);
-    Ok(())
+    unsupported(format!("assigning {name}"))
 }
 
-pub fn set_class_attr(class: &Rc<ClassObj>, name: &str, value: Value) -> R<()> {
-    if name.starts_with("__") && name.ends_with("__") {
+pub fn set_class_attr(class: &Rc<ClassObj>, name: &Rc<str>, value: Value) -> R<()> {
+    if is_special(name) {
         return unsupported(format!("assigning class attribute {name}"));
     }
     set_owner(&value, &Rc::downgrade(class));
-    class.dict.borrow_mut().insert(Rc::from(name), value);
+    class.set(name, value);
     Ok(())
 }
 
-pub fn set_exception_attr(exc: &Rc<ExcObj>, name: &str, value: Value) -> R<()> {
+pub fn set_exception_attr(exc: &Rc<ExcObj>, name: &Rc<str>, value: Value) -> R<()> {
     if exc.class.is_none() {
         return unsupported("attributes on builtin exception instances");
     }
-    if matches!(name, "args" | "__cause__" | "__context__" | "__traceback__") || name.starts_with("__") {
+    if matches!(&**name, "args" | "__cause__" | "__context__" | "__traceback__") || name.starts_with("__") {
         return unsupported(format!("assigning exception attribute {name}"));
     }
     let mut dict = exc.dict.borrow_mut();
-    match dict.iter_mut().find(|(k, _)| &**k == name) {
+    match dict.iter_mut().find(|(k, _)| k == name) {
         Some(slot) => slot.1 = value,
-        None => dict.push((Rc::from(name), value)),
+        None => dict.push((name.clone(), value)),
     }
     Ok(())
 }
@@ -836,11 +897,10 @@ fn annotated_field(class: &ClassObj, name: &Rc<str>) -> R<DataclassField> {
     if let Some(Value::Obj(obj)) = &value
         && let Obj::FieldSpec(spec) = &**obj
     {
-        let mut dict = class.dict.borrow_mut();
         if let Some(default) = &spec.default {
-            dict.insert(name.clone(), default.clone());
+            class.set(name, default.clone());
         } else {
-            dict.shift_remove(name);
+            class.remove(name);
         }
         return Ok(DataclassField { name: name.clone(), ..spec.clone() });
     }
@@ -915,7 +975,7 @@ fn dataclass_init(interp: &mut Interp, inst: &Instance, info: &DataclassInfo, ar
             }
             _ => continue,
         };
-        inst.dict.borrow_mut().insert(field.name.clone(), value);
+        inst.dict.borrow_mut().insert(&field.name, value);
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Runtime values with CPython-compatible equality, hashing, ordering and repr.
 
 use super::ast::FuncDef;
+use super::attrs::{AttrMap, Found};
 use super::library::Trace;
 use indexmap::{Equivalent, IndexMap, IndexSet};
 use num_traits::ToPrimitive;
@@ -112,10 +113,10 @@ pub struct Function {
     pub wrapped: RefCell<Option<Value>>,
 }
 
-pub type AttrMap = IndexMap<Rc<str>, Value, Hasher64>;
-
 #[derive(Debug)]
 pub struct ClassObj {
+    /// A number no other class has had.
+    pub id: u64,
     pub name: Rc<str>,
     /// Interned name for error messages.
     pub type_name: &'static str,
@@ -123,7 +124,12 @@ pub struct ClassObj {
     pub qualname: Option<Rc<str>>,
     /// Method resolution order without the class itself.
     pub mro: Vec<Rc<Self>>,
-    pub dict: RefCell<AttrMap>,
+    /// Changed through `set` and `remove`, which keep cached lookups right.
+    pub(super) dict: RefCell<AttrMap>,
+    /// Where `__init__` is.
+    pub(super) init: Cell<Found>,
+    /// How many attributes the last instance ended up with once made.
+    pub(super) instance_size: Cell<usize>,
     pub(super) annotations: Vec<(Rc<str>, bool)>,
     /// Nearest builtin exception base, for exception subclasses.
     pub exc_base: Option<ExcKind>,
@@ -131,13 +137,6 @@ pub struct ClassObj {
 }
 
 impl ClassObj {
-    /// Look up a name in the class and its bases.
-    pub fn lookup(&self, name: &str) -> Option<Value> {
-        std::iter::once(self)
-            .chain(self.mro.iter().map(Rc::as_ref))
-            .find_map(|class| class.dict.borrow().get(name).cloned())
-    }
-
     pub fn is_subclass(self: &Rc<Self>, other: &Rc<Self>) -> bool {
         Rc::ptr_eq(self, other) || self.mro.iter().any(|c| Rc::ptr_eq(c, other))
     }

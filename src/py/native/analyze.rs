@@ -217,7 +217,7 @@ impl World<'_> {
                 if !matches!(self.global(slot), Some(Value::Module("math"))) {
                     return Err(Reject);
                 }
-                let (name, ret) = match &**attr {
+                let (name, ret) = match &*attr.id {
                     "sqrt" => ("sqrt", Ty::Float),
                     "fabs" => ("fabs", Ty::Float),
                     "floor" => ("floor", Ty::Int),
@@ -227,7 +227,7 @@ impl World<'_> {
                     "isqrt" => ("", Ty::Int),
                     _ => return Err(Reject),
                 };
-                let value = super::super::modules::module_attr(self.interp, "math", attr).map_err(|_| Reject)?;
+                let value = super::super::modules::module_attr(self.interp, "math", &attr.id).map_err(|_| Reject)?;
                 Ok((Callee::Math(value, ret, name), Guard::Module(slot, "math")))
             }
             _ => Err(Reject),
