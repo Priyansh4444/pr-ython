@@ -82,8 +82,11 @@ impl Setting {
 
     /// What interpreters that could not be prepared wrote.
     fn leftovers(&self) -> String {
-        let files = fs::read_dir(self.0.join("run/pr-ython")).into_iter().flatten().flatten().map(|entry| entry.path());
-        files.map(|path| format!("{}: {:?}\n", path.display(), fs::read_to_string(&path))).collect()
+        let mut found = String::new();
+        for entry in fs::read_dir(self.0.join("run/pr-ython")).into_iter().flatten().flatten() {
+            writeln!(found, "{}: {:?}", entry.path().display(), fs::read_to_string(entry.path())).unwrap();
+        }
+        found
     }
 }
 
