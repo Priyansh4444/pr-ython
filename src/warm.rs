@@ -248,10 +248,14 @@ mod platform {
     /// Runs a script, given by `CPython`'s arguments and its leading `imports`, in a copy of a
     /// waiting `interpreter`, if one is ready. If none is, starts one for the next script like it.
     pub fn run(interpreter: &Path, args: &[OsString], imports: &str) -> Option<ExitCode> {
-        if !ordinary_streams() {
+        if let Some(reason) = unusual_streams() {
+            explain(&format!("no warm copy: {reason}"));
             return None;
         }
-        let directory = runtime_dir()?;
+        let Some(directory) = runtime_dir() else {
+            explain("no warm copy: XDG_RUNTIME_DIR is not a private directory");
+            return None;
+        };
         let base = directory.join(key(interpreter, imports)?);
         match UnixStream::connect(base.with_extension("sock")) {
             Ok(stream) => match hand_over(stream, args) {
@@ -280,19 +284,26 @@ mod platform {
         }
     }
 
-    /// Whether the script would see only streams 0 to 2, none of them a terminal, and no
-    /// controlling terminal: a copy lives in a session of its own.
-    fn ordinary_streams() -> bool {
+    /// Why a copy, which gets only streams 0 to 2 and lives in a session of its own, would
+    /// differ: another open file, or a terminal.
+    fn unusual_streams() -> Option<String> {
         // SAFETY: these only ask about descriptors.
-        let open = (0..3).all(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 && libc::isatty(fd) == 0 });
-        let others = fs::read_dir("/proc/self/fd").is_ok_and(|entries| {
-            entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<RawFd>().ok()).all(|fd| {
-                // SAFETY: as above.
-                fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0
-            })
-        });
-        let terminal = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOCTTY).open("/dev/tty").is_ok();
-        open && others && !terminal
+        let flags = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if let Some(fd) = (0..3).find(|fd| flags(*fd) < 0) {
+            return Some(format!("stream {fd} is closed"));
+        }
+        // SAFETY: as above.
+        let terminal = (0..3).any(|fd| unsafe { libc::isatty(fd) } != 0)
+            || fs::OpenOptions::new().read(true).custom_flags(libc::O_NOCTTY).open("/dev/tty").is_ok();
+        if terminal {
+            return Some("it would not be in this terminal".to_owned());
+        }
+        let Ok(entries) = fs::read_dir("/proc/self/fd") else { return Some("/proc is missing".to_owned()) };
+        entries.flatten().find_map(|entry| {
+            let fd = entry.file_name().to_str()?.parse::<RawFd>().ok()?;
+            let inherited = fd > 2 && flags(fd) & libc::FD_CLOEXEC == 0;
+            inherited.then(|| format!("it would not inherit descriptor {fd}, {:?}", fs::read_link(entry.path())))
+        })
     }
 
     /// Names the interpreter, imports and environment that a warm copy is made of.
