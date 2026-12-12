@@ -14,6 +14,51 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Instance attributes and methods
+
+On an Intel Core Ultra 7 255H running Linux, I compared the previously installed
+release with the updated release and CPython 3.15.3. The
+[object benchmark](benchmarks/interpreter/objects.py) starts a fresh process
+for each script, checks stdout and stderr against CPython, discards the first
+round, and shuffles the order within each subsequent round. Both pr-ython
+builds use `--native`. Each loop runs 100,000 iterations on CPU 2.
+
+| Median wall time in ms, [41 rounds](benchmarks/interpreter/objects.csv) | Previous | Updated | CPython |
+|---|---:|---:|---:|
+| Call a method that updates a field | 12.16 | 8.17 | 11.73 |
+| Construct a point and read both fields | 26.92 | 17.66 | 17.86 |
+| Read inherited fields in a method | 17.97 | 13.78 | 15.67 |
+| Update a field on a 48-field instance | 9.47 | 5.74 | 12.82 |
+
+In a separate six-million-call profile, IndexMap lookup and insertion
+accounted for 44% of sampled user cycles in the old method loop. Each
+attribute expression now remembers where it found the field. It verifies
+the name on the next instance and reads the current value. Class layout
+changes invalidate cached class positions, including misses in a base
+class. Value cloning was the largest remaining sample group at 17%.
+
+Short scripts showed no consistent gain. In the initial 41 rounds, the
+print-only median rose from 0.747 to 0.817 ms. In a
+[501-round repeat](benchmarks/interpreter/object_controls.csv) it moved
+from 0.747 to 0.754 ms, and the JSON and string script went from 1.107
+to 1.143 ms. The process measurements include launch and collection.
+
+The separate [Linux library benchmark](benchmarks/interpreter/warm_libraries.py)
+compares fresh CPython against the existing opt-in warm mode. It checks
+the PNG digest or query result, verifies each timed request ran in a warm
+copy and uses a temporary home. Across [11 rounds](benchmarks/interpreter/warm_libraries.csv),
+Matplotlib rendering took 381.2 ms fresh and 76.3 ms warm. SQLite took
+17.4 ms fresh and 9.4 ms warm. These results exclude worker preparation.
+Both libraries run in CPython.
+
+Run these commands with CPython 3.15 and paths to the two release binaries.
+
+```sh
+taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 41
+taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 501 --only startup short_json
+python3 benchmarks/interpreter/warm_libraries.py "$after"
+```
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |
