@@ -7,7 +7,7 @@ use super::value::{
     Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
     range_value, same_or_eq,
 };
-use num_traits::ToPrimitive;
+use num_traits::{AsPrimitive, ToPrimitive};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -701,8 +701,16 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let initial = take_kw(&mut kw, "start");
     no_kw(&kw, "sum")?;
     let ([source], tail) = positional(args, 2, "sum")?;
+    if initial.is_some() && !tail.is_empty() {
+        return Err(Interp::type_error("sum() takes at most 2 arguments (3 given)"));
+    }
     let result = tail.first().cloned().or(initial).unwrap_or(Value::Int(0));
-    if matches!(result, Value::Str(_)) {
+    if matches!(result, Value::Str(_) | Value::Bytes(_)) {
+        // Constructing the iterator precedes the type check and may itself raise.
+        interp.item_stream(source)?;
+        if matches!(result, Value::Bytes(_)) {
+            return Err(Interp::type_error("sum() can't sum bytes [use b''.join(seq) instead]"));
+        }
         return Err(Interp::type_error("sum() can't sum strings [use ''.join(seq) instead]"));
     }
     if let (Value::Range(range), Value::Int(initial)) = (source, &result) {
@@ -723,13 +731,13 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     {
         return Ok(Value::Int(total));
     }
-    if let (Value::List(list), Value::Int(_) | Value::Bool(_)) = (source, &result)
-        && let Some(total) = list.borrow().iter().try_fold(as_int(&result), |total, v| match v {
-            Value::Int(_) | Value::Bool(_) => total.checked_add(as_int(v)),
-            _ => None,
-        })
-    {
-        return Ok(Value::Int(total));
+    let numeric = match source {
+        Value::List(items) => sum_slice(&items.borrow(), &result),
+        Value::Tuple(items) => sum_slice(items, &result),
+        _ => None,
+    };
+    if let Some(total) = numeric {
+        return Ok(total);
     }
     if matches!(source, Value::Set(_) | Value::FrozenSet(_)) {
         let mut items = interp.collect_unordered(source)?.into_iter();
@@ -745,14 +753,84 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     sum_items(interp, result, false, |interp| items.next(interp))
 }
 
+/// No Python code can run while the list is borrowed. A guard failure leaves
+/// the original sequence untouched for the normal, possibly mutating iterator.
+fn sum_slice(items: &[Value], start: &Value) -> Option<Value> {
+    let mut items = items.iter();
+    let first = match *start {
+        Value::Int(mut total) => loop {
+            match items.next() {
+                Some(Value::Int(n)) => total = total.checked_add(*n)?,
+                Some(Value::Bool(b)) => total = total.checked_add(i64::from(*b))?,
+                Some(Value::Float(x)) => {
+                    let prefix: f64 = total.as_();
+                    break prefix + x;
+                }
+                Some(_) => return None,
+                None => return Some(Value::Int(total)),
+            }
+        },
+        Value::Float(x) => x,
+        _ => return None,
+    };
+    let mut sum = FloatSum::new(first);
+    while let Some(item) = items.next() {
+        match item {
+            Value::Float(x) => sum.add(*x),
+            Value::Int(n) => sum.add(n.as_()),
+            // A bool is not an exact int. CPython finishes compensation and
+            // uses ordinary left-to-right addition for all subsequent values.
+            Value::Bool(b) => {
+                let mut total = sum.finish() + f64::from(*b);
+                for rest in items {
+                    total += match rest {
+                        Value::Int(n) => n.as_(),
+                        Value::Float(x) => *x,
+                        Value::Bool(b) => f64::from(*b),
+                        _ => return None,
+                    };
+                }
+                return Some(Value::new_float(total));
+            }
+            _ => return None,
+        }
+    }
+    Some(Value::new_float(sum.finish()))
+}
+
+struct FloatSum {
+    total: f64,
+    compensation: f64,
+}
+
+impl FloatSum {
+    const fn new(total: f64) -> Self {
+        Self { total, compensation: 0.0 }
+    }
+
+    fn add(&mut self, next: f64) {
+        let total = self.total;
+        let sum = total + next;
+        self.compensation += if total.abs() >= next.abs() { (total - sum) + next } else { (next - sum) + total };
+        self.total = sum;
+    }
+
+    fn finish(self) -> f64 {
+        if self.compensation.is_finite() && !matches!(self.compensation.classify(), std::num::FpCategory::Zero) {
+            self.total + self.compensation
+        } else {
+            self.total
+        }
+    }
+}
+
 fn sum_items(
     interp: &mut Interp,
     mut result: Value,
     unordered: bool,
     mut next: impl FnMut(&mut Interp) -> R<Option<Value>>,
 ) -> R<Value> {
-    if matches!(result, Value::Int(_) | Value::Bool(_)) {
-        let mut total = as_int(&result);
+    if let Value::Int(mut total) = result {
         loop {
             match next(interp)? {
                 Some(v @ (Value::Int(_) | Value::Bool(_))) => {
@@ -770,30 +848,24 @@ fn sum_items(
             }
         }
     }
-    if let Value::Float(mut total) = result {
+    if let Value::Float(total) = result {
         if unordered {
             return unsupported("float sum over a set");
         }
-        let mut compensation: f64 = 0.0;
+        let mut sum = FloatSum::new(total);
         loop {
-            let next = match next(interp)? {
-                Some(Value::Float(value)) => value,
-                Some(v @ (Value::Int(_) | Value::Bool(_))) => as_float(&v)?,
+            match next(interp)? {
+                Some(Value::Float(value)) => sum.add(value),
+                Some(v @ (Value::Int(_) | Value::BigInt(_))) => sum.add(as_float(&v)?),
                 other => {
-                    if compensation.is_finite() && !matches!(compensation.classify(), std::num::FpCategory::Zero) {
-                        total += compensation;
-                    }
-                    let total = Value::new_float(total);
+                    let total = Value::new_float(sum.finish());
                     match other {
                         Some(other) => result = interp.binop(BinOp::Add, total, other)?,
                         None => return Ok(total),
                     }
                     break;
                 }
-            };
-            let sum = total + next;
-            compensation += if total.abs() >= next.abs() { (total - sum) + next } else { (next - sum) + total };
-            total = sum;
+            }
         }
     }
     while let Some(value) = next(interp)? {
