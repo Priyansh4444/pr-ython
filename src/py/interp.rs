@@ -1524,6 +1524,17 @@ impl Interp {
                 }
                 super::counter::inplace(op, dict, other)?;
             }
+            // The error names different types from CPython 3.15.3 on.
+            (_, BinOp::Mul)
+                if matches!(rhs, Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_))
+                    && (super::classes::is_user(&current)
+                        || matches!(
+                            current,
+                            Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Range(_)
+                        )) =>
+            {
+                return unsupported("*= of a sequence onto an object that does not repeat it");
+            }
             (Value::Dict(dict), BinOp::BitOr) => {
                 // dict |= accepts any mapping or iterable of pairs, with update()'s errors.
                 if !matches!(rhs, Value::Dict(_)) {

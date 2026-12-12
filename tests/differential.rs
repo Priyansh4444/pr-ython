@@ -535,6 +535,12 @@ fn unreproducible_results_fall_back_to_cpython() {
         "x = float('nan'); s = {x}; s.add(x); print(len(s))",
         "x = float('nan'); print({1: x} == {1: x}, (1, x) in {1: x}.items(), x in iter([x]))",
         "x = float('nan'); L = [x]; L.remove(x); print(L, [[x]] == [[x]])",
+        // CPython 3.15.3 reworded these errors.
+        "x = {1: 2}; x *= 'a'",
+        "x = {1}; x *= [1]",
+        "x = range(2); x *= (1,)",
+        "class P: pass\nx = P(); x *= 'a'",
+        "import collections; x = collections.Counter(); x *= b'a'",
         // Patterns the regex crates read differently, or accept although CPython does not.
         "import re; print(re.findall(r'(a*)+', 'aab'))",
         "import re; print(re.findall(r'((?!x))*', 'ab'))",

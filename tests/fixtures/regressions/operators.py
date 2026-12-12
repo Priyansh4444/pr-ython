@@ -76,9 +76,9 @@ cases = [
     (b"a", "+", 1), (b"a", "+", "a"), (b"a", "+", [1]), (b"a", "+=", None),
     (2.5, "in", b"a"), ("a", "in", b"a"), (None, "in", b"a"), (True, "in", b"a"), (97, "in", b"a"),
     (True, "*", b"a"), (b"a", "*", True), (2.5, "*", "ab"), ("ab", "*", 2.5), ([1], "*", None),
-    (None, "*", (1,)), ({1: 2}, "*=", "a"), ({1}, "*=", [1]), (range(2), "*=", (1,)),
+    (None, "*", (1,)), (None, "*=", (1,)), (1.5, "*=", "a"),
     (1, "+=", "a"), ([1], "-=", [1]), (1, "**=", "a"), (None, "+=", None),
-    (o, "*=", "a"), (d, "+", d),
+    (d, "+", d),
 ]
 for case in cases:
     print(repr(case[0]), case[1], repr(case[2]), "->", message(case))
@@ -134,5 +134,5 @@ x += u
 y = [2]
 y *= u
 print(x, y, 1.0 in range(2), 2.5 in range(3), "a" in range(2))
-for case in [("a", "+", Plain()), (b"a", "+", Plain()), ([1], "*", Plain()), (Plain(), "*", (1,)), (Plain(), "*=", "a")]:
+for case in [("a", "+", Plain()), (b"a", "+", Plain()), ([1], "*", Plain()), (Plain(), "*", (1,))]:
     print(case[1], message(case))
