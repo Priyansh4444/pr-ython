@@ -14,6 +14,44 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Startup and Unicode regex handling in microseconds
+
+These Linux x86-64 measurements compare the installed build at `acec34c`
+with `22e49bd`. Both builds used the same fresh-process harness, CPU 2,
+Btrfs and a warm file cache. Each cell shows the previous and updated
+median time to the first read from stdout in **µs**.
+
+| Script | [Tests stopped, 801 pairs](benchmarks/startup/isolated-us.csv) | [Variable load, 2,403 pairs](benchmarks/startup/cross-us.csv) |
+|---|---:|---:|
+| Print a string | 440.1 → 428.0 | 645.9 → 672.8 |
+| Arithmetic | 453.7 → 423.7 | 658.2 → 679.7 |
+| File with argv | 502.2 → 475.7 | 727.7 → 729.3 |
+| Parse JSON | 507.7 → 488.4 | 718.6 → 741.3 |
+
+Under variable load, three sets of 801 trials alternated which binary
+occupied each benchmark slot. Some trials overlapped other tests. After
+the tests stopped, a separate run used fresh copies of the same binaries.
+That run measured 449.6 µs through exit for the updated print command.
+CPython 3.15.3 delivered its first output in 6,352.3 µs and the assembly
+control took 78.8 µs. The speedup varied with conditions and the print
+command missed the 300 µs target in both comparisons.
+
+Disabling unused regex tables and generating Python word ranges during
+the build removed 1,026 relocations and 245,784 bytes from this binary.
+The print command incurred 138 median minor faults, down from 145.
+For text where the regex engine and Python disagree about word characters,
+the runtime compiles a more expensive matcher. A 300-line sample containing
+superscripts and combining marks took 5,056 µs versus 3,584 µs previously.
+The earlier output was wrong. Case-insensitive word matching involving
+U+0345 and excessively expanded patterns can hand off to CPython.
+The Unicode data comes from the locked regex-syntax version and may differ
+from other Python versions.
+
+To report any run from the harness below in microseconds, use
+`"$(pr-ython --cpython-path)" benchmarks/startup/summary.py < latency.csv`.
+The summary includes median first output, p95 first output and median
+time through exit.
+
 ## Fresh launches to first output
 
 On Linux x86-64, the [installed shims](benchmarks/startup/installed.csv) took
