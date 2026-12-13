@@ -810,3 +810,44 @@ print(list(r), sum(r), min(r), max(r), any(r), all(r), -1 in r)
     assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
     assert_eq!(native.stdout, b"-9223372036854775807 9223372036854775806 False\n");
 }
+#[test]
+fn automatic_path_reads_preserve_bytes_and_newlines_without_python() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("document.txt");
+    let script = r"from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+print(p.read_bytes())
+for newline in (None, '', '\n'):
+    for errors in ('replace', 'ignore'):
+        print(repr(p.read_text(encoding='utf-8', errors=errors, newline=newline)))
+";
+    for data in [b"".as_slice(), b"\0hello", "Ω🦀\r\nline\rnext\n".as_bytes(), b"\xf0\xff\n\x00\xce"] {
+        fs::write(&path, data).unwrap();
+        let reference = clean_command("python3").args(["-c", script]).arg(&path).output().unwrap();
+        let result = clean_command(BIN)
+            .env("PATH", &fixture.0)
+            .args(["--as", "python3", "-c", script])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{reference:?}");
+        assert_same(&reference, &result);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn automatic_path_reads_handle_zero_reported_length() {
+    let fixture = Fixture::new();
+    // A process-local file that is nonempty even though stat reports zero.
+    let script = r"from pathlib import Path
+p = Path('/proc/self/stat')
+print(len(p.read_bytes()) > 0, len(p.read_text()) > 0)";
+    if !Path::new("/proc/self/stat").is_file() {
+        return;
+    }
+    let output = clean_command(BIN).env("PATH", &fixture.0).args(["--as", "python3", "-c", script]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"True True\n");
+}

@@ -223,13 +223,14 @@ pub fn read_file(interp: &Interp, path: &str) -> R<Vec<u8>> {
     read_bounded_regular_file(path)
 }
 
-pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
-    const LIMIT: usize = 64 << 20;
+const FILE_LIMIT: usize = 64 << 20;
+
+fn open_bounded(path: &str) -> R<(std::io::Take<fs::File>, usize)> {
     const READ_LIMIT: u64 = (64 << 20) + 1;
     let check = |metadata: fs::Metadata| {
         if metadata.is_file()
             && let Ok(size) = usize::try_from(metadata.len())
-            && size <= LIMIT
+            && size <= FILE_LIMIT
         {
             return Ok(size);
         }
@@ -242,12 +243,62 @@ pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
         .open(path)
         .map_err(|e| Interp::os_error(&e, path))?;
     let length = check(file.metadata().map_err(|e| Interp::os_error(&e, path))?)?;
+    Ok((file.take(READ_LIMIT), length))
+}
+
+pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
+    let (mut file, length) = open_bounded(path)?;
     let mut bytes = Vec::with_capacity(length);
-    file.take(READ_LIMIT).read_to_end(&mut bytes).map_err(|e| Interp::os_error(&e, path))?;
-    if bytes.len() > LIMIT {
+    file.read_to_end(&mut bytes).map_err(|e| Interp::os_error(&e, path))?;
+    if bytes.len() > FILE_LIMIT {
         return unsupported("large file requires CPython");
     }
     Ok(bytes)
+}
+
+/// Read directly into the immutable Python value. Metadata only predicts length:
+/// regular files can change while open and some pseudo-files report zero bytes.
+fn read_path_bytes(interp: &Interp, path: &str) -> R<Rc<[u8]>> {
+    if interp.strict {
+        return read_file(interp, path).map(Rc::from);
+    }
+    let (mut file, length) = open_bounded(path)?;
+    // SAFETY: every bit pattern is valid for u8 and all bytes are zeroed.
+    let mut data = unsafe { Rc::<[u8]>::new_zeroed_slice(length).assume_init() };
+    let bytes = Rc::get_mut(&mut data).ok_or_else(|| Ex::Unsupported("shared read buffer".into()))?;
+    let mut n = 0;
+    while let Some(rest) = bytes.get_mut(n..).filter(|rest| !rest.is_empty()) {
+        match file.read(rest) {
+            Ok(0) => return Ok(Rc::from(bytes.get(..n).unwrap_or_default())),
+            Ok(count) => n = n.saturating_add(count),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Interp::os_error(&e, path)),
+        }
+    }
+    // Probe EOF through the same bounded descriptor. An unchanged size needs no copy.
+    let mut extra = Vec::new();
+    file.read_to_end(&mut extra).map_err(|e| Interp::os_error(&e, path))?;
+    if extra.is_empty() {
+        return Ok(data);
+    }
+    if length.saturating_add(extra.len()) > FILE_LIMIT {
+        return unsupported("large file requires CPython");
+    }
+    Ok(Rc::from([&*data, &extra].concat()))
+}
+
+fn path_text(data: Rc<[u8]>, errors: Option<&str>, translate: bool) -> R<Value> {
+    let Ok(text) = simdutf8::basic::from_utf8(&data) else {
+        return decode_text(data.to_vec(), errors, translate).map(Value::string);
+    };
+    if translate && memchr::memchr(b'\r', text.as_bytes()).is_some() {
+        return Ok(Value::string(translate_newlines(text)));
+    }
+    // SAFETY: str and [u8] share layout and length metadata. The entire immutable
+    // allocation is valid UTF-8. Transfer its one strong count exactly once.
+    #[allow(clippy::as_conversions)]
+    let text = unsafe { Rc::from_raw(Rc::into_raw(data) as *const str) };
+    Ok(Value::Str(text))
 }
 
 pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<String> {
@@ -264,6 +315,10 @@ pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<St
     if !translate || memchr::memchr(b'\r', text.as_bytes()).is_none() {
         return Ok(text);
     }
+    Ok(translate_newlines(&text))
+}
+
+fn translate_newlines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
     for end in memchr::memchr_iter(b'\r', text.as_bytes()) {
@@ -276,7 +331,7 @@ pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<St
         }
     }
     out.push_str(text.get(start..).unwrap_or_default());
-    Ok(out)
+    out
 }
 
 fn check_encoding(encoding: Option<Value>) -> R<()> {
@@ -859,12 +914,16 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
             check_encoding(encoding)?;
             let errors = errors_arg(errors)?;
             let translate = !matches!(&newline, Some(Value::Str(s)) if matches!(&**s, "" | "\n"));
-            let data = raised_in(read_file(interp, path), path_call(name))?;
-            Ok(Value::string(decode_text(data, errors.as_deref(), translate)?))
+            if interp.strict {
+                let data = raised_in(read_file(interp, path), path_call(name))?;
+                return decode_text(data, errors.as_deref(), translate).map(Value::string);
+            }
+            let data = raised_in(read_path_bytes(interp, path), path_call(name))?;
+            path_text(data, errors.as_deref(), translate)
         }
         "read_bytes" => {
             reject_kw(kw, name)?;
-            Ok(Value::Bytes(Rc::from(raised_in(read_file(interp, path), path_call(name))?)))
+            raised_in(read_path_bytes(interp, path), path_call(name)).map(Value::Bytes)
         }
         "open" => {
             let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
