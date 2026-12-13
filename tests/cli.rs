@@ -290,6 +290,38 @@ fn explicit_interpreter_binding_returns_the_selected_path() {
 }
 
 #[test]
+fn native_probe_and_handoff_agree_on_the_first_virtualenv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let earlier = fixture.0.join("earlier");
+    let shim = fixture.0.join("shim");
+    let later = fixture.0.join("later");
+    for dir in [&earlier, &shim, &later] {
+        fs::create_dir(dir).unwrap();
+    }
+    let launcher = shim.join("python3");
+    symlink(BIN, &launcher).unwrap();
+    for dir in [&earlier, &later] {
+        let candidate = dir.join("python3");
+        fs::write(&candidate, "#!/bin/sh\nprintf '%s\\n' \"$0\"\n").unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(later.join("pyvenv.cfg"), "").unwrap();
+    let relative = PathBuf::from("later");
+    for dirs in [vec![&shim, &shim, &later], vec![&earlier, &shim, &earlier, &later], vec![&shim, &relative]] {
+        let result = clean_command(&launcher)
+            .current_dir(&fixture.0)
+            .env("PATH", env::join_paths(dirs).unwrap())
+            .args(["-c", "print('native')"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, format!("{}/python3\n", later.display()).as_bytes());
+    }
+}
+
+#[test]
 fn path_selected_virtualenv_runs_its_startup_hooks() {
     let fixture = Fixture::new();
     let venv = fixture.0.join("env");

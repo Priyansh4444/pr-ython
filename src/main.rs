@@ -368,13 +368,51 @@ fn is_other_executable(own_file: &Metadata, candidate: &Metadata) -> bool {
     candidate.is_file() && candidate.permissions().mode() & 0o111 != 0 && !same_file(own_file, candidate)
 }
 
+/// Most commands only need the first executable. The launcher itself cannot
+/// hide an earlier candidate if its name differs or it is first on PATH.
+/// For copied shims later on PATH, use the full resolver's forward-only rule.
+fn reference_path(interpreter: &Interpreter<'_>, own_file: &Metadata) -> Option<PathBuf> {
+    let executable = |path: &Path| fs::metadata(path).is_ok_and(|file| is_other_executable(own_file, &file));
+    let full = || cpython_paths(interpreter, own_file).ok()?.into_iter().find(|path| executable(path));
+    if !interpreter.launcher.is_absolute() || env::var_os("PR_YTHON_CPYTHON").is_some() {
+        return full();
+    }
+    let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut candidate = PathBuf::new();
+    for &name in interpreter.names() {
+        let mut seen = smallvec::SmallVec::<[&[u8]; 16]>::new();
+        for raw in path.as_bytes().split(|&byte| byte == b':') {
+            if !raw.starts_with(b"/") || seen.len() == seen.inline_size() {
+                return full();
+            }
+            // Path::join adds one slash if needed. Compare its byte spelling,
+            // including non-UTF-8 names, without allocating the joined path.
+            let key = raw.strip_suffix(b"/").unwrap_or(raw);
+            if seen.contains(&key) {
+                continue;
+            }
+            candidate.clear();
+            candidate.push(OsStr::from_bytes(raw));
+            candidate.push(name);
+            seen.push(key);
+            if seen.len() == 1 && interpreter.launcher.file_name() == Some(OsStr::new(name)) {
+                if candidate != interpreter.launcher {
+                    return full();
+                }
+                continue;
+            }
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// The `CPython` a hand-off would run, and whether it belongs to a virtual environment.
 fn reference(interpreter: &Interpreter<'_>) -> Option<(PathBuf, bool)> {
     let own_file = env::current_exe().and_then(fs::metadata).ok()?;
-    let path = cpython_paths(interpreter, &own_file)
-        .ok()?
-        .into_iter()
-        .find(|path| fs::metadata(path).is_ok_and(|file| is_other_executable(&own_file, &file)))?;
+    let path = reference_path(interpreter, &own_file)?;
     let venv = path
         .parent()
         .is_some_and(|directory| directory.join("pyvenv.cfg").is_file() || directory.join("../pyvenv.cfg").is_file());
