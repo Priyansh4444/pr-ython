@@ -716,9 +716,6 @@ impl Interp {
 
     fn assign_stmt(&mut self, targets: &[Expr], value: &Expr, frame: &mut Frame) -> R<()> {
         if let [target] = targets {
-            if self.increment_dict(target, value, frame).is_some() {
-                return Ok(());
-            }
             let value = self.eval(value, frame)?;
             return self.assign(target, value, frame);
         }
@@ -726,28 +723,31 @@ impl Interp {
         targets.iter().try_for_each(|target| self.assign(target, value.clone(), frame))
     }
 
-    /// A counter update with two identical, callback-free string lookups needs one hash probe.
-    fn increment_dict(&self, target: &Expr, value: &Expr, frame: &Frame) -> Option<()> {
-        let Expr::Sub(dest, key) = target else { return None };
-        let Expr::Bin(BinOp::Add, call, increment) = value else { return None };
-        let (Expr::Name(dest), Expr::Const(Value::Int(increment))) = (&**dest, &**increment) else { return None };
+    /// Direct string counters cannot call back into Python. Check the previous
+    /// slot against the live key because removal or rebinding can reorder slots.
+    fn increment_dict(&self, dict: &RefCell<Dict>, dest: &Name, key: &Expr, value: &Expr, frame: &Frame) -> Option<()> {
+        let Expr::Bin(op @ (BinOp::Add | BinOp::Sub), call, increment) = value else { return None };
         let Expr::Call(method, args, _) = &**call else { return None };
         let Expr::Attr(receiver, method) = &**method else { return None };
         let Expr::Name(receiver) = &**receiver else { return None };
         if &*method.id != "get" || receiver.var.get() != dest.var.get() {
             return None;
         }
-        let [Arg::Pos(lookup), Arg::Pos(Expr::Const(Value::Int(default)))] = args.as_slice() else { return None };
-        let Value::Dict(dict) = self.direct_slot(dest, frame)? else { return None };
-        let key = match (&**key, lookup) {
-            (Expr::Name(a), Expr::Name(b)) if a.var.get() == b.var.get() => self.direct_slot(a, frame)?.clone(),
+        let [Arg::Pos(lookup), Arg::Pos(default)] = args.as_slice() else { return None };
+        let Value::Int(default) = self.simple_operand(default, frame)? else { return None };
+        let Value::Int(increment) = self.simple_operand(increment, frame)? else { return None };
+        let field;
+        let key = match (key, lookup) {
+            (Expr::Name(a), Expr::Name(b)) if a.var.get() == b.var.get() => self.direct_slot(a, frame)?,
+            (Expr::Const(a @ Value::Str(left)), Expr::Const(Value::Str(right))) if left == right => a,
             (Expr::Sub(a, ai), Expr::Sub(b, bi)) => {
                 let (Expr::Name(a), Expr::Const(Value::Str(ai))) = (&**a, &**ai) else { return None };
                 let (Expr::Name(b), Expr::Const(Value::Str(bi))) = (&**b, &**bi) else { return None };
                 if a.var.get() != b.var.get() || ai != bi {
                     return None;
                 }
-                dict_item_hint(self.direct_slot(a, frame)?, ai, a)?
+                field = dict_item_hint(self.direct_slot(a, frame)?, ai, a)?;
+                &field
             }
             _ => return None,
         };
@@ -756,13 +756,24 @@ impl Interp {
         if !matches!(dict.kind, DictKind::Plain) {
             return None;
         }
-        match dict.map.get_mut(&StrKey(&key)) {
-            Some(Value::Int(old)) => *old = old.checked_add(*increment)?,
-            Some(_) => return None,
-            None => {
-                dict.map.insert(Key(Value::Str(key)), Value::Int(default.checked_add(*increment)?));
-            }
-        }
+        let update = |n: i64| {
+            if *op == BinOp::Add { n.checked_add(*increment) } else { n.checked_sub(*increment) }
+        };
+        let hint = dest.dict_index.get();
+        let index = if let Some((stored, _)) = dict.map.get_index(hint)
+            && indexmap::Equivalent::equivalent(&StrKey(key), stored)
+        {
+            hint
+        } else if let Some(index) = dict.map.get_index_of(&StrKey(key)) {
+            dest.dict_index.set(index);
+            index
+        } else {
+            let (index, _) = dict.map.insert_full(Key(Value::Str(key.clone())), Value::Int(update(*default)?));
+            dest.dict_index.set(index);
+            return Some(());
+        };
+        let (_, Value::Int(old)) = dict.map.get_index_mut(index)? else { return None };
+        *old = update(*old)?;
         Some(())
     }
 
@@ -860,10 +871,18 @@ impl Interp {
             }
             StmtKind::Assign(targets, rhs) => {
                 let [Expr::Sub(obj, index)] = targets.as_slice() else { return None };
-                let Value::List(items) = self.simple_operand(obj, f)? else { return None };
-                let index = usize::try_from(int_like(self.simple_operand(index, f)?)?).ok()?;
-                let value = self.simple_operand(rhs, f)?;
-                *items.borrow_mut().get_mut(index)? = value.clone();
+                match self.simple_operand(obj, f)? {
+                    Value::List(items) => {
+                        let index = usize::try_from(int_like(self.simple_operand(index, f)?)?).ok()?;
+                        let value = self.simple_operand(rhs, f)?;
+                        *items.borrow_mut().get_mut(index)? = value.clone();
+                    }
+                    Value::Dict(dict) => {
+                        let Expr::Name(dest) = &**obj else { return None };
+                        self.increment_dict(dict, dest, index, rhs, f)?;
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         }
