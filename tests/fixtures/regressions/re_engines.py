@@ -36,3 +36,7 @@ for pattern in PATTERNS:
 # A failed search with a word boundary once took quadratic time.
 print(re.search(r"\bneedle\b\s+x", "some words without it " * 20000))
 print(len(re.findall(r"(?<!\w)it\b", "some words without it " * 20000)))
+
+# Exercise Unicode case folding, word boundaries and classes in both engines.
+for pattern in (r"\bk\w+\s+\d+\b", r"(?<=:)k\w+\s+\d+(?=!)"):
+    print(re.findall(pattern, ":Kλ\u3000٣٤!", re.I))

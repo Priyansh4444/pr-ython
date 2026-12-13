@@ -20,8 +20,10 @@ smallvec = "1"
 num-traits = "0.2"
 indexmap = "2.14.2"
 foldhash = "0.2.0"
-fancy-regex = "0.14.0"
-regex = "1.13.1"
+# Python re rejects \p{...}. Keep case folding, Perl classes and word
+# boundaries for both engines through their shared regex dependencies.
+fancy-regex = { version = "0.14.0", default-features = false, features = ["std", "perf"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 md-5 = "0.10.6"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
