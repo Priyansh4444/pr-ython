@@ -528,6 +528,41 @@ fn filesystem_operations_match_cpython() {
     }
 }
 
+#[test]
+fn text_file_reductions_match_cpython_without_handoff() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("lines"), "αfirst\r\nhit\rmiss\nhit 😀\r\nlast").unwrap();
+    // Split a UTF-8 character at the lazy reader's initial 64 KiB boundary.
+    let big = "x".repeat(65_535) + "😀\r\n" + &"hit\r\n".repeat(20_000);
+    fs::write(fixture.0.join("large"), big).unwrap();
+    let code = r#"
+for newline in (None, "", "\n"):
+    with open("lines", newline=newline) as f:
+        print(f.read(1), sum(2 for line in f if "hit" in line), repr(f.read()))
+    with open("lines", newline=newline) as f:
+        it = iter(f)
+        print(repr(next(it)), sum(1 for line in it if "hit" not in line), next(it, None))
+    with open("lines", newline=newline) as f:
+        print(sum((1 for line in f if line.startswith("hit")), 2**63 - 1), repr(f.readline()))
+    with open("lines", newline=newline) as f:
+        print(sum(1 for line in f if line.endswith("\r\n")))
+with open("large") as f:
+    print(sum(1 for line in f if "😀" in line), repr(f.read()))
+try:
+    print(sum(1 for line in f if "hit" in line))
+except ValueError as e:
+    print(str(e))
+with open("lines", "rb") as f:
+    try:
+        print(sum(1 for line in f if "hit" in line))
+    except TypeError as e:
+        print(str(e), f.readline())
+"#;
+    let expected = fixture.output(false, false, &["-c", code]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_same(code, &expected, &fixture.output(true, true, &["-c", code]));
+}
+
 /// Containers compare by identity first even when the value is not equal to itself.
 #[test]
 fn nan_identity_in_containers_matches_cpython_without_fallback() {

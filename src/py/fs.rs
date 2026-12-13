@@ -595,6 +595,25 @@ pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     Ok((!line.is_empty()).then(|| bytes_or_text(binary, line)))
 }
 
+/// A pure predicate can inspect the same slices as readline without allocating
+/// a string per line. None declines before consuming any bytes.
+pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool) -> Option<R<usize>> {
+    let Obj::File(cell) = obj else { return None };
+    let mut file = readable_file(cell).ok()?;
+    if file.binary {
+        return None;
+    }
+    let line_end = file.line_end;
+    let mut count = 0usize;
+    loop {
+        match read_file_slice(&mut file, |rest| file_line_len(line_end, rest)) {
+            Ok([]) => return Some(Ok(count)),
+            Ok(line) => count = count.wrapping_add(usize::from(matches(text_file_slice(line)))),
+            Err(error) => return Some(Err(error)),
+        }
+    }
+}
+
 fn int_size(count: usize) -> R<Value> {
     i64::try_from(count).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }

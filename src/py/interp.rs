@@ -2332,26 +2332,29 @@ impl Interp {
         }
     }
 
-    fn with_list_generator<T>(source: &Value, consume: impl FnOnce(&Comp, &[Value]) -> Option<T>) -> Option<T> {
+    fn with_generator<T>(source: &Value, consume: impl FnOnce(&Comp, &Cursor) -> Option<T>) -> Option<T> {
         let Value::Iter(cell) = source else { return None };
         if Rc::strong_count(cell) != 1 {
             return None;
         }
         let mut iter = cell.try_borrow_mut().ok()?;
         let Iter::Gen(generator) = &mut *iter else { return None };
-        let [Cursor::Simple(Iter::List(items, 0))] = generator.stack.as_slice() else { return None };
-        let result = consume(&generator.comp, &items.borrow())?;
+        let [cursor] = generator.stack.as_slice() else { return None };
+        let result = consume(&generator.comp, cursor)?;
         *iter = Iter::GenDone;
         Some(result)
     }
 
     /// Reduce a constant integer projection over strings without making a Python object per match.
-    pub(super) fn sum_string_matches(source: &Value, initial: i64) -> Option<i64> {
-        Self::with_list_generator(source, |comp, items| {
+    pub(super) fn sum_string_matches(&mut self, source: &Value, initial: i64) -> Option<R<Value>> {
+        Self::with_generator(source, |comp, items| {
             let [clause] = comp.fors.as_slice() else { return None };
             let Expr::Const(Value::Int(increment)) = &comp.elt else { return None };
             let [condition] = clause.ifs.as_slice() else { return None };
             let Expr::Name(target) = &clause.target else { return None };
+            if !matches!(target.var.get(), Var::Local(_)) {
+                return None;
+            }
             let is_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.var.get() == target.var.get());
             let count = match condition {
                 Expr::Compare(needle, tail) => {
@@ -2377,8 +2380,14 @@ impl Interp {
                 }
                 _ => return None,
             };
-            let total = i128::from(*increment).checked_mul(i128::try_from(count).ok()?)?;
-            i64::try_from(total.checked_add(i128::from(initial))?).ok()
+            // A file may have been consumed. Propagate read failures and promote
+            // the result instead of ever retrying an exhausted iterator.
+            Some(self.in_generator(comp.lines, |_| count).and_then(|count| {
+                let count = i128::try_from(count).map_err(|_| integer_overflow())?;
+                // An i64 times a count of at most 64 bits plus an i64 fits i128.
+                let total = i128::from(*increment).wrapping_mul(count).wrapping_add(i128::from(initial));
+                i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n)))
+            }))
         })
     }
 
@@ -2387,7 +2396,9 @@ impl Interp {
         source: &Value,
         reduce: impl FnOnce(&mut dyn Iterator<Item = R<Value>>) -> R<Value>,
     ) -> Option<Value> {
-        Self::with_list_generator(source, |comp, items| {
+        Self::with_generator(source, |comp, cursor| {
+            let Cursor::Simple(Iter::List(items, 0)) = cursor else { return None };
+            let items = items.borrow();
             let [clause] = comp.fors.as_slice() else { return None };
             let Expr::Name(target) = &clause.target else { return None };
             let (key, name) = row_field(&comp.elt, target)?;
@@ -2476,15 +2487,20 @@ impl Interp {
 
     /// The next item of a generator expression, which runs in a frame of its own as in `CPython`.
     fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
-        let (start, end) = g.comp.lines;
+        self.in_generator(g.comp.lines, |this| {
+            if let [clause] = g.comp.fors.as_slice()
+                && let Some(cursor) = g.stack.first_mut()
+            {
+                this.comp_item(clause, &g.comp.elt, cursor, &mut g.frame)
+            } else {
+                this.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+            }
+        })
+    }
+
+    fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.stack.push((Rc::clone(&self.genexpr), start));
-        let result = if let [clause] = g.comp.fors.as_slice()
-            && let Some(cursor) = g.stack.first_mut()
-        {
-            self.comp_item(clause, &g.comp.elt, cursor, &mut g.frame)
-        } else {
-            self.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
-        };
+        let result = run(self);
         if let Err(Ex::Py(exc)) = &result {
             if exc.traceback.borrow().is_empty() {
                 exc.traceback.borrow_mut().clone_from(&self.stack);
@@ -3688,13 +3704,21 @@ fn row_field<'a>(expr: &'a Expr, target: &Name) -> Option<(StrKey<'a>, &'a Name)
     (name.var.get() == target.var.get()).then_some((StrKey(key), name))
 }
 
-fn count_strings(items: &[Value], mut matches: impl FnMut(&str) -> bool) -> Option<usize> {
+fn count_strings(cursor: &Cursor, mut matches: impl FnMut(&str) -> bool) -> Option<R<usize>> {
+    if let Cursor::Shared(Value::Iter(cell)) = cursor {
+        let mut iter = cell.try_borrow_mut().ok()?;
+        let Iter::Lines(file) = &*iter else { return None };
+        let count = super::fs::count_text_lines(file, matches)?;
+        *iter = Iter::Done;
+        return Some(count);
+    }
+    let Cursor::Simple(Iter::List(items, 0)) = cursor else { return None };
     let mut count = 0usize;
-    for item in items {
+    for item in items.borrow().iter() {
         let Value::Str(text) = item else { return None };
         count = count.wrapping_add(usize::from(matches(text)));
     }
-    Some(count)
+    Some(Ok(count))
 }
 
 fn map_ints(iterable: &Value, mut apply: impl FnMut(i64) -> Option<Value>) -> Option<Vec<Value>> {

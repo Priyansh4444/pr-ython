@@ -727,9 +727,9 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         return py_int(total.ok_or_else(integer_overflow)?);
     }
     if let Value::Int(initial) = &result
-        && let Some(total) = Interp::sum_string_matches(source, *initial)
+        && let Some(total) = interp.sum_string_matches(source, *initial)
     {
-        return Ok(Value::Int(total));
+        return total;
     }
     let numeric = match source {
         Value::List(items) => sum_slice(&items.borrow(), &result),
