@@ -14,6 +14,57 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Fresh launches to first output
+
+On Linux x86-64, the [installed shims](benchmarks/startup/installed.csv) took
+**298,615 ns for python** and **303,075 ns for python3** to deliver the
+first bytes of `-c "print('ok')"` with the usual PATH. Median times through
+exit and reaping were 307,821 and 311,450 ns over 401 launches each.
+
+For a controlled comparison, the [launcher benchmark](benchmarks/startup/latency.py)
+runs each build behind its own `python3` symlink, with CPython next on PATH
+and 20 unused tool directories at the end. The [meter](benchmarks/startup/first-output.c)
+starts immediately before `posix_spawn`, timestamps the first successful pipe
+read, then waits for the child. This includes scheduling, execution and output
+delivery. It excludes shell startup. Each case passed an output check against
+CPython and a separate native-only check before timing.
+
+The [Btrfs run](benchmarks/startup/home.csv) used the installation filesystem,
+a warm file cache, CPU 2 and 801 shuffled rounds after ten warmups.
+All times below are in nanoseconds. The previous binary was built from
+`e8ae494` and the updated binary from `c7fb682`.
+
+| Workload | Previous median | Updated median | Change | Updated p95 | Updated median through exit |
+|---|---:|---:|---:|---:|---:|
+| Print a string | 331,180 | 308,164 | −6.9% | 466,248 | 319,621 |
+| Arithmetic | 335,187 | 306,709 | −8.5% | 470,961 | 316,138 |
+| File with argv | 360,410 | 343,113 | −4.8% | 499,517 | 352,996 |
+| Parse JSON | 357,512 | 338,475 | −5.3% | 506,897 | 347,795 |
+
+For the same string, CPython 3.15.3 took 5,520,802 ns to first output.
+A [write-only assembly program](benchmarks/kernel/write.S) took 73,065 ns.
+That control measures the cost of launching and communicating with a minimal
+process under these conditions. It gives no universal lower bound. Reaching
+1,000 ns would require a different execution model on this host.
+
+Linux now checks environment names without copying every value. The launcher
+stops searching an ordinary absolute PATH once it finds the interpreter, and
+the resolver skips JIT setup for scripts without functions or explicit loops.
+The string benchmark dropped from 125 to 119 median minor faults.
+In a separate [tmpfs run](benchmarks/startup/latency.csv), first-output
+medians fell by 3.9–6.7%. Arithmetic and JSON p95 rose by 1.7% and 1.1%.
+The [SQLite fallback](benchmarks/startup/sqlite.csv) was effectively unchanged
+over 151 rounds at 10.261 ms before and 10.215 ms after, versus 9.746 ms
+for direct CPython. This measures the entire command.
+
+To reproduce the controlled run, place both binaries and the temporary
+directory on the filesystem under test and select an available CPU.
+
+```sh
+TMPDIR="$HOME/.cache" "$(pr-ython --cpython-path)" benchmarks/startup/latency.py \
+  /path/to/previous /path/to/updated --rounds 801 --cpu 2 > latency.csv
+```
+
 ## Text processing and counters
 
 This run compares `e8c900c` with `e8ae494` on Linux x86-64, CPU 2, with
