@@ -784,9 +784,9 @@ impl Interp {
 
     // -------------------------------------------------------------- statements
 
-    pub fn run_module(&mut self, module: &Module) -> R<()> {
+    pub fn run_module(&mut self, module: &Module, has_jit_sites: bool) -> R<()> {
         let mut frame = Frame::empty();
-        if std::env::var_os("PR_YTHON_JIT").is_none_or(|v| v != "0") {
+        if has_jit_sites && std::env::var_os("PR_YTHON_JIT").is_none_or(|v| v != "0") {
             self.native =
                 super::native::layout_ok().then(|| Box::new(super::native::Jit::new(module, self.globals.len())));
         }

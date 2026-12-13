@@ -13,6 +13,8 @@ pub struct Resolved {
     pub user_attrs: HashSet<Rc<str>>,
     /// Whether the program defines classes (attribute access is then checked at runtime).
     pub has_classes: bool,
+    /// Only functions (including lambdas) and explicit loops can enter the JIT.
+    pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Rc<str>>,
 }
@@ -54,6 +56,7 @@ struct Resolver<'a> {
     attrs: HashSet<Rc<str>>,
     user_attrs: HashSet<Rc<str>>,
     has_classes: bool,
+    has_jit_sites: bool,
     loads: Vec<Rc<str>>,
     loop_depth: usize,
 }
@@ -70,6 +73,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         attrs: HashSet::new(),
         user_attrs: HashSet::new(),
         has_classes: false,
+        has_jit_sites: false,
         loads: Vec::new(),
         loop_depth: 0,
     };
@@ -90,6 +94,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         attrs: resolver.attrs,
         user_attrs: resolver.user_attrs,
         has_classes: resolver.has_classes,
+        has_jit_sites: resolver.has_jit_sites,
         unbound,
     })
 }
@@ -450,6 +455,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn function(&mut self, def: &'a FuncDef) -> Result<(), String> {
+        self.has_jit_sites = true;
         visit_defaults(def, &mut |expr| self.expr(expr))?;
         let params = || def.params.iter().map(|param| &param.name).chain(def.vararg.iter()).chain(def.kwarg.iter());
         let names = params().map(|name| name.id.clone()).collect();
@@ -579,6 +585,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn loop_blocks(&mut self, body: &'a [Stmt], otherwise: &'a [Stmt]) -> Result<(), String> {
+        self.has_jit_sites = true;
         let depth = self.loop_depth;
         self.loop_depth = depth.saturating_add(1);
         let result = self.block(body);
@@ -678,4 +685,22 @@ impl<'a> Resolver<'a> {
         self.scopes.pop();
         Ok(())
     }
+}
+
+#[test]
+fn jit_sites_follow_the_resolved_tree() -> Result<(), String> {
+    for (source, expected) in [
+        ("print('def for while lambda')", false),
+        ("print([x for x in range(4)])", false),
+        ("if True:\n    for i in range(4): pass", true),
+        ("while False: pass", true),
+        ("class C:\n    def f(self): pass", true),
+        ("print((lambda x: x)(1))", true),
+    ] {
+        let module = super::parser::parse_module(source).map_err(|(_, reason)| reason)?;
+        if resolve(&module)?.has_jit_sites != expected {
+            return Err(format!("expected has_jit_sites={expected} for {source:?}"));
+        }
+    }
+    Ok(())
 }

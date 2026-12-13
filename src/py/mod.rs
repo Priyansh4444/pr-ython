@@ -334,7 +334,7 @@ fn run_inner(request: Request) -> Outcome {
     };
     interp.set_global("__doc__", doc);
 
-    let result = interp.run_module(&module);
+    let result = interp.run_module(&module, resolved.has_jit_sites);
     // A result that may differ from CPython's (a set order, a NaN identity) may have reached
     // the output, which was withheld from that point on.
     if let Some(reason) = value::unreproducible() {
