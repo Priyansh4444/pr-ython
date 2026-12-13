@@ -212,13 +212,12 @@ print(json.dumps(data["rows"][0]))
 print(sum(row["ms"] for row in data["rows"]))
 ```
 
-For recognized read-only reports in automatic mode, pr-ython validates the
-whole JSON document but builds only the values the script selects. This covers
-literal dictionary keys, nonnegative array indexes, array lengths, and prints
-of those results, including supported `json.dumps` formatting. It can also
-combine `sum`, `min`, and `max` over integer arrays or a literal field of each
-record in one scan. General uses of a parsed document continue through the
-interpreter.
+The Rust decoder parses the full document and builds ordinary Python values.
+For arrays of objects, it remembers up to 16 key spellings from the previous
+row. An exact match through the colon lets it reuse the decoded key. Every
+value is still parsed, and reordered, escaped or duplicate keys follow normal
+dictionary rules. See the [file benchmarks](PERFORMANCE.md#agent-file-benchmarks)
+for timings on JSON, line scans and numeric reductions.
 
 Use `pr-ython --native report.py input.json` to require standalone execution,
 or `pr-ython --check report.py` to check syntax, names, and imports without
@@ -231,7 +230,10 @@ effects natively: file writes, `subprocess` launches and stdin reads. After
 the first side effect, CPython can no longer re-run the program. If a later
 operation is unsupported, pr-ython stops with an error that names it. Set
 `PR_YTHON_EFFECTS=cpython` to delegate any script that would cause a side
-effect. Explicit `--native` never delegates and reports native errors.
+effect. The runtime flushes open buffered writers at shutdown, including
+files still reachable from cycles. Use a context manager to catch errors
+from closing a file inside your script. Explicit `--native` never delegates
+and reports native errors.
 Native runs bypass CPython startup hooks. Virtual environments and
 `PYTHON*` environment settings select CPython in automatic mode. Native
 source is bounded to 8 MiB. Automatic native file reads use regular files

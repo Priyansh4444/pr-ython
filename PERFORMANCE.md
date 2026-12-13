@@ -14,6 +14,73 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Agent file benchmarks
+
+These [measurements](benchmarks/interpreter/agent_files.csv) compare the
+previously installed build and `e8c900c` on Linux x86-64 with CPython 3.15.3.
+Each cell is the median wall time in milliseconds over 15 fresh processes
+on CPU 2 with a warm file cache. The harness shuffles engine order and
+includes startup, script execution, output capture and shutdown. The change
+column compares the two pr-ython medians. Negative means faster.
+
+| Synthetic script | Previous | Updated | CPython | Change |
+|---|---:|---:|---:|---:|
+| Generated file 110 | 90.237 | 10.177 | 29.446 | -88.7% |
+| Generated file 710 | 14.625 | 4.433 | 14.184 | -69.7% |
+| Print a literal | 1.166 | 1.011 | 9.910 | -13.3% |
+| Integer sum | 6.782 | 6.857 | 39.257 | +1.1% |
+| Mixed numeric sum | 102.881 | 7.318 | 29.517 | -92.9% |
+| Tuple of floats | 75.509 | 6.935 | 25.033 | -90.8% |
+| Min and max | 79.449 | 4.557 | 31.467 | -94.3% |
+| Filtered series | 12.675 | 13.361 | 23.384 | +5.4% |
+| Keep log lines and count | 15.557 | 10.924 | 30.057 | -29.8% |
+| Count prefixes via splitlines | 17.681 | 5.366 | 29.297 | -69.7% |
+| Count matches in an open file | 12.317 | 8.737 | 18.430 | -29.1% |
+| Group by log level | 23.483 | 17.226 | 43.386 | -26.6% |
+| Sum fields in a JSON array | 22.736 | 15.656 | 39.105 | -31.1% |
+| Read JSON Lines | 23.508 | 20.693 | 54.790 | -12.0% |
+| Generate a JSON report | 31.604 | 21.967 | 49.020 | -30.5% |
+| Extract log tokens | 38.336 | 33.654 | 56.833 | -12.2% |
+| SQLite via CPython | 15.475 | 15.724 | 14.894 | +1.6% |
+
+The [harness](benchmarks/interpreter/agent_files.py) runs ordinary Python
+files in automatic mode, checks stdout and stderr on every run and requires
+success. It separately verifies native execution with Python removed from
+PATH. SQLite uses the selected CPython interpreter. All other cases in this
+suite ran natively. The scripts include 100,000 log lines, 30,000 JSON
+records and two previously slow files from the generated corpus. These are
+targeted workloads. Machine load varied during the experiment, so compare
+within a row and treat small changes cautiously.
+
+A [separate 1,000-file run](benchmarks/interpreter/agent_holdout.csv) used
+seed 91 and one timing per engine per file. Both builds ran all 1,000 files
+natively and matched CPython's output, errors and status. Total automatic
+wall time was 5.616 s previously, 5.302 s after these changes and 24.484 s
+for CPython. That is a 5.6% reduction across this broader mix. The large
+speedups on individual reductions apply to a smaller set of programs.
+
+Numeric reductions borrow list or tuple entries and preserve the order of
+floating-point operations. Simple filtered counts over text files or private
+`splitlines()` generators scan borrowed lines. Automatic `Path` reads avoid a
+second full copy for stable regular files with valid UTF-8 and no newline
+conversion. Linux x86-64 and AArch64 use a guarded interpreter stack on the
+main thread for ordinary scripts. Only x86-64 was measured here.
+
+JSON performance varies with key order and record width. A separate check
+of 14 layouts compared just the array key reuse change. Reordered and nested
+rows improved, while seven-field rows took about 7% longer over seven rounds.
+The decoder still parses all values.
+
+Reproduce using an archived previous executable and a new release build.
+
+```sh
+cargo build --release --locked
+taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/agent_files.py \
+    /path/to/previous target/release/pr-ython --rounds 15 > agent_files.csv
+taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/coverage.py \
+    /path/to/previous target/release/pr-ython --seed 91 > agent_holdout.csv
+```
+
 ## Generated Python files
 
 The previous installed release ran 699 of the first 1,000 files from
