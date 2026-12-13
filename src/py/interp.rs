@@ -208,6 +208,8 @@ pub struct GenState {
 enum Cursor {
     Simple(Iter),
     Shared(Value),
+    // A private, unobserved str.splitlines() result can be scanned by a reduction.
+    SplitLines(Rc<str>),
 }
 
 impl Cursor {
@@ -215,6 +217,14 @@ impl Cursor {
         match self {
             Self::Simple(iter) => iter.next_simple().unwrap_or_else(|| unsupported("invalid private iterator")),
             Self::Shared(value) => interp.next(value),
+            Self::SplitLines(text) => {
+                // Ordinary iteration needs Python strings. Materialize once, then
+                // retain the exact position across next(), sum() and exhaustion.
+                let mut lines = super::strings::splitlines(text, false).into_iter();
+                let first = lines.next();
+                *self = Self::Simple(Iter::Values(lines));
+                Ok(first)
+            }
         }
     }
 
@@ -2048,28 +2058,7 @@ impl Interp {
                     super::builtins::method_result(name, result)
                 });
             }
-            if let Value::Instance(inst) = &receiver
-                && !inst.dict.borrow().contains_key(name)
-                && let Some(Value::Func(method)) = inst.class.lookup_name(attr)
-            {
-                // Plain method call: skip creating a bound method.
-                if let [Arg::Pos(arg)] = args {
-                    let value = self.eval(arg, f)?;
-                    return self.invocation(line, |this| this.invoke(&method, Some(receiver), [value], Vec::new()));
-                }
-                let (pos, kw) = self.eval_args(args, f)?;
-                return self.invocation(line, |this| this.invoke(&method, Some(receiver), pos, kw));
-            }
-            // Descriptors can run code and arguments can rebind the method.
-            if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
-                || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
-            {
-                let callee = self.read_attr(&receiver, attr)?;
-                let (pos, kw) = self.eval_args(args, f)?;
-                return self.invocation(line, |this| this.call(callee, pos, kw));
-            }
-            let (pos, kw) = self.eval_args(args, f)?;
-            return self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw));
+            return self.eval_method(receiver, attr, args, line, f);
         }
         if args.is_empty()
             && let Expr::Name(n) = func
@@ -2100,6 +2089,32 @@ impl Interp {
         }
         let (pos, kw) = self.eval_args(args, f)?;
         self.invocation(line, |this| this.call(callee, pos, kw))
+    }
+
+    fn eval_method(&mut self, receiver: Value, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        let name = &attr.id;
+        if let Value::Instance(inst) = &receiver
+            && !inst.dict.borrow().contains_key(name)
+            && let Some(Value::Func(method)) = inst.class.lookup_name(attr)
+        {
+            // Plain method call: skip creating a bound method.
+            if let [Arg::Pos(arg)] = args {
+                let value = self.eval(arg, f)?;
+                return self.invocation(line, |this| this.invoke(&method, Some(receiver), [value], Vec::new()));
+            }
+            let (pos, kw) = self.eval_args(args, f)?;
+            return self.invocation(line, |this| this.invoke(&method, Some(receiver), pos, kw));
+        }
+        // Descriptors can run code and arguments can rebind the method.
+        if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
+            || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
+        {
+            let callee = self.read_attr(&receiver, attr)?;
+            let (pos, kw) = self.eval_args(args, f)?;
+            return self.invocation(line, |this| this.call(callee, pos, kw));
+        }
+        let (pos, kw) = self.eval_args(args, f)?;
+        self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
     }
 
     /// Runs a call, its arguments evaluated, so that an error out of it names `line`.
@@ -2263,16 +2278,35 @@ impl Interp {
 
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame, boolean_reduction: bool) -> R<Value> {
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
-        let iterable = self.eval(&first.iter, f)?;
-        let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        let make_frame = |f: &Frame| Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        let generator = |frame, cursor| {
+            let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
+            Self::make_iter(Iter::Gen(Box::new(state)))
+        };
+        let iterable = if comp.kind == CompKind::Gen
+            && let Expr::Call(method, args, line) = &first.iter
+            && args.is_empty()
+            && let Expr::Attr(obj, attr) = &**method
+            && &*attr.id == "splitlines"
+        {
+            // Evaluate the outer expression now, even if the generator is never consumed.
+            let receiver = self.eval(obj, f)?;
+            feedback!("method {}.splitlines", shape!(&receiver));
+            if let Value::Str(text) = receiver {
+                return Ok(generator(make_frame(f), Cursor::SplitLines(text)));
+            }
+            self.eval_method(receiver, attr, args, *line, f)?
+        } else {
+            self.eval(&first.iter, f)?
+        };
+        let mut frame = make_frame(f);
         if comp.kind == CompKind::Gen {
             let cursor = if boolean_reduction && self.unordered_reduction(comp, &frame, &iterable) {
                 Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter()))
             } else {
                 self.cursor(&iterable)?
             };
-            let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
-            return Ok(Self::make_iter(Iter::Gen(Box::new(state))));
+            return Ok(generator(frame, cursor));
         }
         if let [clause] = comp.fors.as_slice() {
             if comp.kind == CompKind::List
@@ -3734,6 +3768,11 @@ fn row_field<'a>(expr: &'a Expr, target: &Name) -> Option<(StrKey<'a>, &'a Name)
 }
 
 fn count_strings(cursor: &Cursor, mut matches: impl FnMut(&str) -> bool) -> Option<R<usize>> {
+    if let Cursor::SplitLines(text) = cursor {
+        let mut count = 0usize;
+        super::strings::visit_lines(text, false, |line| count = count.wrapping_add(usize::from(matches(line))));
+        return Some(Ok(count));
+    }
     if let Cursor::Shared(Value::Iter(cell)) = cursor {
         let mut iter = cell.try_borrow_mut().ok()?;
         let Iter::Lines(file) = &*iter else { return None };

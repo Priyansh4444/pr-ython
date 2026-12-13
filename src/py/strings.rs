@@ -121,8 +121,14 @@ fn line_break_candidates(chunk: &[u8; 16]) -> u32 {
 }
 
 pub fn splitlines(s: &str, keepends: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    visit_lines(s, keepends, |line| out.push(Value::str(line)));
+    out
+}
+
+pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) {
     let bytes = s.as_bytes();
-    let (mut out, mut start) = (Vec::new(), 0);
+    let mut start = 0;
     let mut emit = |index: usize| {
         if index >= start {
             let len = line_break_len(bytes, index);
@@ -130,7 +136,7 @@ pub fn splitlines(s: &str, keepends: bool) -> Vec<Value> {
             if len != 0
                 && let Some(line) = s.get(start..if keepends { end } else { index })
             {
-                out.push(Value::str(line));
+                visit(line);
                 start = end;
             }
         }
@@ -154,9 +160,8 @@ pub fn splitlines(s: &str, keepends: bool) -> Vec<Value> {
         emit(index);
     }
     if let Some(line) = s.get(start..).filter(|line| !line.is_empty()) {
-        out.push(Value::str(line));
+        visit(line);
     }
-    out
 }
 
 fn split_whitespace(mut rest: &str, max: usize, reverse: bool) -> Vec<Value> {
