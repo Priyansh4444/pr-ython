@@ -1919,27 +1919,9 @@ impl Interp {
     }
 
     fn split_item(&self, obj: &Expr, index: &Expr, frame: &Frame) -> Option<R<Value>> {
-        let Expr::Const(index @ Value::Int(_)) = index else { return None };
-        let Expr::Call(method, args, _) = obj else { return None };
-        let Expr::Attr(receiver, name) = &**method else { return None };
-        let Expr::Name(receiver) = &**receiver else { return None };
-        let [Arg::Pos(Expr::Const(Value::Str(sep))), Arg::Pos(Expr::Const(Value::Int(1)))] = args.as_slice() else {
-            return None;
-        };
+        let (receiver, split) = SplitItem::parse(obj, index)?;
         let Value::Str(text) = self.direct_slot(receiver, frame)? else { return None };
-        if sep.is_empty() {
-            return None;
-        }
-        let pair = match &*name.id {
-            "split" => text.split_once(&**sep),
-            "rsplit" => text.rsplit_once(&**sep),
-            _ => return None,
-        };
-        let result = pair.map_or_else(
-            || Self::sequence_item(&[&**text], index, "list").map(|part| Value::str(part)),
-            |pair| Self::sequence_item(&<[&str; 2]>::from(pair), index, "list").map(|part| Value::str(part)),
-        );
-        Some(result)
+        Some(split.select(text).map(Value::str))
     }
 
     fn eval_dict(&mut self, items: &[(Option<Expr>, Expr)], f: &mut Frame) -> R<Value> {
@@ -2344,7 +2326,9 @@ impl Interp {
         }
         if let [clause] = comp.fors.as_slice() {
             if comp.kind == CompKind::List
-                && let Some(values) = self.int_comp(clause, &comp.elt, &iterable, &frame)
+                && let Some(values) = self
+                    .int_comp(clause, &comp.elt, &iterable, &frame)
+                    .or_else(|| string_comp(clause, &comp.elt, &iterable))
             {
                 return Ok(Value::list(values));
             }
@@ -2448,35 +2432,7 @@ impl Interp {
             let [clause] = comp.fors.as_slice() else { return None };
             let Expr::Const(Value::Int(increment)) = &comp.elt else { return None };
             let [condition] = clause.ifs.as_slice() else { return None };
-            let Expr::Name(target) = &clause.target else { return None };
-            if !matches!(target.var.get(), Var::Local(_)) {
-                return None;
-            }
-            let is_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.var.get() == target.var.get());
-            let count = match condition {
-                Expr::Compare(needle, tail) => {
-                    let Expr::Const(Value::Str(needle)) = &**needle else { return None };
-                    let [(op @ (CmpOp::In | CmpOp::NotIn), expr)] = tail.as_slice() else { return None };
-                    if !is_target(expr) {
-                        return None;
-                    }
-                    let finder = memchr::memmem::Finder::new(needle.as_bytes());
-                    count_strings(items, |text| finder.find(text.as_bytes()).is_some() == (*op == CmpOp::In))?
-                }
-                Expr::Call(method, args, _) => {
-                    let Expr::Attr(receiver, name) = &**method else { return None };
-                    let [Arg::Pos(Expr::Const(Value::Str(needle)))] = args.as_slice() else { return None };
-                    if !is_target(receiver) {
-                        return None;
-                    }
-                    match &*name.id {
-                        "startswith" => count_strings(items, |text| text.starts_with(&**needle))?,
-                        "endswith" => count_strings(items, |text| text.ends_with(&**needle))?,
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            };
+            let count = with_string_filter(&clause.target, condition, |test| count_strings(items, test))?;
             // A file may have been consumed. Propagate read failures and promote
             // the result instead of ever retrying an exhausted iterator.
             Some(self.in_generator(comp.lines, |_| count).and_then(|count| {
@@ -3799,6 +3755,151 @@ fn row_field<'a>(expr: &'a Expr, target: &Name) -> Option<(StrKey<'a>, &'a Name)
     let Expr::Sub(obj, key) = expr else { return None };
     let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**key) else { return None };
     (name.var.get() == target.var.get()).then_some((StrKey(key), name))
+}
+
+struct SplitItem<'a> {
+    sep: &'a str,
+    reverse: bool,
+    index: &'a Value,
+}
+
+impl<'a> SplitItem<'a> {
+    fn parse(obj: &'a Expr, index: &'a Expr) -> Option<(&'a Name, Self)> {
+        let Expr::Const(index @ Value::Int(_)) = index else { return None };
+        let Expr::Call(method, args, _) = obj else { return None };
+        let Expr::Attr(receiver, name) = &**method else { return None };
+        let Expr::Name(receiver) = &**receiver else { return None };
+        let [Arg::Pos(Expr::Const(Value::Str(sep))), Arg::Pos(Expr::Const(Value::Int(1)))] = args.as_slice() else {
+            return None;
+        };
+        if sep.is_empty() {
+            return None;
+        }
+        let reverse = match &*name.id {
+            "split" => false,
+            "rsplit" => true,
+            _ => return None,
+        };
+        Some((receiver, Self { sep, reverse, index }))
+    }
+
+    fn select<'b>(&self, text: &'b str) -> R<&'b str> {
+        let pair = if self.reverse { text.rsplit_once(self.sep) } else { text.split_once(self.sep) };
+        pair.map_or_else(
+            || Interp::sequence_item(&[text], self.index, "list").copied(),
+            |parts| Interp::sequence_item(&<[&str; 2]>::from(parts), self.index, "list").copied(),
+        )
+    }
+}
+
+fn with_string_filter<T>(
+    target: &Expr,
+    condition: &Expr,
+    run: impl FnOnce(&dyn Fn(&str) -> bool) -> Option<T>,
+) -> Option<T> {
+    let Expr::Name(target) = target else { return None };
+    if !matches!(target.var.get(), Var::Local(_)) {
+        return None;
+    }
+    let is_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.var.get() == target.var.get());
+    match condition {
+        Expr::Compare(needle, tail) => {
+            let Expr::Const(Value::Str(needle)) = &**needle else { return None };
+            let [(op @ (CmpOp::In | CmpOp::NotIn), expr)] = tail.as_slice() else { return None };
+            if !is_target(expr) {
+                return None;
+            }
+            let finder = memchr::memmem::Finder::new(needle.as_bytes());
+            run(&|text: &str| finder.find(text.as_bytes()).is_some() == (*op == CmpOp::In))
+        }
+        Expr::Call(method, args, _) => {
+            let Expr::Attr(receiver, name) = &**method else { return None };
+            let [Arg::Pos(Expr::Const(Value::Str(needle)))] = args.as_slice() else { return None };
+            if !is_target(receiver) {
+                return None;
+            }
+            match &*name.id {
+                "startswith" => run(&|text: &str| text.starts_with(&**needle)),
+                "endswith" => run(&|text: &str| text.ends_with(&**needle)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Borrow each input and any intermediate slice. A failed guard can restart
+/// the comprehension because these operations cannot invoke Python callbacks.
+fn string_comp(clause: &CompFor, elt: &Expr, iterable: &Value) -> Option<Vec<Value>> {
+    enum Part<'a> {
+        Whole,
+        Trim(&'a str),
+        Split(SplitItem<'a>),
+    }
+    let Expr::Name(target) = &clause.target else { return None };
+    if !matches!(target.var.get(), Var::Local(_)) {
+        return None;
+    }
+    let (inner, case) = if let Expr::Call(method, args, _) = elt
+        && args.is_empty()
+        && let Expr::Attr(obj, name) = &**method
+        && matches!(&*name.id, "lower" | "upper")
+    {
+        (&**obj, Some(&*name.id))
+    } else {
+        (elt, None)
+    };
+    let (source, projection) = match inner {
+        Expr::Name(name) => (name, Part::Whole),
+        Expr::Sub(obj, index) => {
+            let (name, split) = SplitItem::parse(obj, index)?;
+            (name, Part::Split(split))
+        }
+        Expr::Call(method, args, _) if args.is_empty() => {
+            let Expr::Attr(obj, name) = &**method else { return None };
+            let Expr::Name(source) = &**obj else { return None };
+            if !matches!(&*name.id, "strip" | "lstrip" | "rstrip") {
+                return None;
+            }
+            (source, Part::Trim(&name.id))
+        }
+        _ => return None,
+    };
+    if source.var.get() != target.var.get() {
+        return None;
+    }
+    let map = |items: &[Value], test: &dyn Fn(&str) -> bool| {
+        let mut out = if clause.ifs.is_empty() { Vec::with_capacity(items.len()) } else { Vec::new() };
+        for item in items {
+            let Value::Str(text) = item else { return None };
+            if !test(text) {
+                continue;
+            }
+            let part = match &projection {
+                Part::Whole => &**text,
+                Part::Trim(method) => super::strings::trim(text, method, super::builtins::py_isspace),
+                Part::Split(split) => split.select(text).ok()?,
+            };
+            out.push(if let Some(method) = case {
+                super::strings::case_convert(part, method).ok()?
+            } else if part.len() == text.len() {
+                item.clone()
+            } else {
+                Value::str(part)
+            });
+        }
+        Some(out)
+    };
+    let run = |test: &dyn Fn(&str) -> bool| match iterable {
+        Value::List(items) => map(items.try_borrow().ok()?.as_slice(), test),
+        Value::Tuple(items) => map(items, test),
+        _ => None,
+    };
+    match clause.ifs.as_slice() {
+        [] => run(&|_| true),
+        [condition] => with_string_filter(&clause.target, condition, run),
+        _ => None,
+    }
 }
 
 fn count_strings(cursor: &Cursor, mut matches: impl FnMut(&str) -> bool) -> Option<R<usize>> {
