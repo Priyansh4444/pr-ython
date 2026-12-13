@@ -4,6 +4,7 @@ use super::builtins::{Kw, call_method, no_kw, sort_values, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -16,7 +17,35 @@ type RowHint<'a> = Vec<(&'a [u8], Rc<str>)>;
 struct Decoder<'a> {
     doc: &'a str,
     tail: &'a [u8],
-    keys: HashSet<Rc<str>, foldhash::fast::RandomState>,
+    keys: KeyMemo,
+}
+
+// One memo per document, shared by nested objects. Short records need no
+// separate hash table. Move the same string handles into a set on overflow.
+enum KeyMemo {
+    Inline(SmallVec<[Rc<str>; 6]>),
+    Hashed(HashSet<Rc<str>, foldhash::fast::RandomState>),
+}
+
+impl KeyMemo {
+    fn intern(&mut self, text: &str) -> Rc<str> {
+        let existing = match self {
+            Self::Inline(keys) => keys.iter().find(|&key| key.as_ref() == text),
+            Self::Hashed(keys) => keys.get(text),
+        };
+        if let Some(key) = existing {
+            return key.clone();
+        }
+        let key = Rc::<str>::from(text);
+        match self {
+            Self::Inline(keys) if keys.len() < keys.inline_size() => keys.push(key.clone()),
+            Self::Inline(keys) => *self = Self::Hashed(keys.drain(..).chain([key.clone()]).collect()),
+            Self::Hashed(keys) => {
+                keys.insert(key.clone());
+            }
+        }
+        key
+    }
 }
 
 fn skip_ascii(mut text: &[u8], matches: impl Fn(u8) -> bool) -> &[u8] {
@@ -271,12 +300,8 @@ impl<'a> Decoder<'a> {
         if !self.tail.starts_with(b"\"") {
             return Err(self.error("Expecting property name enclosed in double quotes"));
         }
-        let (name, keys) = (self.string()?, &mut self.keys);
-        let name = keys.get(name.as_ref()).cloned().unwrap_or_else(|| {
-            let name = Rc::<str>::from(name.as_ref());
-            keys.insert(name.clone());
-            name
-        });
+        let name = self.string()?;
+        let name = self.keys.intern(&name);
         self.skip_space();
         if !self.consume(b':') {
             return Err(self.error("Expecting ':' delimiter"));
@@ -308,7 +333,7 @@ pub fn loads_str(text: &str) -> R<Value> {
     if text.starts_with('\u{feff}') {
         return Err(decode_error(text, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
     }
-    let mut decoder = Decoder { doc: text, tail: text.as_bytes(), keys: HashSet::default() };
+    let mut decoder = Decoder { doc: text, tail: text.as_bytes(), keys: KeyMemo::Inline(SmallVec::new()) };
     decoder.skip_space();
     let value = decoder.value(0, None)?;
     decoder.skip_space();
