@@ -40,3 +40,10 @@ print(len(re.findall(r"(?<!\w)it\b", "some words without it " * 20000)))
 # Exercise Unicode case folding, word boundaries and classes in both engines.
 for pattern in (r"\bk\w+\s+\d+\b", r"(?<=:)k\w+\s+\d+(?=!)"):
     print(re.findall(pattern, ":Kλ\u3000٣٤!", re.I))
+
+# Alternate ASCII and Unicode subjects on the same compiled pattern.
+for pattern in (r"\w+", r"\W+", r"[^\W\d_]+", r"\b\w+\b", r"\B", r"\b\w\B\w\b"):
+    compiled = re.compile(pattern)
+    for text in ("a2", "²¼", "e\u0301_\u200d‿", "ok"):
+        print(compiled.findall(text), compiled.split(text), compiled.sub(".", text))
+        print(show(compiled.search(text)), show(compiled.match(text)), show(compiled.fullmatch(text)))

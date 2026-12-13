@@ -592,6 +592,8 @@ fn unreproducible_results_fall_back_to_cpython() {
         "import collections; x = collections.Counter(); x *= b'a'",
         // Patterns the regex crates read differently, or accept although CPython does not.
         "import re; print(re.findall(r'(a*)+', 'aab'))",
+        r"import re; print(re.findall(r'\w', '\u0345', re.I))",
+        r"import re; print(re.findall(r'(?i)\b', '\u0345'))",
         "import re; print(re.findall(r'((?!x))*', 'ab'))",
         "import re; print(re.findall(r'(?i)(a)\\1', 'aA'))",
         "import re; re.search(r'(a\\1)', 'aa')",

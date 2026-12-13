@@ -528,6 +528,7 @@ dependencies = [
  "num-traits",
  "psm",
  "regex",
+ "regex-syntax",
  "ryu",
  "sha1",
  "sha2",
