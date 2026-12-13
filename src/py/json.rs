@@ -9,6 +9,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
 
+// Each array owns its own bounded hint. Keep the original validated bytes
+// through the colon, plus the already interned key. Values are always parsed.
+type RowHint<'a> = Vec<(&'a [u8], Rc<str>)>;
+
 struct Decoder<'a> {
     doc: &'a str,
     tail: &'a [u8],
@@ -58,23 +62,30 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> R<Value> {
+    fn value(&mut self, depth: usize, mut hint: Option<&mut RowHint<'a>>) -> R<Value> {
         let (literal, value) = match self.tail.first() {
             Some(b'"') => return self.string().map(|text| Value::str(&text)),
             Some(b'{' | b'[') if depth >= 400 => return unsupported("deeply nested JSON"),
             Some(b'{') => {
-                return self
-                    .collection::<b'}', _>(Map::default(), |decoder, map| {
-                        let key = decoder.property()?;
-                        map.insert(key, decoder.value(depth.saturating_add(1))?);
-                        Ok(())
-                    })
-                    .map(Value::dict);
+                let map = self.collection::<b'}', _>(Map::default(), |decoder, map| {
+                    let key = match hint.as_deref_mut() {
+                        Some(row) => decoder.row_property(row, map)?,
+                        None => decoder.property()?,
+                    };
+                    decoder.skip_space();
+                    map.insert(Key(Value::Str(key)), decoder.value(depth.saturating_add(1), None)?);
+                    Ok(())
+                })?;
+                if let Some(row) = hint {
+                    row.truncate(map.len());
+                }
+                return Ok(Value::dict(map));
             }
             Some(b'[') => {
+                let mut row = RowHint::new();
                 return self
                     .collection::<b']', _>(Vec::new(), |decoder, array| {
-                        array.push(decoder.value(depth.saturating_add(1))?);
+                        array.push(decoder.value(depth.saturating_add(1), Some(&mut row))?);
                         Ok(())
                     })
                     .map(Value::list);
@@ -228,7 +239,35 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn property(&mut self) -> R<Key> {
+    fn row_property(&mut self, row: &mut RowHint<'a>, map: &mut Map) -> R<Rc<str>> {
+        // A duplicate key can change the predicted column. The exact byte
+        // check makes this only a miss, and map.insert keeps normal semantics.
+        let column = map.len();
+        if let Some((prefix, key)) = row.get(column)
+            && let Some(rest) = self.tail.strip_prefix(*prefix)
+        {
+            if column == 0 {
+                map.reserve(row.len());
+            }
+            self.tail = rest;
+            return Ok(key.clone());
+        }
+        let start = self.tail;
+        let key = self.property()?;
+        if column < 16
+            && let Some(prefix) = start.get(..start.len().saturating_sub(self.tail.len()))
+        {
+            let entry = (prefix, key.clone());
+            if let Some(previous) = row.get_mut(column) {
+                *previous = entry;
+            } else {
+                row.push(entry);
+            }
+        }
+        Ok(key)
+    }
+
+    fn property(&mut self) -> R<Rc<str>> {
         if !self.tail.starts_with(b"\"") {
             return Err(self.error("Expecting property name enclosed in double quotes"));
         }
@@ -242,8 +281,7 @@ impl<'a> Decoder<'a> {
         if !self.consume(b':') {
             return Err(self.error("Expecting ':' delimiter"));
         }
-        self.skip_space();
-        Ok(Key(Value::Str(name)))
+        Ok(name)
     }
 }
 
@@ -272,7 +310,7 @@ pub fn loads_str(text: &str) -> R<Value> {
     }
     let mut decoder = Decoder { doc: text, tail: text.as_bytes(), keys: HashSet::default() };
     decoder.skip_space();
-    let value = decoder.value(0)?;
+    let value = decoder.value(0, None)?;
     decoder.skip_space();
     if decoder.tail.is_empty() { Ok(value) } else { Err(decoder.error("Extra data")) }
 }
