@@ -671,6 +671,64 @@ fn automatic_exit_flushes_output_and_strict_exit_drops_buffered_files() {
 }
 
 #[test]
+fn exit_flushes_live_writers_without_delaying_early_close() {
+    let fixture = Fixture::new();
+    let text = fixture.0.join("text");
+    let binary = fixture.0.join("binary");
+    let code = r"import sys
+f = open(sys.argv[1], 'w')
+f.write('before')
+f = None
+print(open(sys.argv[1]).read())
+f = open(sys.argv[1], 'a')
+f.write(' after')
+g = open(sys.argv[2], 'wb')
+g.write(b'\x00abc')
+files = [g]
+files.append(files)
+g = None
+";
+    for mode in [vec!["--as", "python3"], vec!["--native"]] {
+        for (end, status) in [("", 0), ("sys.exit(27)", 27), ("raise ValueError('oops')", 1)] {
+            fs::write(&binary, b"old").unwrap();
+            let output = clean_command(BIN)
+                .env("PATH", &fixture.0)
+                .args(&mode)
+                .arg("-c")
+                .arg(format!("{code}{end}"))
+                .arg(&text)
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status), "{output:?}");
+            assert_eq!(output.stdout, b"before\n", "{output:?}");
+            assert_eq!(fs::read(&text).unwrap(), b"before after", "{mode:?} {end}");
+            assert_eq!(fs::read(&binary).unwrap(), b"\x00abc", "{mode:?} {end}");
+        }
+    }
+}
+
+#[test]
+fn committed_output_cannot_trigger_a_second_append() {
+    let fixture = Fixture::new();
+    let marker = fixture.0.join("effects");
+    // Fill the speculative output log exactly. After the append commits
+    // it, stdout must stream directly without requesting a CPython replay.
+    let code = r"import sys
+chunk = 'a' * 65536
+for i in range(1024):
+    print(chunk, end='')
+with open(sys.argv[1], 'a') as f:
+    f.write('once')
+print(chunk)
+";
+    let output =
+        clean_command(BIN).args(["--as", "python3", "-c", code]).arg(&marker).stdout(Stdio::null()).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&marker).unwrap(), b"once");
+}
+
+#[test]
 fn file_text_decoding_matches_cpython_with_invalid_bytes_and_newlines() {
     let fixture = Fixture::new();
     let file = fixture.0.join("mixed-encoding.txt");

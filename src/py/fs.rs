@@ -436,7 +436,11 @@ pub fn open_path(
         let handle = interp.commit_after(|| options.open(path).map_err(|e| Interp::os_error(&e, path)))?;
         obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
     }
-    Ok(Value::Obj(Rc::new(Obj::File(RefCell::new(obj)))))
+    let file = Rc::new(Obj::File(RefCell::new(obj)));
+    if kind != b'r' {
+        interp.track_writer(&file);
+    }
+    Ok(Value::Obj(file))
 }
 
 /// Bytes read from a large file before anything else is read.

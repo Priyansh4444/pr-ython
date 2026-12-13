@@ -379,8 +379,8 @@ fn run_inner(request: Request) -> Outcome {
     } else {
         code
     };
-    // Automatic mode cannot acquire writable resources or launch children. Its
-    // output is finished, so process teardown can reclaim the interpreter heap.
+    // Writers and temporary directories are finalized above. Process teardown
+    // can now reclaim the automatic interpreter heap without walking it.
     if !request.strict {
         std::mem::forget((interp, module));
     }

@@ -315,12 +315,12 @@ impl Output {
         if self.overflowed || super::value::unreproducible().is_some() {
             return;
         }
-        if !self.strict && self.log_size.saturating_add(data.len()) > LOG_LIMIT {
-            self.overflowed = true;
-            return;
-        }
         if let Some(log) = &mut self.log {
             self.log_size = self.log_size.saturating_add(data.len());
+            if !self.strict && self.log_size > LOG_LIMIT {
+                self.overflowed = true;
+                return;
+            }
             log.push((fd, data));
             if self.log_size > LOG_LIMIT {
                 self.commit();
@@ -414,6 +414,7 @@ pub struct Interp {
     pub rng: Option<Box<super::random::Mt>>,
     /// Files opened for reading whose rest is read on demand.
     lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
+    writers: Vec<std::rc::Weak<Obj>>,
     temp_dirs: Vec<std::rc::Weak<super::objects::Obj>>,
 }
 
@@ -423,6 +424,13 @@ enum Effects {
 }
 
 pub const MAX_DEPTH: usize = 900;
+
+impl Drop for Interp {
+    fn drop(&mut self) {
+        // Early returns after a committed effect also need cleanup.
+        self.finalize();
+    }
+}
 
 impl Interp {
     pub fn new(global_names: Vec<Rc<str>>, argv: Vec<String>) -> Self {
@@ -446,6 +454,7 @@ impl Interp {
             native: None,
             rng: None,
             lazy_files: Vec::new(),
+            writers: Vec::new(),
             temp_dirs: Vec::new(),
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
@@ -468,15 +477,32 @@ impl Interp {
         })
     }
 
-    /// Mark the point after which a `CPython` re-run would repeat side effects.
-    /// Fails, handing the program to `CPython`, when a side effect may not happen natively now.
+    /// A strong reference would delay the normal flush on last assignment.
+    pub fn track_writer(&mut self, obj: &Rc<Obj>) {
+        if self.writers.len() == self.writers.capacity() {
+            self.writers.retain(|file| file.strong_count() > 0);
+        }
+        self.writers.push(Rc::downgrade(obj));
+    }
+
     pub fn track_temp_dir(&mut self, obj: &Rc<Obj>) {
         self.temp_dirs.retain(|dir| dir.strong_count() > 0);
         self.temp_dirs.push(Rc::downgrade(obj));
     }
 
-    /// What `CPython`'s finalizers do at exit: remove the temporary directories still alive.
+    /// Flush even writers held in cycles before removing temporary directories.
     pub fn finalize(&mut self) {
+        for writer in std::mem::take(&mut self.writers) {
+            if let Some(obj) = writer.upgrade()
+                && let Obj::File(cell) = &*obj
+                && let Ok(mut file) = cell.try_borrow_mut()
+                && file.writer.is_some()
+                && let Err(error) = super::fs::close_file(&mut file)
+            {
+                self.out
+                    .stderr_unchecked(format!("Exception ignored while closing {:?}: {error}\n", file.path).as_bytes());
+            }
+        }
         for dir in std::mem::take(&mut self.temp_dirs) {
             if let Some(obj) = dir.upgrade()
                 && let Obj::TempDir(dir) = &*obj
@@ -488,6 +514,9 @@ impl Interp {
     }
 
     fn may_commit(&mut self) -> R<()> {
+        if self.out.overflowed {
+            return unsupported("native output buffer limit exceeded");
+        }
         if let Some(reason) = super::value::unreproducible() {
             return unsupported(reason);
         }
