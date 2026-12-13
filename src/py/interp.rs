@@ -18,6 +18,7 @@ use std::cell::{RefCell, RefMut};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 pub enum Ex {
@@ -202,6 +203,11 @@ pub struct GenState {
     pub comp: Rc<Comp>,
     pub frame: Frame,
     stack: SmallVec<[Cursor; 1]>,
+}
+
+enum LoopSource {
+    Iterable(Value),
+    SplitLines(Rc<str>),
 }
 
 /// An iterator private to an executing frame can keep its cursor on the stack.
@@ -934,14 +940,13 @@ impl Interp {
                 return self.while_loop(stmt, cond, body, orelse, f);
             }
             StmtKind::For(target, iter, body, orelse) => {
-                let iterable = self.eval(iter, f)?;
-                if let Value::Range(range) = iterable {
-                    return self.range_loop(stmt, target, *range, (body, orelse), f);
-                }
-                if let Value::List(items) = &iterable {
-                    return self.list_loop(stmt, target, items, (body, orelse), f);
-                }
-                return self.for_stmt(stmt, target, &iterable, (body, orelse), f);
+                let blocks = (body.as_slice(), orelse.as_slice());
+                return match self.loop_source(iter, f)? {
+                    LoopSource::SplitLines(text) => self.line_loop(stmt.line, target, &text, blocks, f),
+                    LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
+                    LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
+                    LoopSource::Iterable(value) => self.for_stmt(stmt, target, &value, blocks, f),
+                };
             }
             StmtKind::Break => return Ok(Flow::Break),
             StmtKind::Continue => return Ok(Flow::Continue),
@@ -1066,6 +1071,43 @@ impl Interp {
             cur = next;
         }
         self.block(orelse, f)
+    }
+
+    /// Only a private result from the built-in str method may skip building the list.
+    /// Evaluate receivers exactly once, including instances with custom methods.
+    fn loop_source(&mut self, expr: &Expr, f: &mut Frame) -> R<LoopSource> {
+        if let Expr::Call(method, args, line) = expr
+            && args.is_empty()
+            && let Expr::Attr(obj, attr) = &**method
+            && &*attr.id == "splitlines"
+        {
+            let receiver = self.eval(obj, f)?;
+            feedback!("method {}.splitlines", shape!(&receiver));
+            if let Value::Str(text) = receiver {
+                return Ok(LoopSource::SplitLines(text));
+            }
+            return self.eval_method(receiver, attr, args, *line, f).map(LoopSource::Iterable);
+        }
+        self.eval(expr, f).map(LoopSource::Iterable)
+    }
+
+    fn line_loop(
+        &mut self,
+        line: u32,
+        target: &Expr,
+        text: &str,
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let flow = super::strings::try_visit_lines(text, false, |part| {
+            self.set_line(line);
+            match self.assign(target, Value::str(part), f).and_then(|()| self.block(body, f)) {
+                Ok(Flow::Normal | Flow::Continue) => ControlFlow::Continue(()),
+                Ok(Flow::Break) => ControlFlow::Break(Ok(Flow::Normal)),
+                exit => ControlFlow::Break(exit),
+            }
+        });
+        flow.break_value().unwrap_or_else(|| self.block(orelse, f))
     }
 
     /// A `for` over a list, which reads the length on every iteration like the list iterator.
@@ -2283,19 +2325,11 @@ impl Interp {
             let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
             Self::make_iter(Iter::Gen(Box::new(state)))
         };
-        let iterable = if comp.kind == CompKind::Gen
-            && let Expr::Call(method, args, line) = &first.iter
-            && args.is_empty()
-            && let Expr::Attr(obj, attr) = &**method
-            && &*attr.id == "splitlines"
-        {
-            // Evaluate the outer expression now, even if the generator is never consumed.
-            let receiver = self.eval(obj, f)?;
-            feedback!("method {}.splitlines", shape!(&receiver));
-            if let Value::Str(text) = receiver {
-                return Ok(generator(make_frame(f), Cursor::SplitLines(text)));
+        let iterable = if comp.kind == CompKind::Gen {
+            match self.loop_source(&first.iter, f)? {
+                LoopSource::Iterable(value) => value,
+                LoopSource::SplitLines(text) => return Ok(generator(make_frame(f), Cursor::SplitLines(text))),
             }
-            self.eval_method(receiver, attr, args, *line, f)?
         } else {
             self.eval(&first.iter, f)?
         };

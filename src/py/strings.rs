@@ -6,6 +6,7 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::value::{ExcKind, ExcObj, Key, Map, Value};
 use memchr::memmem;
 use std::iter::repeat_n;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str) -> R<(&'a [Value; N], &'a [Value])> {
@@ -127,6 +128,17 @@ pub fn splitlines(s: &str, keepends: bool) -> Vec<Value> {
 }
 
 pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) {
+    let _: ControlFlow<()> = try_visit_lines(s, keepends, |line| {
+        visit(line);
+        ControlFlow::Continue(())
+    });
+}
+
+pub(super) fn try_visit_lines<B>(
+    s: &str,
+    keepends: bool,
+    mut visit: impl FnMut(&str) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     let bytes = s.as_bytes();
     let mut start = 0;
     let mut emit = |index: usize| {
@@ -136,10 +148,11 @@ pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) 
             if len != 0
                 && let Some(line) = s.get(start..if keepends { end } else { index })
             {
-                visit(line);
+                visit(line)?;
                 start = end;
             }
         }
+        ControlFlow::Continue(())
     };
     #[cfg(target_arch = "x86_64")]
     let tail = {
@@ -148,7 +161,7 @@ pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) 
             let mut candidates = line_break_candidates(chunk);
             while candidates != 0 {
                 let lane = usize::try_from(candidates.trailing_zeros()).unwrap_or_default();
-                emit(chunk_index.wrapping_mul(16).wrapping_add(lane));
+                emit(chunk_index.wrapping_mul(16).wrapping_add(lane))?;
                 candidates &= candidates.wrapping_sub(1);
             }
         }
@@ -157,11 +170,12 @@ pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) 
     #[cfg(not(target_arch = "x86_64"))]
     let tail = bytes;
     for index in bytes.len().wrapping_sub(tail.len())..bytes.len() {
-        emit(index);
+        emit(index)?;
     }
     if let Some(line) = s.get(start..).filter(|line| !line.is_empty()) {
-        visit(line);
+        visit(line)?;
     }
+    ControlFlow::Continue(())
 }
 
 fn split_whitespace(mut rest: &str, max: usize, reverse: bool) -> Vec<Value> {
