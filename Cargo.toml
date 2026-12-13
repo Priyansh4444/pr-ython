@@ -34,6 +34,9 @@ num-bigint = "0.4.8"
 num-integer = "0.1.46"
 num-rational = "0.4.2"
 
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+psm = "0.1.32"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

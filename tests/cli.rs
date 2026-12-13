@@ -90,6 +90,28 @@ fn literal_subset_matches_cpython() {
     assert_eq!(native.stdout, b"native\n");
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn interpreter_stack_handles_small_process_limits() {
+    let recursive = "def depth(n):\n    return 1 + depth(n-1) if n else 0\nprint(depth(600))";
+    let run = clean_command("/bin/sh")
+        .env("PR_YTHON_JIT", "0")
+        .args(["-c", "ulimit -s 256 && exec \"$@\"", "sh", BIN, "--native", "-c", recursive])
+        .output()
+        .unwrap();
+    assert!(run.status.success() && run.stderr.is_empty(), "{run:?}");
+    assert_eq!(run.stdout, b"600\n");
+
+    // The virtual address limit prevents stack allocation. Hand off silently
+    // before executing any Python, with no duplicate output.
+    let run = clean_command("/bin/sh")
+        .args(["-c", "ulimit -v 262144 && exec \"$@\"", "sh", BIN, "--as", "python3", "-c", "print('once')"])
+        .output()
+        .unwrap();
+    assert!(run.status.success() && run.stderr.is_empty(), "{run:?}");
+    assert_eq!(run.stdout, b"once\n");
+}
+
 #[test]
 fn unsupported_programs_keep_cpython_errors_and_streams() {
     for code in [

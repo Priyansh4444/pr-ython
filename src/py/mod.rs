@@ -173,13 +173,65 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+// The tree-walker recurses deeply for nested Python calls.
+const STACK_SIZE: usize = 512 << 20;
+
 pub fn run(request: Request) -> Outcome {
-    // The tree-walker recurses deeply for nested Python calls; give it a large stack.
-    std::thread::Builder::new().stack_size(512 << 20).spawn(move || run_inner(request)).map_or_else(
+    // Single-program launches avoid a thread and keep the allocator in
+    // single-threaded mode. Each file in --check still needs fresh thread locals.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    if !request.check_only {
+        return on_interpreter_stack(|| run_inner(request));
+    }
+    std::thread::Builder::new().stack_size(STACK_SIZE).spawn(move || run_inner(request)).map_or_else(
         |_| Outcome::Fallback("could not start interpreter thread".into()),
         // A runtime panic may have happened after I/O. Never replay that run.
         |handle| handle.join().unwrap_or(Outcome::Exit(1)),
     )
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn on_interpreter_stack(run: impl FnOnce() -> Outcome + std::panic::UnwindSafe) -> Outcome {
+    // A multiple of all Linux base page sizes on these two architectures.
+    const GUARD: usize = 64 << 10;
+    const LEN: usize = GUARD + STACK_SIZE;
+    let failed = || Outcome::Fallback("could not allocate interpreter stack".into());
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK;
+    // SAFETY: reserve a fresh anonymous mapping. No addresses are replaced.
+    let region = unsafe { libc::mmap(std::ptr::null_mut(), LEN, libc::PROT_NONE, flags, -1, 0) };
+    if region == libc::MAP_FAILED {
+        return failed();
+    }
+    let base = region.cast::<u8>().wrapping_add(GUARD);
+    // SAFETY: the writable range is entirely within our page-aligned mapping.
+    let ready = !region.is_null()
+        && unsafe { libc::mprotect(base.cast(), STACK_SIZE, libc::PROT_READ | libc::PROT_WRITE) } == 0;
+    let result = ready.then(|| {
+        let guarded = || std::panic::catch_unwind(run);
+        // SAFETY: both ABIs grow down into a private, aligned 512 MiB range
+        // above an inaccessible guard. The original stack stays live. Catch
+        // inside the callback so no unwind crosses the stack switch.
+        unsafe { psm::on_stack(base, STACK_SIZE, guarded) }
+    });
+    // SAFETY: back on the original stack, with only owned results or panic payloads.
+    unsafe { libc::munmap(region, LEN) };
+    match result {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(_)) => Outcome::Exit(1), // Never replay after a possible effect.
+        None => failed(),
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn interpreter_panic_never_requests_a_replay() {
+    let result = on_interpreter_stack(|| std::panic::resume_unwind(Box::new(())));
+    assert!(matches!(result, Outcome::Exit(1)));
 }
 
 fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, String> {
