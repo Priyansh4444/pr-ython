@@ -14,6 +14,47 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Text processing and counters
+
+This run compares `e8c900c` with `e8ae494` on Linux x86-64, CPU 2, with
+CPython 3.15.3. The [raw results](benchmarks/interpreter/text_files.csv)
+cover the original 17 agent workloads and 14 additional text workloads.
+Each number below is a median in milliseconds over 15 fresh processes in
+shuffled order. The file cache was warm. Compare builds within each run.
+
+| Workload | Previous | Updated | CPython | Change |
+|---|---:|---:|---:|---:|
+| Group 100,000 log lines | 12.153 | 7.783 | 29.184 | −36.0% |
+| Extract and lowercase tokens | 14.950 | 10.841 | 28.247 | −27.5% |
+| Stop after the first line | 3.824 | 1.596 | 13.705 | −58.3% |
+| Strip and uppercase Unicode text | 10.458 | 7.846 | 23.266 | −25.0% |
+| Update weighted counters | 9.099 | 6.521 | 24.822 | −28.3% |
+| Count 80,000 distinct keys | 8.881 | 9.002 | 19.791 | +1.4% |
+
+Both target workloads, grouping and token extraction, finished faster in
+all 15 paired runs. Direct loops over `str.splitlines()` now produce lines
+on demand. Ordinary calls still produce lists. String comprehensions can
+borrow intermediate substrings when their filters and transforms cannot
+invoke user code. Integer counters borrow string keys and use checked
+arithmetic. A previous-slot shortcut slowed shuffled keys, so the final
+build uses the dictionary's normal lookup.
+
+Across all 31 workloads, 26 medians fell. The largest increase was 4.1%
+on a tuple of floats. In a separate 21-run process measurement, median peak
+RSS for grouping fell from 17,716 to 9,000 KiB. Token extraction rose from
+19,112 to 20,556 KiB. A repeat of the 1,000-file seed 91 corpus matched
+CPython natively throughout. Total automatic time changed from 2.245 to
+2.239 seconds, which is within run-to-run variation.
+
+Reproduce the two parts of the timing table with separate release binaries.
+
+```sh
+taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/agent_files.py \
+    /path/to/previous /path/to/updated --rounds 15 > agent.csv
+taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/text_files.py \
+    /path/to/previous /path/to/updated --rounds 15 > text.csv
+```
+
 ## Agent file benchmarks
 
 These [measurements](benchmarks/interpreter/agent_files.csv) compare the
