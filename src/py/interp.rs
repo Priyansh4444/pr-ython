@@ -723,8 +723,7 @@ impl Interp {
         targets.iter().try_for_each(|target| self.assign(target, value.clone(), frame))
     }
 
-    /// Direct string counters cannot call back into Python. Check the previous
-    /// slot against the live key because removal or rebinding can reorder slots.
+    /// Borrow the key for both sides of a callback-free counter assignment.
     fn increment_dict(&self, dict: &RefCell<Dict>, dest: &Name, key: &Expr, value: &Expr, frame: &Frame) -> Option<()> {
         let Expr::Bin(op @ (BinOp::Add | BinOp::Sub), call, increment) = value else { return None };
         let Expr::Call(method, args, _) = &**call else { return None };
@@ -759,21 +758,13 @@ impl Interp {
         let update = |n: i64| {
             if *op == BinOp::Add { n.checked_add(*increment) } else { n.checked_sub(*increment) }
         };
-        let hint = dest.dict_index.get();
-        let index = if let Some((stored, _)) = dict.map.get_index(hint)
-            && indexmap::Equivalent::equivalent(&StrKey(key), stored)
-        {
-            hint
-        } else if let Some(index) = dict.map.get_index_of(&StrKey(key)) {
-            dest.dict_index.set(index);
-            index
-        } else {
-            let (index, _) = dict.map.insert_full(Key(Value::Str(key.clone())), Value::Int(update(*default)?));
-            dest.dict_index.set(index);
-            return Some(());
-        };
-        let (_, Value::Int(old)) = dict.map.get_index_mut(index)? else { return None };
-        *old = update(*old)?;
+        match dict.map.get_mut(&StrKey(key)) {
+            Some(Value::Int(old)) => *old = update(*old)?,
+            Some(_) => return None,
+            None => {
+                dict.map.insert(Key(Value::Str(key.clone())), Value::Int(update(*default)?));
+            }
+        }
         Some(())
     }
 
