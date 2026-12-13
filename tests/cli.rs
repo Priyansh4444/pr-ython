@@ -180,6 +180,43 @@ fn path_and_handoff_skip_the_shim_and_keep_the_traceback() {
 }
 
 #[test]
+fn native_environment_checks_exact_names_and_raw_python_prefixes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    let run = |key: &[u8], value: &[u8]| {
+        clean_command(BIN)
+            .env("PATH", &fixture.0)
+            .env(OsStr::from_bytes(key), OsStr::from_bytes(value))
+            .args(["-c", "print(17)"])
+            .output()
+            .unwrap()
+    };
+    for key in [
+        b"PYTHON".as_slice(),
+        b"PYTHON\xff",
+        b"PYTHONPATH",
+        b"PR_YTHON_DISABLE",
+        b"PR_YTHON_CPYTHON",
+        b"FASTPYTHON_DISABLE",
+        b"VIRTUAL_ENV",
+        b"CONDA_PREFIX",
+    ] {
+        let out = run(key, b"");
+        assert!(matches!(out.status.code(), Some(126 | 127)), "{key:?} {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.starts_with(b"error[PRY001]"), "{key:?} {out:?}");
+    }
+    for key in
+        [b"PYTHO".as_slice(), b"XPYTHON", b"PR_YTHON_DISABLED", b"CONDA_PREFIX_1", b"VIRTUAL_ENV_PROMPT", b"X\xff"]
+    {
+        let out = run(key, b"\xff=PYTHONPATH=foo");
+        assert!(out.status.success() && out.stderr.is_empty(), "{key:?} {out:?}");
+        assert_eq!(out.stdout, b"17\n");
+    }
+}
+
+#[test]
 fn missing_interpreter_has_actionable_codes() {
     let fixture = Fixture::new();
     let pr = || {

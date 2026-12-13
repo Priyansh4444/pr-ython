@@ -59,7 +59,9 @@ fn main() -> ExitCode {
         && native_environment()
         && let Ok(request) = invocation.load(false, &mut consumed)
     {
-        if warm::enabled() {
+        // All imports recognized by warm::imports contain this token. Bound the
+        // negative check so large scripts still take the normal switch probe.
+        if (request.source.len() > 4096 || request.source.contains("import ")) && warm::enabled() {
             imports = warm::imports(&request.source);
         }
         if let Some(module) = py::leading_external_import(&request.source) {
@@ -240,18 +242,43 @@ fn check_files(paths: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn disables_native(name: &[u8]) -> bool {
+    name.starts_with(b"PYTHON")
+        || matches!(
+            name,
+            b"PR_YTHON_DISABLE" | b"PR_YTHON_CPYTHON" | b"FASTPYTHON_DISABLE" | b"VIRTUAL_ENV" | b"CONDA_PREFIX"
+        )
+}
+
+#[cfg(not(target_os = "linux"))]
 fn native_environment() -> bool {
-    // Native runs report Linux or macOS platform details; elsewhere CPython runs everything.
-    cfg!(any(target_os = "linux", target_os = "macos"))
-        && !env::vars_os().any(|(name, _)| {
-            name.as_encoded_bytes().starts_with(b"PYTHON")
-                || matches!(
-                    name.to_str(),
-                    Some(
-                        "PR_YTHON_DISABLE" | "PR_YTHON_CPYTHON" | "FASTPYTHON_DISABLE" | "VIRTUAL_ENV" | "CONDA_PREFIX"
-                    )
-                )
-        })
+    cfg!(target_os = "macos") && !env::vars_os().any(|(name, _)| disables_native(name.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
+fn native_environment() -> bool {
+    unsafe extern "C" {
+        static mut environ: *const *const libc::c_char;
+    }
+    // SAFETY: only called from main at single-threaded startup, before any
+    // environment mutation. Linux provides a null-terminated vector of C
+    // strings. No borrow escapes this scan or survives an environment change.
+    unsafe {
+        let mut next = environ;
+        if !next.is_null() {
+            while !(*next).is_null() {
+                let entry = std::ffi::CStr::from_ptr(*next).to_bytes();
+                if let Some(end) = memchr::memchr(b'=', entry)
+                    && let Some(name) = entry.get(..end)
+                    && disables_native(name)
+                {
+                    return false;
+                }
+                next = next.add(1);
+            }
+        }
+    }
+    true
 }
 
 fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
