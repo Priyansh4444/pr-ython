@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "../src/startup/scalar.rs"]
+mod scalar;
 
 const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +67,115 @@ fn assert_same(direct: &Output, shim: &Output) {
     assert_eq!(shim.status, direct.status);
     assert_eq!(shim.stdout, direct.stdout);
     assert_eq!(shim.stderr, direct.stderr);
+}
+
+#[test]
+fn scalar_programs_match_cpython_through_both_aliases() {
+    let fixture = Fixture::new();
+    let path =
+        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    let aliases = ["python", "python3"].map(|name| {
+        let alias = fixture.0.join(name);
+        symlink(BIN, &alias).unwrap();
+        alias
+    });
+    let mut programs = vec![
+        "print('one', True, False, None, 0, -0,)\nprint()".to_owned(),
+        "title = 'result'; x = 40; x = x + 2; print(title, x)".to_owned(),
+        "a=-9223372036854775807-1; print(a, a+1)".to_owned(),
+        "print('first');\nprint(\"it's me\")\n".to_owned(),
+    ];
+    for x in [-32, -1, 0, 1, 59] {
+        for y in [-21, 0, 14] {
+            programs.push(format!("x={x}; y={y}; print(x-y*3, (x-y)*3, -x*-y, x-y-2, x--y)"));
+        }
+    }
+    let mut buffer = [0; 2048];
+    for code in programs {
+        let expected = clean_command("python3").args(["-c", &code]).output().unwrap();
+        assert!(expected.status.success());
+        let n = scalar::render(code.as_bytes(), &mut buffer).unwrap();
+        assert_eq!(&buffer[..n], expected.stdout, "{code}");
+        for alias in &aliases {
+            let actual = clean_command(alias).env("PATH", &path).args(["-c", &code]).output().unwrap();
+            assert_same(&expected, &actual);
+        }
+    }
+}
+
+#[test]
+fn scalar_misses_discard_partial_output_and_preserve_errors() {
+    let fixture = Fixture::new();
+    let alias = fixture.0.join("python3");
+    symlink(BIN, &alias).unwrap();
+    let path =
+        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    for code in [
+        "print('once'); print('ß'.upper())",
+        "print('once'); print(9223372036854775807 + 1)",
+        "print('once'); print(1 / 0)",
+        "print('once'); import json; print(json.loads('[3]'))",
+        "print('once'); print(0123)",
+        "print('once'); print(1,,2)",
+        "print('once'); print = 3; print(1)",
+        "print('once'); __debug__ = 0",
+        "print('once'); while = 1",
+        "print('once'); print('unclosed)",
+        "print('once'); print(1);; print(3)",
+        "print('once');\n  print('indented')",
+        "print('once'); print('a\\nb')",
+    ] {
+        assert!(scalar::render(code.as_bytes(), &mut [0; 2048]).is_none(), "{code}");
+        let expected = clean_command("python3").args(["-c", code]).output().unwrap();
+        let actual = clean_command(&alias).env("PATH", &path).args(["-c", code]).output().unwrap();
+        assert_same(&expected, &actual);
+    }
+    assert!(scalar::render(b"print(123)", &mut [0; 3]).is_none());
+    assert!(scalar::render(b"print(-------------------------1)", &mut [0; 64]).is_none());
+    assert!(scalar::render(b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9", &mut [0; 64]).is_none());
+}
+
+#[test]
+fn scalar_launch_handles_broken_stdout_like_the_full_runtime() {
+    let fixture = Fixture::new();
+    let alias = fixture.0.join("python3");
+    symlink(BIN, &alias).unwrap();
+    let path =
+        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    let run = |program: &Path| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        clean_command(program).env("PATH", &path).args(["-c", "print(17)"]).stdout(writer).output().unwrap()
+    };
+    let direct = run(Path::new(BIN));
+    assert_eq!(direct.status.code(), Some(120));
+    assert_same(&direct, &run(&alias));
+}
+
+#[test]
+fn scalar_launch_respects_interpreter_selection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let alias = fixture.0.join("python3");
+    symlink(BIN, &alias).unwrap();
+    let later = fixture.0.join("env/bin");
+    fs::create_dir_all(&later).unwrap();
+    let reference = later.join("python3");
+    fs::write(&reference, "#!/bin/sh\necho delegated\n").unwrap();
+    fs::set_permissions(&reference, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = || {
+        let mut cmd = clean_command(&alias);
+        cmd.env("PATH", env::join_paths([&fixture.0, &later]).unwrap()).args(["-c", "print(17)"]);
+        cmd
+    };
+    assert_eq!(command().output().unwrap().stdout, b"17\n");
+    for key in ["PR_YTHON_DISABLE", "PYTHONPATH", "PYTHONUTF8", "FASTPYTHON_DISABLE", "CONDA_PREFIX", "VIRTUAL_ENV"] {
+        assert_eq!(command().env(key, "1").output().unwrap().stdout, b"delegated\n", "{key}");
+    }
+    assert_eq!(command().env("PR_YTHON_CPYTHON", &reference).output().unwrap().stdout, b"delegated\n");
+    fs::write(fixture.0.join("env/pyvenv.cfg"), "").unwrap();
+    assert_eq!(command().output().unwrap().stdout, b"delegated\n");
 }
 
 #[test]

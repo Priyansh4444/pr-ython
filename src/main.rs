@@ -14,6 +14,37 @@ use std::process::{Command, ExitCode};
 
 use replay::Consumed;
 
+// Linux x86-64 supplies a 16-byte aligned process stack. Preserve the stack
+// and the loader finalizer in rdx for glibc if the probe declines the command.
+#[cfg(scalar_entry)]
+core::arch::global_asm!(
+    ".pushsection .text.pry_entry,\"ax\",@progbits",
+    ".global pry_entry",
+    ".hidden pry_probe",
+    ".type pry_entry,@function",
+    "pry_entry:",
+    "cmp qword ptr [rsp], 3",
+    "jne _start",
+    // Leave files and other CLI modes on the original entry page. Read
+    // one byte at a time so even empty arguments are safe at page boundaries.
+    "mov rax, [rsp + 16]",
+    "cmp byte ptr [rax], 45", // '-'
+    "jne _start",
+    "cmp byte ptr [rax + 1], 99", // 'c'
+    "jne _start",
+    "cmp byte ptr [rax + 2], 0",
+    "jne _start",
+    "mov rdi, rsp",
+    "push rdx",
+    "sub rsp, 8",
+    "call pry_probe",
+    "add rsp, 8",
+    "pop rdx",
+    "jmp _start",
+    ".size pry_entry, .-pry_entry",
+    ".popsection",
+);
+
 /// Largest script or stdin program the native runtime accepts.
 const SOURCE_LIMIT: u64 = 8 << 20;
 

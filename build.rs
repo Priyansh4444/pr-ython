@@ -1,6 +1,7 @@
 use regex_syntax::hir::{Class, ClassUnicode, HirKind};
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -14,6 +15,16 @@ fn class(source: &str) -> Result<ClassUnicode> {
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
     let dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    println!("cargo::rustc-check-cfg=cfg(scalar_entry)");
+    println!("cargo::rerun-if-changed=src/startup");
+    let target = std::env::var("TARGET")?;
+    if target == "x86_64-unknown-linux-gnu"
+        && target == std::env::var("HOST")?
+        && std::env::var("PROFILE")? == "release"
+        && std::env::var("CARGO_CFG_TARGET_FEATURE")?.split(',').any(|f| f == "crt-static")
+    {
+        scalar_entry(&dir)?;
+    }
     // Python words contain letters, numbers and underscore. None of these
     // are regex metacharacters, so their range endpoints can be emitted as-is.
     let mut words = class(r"[\p{L}\p{N}_]")?;
@@ -35,5 +46,48 @@ fn main() -> Result<()> {
     }
     ranges.push(']');
     std::fs::write(dir.join("word-diff.rs"), ranges)?;
+    Ok(())
+}
+
+// Compile separately so LTO cannot introduce calls to the yet-unrelocated
+// runtime. Different compiler versions may emit libc calls for slice operations.
+// Use the regular entry point whenever we cannot prove this object self-contained.
+fn scalar_entry(dir: &Path) -> Result<()> {
+    let obj = dir.join("probe.o");
+    let status = Command::new(std::env::var_os("RUSTC").ok_or("missing rustc")?)
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "-Cpanic=abort",
+            "-Copt-level=3",
+            "-Crelocation-model=pic",
+            "-Ccodegen-units=1",
+            "src/startup/probe.rs",
+            "-o",
+        ])
+        .arg(&obj)
+        .status()?;
+    if !status.success() {
+        return Err("could not build scalar entry".into());
+    }
+    let defined =
+        Command::new("nm").arg("-u").arg(&obj).output().is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    let relative = Command::new("readelf").env("LC_ALL", "C").arg("-Wr").arg(&obj).output().is_ok_and(|out| {
+        let report = String::from_utf8_lossy(&out.stdout);
+        out.status.success()
+            && report.contains("R_X86_64_PC32")
+            && report
+                .split_ascii_whitespace()
+                .filter(|s| s.starts_with("R_"))
+                .all(|kind| matches!(kind, "R_X86_64_PC32" | "R_X86_64_PLT32"))
+    });
+    if defined && relative {
+        println!("cargo::rustc-cfg=scalar_entry");
+        println!("cargo::rustc-link-arg-bin=pr-ython={}", obj.display());
+        println!("cargo::rustc-link-arg-bin=pr-ython=-Wl,-e,pry_entry");
+    } else {
+        println!("cargo::warning=Cannot verify relocation-free scalar code. Using standard entry.");
+    }
     Ok(())
 }
