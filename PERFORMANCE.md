@@ -14,6 +14,61 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Standard library calls, string lengths and integer sums
+
+The [script benchmark](benchmarks/startup/workloads.py) compares `55802d0`
+with `8c8c2f2` on Linux x86-64, CPU 2, with CPython 3.15.3. Each value is
+the median of 31 fresh processes in randomized order. Times are in **µs**
+from spawning the interpreter through exit and collection. Each script
+passed an output check in automatic mode and with CPython off PATH.
+The [full results](benchmarks/startup/scripts-us.csv) include controls
+for allocation, hashing, imports and a filtered sum.
+
+| Workload | Previous | Updated | CPython |
+|---|---:|---:|---:|
+| Sum 100,000 squares | 4,069.0 | 844.3 | 14,714.0 |
+| Sum 1,000,000 squares | 52,728.5 | 1,153.3 | 87,394.4 |
+| Sum 600,000 products with negative step | 54,487.5 | 1,207.3 | 71,811.3 |
+| Sum 100,000 squares with a filter | 11,091.1 | 11,193.4 | 26,384.5 |
+| 120,000 trimmed lowercase lengths | 13,066.7 | 8,654.3 | 19,867.2 |
+| 30,000 integer square roots | 6,109.4 | 4,773.2 | 18,634.9 |
+| 30,000 path names | 13,407.1 | 10,512.2 | 23,861.5 |
+| 12,000 JSON records | 4,349.0 | 3,963.4 | 25,300.8 |
+
+For a private range iterator, write its element as `start + step*k`.
+If the generator yields an integer polynomial `a + b*k + c*k²`, its
+sum over `0 <= k < n` is
+`n * (6*a + (n-1) * (3*b + c*(2*n-1))) / 6`.
+That follows from the sums of the first `n` indices and their squares.
+The interpreter walks the expression once. With a fixed expression and
+checked 128-bit arithmetic, work is independent of range length. Overflow,
+filters, calls and shared iterators leave the usual iteration path intact.
+
+The standard library now resolves functions with compiler-generated matches.
+The built-in `len` can measure a borrowed trimmed string directly and
+skip case conversion when ASCII guarantees the same length. Unicode
+expansions such as `"ß".upper()` still run the conversion.
+
+[Launch timing](benchmarks/startup/launch-us.csv) uses a separate 801-pair
+run through a `python3` symlink. Printing a string took
+909.9 → 927.3 µs to first output. CPython took
+13,815.6 µs and a write-only assembly program took
+173.3 µs under the same conditions.
+A [second run](benchmarks/startup/launch-reversed-us.csv) swapped the two
+benchmark slots and measured 976.4 → 974.9 µs for the same command.
+Both CSV files label the older binary as `before`. Neither run reached
+the 300 µs target. Absolute times vary with system load.
+
+Reproduce with two release binaries and a real CPython executable.
+
+```sh
+py="$(pr-ython --cpython-path)"
+TMPDIR="$HOME/.cache" "$py" benchmarks/startup/workloads.py "$before" "$after" --rounds 31 > scripts.csv
+TMPDIR="$HOME/.cache" "$py" benchmarks/startup/latency.py "$before" "$after" --rounds 801 > launch.csv
+"$py" benchmarks/startup/summary.py < scripts.csv
+"$py" benchmarks/startup/summary.py < launch.csv
+```
+
 ## Startup and Unicode regex handling in microseconds
 
 These Linux x86-64 measurements compare the installed build at `acec34c`
