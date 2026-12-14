@@ -14,6 +14,64 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Scalar command startup
+
+On Linux x86-64, a static glibc release can evaluate a bounded `-c`
+program before the full runtime relocates. This is a fresh process with
+no resident service, saved output or compilation at invocation time.
+The [startup benchmark](benchmarks/startup/latency.py) compared the
+previous installation at `2f5ac4a` to the new executable on CPU 2 with a
+warm file cache. It timed the first stdout read starting before
+`posix_spawn`. Each row had 801 trials per build, in randomized order.
+
+| Command | Previous median µs | Updated median µs | Updated p95 µs |
+|---|---:|---:|---:|
+| Print a string | 381.4 | 103.3 | 148.2 |
+| Integer assignment and multiplication | 387.2 | 102.9 | 154.8 |
+| Script with argv | 412.2 | 478.0 | 639.0 |
+| Parse JSON | 415.9 | 470.7 | 660.2 |
+
+The [mixed run](benchmarks/startup/scalar-launch-us.csv) put simple
+output below 300 µs, with a median of 109.3 µs through exit. CPython
+3.15.3 took 5,799.8 µs to first output and a write-only assembly program
+took 75.2 µs. Median minor faults for the print command fell from 138 to
+12. The file and JSON workloads slowed by 16% and 13% in that mix.
+In a [separate run](benchmarks/startup/full-launch-us.csv) restricted
+to file and JSON commands, both changed by less than 1% over 601 pairs.
+The difference between the two mixes remains unexplained.
+
+Across [501 varied commands](benchmarks/startup/varied-us.csv), first
+output fell from 407.2 to 114.4 µs for `python` and from 405.0 to
+116.6 µs for `python3`. Each output was checked against CPython.
+After installation, 401 direct launches per alias with the original
+environment took 95.5 and 96.2 µs median for `-c "print('ok')"`.
+Their 95th percentiles were 149.3 and 166.6 µs.
+
+The evaluator uses the guarded specialization idea from
+[TraceMonkey](https://web.stanford.edu/class/cs343/resources/tracemonkey.pdf)
+and [PEP 659](https://peps.python.org/pep-0659/). Here the checks apply
+to the whole command. A small Rust enum separates signed integers, borrowed
+ASCII strings and constants. The evaluator handles up to eight bindings,
+4,096 input bytes and 2,048 output bytes. It checks arithmetic, syntax,
+environment variables, launcher identity and virtual environment paths
+before writing. On a miss the original stack reaches glibc's normal entry
+point, with no output to replay. The build checks the isolated object with
+`nm` and `readelf` and uses the regular entry point if those checks fail.
+Dynamic, cross-compiled and other platform builds keep the regular entry.
+
+To reproduce, supply absolute paths to both release binaries. The second
+benchmark varies arithmetic, variable names and output across 501 commands,
+using both aliases with the caller's environment. Python configuration
+variables or a virtual environment can disable the early path.
+
+```sh
+py="$(pr-ython --cpython-path)"
+TMPDIR="$HOME/.cache" "$py" benchmarks/startup/latency.py "$before" "$after" --rounds 801 > launch.csv
+TMPDIR="$HOME/.cache" "$py" benchmarks/startup/scalars.py "$before" "$after" > varied.csv
+"$py" benchmarks/startup/summary.py < launch.csv
+"$py" benchmarks/startup/summary.py < varied.csv
+```
+
 ## Standard library calls, string lengths and integer sums
 
 The [script benchmark](benchmarks/startup/workloads.py) compares `55802d0`

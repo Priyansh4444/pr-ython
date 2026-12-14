@@ -1,0 +1,11 @@
+workload,engine,runs,first_us,first_p95_us,wall_us
+file,after,801,478.049,639.003,500.577
+file,before,801,412.180,616.533,427.562
+json,after,801,470.712,660.227,491.053
+json,before,801,415.934,620.867,434.712
+literal,after,801,103.286,148.233,109.318
+literal,before,801,381.406,566.336,394.307
+literal,cpython,801,5799.810,6751.637,7101.663
+literal,write_only,801,75.202,111.585,79.211
+math,after,801,102.914,154.756,109.685
+math,before,801,387.223,591.986,403.341

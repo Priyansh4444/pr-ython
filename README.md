@@ -2,7 +2,7 @@
 
 # pr-ython
 
-**A drop-in `python` / `python3` that starts in ~1.4 ms instead of ~17 ms.**
+**A drop-in `python` / `python3` launcher with a native Rust interpreter and CPython fallback.**
 
 ## Why this exists
 
@@ -54,6 +54,12 @@ Reproduce: `pr-ython --native benchmarks/startup/startup.py ~/.bun/bin/bun`.
   library workloads against `python3`.
 
 ### What runs natively
+
+For small `python -c` and `python3 -c` commands, static Linux x86-64
+release builds can run integer arithmetic, assignments and simple prints
+before the full runtime initializes. A fresh process printed a string in
+[103 µs median on the test machine](PERFORMANCE.md#scalar-command-startup).
+Files, imports and more complex expressions use the regular launcher.
 
 The language core (functions, closures, comprehensions, generator
 expressions, exceptions, `with`, f-strings), classes (inheritance, `super()`,
