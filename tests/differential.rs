@@ -336,6 +336,9 @@ fn python3_errors_match_cpython() {
         "import re; re.compile('(')",
         "import a_pr_python_test_package_that_does_not_exist",
         "def nope(\n",
+        "print('never'); __debug__ = 0",
+        "if False:\n    __debug__ = 1",
+        "def bad(__debug__):\n    pass",
         "if True:\nprint('bad indent')\n",
         "import sys; sys.exit(7)",
     ] {

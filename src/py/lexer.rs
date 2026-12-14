@@ -209,6 +209,11 @@ impl<'a> Lexer<'a> {
 
     fn word(&mut self) -> LexResult<()> {
         let word = self.take_while(|c| c.is_alphanumeric() || c == '_');
+        // CPython treats this as a compile-time constant and rejects bindings
+        // even in unreachable code. Defer before any statement can run.
+        if word == "__debug__" {
+            return self.err("__debug__ requires CPython's compile-time checks");
+        }
         let is_prefix =
             word.len() <= 2 && word.bytes().all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'));
         if is_prefix && matches!(self.peek(0), b'"' | b'\'') {
