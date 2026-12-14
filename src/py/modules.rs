@@ -17,10 +17,6 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::OnceLock;
-
-type FunctionGroup = (&'static str, &'static [(&'static str, &'static str)]);
-type Table = HashMap<&'static str, HashMap<&'static str, &'static str>>;
 
 // Static checks and attribute lookup share the registry.
 macro_rules! stdlib {
@@ -32,26 +28,25 @@ macro_rules! stdlib {
             match name { $($module => Some($module),)+ _ => None }
         }
 
-        fn table() -> &'static Table {
-            static TABLE: OnceLock<Table> = OnceLock::new();
-            TABLE.get_or_init(|| {
-                const FUNCTIONS: &[FunctionGroup] = &[$(
-                    ($module, &[$((stringify!($function), concat!($module, ".", stringify!($function)))),*]),
-                )+];
-                FUNCTIONS.iter().filter(|(_, funcs)| !funcs.is_empty())
-                    .map(|(module, funcs)| (*module, funcs.iter().copied().collect())).collect()
-            })
+        fn function_name(module: &str, name: &str) -> Option<&'static str> {
+            match module {
+                $($module => match name {
+                    $(stringify!($function) => Some(concat!($module, ".", stringify!($function))),)*
+                    _ => None,
+                },)+
+                _ => None,
+            }
         }
 
         pub fn has_attr(module: &str, name: &str) -> bool {
-            table().get(module).is_some_and(|t| t.contains_key(name)) || match module {
+            function_name(module, name).is_some() || match module {
                 $($($module => matches!(name, $($($attr)|+)|+),)?)+
                 _ => false,
             }
         }
 
         pub fn module_attr($interp: &Interp, module: &'static str, name: &str) -> R<Value> {
-            if let Some(full) = table().get(module).and_then(|t| t.get(name)) {
+            if let Some(full) = function_name(module, name) {
                 return Ok(Value::Builtin(full));
             }
             match module {
