@@ -2051,6 +2051,31 @@ impl Interp {
         Some(super::strings::trim(text, &name.id, super::builtins::py_isspace))
     }
 
+    /// Exact strings can be measured in place. Case conversion preserves length
+    /// for ASCII; for Unicode the ordinary call handles expansions like ß to SS.
+    fn borrowed_str_len(&self, expr: &Expr, frame: &Frame) -> Option<usize> {
+        if let Expr::Name(name) = expr {
+            let Value::Str(text) = self.direct_slot(name, frame)? else { return None };
+            return Some(super::strindex::shape(text).1);
+        }
+        let Expr::Call(method, args, _) = expr else { return None };
+        let Expr::Attr(receiver, name) = &**method else { return None };
+        if !args.is_empty() {
+            return None;
+        }
+        if !matches!(&*name.id, "lower" | "upper" | "casefold" | "swapcase" | "title" | "capitalize") {
+            return self.trimmed_str(expr, frame).map(super::builtins::char_len);
+        }
+        let text = match &**receiver {
+            Expr::Name(name) => {
+                let Value::Str(text) = self.direct_slot(name, frame)? else { return None };
+                &**text
+            }
+            other => self.trimmed_str(other, frame)?,
+        };
+        text.is_ascii().then_some(text.len())
+    }
+
     fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Expr::Attr(obj, attr) = func {
             let name = &attr.id;
@@ -2108,6 +2133,11 @@ impl Interp {
         }
         let callee = self.eval(func, f)?;
         if let [Arg::Pos(arg)] = args {
+            if matches!(callee, Value::Builtin("len"))
+                && let Some(n) = self.borrowed_str_len(arg, f)
+            {
+                return self.invocation(line, |_| i64::try_from(n).map(Value::Int).map_err(|_| integer_overflow()));
+            }
             let value = match (&callee, arg) {
                 (Value::Builtin("any" | "all"), Expr::Comp(comp)) => self.eval_comp(comp, f, true)?,
                 _ => self.eval(arg, f)?,
