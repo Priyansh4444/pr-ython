@@ -2436,6 +2436,25 @@ impl Interp {
         Some(result)
     }
 
+    /// Sum a pure integer projection over a private range, with k counting from zero.
+    pub(super) fn sum_range_projection(source: &Value, initial: i64) -> Option<R<Value>> {
+        Self::with_generator(source, |comp, cursor| {
+            let Cursor::Simple(Iter::Range(start, end, step)) = *cursor else { return None };
+            let [clause] = comp.fors.as_slice() else { return None };
+            let Expr::Name(target) = &clause.target else { return None };
+            if !clause.ifs.is_empty() || !matches!(target.var.get(), Var::Local(_)) {
+                return None;
+            }
+            let [a, b, c] = quadratic(&comp.elt, target.var.get(), [i128::from(start), i128::from(step), 0])?;
+            let n = range_len(start, end, step);
+            // Sum a + b*k + c*k² for 0 <= k < n. Factor out n/6 to keep division exact.
+            let slope = b.checked_mul(3)?.checked_add(c.checked_mul(n.checked_mul(2)?.checked_sub(1)?)?)?;
+            let scaled = a.checked_mul(6)?.checked_add(slope.checked_mul(n.checked_sub(1)?)?)?;
+            let total = scaled.checked_mul(n)?.checked_div(6)?.checked_add(i128::from(initial))?;
+            Some(i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n))))
+        })
+    }
+
     /// Reduce a constant integer projection over strings without making a Python object per match.
     pub(super) fn sum_string_matches(&mut self, source: &Value, initial: i64) -> Option<R<Value>> {
         Self::with_generator(source, |comp, items| {
@@ -3758,6 +3777,38 @@ fn write_slot(slot: &mut Value, value: Value) {
         *cell.borrow_mut() = value;
     } else {
         *slot = value;
+    }
+}
+
+/// Coefficients in ascending powers of the iteration index. Only the loop variable
+/// and exact integer literals are allowed, so a failed proof cannot run Python code.
+fn quadratic(expr: &Expr, target: Var, index: [i128; 3]) -> Option<[i128; 3]> {
+    let sub = |expr| quadratic(expr, target, index);
+    match expr {
+        Expr::Name(name) if name.var.get() == target => Some(index),
+        Expr::Const(Value::Int(n)) => Some([i128::from(*n), 0, 0]),
+        Expr::Unary(UnaryOp::Neg, arg) => {
+            let [a, b, c] = sub(arg)?;
+            Some([a.checked_neg()?, b.checked_neg()?, c.checked_neg()?])
+        }
+        Expr::Bin(op, left, right) => {
+            let [a0, a1, a2] = sub(left)?;
+            let [b0, b1, b2] = sub(right)?;
+            match op {
+                BinOp::Add => Some([a0.checked_add(b0)?, a1.checked_add(b1)?, a2.checked_add(b2)?]),
+                BinOp::Sub => Some([a0.checked_sub(b0)?, a1.checked_sub(b1)?, a2.checked_sub(b2)?]),
+                BinOp::Pow if [b0, b1, b2] == [2, 0, 0] && a2 == 0 => {
+                    Some([a0.checked_mul(a0)?, a0.checked_mul(a1)?.checked_mul(2)?, a1.checked_mul(a1)?])
+                }
+                BinOp::Mul if (a2 == 0 && b2 == 0) || [a1, a2] == [0, 0] || [b1, b2] == [0, 0] => Some([
+                    a0.checked_mul(b0)?,
+                    a0.checked_mul(b1)?.checked_add(a1.checked_mul(b0)?)?,
+                    a0.checked_mul(b2)?.checked_add(a1.checked_mul(b1)?)?.checked_add(a2.checked_mul(b0)?)?,
+                ]),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
