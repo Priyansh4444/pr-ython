@@ -2,8 +2,11 @@
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
 use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
-use std::collections::{HashMap, HashSet};
+use super::value::Hasher64;
 use std::rc::Rc;
+
+type HashMap<K, V> = std::collections::HashMap<K, V, Hasher64>;
+type HashSet<T> = std::collections::HashSet<T, Hasher64>;
 
 pub struct Resolved {
     pub globals: Vec<Rc<str>>,
@@ -66,12 +69,12 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
     let module_names = ["__name__", "__file__", "__doc__"];
     let mut resolver = Resolver {
         scopes: Vec::new(),
-        globals: HashMap::new(),
+        globals: HashMap::default(),
         global_order: Vec::new(),
         module_bound,
         imports: Vec::new(),
-        attrs: HashSet::new(),
-        user_attrs: HashSet::new(),
+        attrs: HashSet::default(),
+        user_attrs: HashSet::default(),
         has_classes: false,
         has_jit_sites: false,
         loads: Vec::new(),
@@ -402,7 +405,7 @@ impl<'a> Resolver<'a> {
         remaining.sort();
         names.extend(remaining);
 
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for name in names {
             if !globals.contains(&name) && !nonlocals.contains(&name) {
                 let next = slot_index(map.len())?;
@@ -419,7 +422,7 @@ impl<'a> Resolver<'a> {
             self.module_bound.insert(name.clone());
         }
         info.slots.set(slot_index(map.len())?);
-        self.scopes.push(Scope { names: map, info, free: HashMap::new(), globals, nonlocals, kind });
+        self.scopes.push(Scope { names: map, info, free: HashMap::default(), globals, nonlocals, kind });
         Ok(())
     }
 

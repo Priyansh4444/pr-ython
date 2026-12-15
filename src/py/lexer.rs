@@ -34,15 +34,107 @@ pub enum StrTok {
 pub struct Token {
     pub tok: Tok,
     pub line: u32,
+    /// Whether `tok` is a name that Python reserves.
+    pub keyword: bool,
 }
 
 pub type LexResult<T> = Result<T, (u32, String)>;
 
-const OPS: [&str; 47] = [
-    "**=", "//=", ">>=", "<<=", "...", "->", ":=", "**", "//", "<<", ">>", "<=", ">=", "==", "!=", "+=", "-=", "*=",
-    "/=", "%=", "&=", "|=", "^=", "@=", "+", "-", "*", "/", "%", "@", "<", ">", "=", ".", ",", ":", ";", "(", ")", "[",
-    "]", "{", "}", "&", "|", "^", "~",
-];
+pub fn is_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+/// The longest operator these three characters start with.
+#[rustfmt::skip]
+const fn operator_text(start: (u8, u8, u8)) -> Option<&'static str> {
+    Some(match start {
+        (b'*', b'*', b'=') => "**=",
+        (b'/', b'/', b'=') => "//=",
+        (b'>', b'>', b'=') => ">>=",
+        (b'<', b'<', b'=') => "<<=",
+        (b'.', b'.', b'.') => "...",
+        (b'-', b'>', _) => "->",
+        (b':', b'=', _) => ":=",
+        (b'*', b'*', _) => "**",
+        (b'/', b'/', _) => "//",
+        (b'<', b'<', _) => "<<",
+        (b'>', b'>', _) => ">>",
+        (b'<', b'=', _) => "<=",
+        (b'>', b'=', _) => ">=",
+        (b'=', b'=', _) => "==",
+        (b'!', b'=', _) => "!=",
+        (b'+', b'=', _) => "+=",
+        (b'-', b'=', _) => "-=",
+        (b'*', b'=', _) => "*=",
+        (b'/', b'=', _) => "/=",
+        (b'%', b'=', _) => "%=",
+        (b'&', b'=', _) => "&=",
+        (b'|', b'=', _) => "|=",
+        (b'^', b'=', _) => "^=",
+        (b'@', b'=', _) => "@=",
+        (b'+', ..) => "+",
+        (b'-', ..) => "-",
+        (b'*', ..) => "*",
+        (b'/', ..) => "/",
+        (b'%', ..) => "%",
+        (b'@', ..) => "@",
+        (b'<', ..) => "<",
+        (b'>', ..) => ">",
+        (b'=', ..) => "=",
+        (b'.', ..) => ".",
+        (b',', ..) => ",",
+        (b':', ..) => ":",
+        (b';', ..) => ";",
+        (b'(', ..) => "(",
+        (b')', ..) => ")",
+        (b'[', ..) => "[",
+        (b']', ..) => "]",
+        (b'{', ..) => "{",
+        (b'}', ..) => "}",
+        (b'&', ..) => "&",
+        (b'|', ..) => "|",
+        (b'^', ..) => "^",
+        (b'~', ..) => "~",
+        _ => return None,
+    })
+}
 
 pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
     tokenize_with(source, |_| {})
@@ -77,7 +169,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn push(&mut self, tok: Tok) {
-        self.tokens.push(Token { tok, line: self.line });
+        self.tokens.push(Token { tok, line: self.line, keyword: false });
     }
 
     fn peek(&self, offset: usize) -> u8 {
@@ -226,16 +318,16 @@ impl<'a> Lexer<'a> {
             self.names.insert(name.clone());
             name
         };
-        self.push(Tok::Name(name));
+        self.tokens.push(Token { tok: Tok::Name(name), line: self.line, keyword: is_keyword(word) });
         Ok(())
     }
 
     fn operator(&mut self) -> LexResult<()> {
-        let Some(op) = OPS.iter().find(|op| self.rest.starts_with(**op)) else {
+        let Some(op) = operator_text((self.peek(0), self.peek(1), self.peek(2))) else {
             let c = self.rest.chars().next().unwrap_or_default();
             return self.err(format!("invalid character {c:?}"));
         };
-        match *op {
+        match op {
             "(" | "[" | "{" => self.depth = self.depth.saturating_add(1),
             ")" | "]" | "}" => self.depth = self.depth.saturating_sub(1),
             _ => {}
@@ -330,7 +422,7 @@ impl<'a> Lexer<'a> {
         } else {
             StrTok::Text(unescape(body, false, start_line).map_err(|m| (self.line, m))?)
         };
-        self.tokens.push(Token { tok: Tok::Str(tok), line: start_line });
+        self.tokens.push(Token { tok: Tok::Str(tok), line: start_line, keyword: false });
         Ok(())
     }
 
@@ -342,6 +434,12 @@ impl<'a> Lexer<'a> {
     fn string_body(&mut self, quote: u8, quote_len: usize, format: bool) -> LexResult<()> {
         let mut braces = 0usize;
         loop {
+            let plain = |&byte: &u8| match byte {
+                b'\\' | b'\n' => false,
+                b'{' | b'}' | b'"' | b'\'' if format => false,
+                _ => byte != quote,
+            };
+            self.take(self.rest.bytes().take_while(plain).count());
             if self.rest.is_empty() {
                 return self.err("unterminated string literal");
             }

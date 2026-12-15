@@ -6,19 +6,13 @@ use super::ast::{
     ScopeInfo, Stmt, StmtKind, UnaryOp,
 };
 use super::attrs::AttrName;
-use super::lexer::{StrTok, Tok, Token, tokenize, unescape};
+use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, unescape};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
 pub type ParseResult<T> = Result<T, (u32, String)>;
-
-const KEYWORDS: [&str; 35] = [
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
-    "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
-    "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
-];
 
 const AUG_OPS: [(&str, BinOp); 12] = [
     ("+=", BinOp::Add),
@@ -77,8 +71,28 @@ pub fn statement_sites(text: &str) -> Option<(StmtKind, Vec<Site>)> {
     Some((statement, parser.locations?.sites))
 }
 
-fn is_keyword(name: &str) -> bool {
-    KEYWORDS.contains(&name)
+/// How tightly a binary operator binds, and what it does. `**` is read with its operands.
+fn binary_operator(text: &str) -> Option<(u8, BinOp)> {
+    Some(match text {
+        "|" => (0, BinOp::BitOr),
+        "^" => (1, BinOp::BitXor),
+        "&" => (2, BinOp::BitAnd),
+        "<<" => (3, BinOp::LShift),
+        ">>" => (3, BinOp::RShift),
+        "+" => (4, BinOp::Add),
+        "-" => (4, BinOp::Sub),
+        "*" => (5, BinOp::Mul),
+        "//" => (5, BinOp::FloorDiv),
+        "/" => (5, BinOp::Div),
+        "%" => (5, BinOp::Mod),
+        "@" => (5, BinOp::MatMul),
+        _ => return None,
+    })
+}
+
+/// Compares short texts without calling out to `memcmp`, which costs more than they do.
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len() && left.bytes().zip(right.bytes()).all(|(a, b)| a == b)
 }
 
 fn boxed(e: Expr) -> Box<Expr> {
@@ -88,7 +102,7 @@ fn boxed(e: Expr) -> Box<Expr> {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
         let line = tokens.last().map_or(1, |t| t.line);
-        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line }, locations: None }
+        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line, keyword: false }, locations: None }
     }
 
     fn site(&mut self, start: usize, op: usize) {
@@ -153,7 +167,7 @@ impl Parser {
     }
 
     fn at_op(&self, op: &str) -> bool {
-        matches!(self.tok(), Tok::Op(o) if *o == op)
+        matches!(self.tok(), Tok::Op(o) if same(o, op))
     }
 
     fn eat_op(&mut self, op: &str) -> bool {
@@ -165,7 +179,8 @@ impl Parser {
     }
 
     fn at_kw(&self, kw: &str) -> bool {
-        matches!(self.tok(), Tok::Name(n) if &**n == kw)
+        let token = self.token_at(0);
+        token.keyword && matches!(&token.tok, Tok::Name(n) if same(n, kw))
     }
 
     fn eat_kw(&mut self, kw: &str) -> bool {
@@ -178,7 +193,7 @@ impl Parser {
 
     fn ident(&mut self) -> ParseResult<Rc<str>> {
         match self.tok() {
-            Tok::Name(n) if !is_keyword(n) => {
+            Tok::Name(n) if !self.token_at(0).keyword => {
                 let n = n.clone();
                 self.advance(1);
                 Ok(n)
@@ -190,7 +205,7 @@ impl Parser {
     /// A name followed by `op`, as in `x := ...` or `key=value`.
     fn name_before(&self, op: &str) -> Option<Rc<str>> {
         match (self.tok(), &self.token_at(1).tok) {
-            (Tok::Name(n), Tok::Op(o)) if !is_keyword(n) && *o == op => Some(n.clone()),
+            (Tok::Name(n), Tok::Op(o)) if same(o, op) && !self.token_at(0).keyword => Some(n.clone()),
             _ => None,
         }
     }
@@ -730,7 +745,7 @@ impl Parser {
     }
 
     fn star_expr_or_test(&mut self) -> ParseResult<Expr> {
-        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.bitor()?))) } else { self.named_test() }
+        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.binary(0)?))) } else { self.named_test() }
     }
 
     /// Assignment and loop target lists, parsed at bitwise-or precedence.
@@ -741,11 +756,11 @@ impl Parser {
     }
 
     fn target_item(&mut self) -> ParseResult<Expr> {
-        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.bitor()?))) } else { self.bitor() }
+        if self.eat_op("*") { Ok(Expr::Starred(boxed(self.binary(0)?))) } else { self.binary(0) }
     }
 
     fn target(&mut self) -> ParseResult<Expr> {
-        let expr = self.bitor()?;
+        let expr = self.binary(0)?;
         self.check(&expr, true)?;
         Ok(expr)
     }
@@ -815,10 +830,10 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> ParseResult<Expr> {
-        let left = self.bitor()?;
+        let left = self.binary(0)?;
         let mut ops = Vec::new();
         while let Some(op) = self.comparison_op() {
-            ops.push((op, self.bitor()?));
+            ops.push((op, self.binary(0)?));
         }
         if ops.is_empty() {
             return Ok(left);
@@ -845,43 +860,20 @@ impl Parser {
         Ok(Expr::Compare(boxed(left), ops))
     }
 
-    fn binary_level(&mut self, ops: &[(&str, BinOp)], next: fn(&mut Self) -> ParseResult<Expr>) -> ParseResult<Expr> {
+    /// An expression of binary operators that bind at least as tightly as `least`.
+    fn binary(&mut self, least: u8) -> ParseResult<Expr> {
         let start = self.pos;
-        let mut left = next(self)?;
-        while let Some((_, op)) = ops.iter().find(|(text, _)| self.at_op(text)) {
+        let mut left = self.factor()?;
+        while let Tok::Op(text) = self.tok()
+            && let Some((level, op)) = binary_operator(text)
+            && level >= least
+        {
             let operator = self.pos;
             self.advance(1);
-            left = Expr::Bin(*op, boxed(left), boxed(next(self)?));
+            left = Expr::Bin(op, boxed(left), boxed(self.binary(level.saturating_add(1))?));
             self.site(start, operator);
         }
         Ok(left)
-    }
-
-    fn bitor(&mut self) -> ParseResult<Expr> {
-        self.binary_level(&[("|", BinOp::BitOr)], Self::bitxor)
-    }
-
-    fn bitxor(&mut self) -> ParseResult<Expr> {
-        self.binary_level(&[("^", BinOp::BitXor)], Self::bitand)
-    }
-
-    fn bitand(&mut self) -> ParseResult<Expr> {
-        self.binary_level(&[("&", BinOp::BitAnd)], Self::shift)
-    }
-
-    fn shift(&mut self) -> ParseResult<Expr> {
-        self.binary_level(&[("<<", BinOp::LShift), (">>", BinOp::RShift)], Self::arith)
-    }
-
-    fn arith(&mut self) -> ParseResult<Expr> {
-        self.binary_level(&[("+", BinOp::Add), ("-", BinOp::Sub)], Self::term)
-    }
-
-    fn term(&mut self) -> ParseResult<Expr> {
-        self.binary_level(
-            &[("*", BinOp::Mul), ("//", BinOp::FloorDiv), ("/", BinOp::Div), ("%", BinOp::Mod), ("@", BinOp::MatMul)],
-            Self::factor,
-        )
     }
 
     fn factor(&mut self) -> ParseResult<Expr> {
@@ -995,11 +987,13 @@ impl Parser {
     }
 
     fn atom(&mut self) -> ParseResult<Expr> {
+        if let Tok::Str(_) = self.tok() {
+            return self.strings();
+        }
         let expr = match self.tok().clone() {
             Tok::Int(v) => Expr::Const(Value::Int(v)),
             Tok::BigInt(v) => Expr::Const(Value::BigInt(v)),
             Tok::Float(v) => Expr::Const(Value::Float(v)),
-            Tok::Str(_) => return self.strings(),
             Tok::Name(n) => match &*n {
                 "None" => Expr::Const(Value::None),
                 "True" => Expr::Const(Value::Bool(true)),
@@ -1084,7 +1078,7 @@ impl Parser {
             return Ok(Expr::Dict(Vec::new()));
         }
         if self.eat_op("**") {
-            let first = self.bitor()?;
+            let first = self.binary(0)?;
             return self.dict_rest(None, first);
         }
         let first = self.star_expr_or_test()?;
@@ -1116,7 +1110,7 @@ impl Parser {
         let mut items = vec![(key, value)];
         while self.eat_op(",") && !self.at_op("}") {
             if self.eat_op("**") {
-                items.push((None, self.bitor()?));
+                items.push((None, self.binary(0)?));
             } else {
                 let key = self.test()?;
                 self.expect_op(":")?;
