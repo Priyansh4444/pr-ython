@@ -14,6 +14,28 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Fixed address and text-sized regexes
+
+Every script starts through the full runtime except the bounded commands of
+the next section. On x86-64 Linux that start no longer relocates anything:
+the executable has a fixed address, as the CPython builds it stands in for
+do, and skips GCC's registration of unwind tables. `\w`, `\d` and `\s` now
+compile to ASCII sets unless the text searched holds other characters, and
+`re.match` no longer compiles a second, unanchored matcher.
+
+Median µs to first output on an Intel Core Ultra 7 255H, CPU 2, warm cache,
+400 to 500 randomized rounds:
+
+| Command | Before | After |
+|---|---:|---:|
+| Parse JSON with `-c` | 304 | 247 |
+| Script with argv | 305 | 246 |
+| 14-line script using json, re, Counter and f-strings | 1,318 | 517 |
+| Print a string (scalar path, unchanged) | 79 | 80 |
+
+`LD_LIBRARY_PATH` no longer turns the scalar path off. The static executable
+never reads it, and scripts and CPython hand-offs still see it.
+
 ## Scalar command startup
 
 On Linux x86-64, a static glibc release can evaluate a bounded `-c`

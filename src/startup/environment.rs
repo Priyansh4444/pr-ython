@@ -10,7 +10,9 @@ pub fn eligible<'a>(launcher: &[u8], env: impl Iterator<Item = &'a [u8]>, buf: &
             || entry.starts_with(b"PR_YTHON")
             || entry.starts_with(b"VIRTUAL_ENV=")
             || entry.starts_with(b"CONDA_PREFIX=")
-            || entry.starts_with(b"LD_")
+            // A static executable uses no dynamic library lookup for scalar commands.
+            // Keep the environment intact for the normal entry and CPython fallback.
+            || entry.strip_prefix(b"LD_").is_some_and(|name| !name.starts_with(b"LIBRARY_PATH="))
             || entry.starts_with(b"GLIBC_TUNABLES=")
         {
             return false;

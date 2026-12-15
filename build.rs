@@ -18,12 +18,18 @@ fn main() -> Result<()> {
     println!("cargo::rustc-check-cfg=cfg(scalar_entry)");
     println!("cargo::rerun-if-changed=src/startup");
     let target = std::env::var("TARGET")?;
-    if target == "x86_64-unknown-linux-gnu"
-        && target == std::env::var("HOST")?
-        && std::env::var("PROFILE")? == "release"
-        && std::env::var("CARGO_CFG_TARGET_FEATURE")?.split(',').any(|f| f == "crt-static")
-    {
-        scalar_entry(&dir)?;
+    let glibc_static = std::env::var("CARGO_CFG_TARGET_FEATURE")?.split(',').any(|f| f == "crt-static");
+    if target == "x86_64-unknown-linux-gnu" && glibc_static {
+        // GCC's startup object for static executables registers the unwind tables, which reads
+        // every entry of them: about a million instructions on each launch. Unwinding finds the
+        // tables through the program headers, so leave the registration out.
+        println!(
+            "cargo::rustc-link-arg-bin=pr-ython=-Wl,--wrap=__register_frame_info,--wrap=__deregister_frame_info,\
+             --defsym=__wrap___register_frame_info=0,--defsym=__wrap___deregister_frame_info=0"
+        );
+        if target == std::env::var("HOST")? && std::env::var("PROFILE")? == "release" {
+            scalar_entry(&dir)?;
+        }
     }
     // Python words contain letters, numbers and underscore. None of these
     // are regex metacharacters, so their range endpoints can be emitted as-is.
