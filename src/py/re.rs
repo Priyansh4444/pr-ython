@@ -4,6 +4,7 @@ use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::value::{ExcKind, Key, Map, Value};
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::str::Chars;
@@ -15,8 +16,47 @@ pub const UNICODE: i64 = 32;
 pub const VERBOSE: i64 = 64;
 pub const ASCII: i64 = 256;
 
+/// The characters that `\w`, `\d`, `\s` and their relatives stand for, chosen by the text to be
+/// searched. A full Unicode class is most of the cost of compiling a pattern, and nearly all text
+/// is ASCII.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Classes {
+    /// For ASCII text, where the rest of Unicode cannot occur.
+    Ascii,
+    /// The regex engine's own Unicode classes.
+    Engine,
+    /// `CPython`'s word characters, for text with characters the engine disagrees about.
+    Python,
+}
+
+impl Classes {
+    const fn word(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ascii => ("[0-9A-Za-z_]", "[^0-9A-Za-z_]"),
+            Self::Engine => ("\\w", "\\W"),
+            Self::Python => (WORD, NON_WORD),
+        }
+    }
+
+    /// What `\w`, `\W`, `\d`, `\D`, `\s` or `\S` matches.
+    const fn escape(self, letter: char) -> &'static str {
+        match (letter, self) {
+            ('w', _) => self.word().0,
+            ('W', _) => self.word().1,
+            ('d', Self::Ascii) => "[0-9]",
+            ('D', Self::Ascii) => "[^0-9]",
+            ('d', _) => "\\d",
+            ('D', _) => "\\D",
+            ('s', Self::Ascii) => "[\\t-\\r\\x1c-\\x20]",
+            (_, Self::Ascii) => "[^\\t-\\r\\x1c-\\x20]",
+            ('s', _) => "[\\s\\x1c-\\x1f]",
+            _ => "[^\\s\\x1c-\\x1f]",
+        }
+    }
+}
+
 /// Translate Python regex syntax to fancy-regex syntax, or report it as unsupported.
-fn translate(src: &str, flags: i64, python_words: bool) -> Result<String, String> {
+fn translate(src: &str, flags: i64, classes: Classes) -> Result<String, String> {
     let mut out = String::with_capacity(src.len().saturating_add(16));
     let mut prefix = String::new();
     for (flag, letter) in [(IGNORECASE, 'i'), (MULTILINE, 'm'), (DOTALL, 's')] {
@@ -43,7 +83,7 @@ fn translate(src: &str, flags: i64, python_words: bool) -> Result<String, String
             c
         })?;
         match c {
-            '[' => character_class(&mut chars, &mut out, python_words)?,
+            '[' => character_class(&mut chars, &mut out, classes)?,
             '\\' => {
                 let mut ahead = chars.as_str().chars();
                 if let Some(number @ 1..) = ahead.next().and_then(|c| c.to_digit(10)) {
@@ -52,7 +92,7 @@ fn translate(src: &str, flags: i64, python_words: bool) -> Result<String, String
                     }
                     groups.refer(|group| group.number == number)?;
                 }
-                pattern_escape(&mut chars, &mut out, false, python_words)?;
+                pattern_escape(&mut chars, &mut out, false, classes)?;
             }
             '$' => out.push_str(if multiline { "(?:$)" } else { "(?=\\n?\\z)" }),
             '{' => {
@@ -196,7 +236,21 @@ fn repeat_bounds(rest: &str) -> Option<(&str, &str)> {
     (!matches!(bounds, "" | ",")).then_some((bounds, tail))
 }
 
-fn character_class(chars: &mut Chars<'_>, out: &mut String, python_words: bool) -> Result<(), String> {
+/// Where a character class is in reading a range such as `a-z`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Range {
+    Closed,
+    /// After a character that a `-` would make the start of a range.
+    Start,
+    /// After that `-`.
+    Open,
+}
+
+fn character_class(chars: &mut Chars<'_>, out: &mut String, classes: Classes) -> Result<(), String> {
+    // `CPython` warns about what may one day be set operations.
+    if chars.as_str().starts_with('[') {
+        return Err("possible nested set".into());
+    }
     out.push('[');
     if chars.as_str().starts_with('^') {
         chars.next();
@@ -207,15 +261,40 @@ fn character_class(chars: &mut Chars<'_>, out: &mut String, python_words: bool) 
         out.push_str("\\]");
     }
     let mut first = true;
+    let mut range = Range::Closed;
     while let Some(c) = chars.next() {
+        let doubled = match range {
+            Range::Open => c == '-',
+            Range::Start if c == '-' => false,
+            _ => !first && matches!(c, '-' | '&' | '~' | '|') && chars.as_str().starts_with(c),
+        };
+        if doubled {
+            return Err("possible set operation".into());
+        }
+        let many = c == '\\' && chars.as_str().starts_with(['w', 'W', 'd', 'D', 's', 'S']);
+        range = match range {
+            // A range cannot start or end with a class of characters.
+            Range::Open if many => return Err("character range with a class".into()),
+            Range::Start if c == '-' => Range::Open,
+            Range::Open => Range::Closed,
+            _ if many => {
+                let mut rest = chars.as_str().chars().skip(1);
+                if rest.next() == Some('-') && rest.next() != Some(']') {
+                    return Err("character range with a class".into());
+                }
+                Range::Closed
+            }
+            _ => Range::Start,
+        };
         match c {
             ']' if !first => {
                 out.push(']');
                 return Ok(());
             }
-            '\\' => pattern_escape(chars, out, true, python_words)?,
+            '\\' => pattern_escape(chars, out, true, classes)?,
             '[' | '&' | '~' => push_escape(out, c),
-            '-' if chars.as_str().starts_with('-') => push_escape(out, c),
+            // A `-` that does not make a range.
+            '-' if range != Range::Open || chars.as_str().starts_with(']') => push_escape(out, c),
             other => out.push(other),
         }
         first = false;
@@ -228,10 +307,10 @@ fn push_escape(out: &mut String, c: char) {
     out.push(c);
 }
 
-fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, python_words: bool) -> Result<(), String> {
+fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, classes: Classes) -> Result<(), String> {
     // One boundary can expand to four complete Unicode classes. Bound this
     // before compiling the matcher, including escapes inside character sets.
-    if python_words && out.len() >= 1 << 20 {
+    if classes == Classes::Python && out.len() >= 1 << 20 {
         return Err("expanded Unicode word pattern exceeds 1 MiB".into());
     }
     let c = chars.next().ok_or("trailing backslash")?;
@@ -239,24 +318,20 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, pytho
         'f' => out.push_str("\\x0c"),
         'v' => out.push_str("\\x0b"),
         'a' => out.push_str("\\x07"),
-        's' => out.push_str(if in_class { "\\s\\x1c-\\x1f" } else { "[\\s\\x1c-\\x1f]" }),
-        'S' if in_class => return Err("\\S inside a class".into()),
         'b' if in_class => out.push_str("\\x08"),
         'x' | 'u' | 'U' | '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
         'Z' if !in_class => out.push_str("\\z"),
-        'S' => out.push_str("[^\\s\\x1c-\\x1f]"),
         '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
             return Err("multi-digit backreference".into());
         }
-        'w' if python_words => out.push_str(WORD),
-        'W' if python_words => out.push_str(NON_WORD),
-        'b' | 'B' if python_words && !in_class => {
+        'w' | 'W' | 'd' | 'D' | 's' | 'S' => out.push_str(classes.escape(c)),
+        'b' | 'B' if classes == Classes::Python && !in_class => {
             // The two sides must disagree for \b and agree for \B.
             let (right, other) = if c == 'b' { ('!', '=') } else { ('=', '!') };
             write!(out, "(?:(?<={WORD})(?{right}{WORD})|(?<!{WORD})(?{other}{WORD}))")
                 .map_err(|_| "cannot write word boundary")?;
         }
-        'd' | 'w' | 'D' | 'W' | 'n' | 't' | 'r' => push_escape(out, c),
+        'n' | 't' | 'r' => push_escape(out, c),
         'b' | 'B' | 'A' | '1'..='9' if !in_class => push_escape(out, c),
         'x' | 'u' | 'U' | '0' | 'N' => return Err(format!("escape \\{c}")),
         c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
@@ -271,9 +346,10 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, pytho
     Ok(())
 }
 
-pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64) -> R<Rc<Pattern>> {
+/// `anchor` is the way the pattern is about to be matched, as in `Matcher::new`.
+pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
     match pattern {
-        Value::Str(source) => cached_pattern(interp, source, flags, None, false),
+        Value::Str(source) => cached_pattern(interp, source, flags, anchor),
         Value::Obj(obj) if let Obj::Pattern(p) = &**obj => {
             if flags != 0 {
                 return Err(Interp::exc(ExcKind::ValueError, "cannot process flags argument with a compiled pattern"));
@@ -295,7 +371,17 @@ fn python_word_classes_are_selective_and_bounded() {
     assert!(!needs_python_words(r"\d+", "²"));
     assert!(needs_python_words(r"\b\w+", "²"));
     assert!(needs_python_words(r"[\W]", "x\u{301}"));
-    assert!(translate(&r"\b".repeat(256), 0, true).is_err());
+    assert!(translate(&r"\b".repeat(256), 0, Classes::Python).is_err());
+}
+
+#[test]
+fn sets_cpython_rejects_or_warns_about_are_declined() {
+    for source in [r"[\s-z]", r"[\w-a]", r"[a-\d]", "[[a]", "[a&&b]", "[|a||b]", "[+--]", "[a-z--x]"] {
+        assert!(translate(source, 0, Classes::Ascii).is_err(), "{source}");
+    }
+    for source in [r"[\w-]", r"[-\w]", "[a-]", "[^[]", "[--a]", r"[\[\]]", "[a-z-]", r"[\S\n]"] {
+        assert!(translate(source, 0, Classes::Ascii).is_ok(), "{source}");
+    }
 }
 
 fn needs_python_words(source: &str, text: &str) -> bool {
@@ -305,49 +391,60 @@ fn needs_python_words(source: &str, text: &str) -> bool {
     text.chars().any(|c| !c.is_ascii() && WORD_DIFF.binary_search_by(|&(lo, hi)| c.clamp(lo, hi).cmp(&c)).is_ok())
 }
 
-/// Choose once per subject so ordinary Unicode text keeps the linear engine.
-fn for_text(interp: &mut Interp, p: &Rc<Pattern>, text: &str, anchor: Option<bool>) -> R<Rc<Pattern>> {
+/// The matcher for `text`, compiled the first time a pattern is used in this way on this kind of
+/// text.
+fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
     let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
-    let python_words = needs_python_words(source, text);
+    let classes = if !p.classes || text.is_ascii() {
+        Classes::Ascii
+    } else if needs_python_words(source, text) {
+        Classes::Python
+    } else {
+        Classes::Engine
+    };
     // U+0345 is a combining mark whose simple fold is a Greek letter.
     // Folding the generated class would make it a word character.
-    if python_words && text.contains('\u{345}') {
+    if classes == Classes::Python && text.contains('\u{345}') {
         let mut inline = String::new();
         let _ = leading_flags(source, &mut inline).map_err(Ex::Unsupported)?;
         if p.flags & IGNORECASE != 0 || inline.contains('i') {
             return unsupported("case-folded Unicode word class");
         }
     }
-    if anchor.is_none() && !python_words {
-        return Ok(p.clone());
+    let key = (classes, anchor);
+    if let Some((_, matcher)) = p.matchers.borrow().iter().find(|(made, _)| *made == key) {
+        return Ok(matcher.clone());
     }
-    cached_pattern(interp, source, p.flags, anchor, python_words)
+    let matcher = Rc::new(compile_source(source, p.flags, classes, anchor)?);
+    p.matchers.borrow_mut().push((key, matcher.clone()));
+    Ok(matcher)
 }
 
-fn cached_pattern(
-    interp: &mut Interp,
-    source: &Rc<str>,
-    flags: i64,
-    anchor: Option<bool>,
-    python_words: bool,
-) -> R<Rc<Pattern>> {
+fn compile_source(source: &str, flags: i64, classes: Classes, anchor: Option<bool>) -> R<Matcher> {
+    let translated = translate(source, flags, classes).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
+    let prefix = if anchor.is_none() { literal_prefix(source, flags) } else { None };
+    Matcher::new(&translated, anchor, prefix.as_deref())
+}
+
+fn cached_pattern(interp: &mut Interp, source: &Rc<str>, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
     if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE) != 0 {
         return unsupported("regex flags");
     }
-    let cache_flags = anchor.map_or(flags, |full| flags | if full { 1 << 41 } else { 1 << 40 });
-    let key = (source.clone(), cache_flags | if python_words { 1 << 42 } else { 0 });
+    let key = (source.clone(), flags);
     if let Some(pattern) = interp.regex_cache.get(&key) {
         return Ok(pattern.clone());
     }
     if flags & IGNORECASE != 0 && !source.is_ascii() {
         return unsupported("case-insensitive non-ASCII pattern");
     }
-
-    let translated = translate(source, flags, python_words).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
-    let prefix = if anchor.is_none() { literal_prefix(source, flags) } else { None };
-    let matcher = Matcher::new(&translated, anchor, prefix.as_deref())?;
-    let group_names = matcher.group_names();
-    let pattern = Rc::new(Pattern { source: Value::Str(source.clone()), flags: flags | UNICODE, matcher, group_names });
+    let matcher = compile_source(source, flags, Classes::Ascii, anchor)?;
+    let pattern = Rc::new(Pattern {
+        source: Value::Str(source.clone()),
+        flags: flags | UNICODE,
+        group_names: matcher.group_names(),
+        classes: source.contains('\\'),
+        matchers: RefCell::new(vec![((Classes::Ascii, anchor), Rc::new(matcher))]),
+    });
     interp.regex_cache.insert(key, pattern.clone());
     Ok(pattern)
 }
@@ -557,8 +654,8 @@ fn at(regex: &fancy_regex::Regex, text: &str, start: usize) -> R<Option<Spans>> 
     Ok(if groups.pop().flatten().is_some() { None } else { Some(groups) })
 }
 
-fn capture_match(pattern: &Rc<Pattern>, text: &Rc<str>, start: usize) -> R<Option<MatchObj>> {
-    let found = pattern.matcher.find(text, start)?;
+fn capture_match(pattern: &Rc<Pattern>, matcher: &Matcher, text: &Rc<str>, start: usize) -> R<Option<MatchObj>> {
+    let found = matcher.find(text, start)?;
     Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone() }))
 }
 
@@ -592,6 +689,7 @@ fn empty_retry_safe(pattern: &Pattern) -> bool {
 #[derive(Debug)]
 pub struct Scan {
     pattern: Rc<Pattern>,
+    matcher: Rc<Matcher>,
     text: Rc<str>,
     pos: usize,
     must_advance: bool,
@@ -599,13 +697,14 @@ pub struct Scan {
 }
 
 impl Scan {
-    const fn new(pattern: Rc<Pattern>, text: Rc<str>) -> Self {
-        Self { pattern, text, pos: 0, must_advance: false, done: false }
+    fn new(pattern: Rc<Pattern>, text: Rc<str>) -> R<Self> {
+        let matcher = for_text(&pattern, &text, None)?;
+        Ok(Self { pattern, matcher, text, pos: 0, must_advance: false, done: false })
     }
 
     pub fn next_match(&mut self) -> R<Option<MatchObj>> {
         while !self.done {
-            let Some(m) = capture_match(&self.pattern, &self.text, self.pos)? else { break };
+            let Some(m) = capture_match(&self.pattern, &self.matcher, &self.text, self.pos)? else { break };
             let (start, end) = whole_match(&m)?;
             if self.must_advance && start == self.pos && end == self.pos {
                 if !empty_retry_safe(&self.pattern) {
@@ -636,7 +735,7 @@ fn all_matches<T>(
     mut map: impl FnMut(MatchObj) -> T,
 ) -> R<Vec<T>> {
     let mut out = Vec::new();
-    let mut scan = Scan::new(pattern.clone(), text.clone());
+    let mut scan = Scan::new(pattern.clone(), text.clone())?;
     while limit == 0 || out.len() < limit {
         let Some(m) = scan.next_match()? else { break };
         out.push(map(m));
@@ -670,7 +769,7 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             let flags = int_arg(args.get(1).cloned().or_else(|| take_kw(&mut kw, "flags")), "flags")?;
             no_kw(&kw, name)?;
             arity(&args, 1, 2, name)?;
-            let p = compile(interp, args.first().ok_or_else(missing_argument)?, flags)?;
+            let p = compile(interp, args.first().ok_or_else(missing_argument)?, flags, None)?;
             Ok(Value::Obj(Rc::new(Obj::Pattern(p))))
         }
         "escape" => {
@@ -712,7 +811,12 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             let Some(pattern) = args.next() else {
                 return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() missing required argument")));
             };
-            let p = compile(interp, &pattern, flags)?;
+            let anchor = match name {
+                "match" => Some(false),
+                "fullmatch" => Some(true),
+                _ => None,
+            };
+            let p = compile(interp, &pattern, flags, anchor)?;
             pattern_method(interp, &p, name, args.collect(), kw)
         }
     }
@@ -733,8 +837,8 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             let string = string.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "missing string"))?;
             let text = text_arg(&string)?;
             let anchor = (name != "search").then_some(name == "fullmatch");
-            let pattern = for_text(interp, p, &text, anchor)?;
-            let found = capture_match(&pattern, &text, 0)?;
+            let matcher = for_text(p, &text, anchor)?;
+            let found = capture_match(p, &matcher, &text, 0)?;
             Ok(found.map_or(Value::None, make_match))
         }
         "findall" | "finditer" => {
@@ -743,11 +847,10 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
                 return unsupported(format!("{name} pos"));
             }
             let text = text_arg(&string.unwrap_or(Value::None))?;
-            let p = &for_text(interp, p, &text, None)?;
             if name == "finditer" {
                 // Lazily, as CPython does, when no later match can be unsupported.
                 if empty_retry_safe(p) {
-                    let scan = Box::new(Scan::new(p.clone(), text));
+                    let scan = Box::new(Scan::new(p.clone(), text)?);
                     return Ok(Interp::make_iter(super::interp::Iter::Regex(scan)));
                 }
                 let items = all_matches(p, &text, 0, make_match)?;
@@ -766,7 +869,6 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             let limit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
             no_kw(&kw, name)?;
             let text = text_arg(&string.unwrap_or(Value::None))?;
-            let p = &for_text(interp, p, &text, None)?;
             let limit = int_arg(limit, "maxsplit")?;
             if limit < 0 {
                 return Ok(Value::list(vec![Value::Str(text)]));
@@ -807,7 +909,6 @@ fn substitute(
     // A count of 0 replaces every match; a negative count replaces none.
     let limit = usize::try_from(int_arg(count, "count")?).ok();
     let text = text_arg(&string)?;
-    let p = &for_text(interp, p, &text, None)?;
     let template = match &repl {
         Value::Str(r) => Some(parse_template(p, r)?),
         Value::Bytes(_) => return unsupported("bytes replacement"),

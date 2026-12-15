@@ -514,7 +514,7 @@ impl Value {
             (Self::ExcType(a), Self::ExcType(b)) => a == b,
             (Self::Module(a), Self::Module(b)) | (Self::Builtin(a), Self::Builtin(b)) => a == b,
             (Self::Exc(a), Self::Exc(b)) => Rc::ptr_eq(a, b),
-            (Self::Obj(a), Self::Obj(b)) => Rc::ptr_eq(a, b),
+            (Self::Obj(a), Self::Obj(b)) => super::objects::same(a, b),
             (Self::Iter(a), Self::Iter(b)) => Rc::ptr_eq(a, b),
             (Self::Class(a), Self::Class(b)) => Rc::ptr_eq(a, b),
             (Self::Instance(a), Self::Instance(b)) => Rc::ptr_eq(a, b),

@@ -74,11 +74,16 @@ pub struct FileObj {
     pub closed: bool,
 }
 
+pub type Compiled = ((super::re::Classes, Option<bool>), Rc<super::re::Matcher>);
+
 #[derive(Debug)]
 pub struct Pattern {
     pub source: Value,
     pub flags: i64,
-    pub matcher: super::re::Matcher,
+    /// Whether the pattern may hold a class such as `\w`, which depends on the text.
+    pub classes: bool,
+    /// The pattern compiled for each kind of text and way of matching it was used with.
+    pub matchers: RefCell<Vec<Compiled>>,
     pub group_names: Vec<Option<Rc<str>>>,
 }
 
@@ -179,6 +184,7 @@ impl Obj {
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
         match self {
+            Self::Pattern(p) => state.write_usize(Rc::as_ptr(p).addr()),
             Self::Path(p) => {
                 state.write_u8(11);
                 p.hash(state);
@@ -309,8 +315,13 @@ fn flag_names(flags: i64) -> String {
         .join("|re.")
 }
 
+/// Whether two values are one object. Compiled patterns are shared by the regex cache.
+pub fn same(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
+    Rc::ptr_eq(a, b) || matches!((&**a, &**b), (Obj::Pattern(a), Obj::Pattern(b)) if Rc::ptr_eq(a, b))
+}
+
 pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
-    if Rc::ptr_eq(a, b) {
+    if same(a, b) {
         return true;
     }
     match (&**a, &**b) {
