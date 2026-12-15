@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "linux", not(test)), no_main)]
 
+mod alloc;
 mod py;
 mod replay;
 mod warm;
@@ -46,6 +47,9 @@ core::arch::global_asm!(
     ".size pry_entry, .-pry_entry",
     ".popsection",
 );
+
+#[global_allocator]
+static ALLOCATOR: alloc::Allocator = alloc::Allocator;
 
 /// Largest script or stdin program the native runtime accepts.
 const SOURCE_LIMIT: u64 = 8 << 20;

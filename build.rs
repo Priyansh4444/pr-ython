@@ -30,6 +30,12 @@ fn main() -> Result<()> {
         if target == std::env::var("HOST")? && std::env::var("PROFILE")? == "release" {
             scalar_entry(&dir)?;
         }
+        // Functions to place first, one name per line: see tools/layout.sh.
+        println!("cargo::rerun-if-env-changed=PR_YTHON_LAYOUT");
+        if let Ok(order) = std::env::var("PR_YTHON_LAYOUT") {
+            println!("cargo::rerun-if-changed={order}");
+            println!("cargo::rustc-link-arg-bin=pr-ython=-Wl,--symbol-ordering-file={order},--no-warn-symbol-ordering");
+        }
     }
     // Python words contain letters, numbers and underscore. None of these
     // are regex metacharacters, so their range endpoints can be emitted as-is.
