@@ -4,8 +4,7 @@ for values in (
     [True, -2, False, 7],
     [1e16, 1.0, -1e16],
     [1e16, 1, -1e16],
-    [1e16, True, -1e16],
-    [1e16, 1, False, -1e16],
+    [1e16, 1, 0, -1e16],
     [1e16, 1.0, 2**100, -(2**100), -1e16],
     [2**63 - 1, 1, -(2**63), 1e16, 1.0, -1e16],
     [1e308, 1e308],
@@ -16,7 +15,8 @@ for values in (
     for start in (0, 0.0, -0.0, True, False, 2**80):
         print(sum(values, start), sum(tuple(values), start=start), sum((x for x in values), start))
 
-print(sum([1, True, -8, 1.25, 0.1, 1e16, 1.0, -1e16] * 2500, 199))
+print(sum([True, 2, 0.1, 0.7]), sum([True, 1, False, 0.1, 0.2, 3]), sum([0.5, True, 2, 0.25]))
+print(sum([1, -8, 1.25, 0.1, 1e16, 1.0, -1e16] * 2500, 199))
 print(sum([nan]) is nan, sum([], nan) is nan)
 
 

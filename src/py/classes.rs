@@ -7,10 +7,11 @@ use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
 use super::objects::Obj;
 use super::value::{
-    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Instance, Key, Map,
-    TypeKind, Value, intern_type_name, is_hashable, repr_separator,
+    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Hasher64, Instance, Key,
+    Map, TypeKind, Value, intern_type_name, repr_separator,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// Special methods whose semantics the runtime does not model.
@@ -1051,44 +1052,86 @@ pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
     }
 }
 
-/// `functools.lru_cache` / cache.
+/// What a function wrapped by `functools.lru_cache` has returned.
+#[derive(Debug, Default)]
+pub struct Memo {
+    results: indexmap::IndexMap<Key, (Value, u64), Hasher64>,
+    /// Every use of a bounded cache in order, including uses since superseded by later ones of
+    /// the same arguments: the number in `results` tells which is current.
+    uses: VecDeque<(u64, Key)>,
+    clock: u64,
+}
+
+impl Memo {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn get(&mut self, key: &Key, bounded: bool) -> Option<Value> {
+        let (value, used) = self.results.get_mut(key)?;
+        let value = value.clone();
+        if bounded {
+            self.clock = self.clock.wrapping_add(1);
+            *used = self.clock;
+            self.uses.push_back((self.clock, key.clone()));
+            if self.uses.len() > self.results.len().saturating_mul(2).saturating_add(64) {
+                let results = &self.results;
+                self.uses.retain(|(at, key)| results.get(key).is_some_and(|(_, used)| used == at));
+            }
+        }
+        Some(value)
+    }
+
+    fn insert(&mut self, key: Key, value: Value, limit: Option<usize>) {
+        let Some(limit) = limit else {
+            self.results.insert(key, (value, 0));
+            return;
+        };
+        // The function called itself with the same arguments. CPython keeps the first result.
+        if self.results.contains_key(&key) {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.uses.push_back((self.clock, key.clone()));
+        self.results.insert(key, (value, self.clock));
+        while self.results.len() > limit
+            && let Some((at, oldest)) = self.uses.pop_front()
+        {
+            if self.results.get(&oldest).is_some_and(|(_, used)| *used == at) {
+                self.results.swap_remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The key `CPython` files a call under: a lone string or integer itself, else the tuple of
+/// arguments. So `f(1)` and `f(1.0)` are separate calls, though `f(1.0)` and `f(True)` are one.
+fn memo_key(args: &[Value]) -> R<Key> {
+    let key = match args {
+        [only @ (Value::Str(_) | Value::Int(_) | Value::BigInt(_))] => only.clone(),
+        _ => Value::Tuple(Rc::from(args)),
+    };
+    Key::new(key).map_err(|_| Interp::exc_inexact(ExcKind::TypeError, "unhashable argument to a cached function"))
+}
+
 pub fn cached_call(
     interp: &mut Interp,
     func: &Value,
-    cache: &RefCell<indexmap::IndexMap<Key, Value>>,
-    maxsize: Option<usize>,
+    memo: &RefCell<Memo>,
+    limit: Option<usize>,
     args: Vec<Value>,
     kw: Kw,
 ) -> R<Value> {
     if kw.into_iter().next().is_some() {
         return unsupported("keyword arguments to a cached function");
     }
-    let key = Value::tuple(args.clone());
-    if !is_hashable(&key) {
-        return Err(Interp::exc_inexact(ExcKind::TypeError, "unhashable argument to a cached function"));
-    }
-    let key = Interp::key(key)?;
-    {
-        let mut c = cache.borrow_mut();
-        if let Some((index, _, value)) = c.get_full(&key) {
-            let value = value.clone();
-            if maxsize.is_some() {
-                let last = c.len().saturating_sub(1);
-                c.move_index(index, last);
-            }
-            return Ok(value);
-        }
-    }
-    let value = interp.call(func.clone(), args, Vec::new())?;
-    let mut c = cache.borrow_mut();
-    if maxsize == Some(0) {
+    let key = memo_key(&args)?;
+    if let Some(value) = memo.borrow_mut().get(&key, limit.is_some()) {
         return Ok(value);
     }
-    c.insert(key, value.clone());
-    if let Some(max) = maxsize
-        && c.len() > max
-    {
-        c.shift_remove_index(0);
+    let value = interp.call(func.clone(), args, Vec::new())?;
+    if limit != Some(0) {
+        memo.borrow_mut().insert(key, value.clone(), limit);
     }
     Ok(value)
 }

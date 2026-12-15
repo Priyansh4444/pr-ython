@@ -1192,7 +1192,7 @@ pub fn fnmatch_regex(mut pattern: &str) -> String {
                     out.push_str("\\[");
                 }
             }
-            other => out.push_str(&regex::escape(&other.to_string())),
+            other => out.push_str(&fancy_regex::escape(&other.to_string())),
         }
     }
     out.push('$');
@@ -1219,14 +1219,14 @@ fn glob_class(pattern: &str) -> Option<(String, &str)> {
 
 /// A compiled fnmatch pattern. Compiled patterns are kept, as `CPython` caches them, because
 /// a recursive glob matches the same part in every directory it visits.
-fn glob_matcher(pattern: &str, kind: &str) -> R<regex::Regex> {
+fn glob_matcher(pattern: &str, kind: &str) -> R<regex_automata::meta::Regex> {
     thread_local! {
-        static MATCHERS: RefCell<std::collections::HashMap<String, regex::Regex>> = RefCell::default();
+        static MATCHERS: RefCell<std::collections::HashMap<String, regex_automata::meta::Regex>> = RefCell::default();
     }
     if let Some(regex) = MATCHERS.with_borrow(|cache| cache.get(pattern).cloned()) {
         return Ok(regex);
     }
-    let regex = regex::Regex::new(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
+    let regex = super::re::engine(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
     MATCHERS.with_borrow_mut(|cache| {
         if cache.len() >= 512 {
             cache.clear();

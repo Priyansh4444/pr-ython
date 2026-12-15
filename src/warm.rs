@@ -179,19 +179,18 @@ fn is_name(text: &str) -> bool {
 mod platform {
     use std::ffi::OsString;
     use std::path::Path;
-    use std::process::ExitCode;
 
     pub const fn enabled() -> bool {
         false
     }
 
-    pub const fn run(_: &Path, _: &[OsString], _: &str) -> Option<ExitCode> {
+    pub const fn run(_: &Path, _: &[OsString], _: &str) -> Option<u8> {
         None
     }
 
-    pub fn command(_: &[OsString]) -> ExitCode {
+    pub fn command(_: &[OsString]) -> u8 {
         eprintln!("error[PRY008]: --warm needs Linux");
-        ExitCode::from(2)
+        2
     }
 }
 
@@ -206,7 +205,7 @@ mod platform {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitCode, Stdio};
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use sha1::{Digest, Sha1};
@@ -247,7 +246,7 @@ mod platform {
 
     /// Runs a script, given by `CPython`'s arguments and its leading `imports`, in a copy of a
     /// waiting `interpreter`, if one is ready. If none is, starts one for the next script like it.
-    pub fn run(interpreter: &Path, args: &[OsString], imports: &str) -> Option<ExitCode> {
+    pub fn run(interpreter: &Path, args: &[OsString], imports: &str) -> Option<u8> {
         if let Some(reason) = unusual_streams() {
             explain(&format!("no warm copy: {reason}"));
             return None;
@@ -402,7 +401,7 @@ mod platform {
 
     /// Has the waiting interpreter run the script that `args` names. Fails, with nothing run,
     /// if it declines.
-    fn hand_over(mut stream: UnixStream, args: &[OsString]) -> io::Result<ExitCode> {
+    fn hand_over(mut stream: UnixStream, args: &[OsString]) -> io::Result<u8> {
         let directory = fs::File::open(".")?;
         let mut fields = vec![args.len().to_string().into_bytes()];
         fields.extend(args.iter().map(|arg| arg.as_bytes().to_vec()));
@@ -428,7 +427,7 @@ mod platform {
     }
 
     /// Passes signals on to a running script until it ends, then ends as it did.
-    fn follow(mut stream: UnixStream) -> ExitCode {
+    fn follow(mut stream: UnixStream) -> u8 {
         // Without a file to read signals from, they end this process, and so the script.
         let signals = receive_signals().ok();
         loop {
@@ -454,7 +453,7 @@ mod platform {
         let mut status = [0; 5];
         if stream.read_exact(&mut status).is_err() {
             eprintln!("error[PRY009]: the interpreter that ran this script was killed");
-            return ExitCode::from(137);
+            return 137;
         }
         let [_, status @ ..] = status;
         end_like(i32::from_le_bytes(status))
@@ -476,7 +475,7 @@ mod platform {
     }
 
     /// Ends as the script did: with its exit code, or killed by the same signal.
-    fn end_like(status: libc::c_int) -> ExitCode {
+    fn end_like(status: libc::c_int) -> u8 {
         if libc::WIFSIGNALED(status) {
             let signal = libc::WTERMSIG(status);
             let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -492,7 +491,7 @@ mod platform {
             }
         }
         let [code, ..] = libc::WEXITSTATUS(status).to_le_bytes();
-        ExitCode::from(code)
+        code
     }
 
     /// Sends the start of `message` together with the descriptors. Returns how much it sent.
@@ -519,7 +518,7 @@ mod platform {
         usize::try_from(sent).map_err(|_| io::Error::last_os_error())
     }
 
-    pub fn command(args: &[OsString]) -> ExitCode {
+    pub fn command(args: &[OsString]) -> u8 {
         let result = match args {
             [action] if action == "on" => turn_on(),
             [action] if action == "off" => turn_off(),
@@ -528,10 +527,10 @@ mod platform {
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected --warm on, --warm off or --warm status")),
         };
         match result {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => 0,
             Err(error) => {
                 eprintln!("error[PRY008]: {error}");
-                ExitCode::from(2)
+                2
             }
         }
     }

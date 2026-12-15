@@ -670,11 +670,10 @@ fn generated_programs_match_cpython() {
         assert_same(path, &expected, &automatic);
         let actual = fixture.capped(BIN, &["--native", path]);
         if actual.stderr.starts_with(b"error[PRY006]") {
-            assert!(
-                seed != "0" || index >= 1000,
-                "{path}: native regression: {}",
-                String::from_utf8_lossy(&actual.stderr)
-            );
+            let reason = String::from_utf8_lossy(&actual.stderr);
+            // Which programs these are depends on nothing but the rounding of their sums.
+            let expected = reason.contains("CPython releases round differently");
+            assert!(seed != "0" || index >= 1000 || expected, "{path}: native regression: {reason}");
             assert!(actual.stdout.is_empty(), "{path}: output before declining");
             continue;
         }

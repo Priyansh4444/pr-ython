@@ -277,7 +277,7 @@ fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
     if !interp.out.committed() {
         return Outcome::Fallback(reason.into());
     }
-    interp.out.discard_stdout();
+    interp.out.discard();
     interp.out.stderr_unchecked(
         format!("pr-ython: cannot continue natively after side effects ({reason}); rerun with PR_YTHON_DISABLE=1\n")
             .as_bytes(),
@@ -335,6 +335,11 @@ fn run_inner(request: Request) -> Outcome {
     interp.set_global("__doc__", doc);
 
     let result = interp.run_module(&module, resolved.has_jit_sites);
+    // CPython does so after a program from a file, and before it reports an exception.
+    if !matches!(request.mode, Mode::Command) {
+        interp.out.flush(2);
+        interp.out.flush(1);
+    }
     // A result that may differ from CPython's (a set order, a NaN identity) may have reached
     // the output, which was withheld from that point on.
     if let Some(reason) = value::unreproducible() {
@@ -349,11 +354,11 @@ fn run_inner(request: Request) -> Outcome {
             if !interp.out.committed() {
                 return Outcome::Fallback(reason);
             }
-            interp.out.flush_stdout();
+            interp.out.flush(1);
             interp.write_stderr(&format!(
                 "pr-ython: cannot continue natively after side effects ({reason}); rerun with PR_YTHON_DISABLE=1\n"
             ));
-            interp.out.finish();
+            let _ = interp.out.finish();
             return Outcome::Exit(1);
         }
         Err(Ex::Py(exc)) if exc.kind == ExcKind::SystemExit => system_exit(&mut interp, &exc),
@@ -369,16 +374,17 @@ fn run_inner(request: Request) -> Outcome {
     interp.finalize();
     #[cfg(feature = "feedback")]
     feedback::dump();
-    interp.out.finish();
-    let code = if interp.out.broken_pipe {
-        let _ = std::io::Write::write_all(
-            &mut std::io::stderr(),
-            b"Exception ignored while flushing sys.stdout:\nBrokenPipeError: [Errno 32] Broken pipe\n",
-        );
-        120
-    } else {
-        code
-    };
+    if !interp.out.finish() {
+        return Outcome::Fallback("output that cannot be written".into());
+    }
+    if let Some(errno) = interp.out.failed_stdout
+        && let Ex::Py(error) = Interp::stdout_error(errno)
+    {
+        let text =
+            format!("Exception ignored while flushing sys.stdout:\n{}: {}\n", error.display_name(), error.text());
+        interp.out.stderr_unchecked(text.as_bytes());
+    }
+    let code = if interp.out.failed_stdout.is_some() || interp.out.failed_stderr { 120 } else { code };
     // Writers and temporary directories are finalized above. Process teardown
     // can now reclaim the automatic interpreter heap without walking it.
     if !request.strict {
@@ -399,8 +405,6 @@ fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
         Value::Bool(b) => i32::from(b),
         other => {
             let text = interp.str_value(&other).unwrap_or_else(|_| other.str_string());
-            // CPython flushes sys.stdout before it prints the exit message.
-            interp.out.flush_stdout();
             interp.write_stderr(&format!("{text}\n"));
             1
         }
@@ -439,8 +443,6 @@ fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut prog
     }
     let mut text = String::new();
     format_exception(interp, &mut text, exc, &program, &mut Vec::new());
-    // CPython flushes sys.stdout before it prints the traceback.
-    interp.out.flush_stdout();
     interp.write_stderr(&text);
     true
 }

@@ -17,7 +17,6 @@ use smallvec::{SmallVec, smallvec};
 use std::cell::{RefCell, RefMut};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::io::Write;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -278,18 +277,48 @@ pub struct Output {
     pub overflowed: bool,
     log: Option<Vec<(u8, Vec<u8>)>>,
     log_size: usize,
-    stdout: Vec<u8>,
-    stdout_mode: StdoutMode,
-    pub broken_pipe: bool,
+    stdout: Stream,
+    stderr: Stream,
+    /// The error that ended stdout.
+    pub failed_stdout: Option<i32>,
+    pub failed_stderr: bool,
+    /// An error of stdout that the program has yet to see as an exception.
+    unreported: Option<i32>,
 }
 
-enum StdoutMode {
-    Line,
-    Block,
+/// A standard stream as `CPython` buffers it, which decides how the two interleave in a file or
+/// pipe they share: text collects in a `TextIOWrapper` until there is a chunk of it, and chunks
+/// in the `BufferedWriter` below until the next does not fit.
+struct Stream {
+    /// What the program wrote and no system call has taken.
+    data: Vec<u8>,
+    /// How much of `data` has reached the `BufferedWriter`.
+    buffered: usize,
+    /// Whether a line end flushes everything.
+    by_line: bool,
 }
 
-const STDOUT_BUFFER: usize = 8192;
+/// `TextIOWrapper._CHUNK_SIZE`
+const TEXT_CHUNK: usize = 8192;
+/// `io.DEFAULT_BUFFER_SIZE`
+const WRITE_BUFFER: usize = 128 << 10;
 const LOG_LIMIT: usize = 64 << 20;
+
+impl Stream {
+    const fn new(by_line: bool) -> Self {
+        Self { data: Vec::new(), buffered: 0, by_line }
+    }
+
+    /// The size of the `BufferedWriter`, which a file system with large blocks raises.
+    fn capacity(fd: u8) -> usize {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat fills the buffer when it returns zero.
+        let block = unsafe {
+            if libc::fstat(i32::from(fd), stat.as_mut_ptr()) == 0 { stat.assume_init().st_blksize } else { 0 }
+        };
+        usize::try_from(block).unwrap_or(0).clamp(WRITE_BUFFER, 8 << 20)
+    }
+}
 
 impl Output {
     pub fn new() -> Self {
@@ -298,37 +327,69 @@ impl Output {
             overflowed: false,
             log: Some(Vec::new()),
             log_size: 0,
-            stdout: Vec::new(),
-            stdout_mode: if unsafe { libc::isatty(1) } == 1 { StdoutMode::Line } else { StdoutMode::Block },
-            broken_pipe: false,
+            stdout: Stream::new(unsafe { libc::isatty(1) } == 1),
+            stderr: Stream::new(true),
+            failed_stdout: None,
+            failed_stderr: false,
+            unreported: None,
         }
     }
 
-    pub fn stdout(&mut self, bytes: &[u8]) {
-        self.stdout.extend_from_slice(bytes);
-        let flush = match self.stdout_mode {
-            StdoutMode::Line => bytes.contains(&b'\n'),
-            StdoutMode::Block => self.stdout.len() >= STDOUT_BUFFER,
-        };
-        if flush {
-            self.flush_stdout();
+    const fn stream(&mut self, fd: u8) -> &mut Stream {
+        if fd == 1 { &mut self.stdout } else { &mut self.stderr }
+    }
+
+    /// Whether `size` more bytes of text stay in the `TextIOWrapper`, however they are split.
+    pub fn fits(&self, size: usize) -> bool {
+        let pending = |stream: &Stream| stream.data.len().saturating_sub(stream.buffered);
+        pending(&self.stdout).max(pending(&self.stderr)).saturating_add(size) < TEXT_CHUNK
+    }
+
+    /// `sys.stdout.write(text)`, or `sys.stderr`'s.
+    pub fn text(&mut self, fd: u8, text: &[u8]) {
+        if text.len() >= TEXT_CHUNK {
+            self.pass_chunk(fd);
+        }
+        let stream = self.stream(fd);
+        stream.data.extend_from_slice(text);
+        if stream.by_line && memchr::memchr2(b'\n', b'\r', text).is_some() {
+            self.flush(fd);
+        } else if stream.data.len().saturating_sub(stream.buffered) >= TEXT_CHUNK {
+            self.pass_chunk(fd);
         }
     }
 
-    pub fn stderr(&mut self, bytes: &[u8]) {
-        self.sink(2, bytes.to_vec());
+    /// Moves a chunk of text on to the `BufferedWriter`.
+    fn pass_chunk(&mut self, fd: u8) {
+        let stream = self.stream(fd);
+        if stream.data.len() >= WRITE_BUFFER {
+            let capacity = Stream::capacity(fd);
+            if stream.data.len() > capacity {
+                let chunk = stream.data.split_off(stream.buffered);
+                let full = std::mem::replace(&mut stream.data, chunk);
+                stream.buffered = 0;
+                self.sink(fd, full);
+            }
+            // The buffer holds a chunk of its own size only in part.
+            if self.stream(fd).buffered == 0 && self.stream(fd).data.len() >= capacity {
+                self.flush(fd);
+            }
+        }
+        let stream = self.stream(fd);
+        stream.buffered = stream.data.len();
     }
 
-    pub fn flush_stdout(&mut self) {
-        if !self.stdout.is_empty() {
-            let data = std::mem::take(&mut self.stdout);
-            self.sink(1, data);
-        }
+    /// Writes out everything a stream holds.
+    pub fn flush(&mut self, fd: u8) {
+        let stream = self.stream(fd);
+        stream.buffered = 0;
+        let data = std::mem::take(&mut stream.data);
+        self.sink(fd, data);
     }
 
     fn sink(&mut self, fd: u8, data: Vec<u8>) {
         // Output after a result that may differ from `CPython`'s is withheld.
-        if self.overflowed || super::value::unreproducible().is_some() {
+        if data.is_empty() || self.overflowed || super::value::unreproducible().is_some() {
             return;
         }
         if let Some(log) = &mut self.log {
@@ -339,55 +400,86 @@ impl Output {
             }
             log.push((fd, data));
             if self.log_size > LOG_LIMIT {
-                self.commit();
+                self.overflowed = !self.commit();
             }
         } else {
-            write_fd(fd, &data, &mut self.broken_pipe);
+            self.write(fd, &data);
         }
     }
 
-    /// Drops buffered stdout, which may hold an unordered set display.
-    pub fn discard_stdout(&mut self) {
-        self.stdout.clear();
+    /// Writes to a standard stream, and remembers a failure. Once stdout has failed it stays so:
+    /// `CPython` keeps the output it could not write, so nothing later overtakes it.
+    fn write(&mut self, fd: u8, data: &[u8]) -> bool {
+        let before = self.failed_stdout.filter(|_| fd == 1);
+        let Err((written, errno)) = before.map_or_else(|| write_fd(fd, data), |errno| Err((0, errno))) else {
+            return false;
+        };
+        if fd == 1 {
+            self.failed_stdout = Some(errno);
+            self.unreported = Some(errno);
+        } else {
+            self.failed_stderr = true;
+        }
+        written == 0
+    }
+
+    /// Drops buffered output, which may hold an unordered set display.
+    pub fn discard(&mut self) {
+        (self.stdout.data, self.stderr.data) = (Vec::new(), Vec::new());
     }
 
     /// Writes to stderr past the unordered-display check, for pr-ython's own error message.
     pub fn stderr_unchecked(&mut self, bytes: &[u8]) {
-        write_fd(2, bytes, &mut self.broken_pipe);
+        self.write(2, bytes);
     }
 
     pub const fn committed(&self) -> bool {
         self.log.is_none()
     }
 
-    /// Emit everything logged so far; after this the run can no longer fall back.
-    pub fn commit(&mut self) {
-        if let Some(log) = self.log.take() {
-            for (fd, data) in log {
-                write_fd(fd, &data, &mut self.broken_pipe);
+    /// Emits everything logged so far; after this the run can no longer fall back. False when
+    /// not one byte of it could be written: nothing has happened then, and `CPython` can still
+    /// run the program and report the error where it raises it.
+    #[must_use]
+    pub fn commit(&mut self) -> bool {
+        let Some(log) = self.log.take() else { return true };
+        let mut untouched = true;
+        for (fd, data) in &log {
+            if self.write(*fd, data) && untouched {
+                (self.failed_stdout, self.unreported, self.failed_stderr) = (None, None, false);
+                self.log = Some(log);
+                return false;
             }
+            untouched = untouched && data.is_empty();
         }
+        true
     }
 
-    pub fn finish(&mut self) {
-        self.flush_stdout();
-        self.commit();
+    /// Writes what is left, as [`Self::commit`] does.
+    #[must_use]
+    pub fn finish(&mut self) -> bool {
+        self.flush(1);
+        self.flush(2);
+        self.commit()
     }
 }
 
-fn write_fd(fd: u8, data: &[u8], broken: &mut bool) {
-    let result = if fd == 1 {
-        let mut out = std::io::stdout().lock();
-        out.write_all(data).and_then(|()| out.flush())
-    } else {
-        std::io::stderr().lock().write_all(data)
-    };
-    if let Err(error) = result
-        && fd == 1
-        && error.kind() == std::io::ErrorKind::BrokenPipe
-    {
-        *broken = true;
+/// Writes all of `data`, or returns how much was written before which error.
+fn write_fd(fd: u8, data: &[u8]) -> Result<(), (usize, i32)> {
+    let mut written = 0usize;
+    while let Some(rest) = data.get(written..).filter(|rest| !rest.is_empty()) {
+        // SAFETY: the pointer and length describe the live slice `rest`.
+        let count = unsafe { libc::write(i32::from(fd), rest.as_ptr().cast(), rest.len()) };
+        if let Ok(count) = usize::try_from(count) {
+            written = written.saturating_add(count);
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err((written, error.raw_os_error().unwrap_or(libc::EIO)));
+            }
+        }
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ interpreter
@@ -560,8 +652,7 @@ impl Interp {
 
     pub fn commit(&mut self) -> R<()> {
         self.may_commit()?;
-        self.out.commit();
-        Ok(())
+        self.emit()
     }
 
     /// Runs `operation`, which takes full effect or none, and commits only once it succeeds: a
@@ -570,8 +661,31 @@ impl Interp {
     pub fn commit_after<T>(&mut self, operation: impl FnOnce() -> R<T>) -> R<T> {
         self.may_commit()?;
         let value = operation()?;
-        self.out.commit();
+        self.emit()?;
         Ok(value)
+    }
+
+    fn emit(&mut self) -> R<()> {
+        if !self.out.commit() {
+            return unsupported("output that cannot be written");
+        }
+        self.check_stdout()
+    }
+
+    /// Raises the error of a write to stdout that failed since the last call.
+    fn check_stdout(&mut self) -> R<()> {
+        self.out.unreported.take().map_or(Ok(()), |errno| Err(Self::stdout_error(errno)))
+    }
+
+    pub fn stdout_error(errno: i32) -> Ex {
+        Self::os_error_bare(&std::io::Error::from_raw_os_error(errno))
+    }
+
+    /// `sys.stdout.flush()`, or `sys.stderr`'s.
+    pub fn flush(&mut self, fd: u8) -> R<()> {
+        self.out.flush(fd);
+        self.commit()?;
+        self.check_stdout()
     }
 
     // -------------------------------------------------------------- errors
@@ -1474,16 +1588,7 @@ impl Interp {
             let args = receiver.into_iter().chain(args).collect();
             Self::bind_arguments(func, args, kwargs, &mut frame)?;
         }
-        if self.stack.len() >= MAX_DEPTH {
-            return unsupported("recursion depth beyond the native limit");
-        }
-        self.stack.push((def.name.clone(), 0));
-        let result = self.block(&def.body, &mut frame);
-        self.stack.pop();
-        match result? {
-            Flow::Return(value) => Ok(value),
-            _ => Ok(Value::None),
-        }
+        self.run_body(def, &mut frame)
     }
 
     fn bind_arguments(func: &Function, mut args: Vec<Value>, kwargs: Keywords, frame: &mut Frame) -> R<()> {
@@ -2132,6 +2237,12 @@ impl Interp {
             return super::classes::make_super(self, f.owner.clone(), first);
         }
         let callee = self.eval(func, f)?;
+        if let Value::Func(func) = &callee
+            && takes_exactly(&func.def, args, 0)
+            && !returns_item(&func.def)
+        {
+            return self.call_in_place(func, None, args, line, f);
+        }
         if let [Arg::Pos(arg)] = args {
             if matches!(callee, Value::Builtin("len"))
                 && let Some(n) = self.borrowed_str_len(arg, f)
@@ -2162,9 +2273,8 @@ impl Interp {
             && let Some(Value::Func(method)) = inst.class.lookup_name(attr)
         {
             // Plain method call: skip creating a bound method.
-            if let [Arg::Pos(arg)] = args {
-                let value = self.eval(arg, f)?;
-                return self.invocation(line, |this| this.invoke(&method, Some(receiver), [value], Vec::new()));
+            if takes_exactly(&method.def, args, 1) {
+                return self.call_in_place(&method, Some(receiver), args, line, f);
             }
             let (pos, kw) = self.eval_args(args, f)?;
             return self.invocation(line, |this| this.invoke(&method, Some(receiver), pos, kw));
@@ -2179,6 +2289,62 @@ impl Interp {
         }
         let (pos, kw) = self.eval_args(args, f)?;
         self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
+    }
+
+    /// Calls a function that `takes_exactly` these arguments, evaluating them into its frame.
+    fn call_in_place(
+        &mut self,
+        func: &Function,
+        receiver: Option<Value>,
+        args: &[Arg],
+        line: u32,
+        f: &mut Frame,
+    ) -> R<Value> {
+        let def = &func.def;
+        let size = slot_index(def.scope.slots.get());
+        let mut frame = Frame {
+            slots: SmallVec::with_capacity(size),
+            closure: func.closure.clone(),
+            owner: func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade),
+        };
+        let mut scalars = receiver.is_none() && !args.is_empty();
+        frame.slots.extend(receiver);
+        for arg in args {
+            let Arg::Pos(arg) = arg else { return unsupported("argument form") };
+            let value = self.eval(arg, f)?;
+            scalars &= matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+            frame.slots.push(value);
+        }
+        self.invocation(line, |this| {
+            if scalars
+                && this.native.is_some()
+                && let Some(result) = super::native::call(this, func, &frame.slots)
+            {
+                return result;
+            }
+            frame.slots.resize(size, Value::Undef);
+            for &cell in def.scope.cells.borrow().iter() {
+                if let Some(slot) = frame.slots.get_mut(slot_index(cell)) {
+                    let value = std::mem::replace(slot, Value::Undef);
+                    *slot = Value::Cell(Rc::new(RefCell::new(value)));
+                }
+            }
+            this.run_body(def, &mut frame)
+        })
+    }
+
+    /// Runs a function's body in its frame, the arguments bound.
+    fn run_body(&mut self, def: &FuncDef, frame: &mut Frame) -> R<Value> {
+        if self.stack.len() >= MAX_DEPTH {
+            return unsupported("recursion depth beyond the native limit");
+        }
+        self.stack.push((def.name.clone(), 0));
+        let result = self.block(&def.body, frame);
+        self.stack.pop();
+        match result? {
+            Flow::Return(value) => Ok(value),
+            _ => Ok(Value::None),
+        }
     }
 
     /// Runs a call, its arguments evaluated, so that an error out of it names `line`.
@@ -2220,6 +2386,7 @@ impl Interp {
         match callee {
             Value::Func(func) => {
                 if self.stack.len() < MAX_DEPTH
+                    && returns_item(&func.def)
                     && let [param] = func.def.params.as_slice()
                     && func.def.positional == 1
                     && let [stmt] = func.def.body.as_slice()
@@ -2988,12 +3155,13 @@ impl Interp {
         }
     }
 
-    pub fn write_stdout(&mut self, text: &str) {
-        self.out.stdout(text.as_bytes());
+    pub fn write_stdout(&mut self, text: &str) -> R<()> {
+        self.out.text(1, text.as_bytes());
+        self.check_stdout()
     }
 
     pub fn write_stderr(&mut self, text: &str) {
-        self.out.stderr(text.as_bytes());
+        self.out.text(2, text.as_bytes());
     }
 
     // -------------------------------------------------------------- operators
@@ -3800,6 +3968,21 @@ fn slot_is_bound(slot: &Value) -> bool {
         Value::Cell(cell) => !matches!(*cell.borrow(), Value::Undef),
         other => !matches!(other, Value::Undef),
     }
+}
+
+/// Whether a call with these arguments, after `bound` others, fills every parameter in order.
+fn takes_exactly(def: &FuncDef, args: &[Arg], bound: usize) -> bool {
+    let count = args.len().saturating_add(bound);
+    count == def.positional
+        && count == def.params.len()
+        && def.vararg.is_none()
+        && def.kwarg.is_none()
+        && args.iter().all(|arg| matches!(arg, Arg::Pos(_)))
+}
+
+/// Whether the function is only `return something[...]`, which `call_one` may have a shortcut for.
+const fn returns_item(def: &FuncDef) -> bool {
+    matches!(def.body.as_slice(), [stmt] if matches!(&stmt.kind, StmtKind::Return(Some(Expr::Sub(..)))))
 }
 
 fn write_slot(slot: &mut Value, value: Value) {

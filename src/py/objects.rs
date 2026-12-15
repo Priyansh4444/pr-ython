@@ -1,6 +1,6 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
-use super::value::{DataclassField, Dict, Key, Value, repr_separator, str_repr};
+use super::value::{DataclassField, Dict, Value, repr_separator, str_repr};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -28,7 +28,7 @@ pub enum Obj {
     /// owner class, receiver
     Super(Rc<super::value::ClassObj>, Value),
     /// functools.cache / `lru_cache` wrapper
-    Cached(Value, RefCell<indexmap::IndexMap<Key, Value>>, Option<usize>),
+    Cached(Value, RefCell<super::classes::Memo>, Option<usize>),
     FieldSpec(DataclassField),
     /// dataclass(init, repr, eq, order) waiting for its class
     DataclassDecorator(bool, bool, bool, bool),

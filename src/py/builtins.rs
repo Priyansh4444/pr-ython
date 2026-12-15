@@ -309,17 +309,35 @@ fn print(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let sep = option(sep, " ", "sep")?;
     let end = option(end, "\n", "end")?;
     let mut text = String::new();
+    let mut ends = smallvec::SmallVec::<[usize; 8]>::new();
     for (index, arg) in args.iter().enumerate() {
         if index != 0 {
             text.push_str(&sep);
+            ends.push(text.len());
         }
         text.push_str(&interp.str_value(arg)?);
+        ends.push(text.len());
     }
     text.push_str(&end);
-    write_to(interp, file.as_ref(), &text)?;
+    if interp.out.fits(text.len()) {
+        write_to(interp, file.as_ref(), &text)?;
+    } else {
+        // Each part is a write of its own, and where one ends can be where a buffer does.
+        let mut rest = text.as_str();
+        let mut start = 0usize;
+        for end in ends {
+            let Some((part, tail)) = rest.split_at_checked(end.saturating_sub(start)) else { break };
+            write_to(interp, file.as_ref(), part)?;
+            (rest, start) = (tail, end);
+        }
+        write_to(interp, file.as_ref(), rest)?;
+    }
     if flush.is_some_and(|value| value.truthy()) {
-        interp.commit()?;
-        interp.out.flush_stdout();
+        interp.flush(if matches!(file.as_ref(), Some(Value::Obj(obj)) if matches!(**obj, Obj::Stream(2))) {
+            2
+        } else {
+            1
+        })?;
     }
     Ok(Value::None)
 }
@@ -582,15 +600,9 @@ fn stop_iteration() -> Ex {
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
     match file {
-        None | Some(Value::None) => {
-            interp.write_stdout(text);
-            Ok(())
-        }
+        None | Some(Value::None) => interp.write_stdout(text),
         Some(Value::Obj(obj)) => match &**obj {
-            Obj::Stream(1) => {
-                interp.write_stdout(text);
-                Ok(())
-            }
+            Obj::Stream(1) => interp.write_stdout(text),
             Obj::Stream(2) => {
                 interp.write_stderr(text);
                 Ok(())
@@ -775,24 +787,10 @@ fn sum_slice(items: &[Value], start: &Value) -> Option<Value> {
         _ => return None,
     };
     let mut sum = FloatSum::new(first);
-    while let Some(item) = items.next() {
+    for item in items {
         match item {
             Value::Float(x) => sum.add(*x),
             Value::Int(n) => sum.add(n.as_()),
-            // A bool is not an exact int. CPython finishes compensation and
-            // uses ordinary left-to-right addition for all subsequent values.
-            Value::Bool(b) => {
-                let mut total = sum.finish() + f64::from(*b);
-                for rest in items {
-                    total += match rest {
-                        Value::Int(n) => n.as_(),
-                        Value::Float(x) => *x,
-                        Value::Bool(b) => f64::from(*b),
-                        _ => return None,
-                    };
-                }
-                return Some(Value::new_float(total));
-            }
             _ => return None,
         }
     }
@@ -816,7 +814,7 @@ impl FloatSum {
         self.total = sum;
     }
 
-    fn finish(self) -> f64 {
+    fn finish(&self) -> f64 {
         if self.compensation.is_finite() && !matches!(self.compensation.classify(), std::num::FpCategory::Zero) {
             self.total + self.compensation
         } else {
@@ -858,6 +856,30 @@ fn sum_items(
             match next(interp)? {
                 Some(Value::Float(value)) => sum.add(value),
                 Some(v @ (Value::Int(_) | Value::BigInt(_))) => sum.add(as_float(&v)?),
+                Some(Value::Bool(first)) => {
+                    // Up to CPython 3.15.2 a bool is added like any int. Later releases finish the
+                    // compensation there and add plainly from then on.
+                    let mut plain = sum.finish() + f64::from(first);
+                    sum.add(f64::from(first));
+                    let other = loop {
+                        match next(interp)? {
+                            Some(v @ (Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_))) => {
+                                let value = as_float(&v)?;
+                                plain += value;
+                                sum.add(value);
+                            }
+                            other => break other,
+                        }
+                    };
+                    if plain.to_bits() != sum.finish().to_bits() && !plain.is_nan() {
+                        return unsupported("a float sum that CPython releases round differently");
+                    }
+                    match other {
+                        Some(other) => result = interp.binop(BinOp::Add, Value::new_float(plain), other)?,
+                        None => return Ok(Value::new_float(plain)),
+                    }
+                    break;
+                }
                 other => {
                     let total = Value::new_float(sum.finish());
                     match other {

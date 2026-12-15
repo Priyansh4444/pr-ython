@@ -1031,3 +1031,86 @@ print(len(p.read_bytes()) > 0, len(p.read_text()) > 0)";
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"True True\n");
 }
+
+/// Output that cannot be written is an error for `CPython`, at the latest when it exits. Losing
+/// it silently would leave an empty file behind and a zero status.
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_and_closed_standard_streams_match_cpython() {
+    let fixture = Fixture::new();
+    let effect = format!("open({:?}, 'w').write('x')", fixture.0.join("effect"));
+    let after_effect = format!("{effect}\nimport sys\nfor i in range(3000): print(i)\nsys.stderr.write('not reached')");
+    let caught = format!(
+        "{effect}\nimport sys\ntry:\n    for i in range(3000): print(i)\nexcept OSError as error:\n    sys.stderr.write('caught %r\\n' % error)"
+    );
+    let programs = [
+        "print(17)",
+        "print('x' * 9000)",
+        "print('x', flush=True)",
+        "print('x'); raise SystemExit(3)",
+        "print('x'); 1 / 0",
+        "import sys\nsys.stdout.write('q' * 8191)\nsys.stdout.write('q')\nsys.stderr.write('still\\n')",
+        "import sys\nprint('a')\nsys.stdout.flush()\nprint('b')",
+        "import sys\nprint(sys.stdin.read())",
+        "import sys\nsys.stderr.write('e')\nprint(2)",
+        effect.as_str(),
+        after_effect.as_str(),
+        caught.as_str(),
+    ];
+    let redirections = [
+        ">/dev/full",
+        "2>/dev/full",
+        ">/dev/full 2>&1",
+        "</dev/null >&-",
+        "<&-",
+        "</dev/null 2>&-",
+        "<&- >&- 2>&-",
+        "</dev/null 1</dev/null",
+    ];
+    for program in programs {
+        for redirection in redirections {
+            let run = |interpreter: &str| {
+                let script = format!("exec \"$0\" -c \"$1\" {redirection}");
+                let mut command = clean_command("sh");
+                command.args(["-c", &script, interpreter, program]).stdin(std::process::Stdio::null());
+                command.output().unwrap()
+            };
+            let (direct, shim) = (run("python3"), run(BIN));
+            assert_eq!(shim, direct, "{program:?} {redirection}");
+        }
+    }
+}
+
+/// With both streams in one pipe or file, when each is written decides what the reader sees.
+#[test]
+fn merged_standard_streams_interleave_like_cpython() {
+    let fixture = Fixture::new();
+    let script = fixture.0.join("script.py");
+    let warn = "\n    if i % 7 == 0: print('warn', i, file=sys.stderr)";
+    for body in [
+        "print('out'); sys.stderr.write('partial'); sys.stderr.write('line\\n'); print('more')".to_owned(),
+        format!("for i in range(3000):\n    print('row', i){warn}"),
+        format!("for i in range(40000):\n    print('row', i){warn}"),
+        "for i in range(30): sys.stdout.write('b' * 8191); sys.stderr.write('x\\n')".to_owned(),
+        "print('a' * 50000, 'b' * 50000, 'c' * 50000, sep='-'); sys.stderr.write('x\\n')".to_owned(),
+        "sys.stdout.write('a' * 131072); sys.stderr.write('x\\n'); sys.stdout.write('b' * 131071); sys.stderr.write('y\\n')"
+            .to_owned(),
+        "sys.stderr.write('e' * 9000); print('a'); sys.stdout.flush(); sys.stderr.write('g'); print('z')".to_owned(),
+        "import subprocess\nprint('mine')\nsubprocess.run(['echo', 'child'])\nprint('mine', flush=True)\nsubprocess.run(['echo', 'child'])"
+            .to_owned(),
+        "print('a'); sys.stderr.write('e'); sys.exit('bye')".to_owned(),
+        "print('a'); sys.stderr.write('e'); 1 / 0".to_owned(),
+    ] {
+        let program = format!("import sys\n{body}");
+        fs::write(&script, &program).unwrap();
+        for arguments in [["-c", program.as_str()].as_slice(), &[script.to_str().unwrap()]] {
+            let run = |interpreter: &str| {
+                let mut command = clean_command("sh");
+                command.args(["-c", "exec \"$@\" 2>&1", "sh", interpreter]).args(arguments);
+                command.output().unwrap()
+            };
+            let (direct, shim) = (run("python3"), run(BIN));
+            assert!(shim == direct, "{arguments:?}");
+        }
+    }
+}

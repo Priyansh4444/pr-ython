@@ -91,7 +91,7 @@ fn scalar_entry(dir: &Path) -> Result<()> {
     if defined && relative {
         println!("cargo::rustc-cfg=scalar_entry");
         println!("cargo::rustc-link-arg-bin=pr-ython={}", obj.display());
-        println!("cargo::rustc-link-arg-bin=pr-ython=-Wl,-e,pry_entry");
+        println!("cargo::rustc-link-arg-bin=pr-ython=-Wl,-e,pry_entry,--wrap=__tunables_init");
     } else {
         println!("cargo::warning=Cannot verify relocation-free scalar code. Using standard entry.");
     }

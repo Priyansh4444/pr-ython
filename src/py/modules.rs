@@ -387,7 +387,7 @@ fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) ->
     if name != "filter" {
         return Ok(Value::Bool(super::fs::fnmatch(&super::fs::fspath(subject)?, &pattern)?));
     }
-    let re = regex::Regex::new(&super::fs::fnmatch_regex(&pattern))
+    let re = super::re::engine(&super::fs::fnmatch_regex(&pattern))
         .map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
     let mut out = Vec::new();
     for name in interp.collect_values(subject)? {
@@ -501,7 +501,7 @@ fn stream_write(interp: &mut Interp, fd: u8, value: &Value) -> R<Value> {
     };
     let len = i64::try_from(char_len(text)).map_err(|_| overflow())?;
     if fd == 1 {
-        interp.write_stdout(text);
+        interp.write_stdout(text)?;
     } else {
         interp.write_stderr(text);
     }
@@ -522,10 +522,7 @@ fn stream_method(interp: &mut Interp, fd: u8, name: &str, args: &[Value], kw: &K
             Ok(Value::None)
         }
         (1 | 2, "flush") => {
-            interp.commit()?;
-            if fd == 1 {
-                interp.out.flush_stdout();
-            }
+            interp.flush(fd)?;
             Ok(Value::None)
         }
         (_, "isatty") => Ok(Value::Bool(unsafe { libc::isatty(i32::from(fd)) } == 1)),
@@ -1349,7 +1346,7 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
 }
 
 fn cached(func: Value, maxsize: Option<usize>) -> Value {
-    Value::Obj(Rc::new(Obj::Cached(func, RefCell::new(indexmap::IndexMap::new()), maxsize)))
+    Value::Obj(Rc::new(Obj::Cached(func, RefCell::default(), maxsize)))
 }
 
 fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {

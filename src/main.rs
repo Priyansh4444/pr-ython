@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "linux", not(test)), no_main)]
+
 mod py;
 mod replay;
 mod warm;
@@ -10,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::Command;
 
 use replay::Consumed;
 
@@ -60,8 +62,52 @@ enum Source {
     Stdin,
 }
 
-fn main() -> ExitCode {
-    let mut invocation = env::args_os();
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn main() -> std::process::ExitCode {
+    launch(env::args_os(), true).into()
+}
+
+/// The C entry point, in place of the Rust runtime's. That one also installs a handler for
+/// overflows of the main stack, for which it reads `/proc/self/maps`; programs run on a guarded
+/// stack of their own, so it would be a third of the system calls of a launch for nothing.
+#[cfg(all(target_os = "linux", not(test)))]
+#[unsafe(no_mangle)]
+extern "C" fn main(count: libc::c_int, arguments: *const *const libc::c_char) -> libc::c_int {
+    let intact = prepare_process();
+    let arguments = (0..usize::try_from(count).unwrap_or(0)).map(|index| {
+        // SAFETY: the C library passes `count` pointers to strings that live as long as the process.
+        let argument = unsafe { std::ffi::CStr::from_ptr(*arguments.add(index)) };
+        OsStr::from_bytes(argument.to_bytes()).to_owned()
+    });
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| launch(arguments, intact))).unwrap_or(101);
+    let _ = io::stdout().flush();
+    status.into()
+}
+
+/// What the Rust runtime does that matters here: it ignores SIGPIPE, so that writing to a
+/// closed pipe is an error, and opens closed standard descriptors, so that no file takes their
+/// number. These close again when `CPython` takes over. False if there were any.
+#[cfg(all(target_os = "linux", not(test)))]
+fn prepare_process() -> bool {
+    let mut intact = true;
+    let mut standard = [0, 1, 2].map(|fd| libc::pollfd { fd, events: 0, revents: 0 });
+    // SAFETY: plain system calls, on live buffers and constant strings, before any thread starts.
+    unsafe {
+        if libc::poll(standard.as_mut_ptr(), 3, 0) > 0 {
+            for closed in standard.iter().filter(|entry| entry.revents & libc::POLLNVAL != 0) {
+                debug_assert!(closed.fd <= 2);
+                intact = false;
+                libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            }
+        }
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    intact
+}
+
+/// Runs a command line. Without `intact` standard streams the program goes to `CPython`, where
+/// `sys.stdin` and the like are then `None`.
+fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
     let launcher = PathBuf::from(invocation.next().unwrap_or_default());
     let invocation: Vec<_> = invocation.collect();
     let (alias, args) = match invocation.as_slice() {
@@ -70,7 +116,7 @@ fn main() -> ExitCode {
             Some("python3") => (Some("python3"), rest),
             _ => {
                 eprintln!("error[PRY007]: expected --as python or --as python3");
-                return ExitCode::from(2);
+                return 2;
             }
         },
         args => (None, args),
@@ -87,12 +133,15 @@ fn main() -> ExitCode {
     let mut consumed = None;
     let mut imports = None;
     if let Some(invocation) = parse_invocation(args, false)
+        && intact
         && native_environment()
         && let Ok(request) = invocation.load(false, &mut consumed)
     {
         // All imports recognized by warm::imports contain this token. Bound the
         // negative check so large scripts still take the normal switch probe.
-        if (request.source.len() > 4096 || request.source.contains("import ")) && warm::enabled() {
+        if (request.source.len() > 4096 || memchr::memmem::find(request.source.as_bytes(), b"import ").is_some())
+            && warm::enabled()
+        {
             imports = warm::imports(&request.source);
         }
         if let Some(module) = py::leading_external_import(&request.source) {
@@ -127,15 +176,15 @@ fn main() -> ExitCode {
     cannot_start(&exec_python(&interpreter, args))
 }
 
-fn cannot_start(error: &io::Error) -> ExitCode {
+fn cannot_start(error: &io::Error) -> u8 {
     eprintln!("error[PRY001]: pr-ython could not start CPython: {error}");
     eprintln!("  help: put CPython on PATH or set PR_YTHON_CPYTHON to its absolute path");
-    ExitCode::from(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
+    if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }
 }
 
-fn exit_status(code: i32) -> ExitCode {
+const fn exit_status(code: i32) -> u8 {
     let [status, ..] = code.to_le_bytes();
-    ExitCode::from(status)
+    status
 }
 
 /// Parse the `CPython` command line forms the native runtime handles.
@@ -219,16 +268,16 @@ fn declares_other_encoding(source: &str) -> bool {
     })
 }
 
-fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> ExitCode {
+fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> u8 {
     let Some(invocation) = parse_invocation(args, true) else {
         eprintln!("error[PRY006]: expected --native SCRIPT [ARG ...], --native -c CODE, or --native -");
-        return ExitCode::from(2);
+        return 2;
     };
     let request = match invocation.load(true, &mut None) {
         Ok(request) => py::Request { cpython: reference(interpreter).map(|(path, _)| path), ..request },
         Err(error) => {
             eprintln!("error[PRY006]: could not load the program: {error}");
-            return ExitCode::FAILURE;
+            return 1;
         }
     };
     match py::run(request) {
@@ -236,13 +285,13 @@ fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> ExitCo
         py::Outcome::Fallback(reason) => {
             eprintln!("error[PRY006]: not runnable natively: {reason}");
             eprintln!("  help: run pr-ython --cpython-path to locate the reference interpreter");
-            ExitCode::FAILURE
+            1
         }
     }
 }
 
 /// Parse and statically check scripts without executing them.
-fn check_files(paths: &[OsString]) -> ExitCode {
+fn check_files(paths: &[OsString]) -> u8 {
     let mut native = 0usize;
     for path in paths {
         let path = Path::new(path);
@@ -270,7 +319,7 @@ fn check_files(paths: &[OsString]) -> ExitCode {
         println!("{}\t{verdict}", path.display());
     }
     eprintln!("{native}/{} passed static checks", paths.len());
-    ExitCode::SUCCESS
+    0
 }
 
 fn disables_native(name: &[u8]) -> bool {
@@ -355,7 +404,7 @@ fn cpython_paths(interpreter: &Interpreter<'_>, own_file: &Metadata) -> io::Resu
     let mut paths = Vec::new();
     // Duplicates compare as bytes: comparing paths component by component made this scan a
     // visible share of startup, and a duplicate spelled differently is only a second stat.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::<_, foldhash::fast::FixedState>::default();
     for name in interpreter.names() {
         for directory in env::split_paths(&path) {
             if let Some(directory) = absolute(&directory) {
@@ -450,7 +499,7 @@ fn reference(interpreter: &Interpreter<'_>) -> Option<(PathBuf, bool)> {
     Some((path, venv))
 }
 
-fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
+fn print_cpython_path(selection: &Interpreter<'_>) -> u8 {
     let result = (|| {
         let own_path = env::current_exe()?;
         let own_file = fs::metadata(&own_path)?;
@@ -478,10 +527,10 @@ fn print_cpython_path(selection: &Interpreter<'_>) -> ExitCode {
         stdout.write_all(b"\n")
     })();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(error) => {
             eprintln!("error[PRY002]: pr-ython could not report a CPython path: {error}");
-            ExitCode::FAILURE
+            1
         }
     }
 }

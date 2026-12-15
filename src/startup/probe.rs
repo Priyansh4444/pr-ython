@@ -48,7 +48,8 @@ fn stat(path: &[u8]) -> Result<Option<File>, ()> {
     }
 }
 
-fn write(fd: usize, mut data: &[u8]) -> bool {
+/// Writes all of `data`, or returns how much is left and the error.
+fn write(fd: usize, mut data: &[u8]) -> Result<(), (usize, isize)> {
     while !data.is_empty() {
         let written: isize;
         // SAFETY: write only reads the live slice for the duration of this call.
@@ -59,12 +60,11 @@ fn write(fd: usize, mut data: &[u8]) -> bool {
         }
         match written {
             -4 => {}
-            -32 => return false,
             n if n > 0 => data = data.get(n.cast_unsigned()..).unwrap_or_default(),
-            _ => break,
+            error => return Err((data.len(), error)),
         }
     }
-    true
+    Ok(())
 }
 
 fn commit(bytes: &[u8]) {
@@ -80,11 +80,22 @@ fn commit(bytes: &[u8]) {
     if result != 0 {
         return;
     }
-    let status = if write(1, bytes) {
-        0usize
-    } else {
-        write(2, b"Exception ignored while flushing sys.stdout:\nBrokenPipeError: [Errno 32] Broken pipe\n");
-        120
+    let status = match write(1, bytes) {
+        Ok(()) => 0usize,
+        // Nothing has happened yet, so the runtime or CPython can report the error.
+        Err((left, error)) if left == bytes.len() && error != -32 => return,
+        Err((_, error)) => {
+            let _ = write(2, b"Exception ignored while flushing sys.stdout:\n");
+            let _ = write(
+                2,
+                match error {
+                    -32 => b"BrokenPipeError: [Errno 32] Broken pipe\n".as_slice(),
+                    -28 => b"OSError: [Errno 28] No space left on device\n",
+                    _ => b"OSError: output could not be written\n",
+                },
+            );
+            120
+        }
     };
     // SAFETY: no resources to finalize. exit_group never returns.
     unsafe { asm!("syscall", in("rax") 231usize, in("rdi") status, options(noreturn)) }
@@ -132,3 +143,9 @@ pub unsafe extern "C" fn pry_probe(stack: *const usize) {
         commit(bytes);
     }
 }
+
+/// Takes the place of glibc's `__tunables_init`, which compares every environment variable with
+/// each of its settings: a tenth of the instructions of a launch, to find `GLIBC_TUNABLES` or a
+/// `MALLOC_` variable. This program keeps the defaults. Programs it starts read them as usual.
+#[unsafe(no_mangle)]
+pub const extern "C" fn __wrap___tunables_init(_: *const *const u8) {}

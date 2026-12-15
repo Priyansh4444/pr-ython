@@ -4,6 +4,10 @@ use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::value::{ExcKind, Key, Map, Value};
+use regex_automata::Input;
+use regex_automata::meta;
+use regex_automata::util::primitives::{NonMaxUsize, PatternID};
+use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -341,7 +345,7 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
             }
             out.push(c);
         }
-        c => out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        c => out.push_str(&fancy_regex::escape(c.encode_utf8(&mut [0; 4]))),
     }
     Ok(())
 }
@@ -489,7 +493,7 @@ type Spans = Vec<Option<(usize, usize)>>;
 #[derive(Debug)]
 pub enum Matcher {
     /// Without lookaround, backreferences or possessive repeats: matched in linear time.
-    Regular(regex::Regex),
+    Regular(meta::Regex),
     /// Matched by backtracking from each position in turn.
     Backtracking(fancy_regex::Regex),
     /// Matched by backtracking from one position. An extra last group takes part instead when
@@ -509,8 +513,8 @@ impl Matcher {
         }
         if regular(&tree.expr) {
             let compiled = match anchor {
-                Some(_) => regex::Regex::new(&format!("{flags}\\A(?:{body}){end}")),
-                None => regex::Regex::new(translated),
+                Some(_) => engine(&format!("{flags}\\A(?:{body}){end}")),
+                None => engine(translated),
             };
             if let Ok(regex) = compiled {
                 return Ok(Self::Regular(regex));
@@ -529,7 +533,9 @@ impl Matcher {
     fn group_names(&self) -> Vec<Option<Rc<str>>> {
         let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Rc::from)));
         match self {
-            Self::Regular(regex) => regex.capture_names().map(|name| name.map(Rc::from)).collect(),
+            Self::Regular(regex) => {
+                regex.group_info().pattern_names(PatternID::ZERO).map(|name| name.map(Rc::from)).collect()
+            }
             Self::Backtracking(regex) => names(regex),
             Self::Anchored(regex, _) => {
                 let mut names = names(regex);
@@ -542,12 +548,15 @@ impl Matcher {
     /// The first match in `text` at or after `start`.
     fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
         match self {
-            Self::Regular(regex) if regex.captures_len() == 1 => {
-                Ok(regex.find_at(text, start).map(|m| vec![Some((m.start(), m.end()))]))
+            Self::Regular(regex) => {
+                let input = Input::new(text).span(start..text.len());
+                if regex.captures_len() == 1 {
+                    return Ok(regex.find(input).map(|found| vec![Some((found.start(), found.end()))]));
+                }
+                let mut slots: SmallVec<[_; 12]> = smallvec![None; regex.captures_len().saturating_mul(2)];
+                let found = regex.search_slots(&input, &mut slots);
+                Ok(found.map(|_| slots.chunks(2).map(span).collect()))
             }
-            Self::Regular(regex) => Ok(regex
-                .captures_at(text, start)
-                .map(|captures| captures.iter().map(|group| group.map(|m| (m.start(), m.end()))).collect())),
             Self::Backtracking(regex) => {
                 Ok(regex.captures_from_pos(text, start).map_err(|e| failure(&e))?.map(|captures| spans(&captures)))
             }
@@ -565,6 +574,20 @@ impl Matcher {
             }
         }
     }
+}
+
+/// Both ends of a group, from the two slots the engine fills for it.
+fn span(slots: &[Option<NonMaxUsize>]) -> Option<(usize, usize)> {
+    let [Some(start), Some(end)] = slots else { return None };
+    Some((start.get(), end.get()))
+}
+
+/// Compiles a pattern as `regex::Regex` does, less one step: working out a whole automaton in
+/// advance for a small pattern. It takes longer than the few searches most patterns are for, and
+/// the engine that works out only the states it meets is as fast once it has met them.
+pub fn engine(pattern: &str) -> Result<meta::Regex, Box<meta::BuildError>> {
+    let limits = meta::Config::new().nfa_size_limit(Some(10 << 20)).hybrid_cache_capacity(2 << 20).dfa(false);
+    meta::Builder::new().configure(limits).build(pattern).map_err(Box::new)
 }
 
 fn failure(error: &fancy_regex::Error) -> Ex {
