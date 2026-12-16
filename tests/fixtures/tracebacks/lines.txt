@@ -162,3 +162,23 @@ programs after a `!` are left to CPython.
 ! # comment\n\"a\"
 ! f() = \"a\"
 ! x.as = \"a\"
+  next(iter([]))
+  x = next(iter([]))
+  print(next(x for x in [])) # hi
+  a = iter([1]); next(a); print(1)
+! a = iter([1]); next(a); next(a)
+  def g():\n  yield 1\n  return 5\np = g(); print(1)\nprint(next(p)); print(2)\nprint(next(p))
+  for x in next(iter([])): pass
+  x = [next(iter(p)) for p in ['', 'a']]
+! n = next; n(iter([]))
+! raise next(iter([]))
+  [].pop()
+  x = [].pop()
+  a = [1]; a.pop(4); print(a)
+  a = [1]; a.remove(5)
+  if 'abc'.index('z') > 0: print(1)
+  'abc'.rindex('z', 1)
+  len(5)
+  print(len(5), str(6))
+  x = 'a' + str(len(None))
+! raise StopIteration(len('a'))
