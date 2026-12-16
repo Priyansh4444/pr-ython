@@ -9,9 +9,12 @@
 # what it makes the compiler avoid: copying Python values with 16-byte moves. Reading back in
 # one piece what was just written as a separate tag and payload stalls current CPUs for about
 # 15 cycles, and the interpreter copies values constantly; without the stalls it is about
-# twice as fast. install.sh repeats these flags, since RUSTFLAGS replaces them.
+# twice as fast. Larger structures would go through REP MOVS, which takes 30 cycles to start;
+# max-store-memcpy has the compiler copy up to 128 bytes word by word instead.
+#
+# install.sh repeats these flags, since RUSTFLAGS replaces them.
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=nocona", "-C", "relocation-model=static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=nocona", "-C", "relocation-model=static", "-C", "llvm-args=-max-store-memcpy=16"]
 
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+crt-static"]

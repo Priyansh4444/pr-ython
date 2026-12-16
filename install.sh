@@ -168,7 +168,7 @@ ensure_rust() {
 link_flags() {
     [ "$(uname -s)" = Linux ] || return 0
     cpu=
-    [ "$(uname -m)" != x86_64 ] || cpu=" -C target-cpu=nocona"
+    [ "$(uname -m)" != x86_64 ] || cpu=" -C target-cpu=nocona -C llvm-args=-max-store-memcpy=16"
     archive=$(cc -print-file-name=libc.a 2> /dev/null || true)
     if [ -n "$archive" ] && [ "$archive" != libc.a ] && [ -f "$archive" ]; then
         [ -z "$cpu" ] || cpu="$cpu -C relocation-model=static"

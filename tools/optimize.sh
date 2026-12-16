@@ -62,11 +62,6 @@ train
 unset LLVM_PROFILE_FILE
 "$llvm/llvm-profdata" merge -o "$work/merged.profdata" "$work"/raw/*.profraw
 flags="'-Cprofile-use=$work/merged.profdata'"
-case $target in
-    # Copy a structure of up to 128 bytes word by word. The alternative on x86-64 is REP MOVS,
-    # which takes 30 cycles to start, and a profile makes LLVM prefer it outside the hottest code.
-    x86_64-*) flags="$flags,'-Cllvm-args=-max-store-memcpy=16'" ;;
-esac
 build use "$flags"
 binary=$work/use/$target/release/pr-ython
 # A program handed to CPython would have trained nothing.

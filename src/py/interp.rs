@@ -155,7 +155,8 @@ impl Iter {
             }
             Self::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
             Self::Enumerate(..) | Self::Zip(..) | Self::Dict(.., ViewKind::Items) => {
-                return Some(self.next_items()?.map(|items| items.map(Value::short_tuple)));
+                let mut items = Items::new();
+                return Some(self.next_items(&mut items)?.map(|more| more.then(|| Value::short_tuple(&mut items))));
             }
             Self::Dict(dict, index, len, kind) => {
                 let dict = dict.borrow();
@@ -221,9 +222,9 @@ impl Iter {
         }
     }
 
-    /// The items of the next tuple of an iterator over tuples. A target that unpacks it needs
-    /// no more than these.
-    fn next_items(&mut self) -> Option<R<Option<Items>>> {
+    /// Append the items of the next tuple of an iterator over tuples, which is all a target that
+    /// unpacks it needs. Reports whether there was one.
+    fn next_items(&mut self, items: &mut Items) -> Option<R<bool>> {
         if !self.is_simple() {
             return None;
         }
@@ -234,37 +235,37 @@ impl Iter {
                     *len = usize::MAX;
                     return Some(Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration")));
                 }
-                Some(Ok(dict.map.get_index(*index).map(|(key, value)| {
-                    *index = index.saturating_add(1);
-                    smallvec![key.0.clone(), value.clone()]
-                })))
+                let Some((key, value)) = dict.map.get_index(*index) else { return Some(Ok(false)) };
+                *index = index.saturating_add(1);
+                items.push(key.0.clone());
+                items.push(value.clone());
             }
-            Self::Enumerate(inner, count) => Some(match next_of(inner)? {
+            Self::Enumerate(inner, count) => match next_of(inner)? {
                 Ok(Some(value)) => {
                     let following = count.checked_add(1)?;
-                    Ok(Some(smallvec![Value::Int(std::mem::replace(count, following)), value]))
+                    items.push(Value::Int(std::mem::replace(count, following)));
+                    items.push(value);
                 }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            }),
+                Ok(None) => return Some(Ok(false)),
+                Err(error) => return Some(Err(error)),
+            },
             Self::Zip(iters, _) => {
-                let mut items = Items::with_capacity(iters.len());
                 for iter in iters {
                     match next_of(iter)? {
                         Ok(Some(value)) => items.push(value),
-                        Ok(None) => return Some(Ok(None)),
+                        Ok(None) => return Some(Ok(false)),
                         Err(error) => return Some(Err(error)),
                     }
                 }
-                Some(Ok(Some(items)))
             }
-            _ => None,
+            _ => return None,
         }
+        Some(Ok(true))
     }
 }
 
 /// The items of a tuple on their way to the names it unpacks into.
-type Items = SmallVec<[Value; 3]>;
+pub type Items = SmallVec<[Value; 3]>;
 
 fn is_simple(iter: &Value) -> bool {
     matches!(iter, Value::Iter(iter) if iter.try_borrow().is_ok_and(|iter| iter.is_simple()))
@@ -330,18 +331,19 @@ impl Cursor {
             && let Expr::Tuple(targets) | Expr::List(targets) = target
             && !targets.iter().any(|target| matches!(target, Expr::Starred(_)))
         {
-            let items = iter.try_borrow_mut().ok().and_then(|mut iter| iter.next_items());
-            match items {
-                Some(Ok(Some(items))) if items.len() == targets.len() => {
-                    for (target, item) in targets.iter().zip(items) {
-                        interp.assign(target, item, frame)?;
-                    }
-                    return Ok(true);
+            let mut items = Items::new();
+            let more = iter.try_borrow_mut().ok().and_then(|mut iter| iter.next_items(&mut items));
+            if let Some(more) = more {
+                if !more? {
+                    return Ok(false);
                 }
-                Some(Ok(Some(items))) => return interp.assign(target, Value::short_tuple(items), frame).map(|()| true),
-                Some(Ok(None)) => return Ok(false),
-                Some(Err(error)) => return Err(error),
-                None => {}
+                if items.len() != targets.len() {
+                    return interp.assign(target, Value::short_tuple(&mut items), frame).map(|()| true);
+                }
+                for (target, item) in targets.iter().zip(items.drain(..)) {
+                    interp.assign(target, item, frame)?;
+                }
+                return Ok(true);
             }
         }
         let Some(item) = self.next(interp)? else { return Ok(false) };
@@ -3105,7 +3107,7 @@ impl Interp {
                 if iters.is_empty() {
                     return Ok(None);
                 }
-                Ok(self.next_many(iters, *strict)?.map(|items| Value::short_tuple(items.into())))
+                Ok(self.next_many(iters, *strict)?.map(|items| Value::short_tuple(&mut items.into())))
             }
             Iter::Enumerate(inner, count) => {
                 let Some(value) = self.next(inner)? else {
