@@ -4655,6 +4655,15 @@ fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
             CmpOp::Eq if Rc::ptr_eq(a, b) => Some(true),
             _ => ordered(op, &**a, &**b),
         },
+        (Value::Int(_) | Value::Str(_), Value::Set(_) | Value::Dict(_)) if matches!(op, CmpOp::In | CmpOp::NotIn) => {
+            let key = Interp::key_ref(a).ok()?;
+            let found = match b {
+                Value::Set(set) => set.borrow().contains(&key),
+                Value::Dict(dict) => dict.borrow().map.contains_key(&key),
+                _ => return None,
+            };
+            if take_user_eq() { None } else { Some(found == (op == CmpOp::In)) }
+        }
         (Value::None, _) | (_, Value::None) | (Value::Instance(_), Value::Instance(_)) => match op {
             CmpOp::Is => Some(a.is(b)),
             CmpOp::IsNot => Some(!a.is(b)),

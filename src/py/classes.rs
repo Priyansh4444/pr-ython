@@ -1027,6 +1027,19 @@ fn annotated_field(class: &ClassObj, name: &Rc<str>) -> R<DataclassField> {
 }
 
 fn dataclass_init(interp: &mut Interp, inst: &Instance, info: &DataclassInfo, args: Vec<Value>, kw: Kw) -> R<()> {
+    let given =
+        |(index, field): (usize, &DataclassField)| field.init && (index < args.len() || field.default.is_some());
+    let blank = inst.dict.borrow().len() == 0;
+    if blank && kw.is_empty() && args.len() <= info.fields.len() && info.fields.iter().enumerate().all(given) {
+        let mut args = args.into_iter();
+        let mut dict = inst.dict.borrow_mut();
+        for field in &info.fields {
+            if let Some(value) = args.next().or_else(|| field.default.clone()) {
+                dict.append(&field.name, value);
+            }
+        }
+        return Ok(());
+    }
     let class = &inst.class;
     let params: Vec<_> = info.fields.iter().filter(|field| field.init).collect();
     if args.len() > params.len() {

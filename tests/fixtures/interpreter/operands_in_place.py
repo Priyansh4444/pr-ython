@@ -51,3 +51,29 @@ show(ds)
 m = [[0] * 3 for _ in range(2)]; m[1][2] = 5; m[0][-1] = m[1][2] - 1; m[1][0] += 2; print(m)
 l = [1]; l[0] = l; print(len(l[0][0])); l[0] = None; print(l)
 P.n = property(lambda self: 99); print(p.n, p.n + 1, p.n < 3)
+
+# Membership in sets and dictionaries, and dataclasses made from just their arguments.
+from dataclasses import dataclass, field
+table, names = {1: 2, "a": 3, 2.0: 4}, {"b", 5, True, (1, 2)}
+print([x in table for x in (1, True, 2, "a", "b", None, 1.0, (1,))], [x not in names for x in (1, 5, 5.0, "b", (1, 2), "")])
+for test in (lambda: 1 in 5, lambda: [] in names, lambda: "a" in "cab", lambda: p in table):
+    try: print(test())
+    except TypeError: print("TypeError")
+
+@dataclass
+class Point:
+    x: int
+    y: int = 2
+    tags: list = field(default_factory=list)
+    z: int = 5
+
+@dataclass
+class Small:
+    x: int
+    y: int = 2
+
+print(Point(1), Point(1, 3), Point(1, 3, [4], 6), Point(y=1, x=2), Small(1), Small(1, 2) == Small(1), Small(y=0, x=1))
+for call in (lambda: Small(), lambda: Small(1, 2, 3), lambda: Small(1, x=2), lambda: Small(1, w=2), lambda: Point(y=1)):
+    try: print(call())
+    except TypeError: print("TypeError")
+one = Point(1); one.tags.append(one.x); print(one, Point(1).tags)

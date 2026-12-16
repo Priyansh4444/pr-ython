@@ -98,6 +98,11 @@ impl AttrMap {
         self.put(self.position(name), name, value)
     }
 
+    /// Adds an attribute that is known not to be there yet.
+    pub fn append(&mut self, name: &Rc<str>, value: Value) {
+        self.put(None, name, value);
+    }
+
     fn put(&mut self, position: Option<usize>, name: &Rc<str>, value: Value) -> usize {
         if let Some(position) = position
             && let Some((_, slot)) = self.entries.get_mut(position)
