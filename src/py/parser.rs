@@ -1218,8 +1218,12 @@ fn check_target(expr: &Expr, allow_starred: bool) -> Result<(), String> {
     }
 }
 
-pub fn parse_expression(source: &str) -> Result<Expr, String> {
-    let tokens = tokenize(&format!("({source}\n)")).map_err(|(_, m)| m)?;
+/// Parses a replacement field's expression, which starts on `line`.
+fn parse_expression(source: &str, line: u32) -> Result<Expr, String> {
+    let mut tokens = tokenize(&format!("({source}\n)")).map_err(|(_, m)| m)?;
+    for token in &mut tokens {
+        token.line = token.line.saturating_add(line).saturating_sub(1);
+    }
     let mut parser = Parser::new(tokens);
     let parse = |p: &mut Parser| -> ParseResult<Expr> {
         p.expect_op("(")?;
@@ -1235,11 +1239,23 @@ pub fn parse_expression(source: &str) -> Result<Expr, String> {
 struct Cursor {
     chars: Vec<char>,
     pos: usize,
+    /// The line of the character at `counted`.
+    line: u32,
+    counted: usize,
 }
 
 impl Cursor {
     fn peek(&self, offset: usize) -> Option<char> {
         self.chars.get(self.pos.saturating_add(offset)).copied()
+    }
+
+    /// The line the cursor is on.
+    fn line(&mut self) -> u32 {
+        let passed = self.chars.get(self.counted..self.pos).unwrap_or_default();
+        let ends = passed.iter().filter(|c| **c == '\n').count();
+        self.line = self.line.saturating_add(u32::try_from(ends).unwrap_or(u32::MAX));
+        self.counted = self.pos;
+        self.line
     }
 
     const fn bump(&mut self, n: usize) {
@@ -1266,7 +1282,7 @@ fn flush_literal(literal: &mut String, parts: &mut Vec<FPart>, raw: bool, line: 
 }
 
 pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, String> {
-    let mut cur = Cursor { chars: body.chars().collect(), pos: 0 };
+    let mut cur = Cursor { chars: body.chars().collect(), pos: 0, line, counted: 0 };
     let mut parts = Vec::new();
     let mut literal = String::new();
     while let Some(c) = cur.peek(0) {
@@ -1284,7 +1300,7 @@ pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, Str
             ('{', _) => {
                 flush_literal(&mut literal, &mut parts, raw, line)?;
                 cur.bump(1);
-                parts.push(parse_field(&mut cur, raw, line)?);
+                parts.push(parse_field(&mut cur, raw)?);
             }
             ('}', _) => return Err("f-string: single '}' is not allowed".into()),
             _ => {
@@ -1303,7 +1319,7 @@ fn is_debug_equals(cur: &Cursor, start: usize) -> bool {
     if cur.peek(1) == Some('=') || matches!(prev, Some('=' | '!' | '<' | '>' | ':')) {
         return false;
     }
-    let mut ahead = Cursor { chars: cur.chars.clone(), pos: cur.pos.saturating_add(1) };
+    let mut ahead = Cursor { chars: cur.chars.clone(), pos: cur.pos.saturating_add(1), ..*cur };
     ahead.skip_whitespace();
     matches!(ahead.peek(0), Some('}' | '!' | ':'))
 }
@@ -1335,8 +1351,8 @@ fn scan_expression(cur: &mut Cursor, start: usize) {
     }
 }
 
-fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> {
-    let start = cur.pos;
+fn parse_field(cur: &mut Cursor, raw: bool) -> Result<FPart, String> {
+    let (start, line) = (cur.pos, cur.line());
     scan_expression(cur, start);
     if cur.peek(0).is_none() {
         return Err("f-string: expecting '}'".into());
@@ -1345,7 +1361,7 @@ fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> 
     if expr_text.trim().is_empty() {
         return Err("f-string: valid expression required".into());
     }
-    let expr = parse_expression(&expr_text)?;
+    let expr = parse_expression(&expr_text, line)?;
     let debug = if cur.peek(0) == Some('=') {
         cur.bump(1);
         cur.skip_whitespace();
@@ -1364,7 +1380,7 @@ fn parse_field(cur: &mut Cursor, raw: bool, line: u32) -> Result<FPart, String> 
     }
     let spec = if cur.peek(0) == Some(':') {
         cur.bump(1);
-        let spec_start = cur.pos;
+        let (spec_start, line) = (cur.pos, cur.line());
         let mut nested = 0usize;
         while let Some(c) = cur.peek(0) {
             match c {
