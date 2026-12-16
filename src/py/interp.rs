@@ -4839,7 +4839,6 @@ const fn is_mapping_class(value: &Value) -> bool {
 fn address_repr(value: &Value) -> bool {
     match value {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
-        Value::Type(TypeKind::Path) => true,
         Value::Obj(obj) => {
             matches!(
                 &**obj,
@@ -4865,7 +4864,6 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
     }
     match value {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
-        Value::Type(TypeKind::Path) => true,
         Value::Exc(e) => !e.exact,
         Value::Obj(o) => match &**o {
             Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) => true,

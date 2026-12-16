@@ -957,7 +957,8 @@ pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value
         }
         "samefile" => {
             let a = fs::metadata(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
-            let other = one_path(args, name)?;
+            exact_args::<1>(args.clone(), name)?;
+            let other = fspath(&path_with(String::new(), args)?)?;
             let b = fs::metadata(&other).map_err(|e| Interp::os_error(&e, &other))?;
             Ok(Value::Bool(a.dev() == b.dev() && a.ino() == b.ino()))
         }
@@ -1144,7 +1145,7 @@ fn path_iter(root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
 
 fn path_with_name(path: &Rc<str>, method: &str, arg: String) -> R<Value> {
     let name = name_of(path);
-    if name.is_empty() {
+    if name.is_empty() && !arg.is_empty() {
         return Err(Interp::exc(
             ExcKind::ValueError,
             format!("{} has an empty name", path_obj(path.clone()).repr_string()),
@@ -1160,6 +1161,7 @@ fn path_with_name(path: &Rc<str>, method: &str, arg: String) -> R<Value> {
         _ if !arg.is_empty() && (!arg.starts_with('.') || arg == "." || arg.contains('/')) => {
             return Err(Interp::exc(ExcKind::ValueError, format!("Invalid suffix {}", Value::str(&arg).repr_string())));
         }
+        _ if name.is_empty() => return unsupported("the suffix of a path without a name"),
         _ => format!("{}{arg}", stem_of(name)),
     };
     Ok(path_value(&join_raw(parent_of(path), &name)))

@@ -1219,6 +1219,7 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         Value::Type(TypeKind::Object) => Ok(true),
         Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
+        Value::Type(TypeKind::Path) => Ok(builtin_type(v) == Some(TypeKind::PosixPath)),
         Value::Type(kind) => Ok(builtin_type(v) == Some(*kind)),
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
         Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
@@ -1276,7 +1277,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::Bytes(_) => TypeKind::Bytes,
         Value::None => TypeKind::NoneType,
         Value::Range(_) => TypeKind::Range,
-        Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::Path,
+        Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::PosixPath,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
         _ => return None,
     })
@@ -1320,7 +1321,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
             no_kw(&kw, "range")?;
             construct_range(&args)
         }
-        TypeKind::Path => super::modules::through_library(super::modules::path_new(args, kw)),
+        TypeKind::Path | TypeKind::PosixPath => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Deque => super::deque::construct(interp, args, kw),
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
@@ -1821,7 +1822,9 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 _ => unsupported(format!("bound method attribute {name}")),
             };
         }
-        Value::Builtin(n) if name == "__name__" && !n.contains('.') => return Ok(Value::str(n)),
+        Value::Builtin(n) if name == "__name__" && !n.contains('.') && *n != "NotImplemented" => {
+            return Ok(Value::str(n));
+        }
         Value::Dict(d) if name == "default_factory" => {
             if let DictKind::Default(factory) = &d.borrow().kind {
                 return Ok(factory.clone());
@@ -2070,7 +2073,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => interp.next(&receiver)?.ok_or_else(stop_iteration),
-        Value::None => {
+        Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
         Value::Module(module) => {
@@ -2091,20 +2094,21 @@ fn call_type_method(
 ) -> R<Value> {
     match (kind, name) {
         (TypeKind::Dict, "fromkeys") => {
+            no_kw(&kw, name)?;
             let mut map = Map::default();
-            let value = args.get(1).unwrap_or(&Value::None);
-            let keys = args.first().unwrap_or(&Value::None);
+            let ([keys], value) = positional(&args, 2, name)?;
+            let value = value.first().unwrap_or(&Value::None);
             for key in interp.collect_values(keys)? {
                 map.insert(Interp::key(key)?, value.clone());
             }
             Ok(Value::dict(map))
         }
-        (TypeKind::Path, "home") => super::modules::path_home(interp),
-        (TypeKind::Path, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Path | TypeKind::PosixPath, "home") => super::modules::path_home(interp),
+        (TypeKind::Path | TypeKind::PosixPath, "cwd") => super::modules::path_cwd(),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             let mut args = args;
-            if args.is_empty() {
+            if args.is_empty() || name.starts_with("__") {
                 return unsupported("unbound method without receiver");
             }
             let instance = args.remove(0);
