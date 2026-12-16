@@ -21,7 +21,7 @@ compile, count what runs on the synthetic programs in `tools/training` and
 the test fixtures, then compile again with the counts. On x86-64 Linux it then
 traces which functions each of those programs enters and links the common ones
 next to each other, because most of a launch is page faults. Structures of 72
-to 128 bytes are now copied word by word. LLVM had chosen `REP MOVS` for
+to 128 bytes are now copied word by word, in builds from source as well. LLVM had chosen `REP MOVS` for
 them, which takes about 30 cycles to start, and did so more often when it had
 a profile.
 
@@ -56,12 +56,44 @@ the page faults the layout saves.
 
 ### What still loses to CPython
 
-The card game simulation above takes 7.7 G cycles against 6.1 G in CPython.
-It spends its time creating generators over two or three items, each calling
-a small function, and the interpreter's setup for those outweighs the work.
-The second simulation had the same problem and is now slightly ahead, at 5.8 G
-against 6.0 G. Scripts handed to CPython pay for the hand-off on top of
+The card game simulation above takes 6.9 G cycles against 6.1 G in CPython
+(7.7 G before generator expressions compiled, see the next section). It spends
+its time creating generators over two or three items, each calling a small
+function, and the interpreter's setup for those outweighs the work. The second
+simulation had the same problem and is now slightly ahead, at 5.7 G against
+6.0 G. Comprehensions that build tuples or dictionaries from `zip` are slower
+than CPython's as well. Scripts handed to CPython pay for the hand-off on top of
 CPython's own time.
+
+## Compiled comprehensions
+
+List comprehensions, and generator expressions that `sum`, `min`, `max`, `any`
+or `all` consumes at once, compile to native loops once they have seen 10,000
+items. Compiling costs about 350 µs, which is why shorter ones stay in the
+interpreter. The compiled code has no effects until it finishes: if it meets a
+value it was not compiled for, the interpreter runs the comprehension from its
+start. Mixed integer and float arithmetic, `/` and exact comparisons of the two
+are now inline in compiled code.
+
+`benchmarks/interpreter/comprehensions.py`, best ns per item over 300,000
+items. Other work ran on the machine, so small differences mean nothing:
+
+| Comprehension | CPython 3.15.3 | Before | After |
+| --- | ---: | ---: | ---: |
+| `sum` of squares | 30.0 | 38.0 | 1.2 |
+| `sum` of calls to a small function | 43.9 | 75.0 | 1.9 |
+| List with a filter | 44.8 | 90.0 | 5.5 |
+| List of halves | 42.1 | 60.1 | 4.2 |
+| Variance, two passes | 105.6 | 60.0 | 15.2 |
+| Neighbouring items by index | 86.4 | 46.1 | 1.7 |
+| `max` of an expression | 59.3 | 44.0 | 2.0 |
+| `sum(1 for … if …)` | 46.7 | 23.8 | 1.3 |
+| Primes with a nested `all` | 111.3 | 56.0 | 7.2 |
+| List of strings | 138.1 | 87.8 | 89.3 |
+| List of pairs from `zip` | 93.4 | 110.6 | 111.5 |
+| Dictionary from `zip` | 67.8 | 206.9 | 166.8 |
+
+The last two do not compile and lose to CPython.
 
 ## Standard streams
 
