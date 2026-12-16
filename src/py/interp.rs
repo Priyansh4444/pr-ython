@@ -3985,10 +3985,9 @@ impl Interp {
         match value {
             Value::Str(s) => Ok(s.to_string()),
             Value::Exc(e) if !e.exact => unsupported("message of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() => match super::classes::to_str(self, value)? {
-                Some(text) => Ok(text),
-                None => self.exception_text(e),
-            },
+            Value::Exc(e) if e.class.is_some() => {
+                super::classes::to_str(self, value)?.map_or_else(|| self.exception_text(e), Ok)
+            }
             Value::Exc(e) => self.exception_text(e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)

@@ -1085,7 +1085,7 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
             let [target] = exact_args(args, name)?;
             let target = fspath(&target).map_err(|error| match error {
                 Ex::Py(exc) => Interp::exc_inexact(exc.kind, exc.text()),
-                error => error,
+                error @ Ex::Unsupported(_) => error,
             })?;
             raised_in(rename(interp, path, &target), path_call(name))?;
             Ok(path_value(&target))
@@ -1652,7 +1652,7 @@ pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
                         "join() argument must be str, bytes, or os.PathLike object, not '{}'",
                         arg.short_type_name()
                     )),
-                    error => error,
+                    error @ Ex::Unsupported(_) => error,
                 })?;
                 path = os_join(&path, &arg);
             }

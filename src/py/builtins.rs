@@ -1242,8 +1242,9 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         (Value::Class(x), Value::ExcType(k)) => Ok(x.exc_base.is_some_and(|b| b.is_subclass(*k))),
         (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
         (Value::ExcType(_), Value::Class(_)) => Ok(false),
-        (Value::Type(_) | Value::ExcType(_) | Value::Class(_), _) => unsupported("issubclass with these types"),
-        (Value::Builtin(_), _) => unsupported("issubclass with these types"),
+        (Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Builtin(_), _) => {
+            unsupported("issubclass with these types")
+        }
         _ => Err(Interp::type_error("issubclass() arg 1 must be a class")),
     }
 }
@@ -2182,7 +2183,7 @@ fn list_method(
         "pop" => {
             arity(&args, 0, 1, name)?;
             let len = i64::try_from(list.borrow().len()).map_err(|_| integer_overflow())?;
-            let index = args.first().map_or(Ok(-1), |value| expect_index(value))?;
+            let index = args.first().map_or(Ok(-1), expect_index)?;
             if len == 0 {
                 return Err(Interp::exc(ExcKind::IndexError, "pop from empty list"));
             }
@@ -2256,22 +2257,18 @@ fn dict_method(
             let ([value], tail) = positional(args, 2, name)?;
             let key = Interp::key(value.clone())?;
             let default = tail.first();
-            match name {
-                "setdefault" => {
-                    let default = default.cloned().unwrap_or(Value::None);
-                    Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
-                }
-                _ => {
-                    let mut dict = dict.borrow_mut();
-                    dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
-                        // OrderedDict raises KeyError(*key) where the key is a tuple.
-                        Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
-                            Ex::Unsupported("KeyError of an OrderedDict".into())
-                        }
-                        _ => missing_key(value),
-                    })
-                }
+            if name == "setdefault" {
+                let default = default.cloned().unwrap_or(Value::None);
+                return Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()));
             }
+            let mut dict = dict.borrow_mut();
+            dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
+                // OrderedDict raises KeyError(*key) where the key is a tuple.
+                Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
+                    Ex::Unsupported("KeyError of an OrderedDict".into())
+                }
+                _ => missing_key(value),
+            })
         }
         "keys" | "values" | "items" => {
             let kind = match name {
