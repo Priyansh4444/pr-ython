@@ -304,7 +304,7 @@ fn module_function(
             _ => unsupported(name),
         },
         "os" => super::fs::os_function(interp, func, args, kw),
-        "os.path" => super::fs::os_path_function(interp, func, args, kw),
+        "os.path" => super::fs::os_path_function(func, args, kw),
         "json" => match func {
             "loads" => super::json::loads(args, kw),
             "dumps" => super::json::dumps(interp, args, kw),

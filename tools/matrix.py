@@ -227,13 +227,14 @@ def native(binary, cases):
     results = []
     while cases:
         source = setup + f"print({MARK!r}, end='')\nsys.stdout.flush()\n".join(["", *(program(*case) for case in cases), ""])
-        done = subprocess.run([binary, "--native", "-c", source], capture_output=True, text=True, timeout=120)
-        _, *finished, rest = done.stdout.split(MARK) if MARK in done.stdout else ["", ""]
+        done = subprocess.run([binary, "--native", "-c", source], capture_output=True, timeout=120)
+        out, errors = done.stdout.decode(), done.stderr.decode()
+        _, *finished, rest = out.split(MARK) if MARK in out else ["", ""]
         results += finished
         cases = cases[len(finished) :]
         if cases:
-            handed_off = "PRY006" in done.stderr or "cannot continue natively" in done.stderr
-            results.append(None if handed_off else f"{rest}{done.stderr}")
+            handed_off = "PRY006" in errors or "cannot continue natively" in errors
+            results.append(None if handed_off else f"{rest}{errors}")
             cases = cases[1:]
     return results
 

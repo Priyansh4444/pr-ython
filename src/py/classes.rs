@@ -834,6 +834,9 @@ pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     if !is_user(&a) && !is_user(&b) {
         return interp.binop(op, a, b);
     }
+    if super::objects::is_set_view(&b) && matches!(op, BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+        return super::objects::view_binop(interp, op, &a, &b);
+    }
     if let Some(error) = super::interp::sequence_error(op, &a, &b) {
         return Err(error);
     }

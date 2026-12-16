@@ -514,6 +514,27 @@ impl Value {
         }
     }
 
+    /// `type(x).__name__`.
+    pub fn short_type_name(&self) -> &'static str {
+        let name = self.type_name();
+        name.rsplit('.').next().unwrap_or(name)
+    }
+
+    /// The type's name with its module, for the messages that say it of classes written in Python.
+    pub fn full_type_name(&self) -> &'static str {
+        match self.type_name() {
+            "Counter" => "collections.Counter",
+            "PosixPath" => "pathlib.PosixPath",
+            "CompletedProcess" => "subprocess.CompletedProcess",
+            "DictReader" => "csv.DictReader",
+            "DictWriter" => "csv.DictWriter",
+            "Random" => "random.Random",
+            "TemporaryDirectory" => "tempfile.TemporaryDirectory",
+            "Field" => "dataclasses.Field",
+            name => name,
+        }
+    }
+
     pub fn truthy(&self) -> bool {
         match self {
             Self::None => false,

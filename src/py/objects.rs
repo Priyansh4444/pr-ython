@@ -169,10 +169,10 @@ impl Obj {
             Self::DataclassDecorator(..) => "function",
             Self::CsvReader(_) => "_csv.reader",
             Self::CsvWriter(_) => "_csv.writer",
-            Self::DictReader(_) => "csv.DictReader",
-            Self::DictWriter(_) => "csv.DictWriter",
-            Self::Random(_) => "random.Random",
-            Self::TempDir(_) => "tempfile.TemporaryDirectory",
+            Self::DictReader(_) => "DictReader",
+            Self::DictWriter(_) => "DictWriter",
+            Self::Random(_) => "Random",
+            Self::TempDir(_) => "TemporaryDirectory",
             Self::Deque(_) => "collections.deque",
         }
     }

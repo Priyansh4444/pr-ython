@@ -265,10 +265,10 @@ fn strip(s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<Value> {
     let out = match chars {
         None | Some(Value::None) => trim(s, name, py_isspace),
         Some(Value::Str(set)) => trim(s, name, |c| set.chars().any(|member| member == c)),
-        Some(other) => {
+        Some(_) => {
             return Err(Interp::exc(
                 ExcKind::TypeError,
-                format!("strip arg must be None or str, not {}", other.type_name()),
+                format!("{name} arg must be None or str"),
             ));
         }
     };
@@ -578,11 +578,13 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], 
         }
         "lower" | "upper" | "casefold" | "swapcase" | "title" | "capitalize" => {
             no_kw(&kw, name)?;
+            arity(args, 0, 0, name)?;
             case_convert(s, name)
         }
         "isdigit" | "isdecimal" | "isnumeric" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower"
         | "isascii" | "isidentifier" | "istitle" | "isprintable" => {
             no_kw(&kw, name)?;
+            arity(args, 0, 0, name)?;
             predicate(s, name)
         }
         "ljust" | "rjust" | "center" | "zfill" => {
@@ -777,7 +779,8 @@ fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
         Value::Bytes(p) => &**p,
         Value::Tuple(items) if affix => {
             for item in items.iter() {
-                if bytes_search(b, name, std::slice::from_ref(item))?.truthy() {
+                let item = bytes_arg(item)?;
+                if if name == "startswith" { b.starts_with(item) } else { b.ends_with(item) } {
                     return Ok(Value::Bool(true));
                 }
             }
@@ -866,7 +869,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
         }
         "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
         "replace" => bytes_segment(b, name, args),
-        "split" if !matches!(args, [] | [Value::None, ..]) => bytes_segment(b, name, args),
+        "split" if matches!(args, [separator] if !matches!(separator, Value::None)) && kw.is_empty() => bytes_segment(b, name, args),
         "strip" | "lstrip" | "rstrip" if args.is_empty() => {
             let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
             let mut bytes: &[u8] = b;
@@ -880,7 +883,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
             }
             Ok(Value::Bytes(Rc::from(bytes)))
         }
-        "splitlines" => bytes_splitlines(b),
+        "splitlines" if args.is_empty() && kw.is_empty() => bytes_splitlines(b),
         "join" => {
             let ([arg], _) = positional(args, 1, name)?;
             let mut out = Vec::new();
@@ -898,8 +901,11 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
             }
             Ok(Value::Bytes(Rc::from(out)))
         }
-        "lower" => Ok(Value::Bytes(Rc::from(b.to_ascii_lowercase()))),
-        "upper" => Ok(Value::Bytes(Rc::from(b.to_ascii_uppercase()))),
+        "lower" | "upper" => {
+            arity(args, 0, 0, name)?;
+            let bytes = if name == "lower" { b.to_ascii_lowercase() } else { b.to_ascii_uppercase() };
+            Ok(Value::Bytes(Rc::from(bytes)))
+        }
         _ => no_method(interp, &Value::Bytes(b.clone()), name),
     }
 }

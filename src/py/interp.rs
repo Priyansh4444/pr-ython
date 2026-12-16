@@ -2643,7 +2643,7 @@ impl Interp {
                 map.insert(Self::key(key)?, value);
             } else {
                 let other = self.eval(value, f)?;
-                let given = other.type_name();
+                let given = other.full_type_name();
                 let message = || format!("'{given}' object is not a mapping");
                 map.extend(Self::unpacked_mapping(&other, message)?);
             }
@@ -3140,7 +3140,7 @@ impl Interp {
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
                     let v = self.eval(e, f)?;
-                    let given = v.type_name();
+                    let given = v.full_type_name();
                     let message = || format!("Value after ** must be a mapping, not {given}");
                     for (k, v) in Self::unpacked_mapping(&v, message)? {
                         match k.0 {
@@ -3934,15 +3934,21 @@ impl Interp {
         if let Value::Dict(dict) = value {
             return Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect());
         }
+        if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
+            return unsupported("a user mapping");
+        }
         self.collect_values(value)?
             .into_iter()
-            .map(|item| {
-                let Ok([key, value]) = <[Value; 2]>::try_from(self.collect_values(&item)?) else {
-                    return Err(Self::exc_inexact(
-                        ExcKind::ValueError,
-                        "dictionary update sequence element has wrong length",
-                    ));
-                };
+            .enumerate()
+            .map(|(index, item)| {
+                let items = super::strings::iterable_of(self, &item, "object is not iterable")?;
+                let [key, value] = <[Value; 2]>::try_from(items).map_err(|items| {
+                    let message = format!(
+                        "dictionary update sequence element #{index} has length {}; 2 is required",
+                        items.len()
+                    );
+                    Self::exc(ExcKind::ValueError, message)
+                })?;
                 Ok((Self::key(key)?, value))
             })
             .collect()
@@ -5387,12 +5393,17 @@ fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {
 /// The error of `+` or `*` with a builtin sequence that cannot take the other operand.
 pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
     use Value::{Bytes, List, Str, Tuple};
-    let sequence = |value: &Value| matches!(value, Str(_) | List(_) | Tuple(_) | Bytes(_));
+    let sequence = |value: &Value| {
+        matches!(value, Str(_) | List(_) | Tuple(_) | Bytes(_)) || super::deque::deque(value).is_some()
+    };
     let message = match (op, left, right) {
         (BinOp::Add, Bytes(_), other) => format!("can't concat {} to bytes", other.type_name()),
         (BinOp::Add, Str(_) | List(_) | Tuple(_), other) => {
             let name = left.type_name();
             format!("can only concatenate {name} (not \"{}\") to {name}", other.type_name())
+        }
+        (BinOp::Add, left, other) if super::deque::deque(left).is_some() => {
+            format!("can only concatenate deque (not \"{}\") to deque", other.type_name())
         }
         (BinOp::Mul, _, _) => {
             // The sequence on the left repeats when both are sequences.

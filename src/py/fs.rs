@@ -61,17 +61,35 @@ pub fn fspath(v: &Value) -> R<String> {
         Value::Str(s) => Ok(s.to_string()),
         Value::Obj(o) => match &**o {
             Obj::Path(p) => Ok(p.to_string()),
-            _ => Err(Interp::exc_inexact(
-                ExcKind::TypeError,
-                format!("expected str, bytes or os.PathLike object, not {}", o.type_name()),
-            )),
+            _ => Err(not_a_path(v)),
         },
         Value::Bytes(_) => unsupported("bytes paths"),
-        other => Err(Interp::exc(
-            ExcKind::TypeError,
-            format!("expected str, bytes or os.PathLike object, not {}", other.type_name()),
-        )),
+        Value::Instance(_) => unsupported("__fspath__ on an instance"),
+        other => Err(not_a_path(other)),
     }
+}
+
+fn not_a_path(value: &Value) -> Ex {
+    Interp::type_error(format!("expected str, bytes or os.PathLike object, not {}", value.short_type_name()))
+}
+
+/// The path argument of a function of `posix`, some of which take a file descriptor too.
+fn system_path(value: &Value, function: &str) -> R<String> {
+    fspath(value).map_err(|error| match (error, value) {
+        (Ex::Py(_), Value::Int(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
+            Ex::Unsupported("a file descriptor as a path".into())
+        }
+        (Ex::Py(_), value) => {
+            let kinds = match function {
+                "stat" => ", os.PathLike or integer",
+                "listdir" => ", os.PathLike, integer or None",
+                _ => " or os.PathLike",
+            };
+            let given = value.short_type_name();
+            Interp::type_error(format!("{function}: path should be string, bytes{kinds}, not {given}"))
+        }
+        (error, _) => error,
+    })
 }
 
 fn join_raw(base: &str, other: &str) -> String {
@@ -1573,7 +1591,7 @@ pub fn walk_next(interp: &mut Interp, mut state: Box<WalkState>) -> (R<Option<Va
     (item, iter)
 }
 
-pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     reject_kw(kw, name)?;
     match name {
         "join" => {
@@ -1583,16 +1601,21 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
             })?;
             let mut path = fspath(&first)?;
             for arg in args {
-                path = os_join(&path, &fspath(&arg)?);
+                let arg = fspath(&arg).map_err(|error| match error {
+                    Ex::Py(_) => Interp::type_error(format!(
+                        "join() argument must be str, bytes, or os.PathLike object, not '{}'",
+                        arg.short_type_name()
+                    )),
+                    error => error,
+                })?;
+                path = os_join(&path, &arg);
             }
             Ok(Value::string(path))
         }
         "exists" | "isfile" | "isdir" | "islink" | "lexists" => {
             let [arg] = exact_args(args, name)?;
-            if matches!(arg, Value::Int(_)) {
-                return unsupported("path from file descriptor");
-            }
-            Ok(metadata_test(&fspath(&arg)?, name, true))
+            let path = system_path(&arg, if matches!(name, "islink" | "lexists") { "lstat" } else { "stat" })?;
+            Ok(metadata_test(&path, name, true))
         }
         "basename" | "dirname" | "split" => {
             let path = one_path(args, name)?;
@@ -1611,17 +1634,21 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
             Ok(Value::tuple(vec![Value::str(stem), Value::str(suffix)]))
         }
         "abspath" => Ok(Value::string(abspath(one_path(args, name)?)?)),
-        "normpath" => Ok(Value::string(normpath(&one_path(args, name)?))),
+        "normpath" => {
+            let [arg] = exact_args(args, name)?;
+            Ok(Value::string(normpath(&system_path(&arg, "_path_normpath")?)))
+        },
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),
         "getsize" | "getmtime" => {
-            let path = one_path(args, name)?;
+            let [arg] = exact_args(args, name)?;
+            let path = system_path(&arg, "stat")?;
             let meta = fs::metadata(&path).map_err(|e| Interp::os_error(&e, &path))?;
             Ok(if name == "getsize" { Value::Int(meta.len().cast_signed()) } else { Value::Float(mtime(&meta)) })
         }
         "relpath" => relpath(args),
-        "commonprefix" => commonprefix(interp, args),
+        "commonprefix" => unsupported("os.path.commonprefix, which warns"),
         _ => unsupported(format!("os.path.{name}")),
     }
 }
@@ -1648,27 +1675,24 @@ fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
 }
 
-fn commonprefix(interp: &mut Interp, args: Vec<Value>) -> R<Value> {
-    let [arg] = exact_args(args, "commonprefix")?;
-    let strings = interp.collect_values(&arg)?.iter().map(fspath).collect::<R<Vec<_>>>()?;
-    let (Some(first), Some(last)) = (strings.iter().min(), strings.iter().max()) else { return Ok(Value::str("")) };
-    let prefix = first.chars().zip(last.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c).collect();
-    Ok(Value::string(prefix))
-}
-
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "getcwd" => Ok(Value::string(cwd()?)),
         "listdir" => {
             reject_kw(kw, name)?;
-            let path = args.into_iter().next().map_or_else(|| Ok(".".to_string()), |v| fspath(&v))?;
+            arity(&args, 0, 1, name)?;
+            let path = match args.first() {
+                None | Some(Value::None) => ".".to_string(),
+                Some(path) => system_path(path, name)?,
+            };
             Ok(Value::list(list_dir(&path)?.into_iter().map(Value::string).collect()))
         }
         "walk" => walk_start(args, kw),
         "makedirs" | "mkdir" => {
             arity(&args, 1, if name == "mkdir" { 2 } else { 3 }, name)?;
             let mut args = args.into_iter();
-            let path = fspath(&args.next().ok_or_else(|| Ex::Unsupported("mkdir path".into()))?)?;
+            let path = args.next().ok_or_else(|| Ex::Unsupported("mkdir path".into()))?;
+            let path = if name == "mkdir" { system_path(&path, name) } else { fspath(&path) }?;
             let mode = mode_arg(args.next().or_else(|| take_kw(&mut kw, "mode")).as_ref(), 0o777)?;
             let exist_ok = args.next().or_else(|| take_kw(&mut kw, "exist_ok")).is_some_and(|v| v.truthy());
             if name == "mkdir" && exist_ok {
@@ -1683,7 +1707,8 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
         }
         "remove" | "unlink" | "rmdir" => {
             reject_kw(kw, name)?;
-            let path = one_path(args, name)?;
+            let [path] = exact_args(args, name)?;
+            let path = system_path(&path, name)?;
             fs_change(interp, &path, || if name == "rmdir" { fs::remove_dir(&path) } else { fs::remove_file(&path) })
         }
         "rename" | "replace" => {
@@ -1723,7 +1748,8 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
         }
         "stat" | "lstat" => {
             reject_kw(kw, name)?;
-            stat_at(&one_path(args, name)?, name == "stat")
+            let [path] = exact_args(args, name)?;
+            stat_at(&system_path(&path, name)?, name == "stat")
         }
         "fspath" => Ok(Value::string(one_path(args, name)?)),
         "system" => {

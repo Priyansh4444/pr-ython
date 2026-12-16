@@ -450,6 +450,10 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
                 )))
             }
             Value::Bytes(bytes) if let [byte] = bytes.as_ref() => Ok(Value::Int(i64::from(*byte))),
+            Value::Bytes(bytes) => Err(Interp::type_error(format!(
+                "ord() expected a character, but string of length {} found",
+                bytes.len()
+            ))),
             other => {
                 Err(Interp::type_error(format!("ord() expected string of length 1, but {} found", other.type_name())))
             }
@@ -1614,7 +1618,11 @@ pub fn parse_float(s: &str) -> R<Value> {
 
 /// The error for an `encoding` or `errors` argument that is not a string.
 pub fn codec_argument(function: &str, argument: &str, value: &Value) -> Ex {
-    let given = if matches!(value, Value::None) { "None" } else { value.type_name() };
+    let given = match value {
+        _ if function == "str" => value.full_type_name(),
+        Value::None => "None",
+        _ => value.type_name(),
+    };
     Interp::type_error(format!("{function}() argument '{argument}' must be str, not {given}"))
 }
 
@@ -1757,6 +1765,9 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
 pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
     match obj {
         Value::None => {
+            if name.starts_with("__") {
+                return if name == "__class__" { type_of(obj) } else { unsupported(format!("attribute {name}")) };
+            }
             return Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")));
         }
         Value::Exc(error) => return exception_attr(interp, obj, error, name),
@@ -1998,7 +2009,11 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             no_kw(&kw, name)?;
             sequence_search(tuple, name, &args, "tuple")
         }
+        Value::Int(_) | Value::Float(_) if name == "is_integer" && (!args.is_empty() || !kw.is_empty()) => {
+            unsupported("is_integer() with arguments")
+        }
         Value::Int(n) => match name {
+            "bit_length" if !args.is_empty() || !kw.is_empty() => unsupported("bit_length() with arguments"),
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
             "is_integer" => Ok(Value::Bool(true)),
             "to_bytes" | "from_bytes" => unsupported("int bytes conversion"),
@@ -2097,6 +2112,9 @@ fn list_method(
     if name != "sort" {
         no_kw(&kw, name)?;
     }
+    if matches!(name, "reverse" | "copy" | "clear") {
+        arity(&args, 0, 0, name)?;
+    }
     match name {
         "append" => {
             let [value] = owned_args(args, name)?;
@@ -2179,6 +2197,9 @@ fn dict_method(
     if name != "update" {
         no_kw(&kw, name)?;
     }
+    if matches!(name, "keys" | "values" | "items" | "popitem" | "copy" | "clear" | "total" | "elements") {
+        arity(args, 0, 0, name)?;
+    }
     match name {
         "get" => {
             let ([key], tail) = positional(args, 2, name)?;
@@ -2193,7 +2214,16 @@ fn dict_method(
                     let default = default.cloned().unwrap_or(Value::None);
                     Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
                 }
-                _ => dict.borrow_mut().map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| missing_key(value)),
+                _ => {
+                    let mut dict = dict.borrow_mut();
+                    dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
+                        // OrderedDict raises KeyError(*key) where the key is a tuple.
+                        Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
+                            Ex::Unsupported("KeyError of an OrderedDict".into())
+                        }
+                        _ => missing_key(value),
+                    })
+                }
             }
         }
         "keys" | "values" | "items" => {
@@ -2232,12 +2262,14 @@ fn dict_method(
 fn counter_method(interp: &mut Interp, receiver: &Value, dict: &RefCell<Dict>, name: &str, args: &[Value]) -> R<Value> {
     match name {
         "update" | "subtract" => {
+            arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
                 counter_update(interp, receiver, source, if name == "update" { 1 } else { -1 })?;
             }
             Ok(Value::None)
         }
         "most_common" => {
+            arity(args, 0, 1, name)?;
             let mut entries = Vec::with_capacity(dict.borrow().map.len());
             for (key, value) in &dict.borrow().map {
                 let Value::Int(count) = value else {
@@ -2283,6 +2315,11 @@ fn set_method(
     kw: &Kw,
 ) -> R<Value> {
     no_kw(kw, name)?;
+    match name {
+        "copy" | "clear" | "pop" => arity(args, 0, 0, name)?,
+        "symmetric_difference" => arity(args, 1, 1, name)?,
+        _ => {}
+    }
     match name {
         "add" | "remove" | "discard" => {
             let ([value], _) = positional(args, 1, name)?;
