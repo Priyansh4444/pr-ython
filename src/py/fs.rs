@@ -1678,7 +1678,10 @@ fn components(path: &str) -> Vec<&str> {
 
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
-        "getcwd" => Ok(Value::string(cwd()?)),
+        "getcwd" => {
+            arity(&args, 0, 0, name)?;
+            Ok(Value::string(cwd()?))
+        }
         "listdir" => {
             reject_kw(kw, name)?;
             arity(&args, 0, 1, name)?;

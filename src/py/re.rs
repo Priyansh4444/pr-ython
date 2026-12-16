@@ -798,7 +798,12 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
         }
         "escape" => {
             arity(&args, 1, 1, name)?;
-            let s = text_arg(args.first().ok_or_else(missing_argument)?)?;
+            let s = args.first().ok_or_else(missing_argument)?;
+            let (Value::Str(_) | Value::Bytes(_)) = s else {
+                let name = s.type_name();
+                return Err(Interp::type_error(format!("decoding to str: need a bytes-like object, {name} found")));
+            };
+            let s = text_arg(s)?;
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
                 if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {

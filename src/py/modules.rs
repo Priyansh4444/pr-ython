@@ -845,9 +845,14 @@ fn math_binary(name: &str, args: &[Value]) -> R<Value> {
         if args.iter().any(large) {
             return unsupported("log of a large integer");
         }
-        let positive = |value| {
+        let positive = |value: &Value| {
             let x = num(value)?;
-            if x <= 0.0 { Err(Interp::exc(ExcKind::ValueError, "expected a positive input")) } else { Ok(x) }
+            if x > 0.0 || x.is_nan() {
+                return Ok(x);
+            }
+            let given =
+                if let Value::Float(_) = value { format!(", got {}", value.repr_string()) } else { String::new() };
+            Err(Interp::exc(ExcKind::ValueError, format!("expected a positive input{given}")))
         };
         let x = positive(value)?;
         return Ok(Value::new_float(match name {
@@ -907,6 +912,9 @@ fn math_combinatorics(name: &str, args: &[Value]) -> R<Value> {
         None => n,
     };
     if n < 0 || k < 0 {
+        if args.len() == 1 {
+            return math_unary("factorial", &Value::Int(n));
+        }
         let message = if n < 0 { "n must be a non-negative integer" } else { "k must be a non-negative integer" };
         return Err(Interp::exc(ExcKind::ValueError, message));
     }
@@ -1383,6 +1391,9 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "partial" => {
             let mut args = args.into_iter();
             let func = args.next().ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "partial() missing func"))?;
+            if !super::builtins::callable(&func) {
+                return Err(Interp::type_error("the first argument must be callable"));
+            }
             Ok(Value::Obj(Rc::new(Obj::Partial(func, args.collect(), kw))))
         }
         "cache" | "lru_cache" => {
@@ -1485,6 +1496,12 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
             no_kw(&kw, name)?;
             let [value] = exact_args(args, name)?;
             let Value::Str(text) = value else {
+                // These have a method `split` too.
+                if matches!(value, Value::Type(TypeKind::Str))
+                    || matches!(value, Value::Obj(object) if matches!(**object, Obj::Pattern(_)))
+                {
+                    return unsupported("dedent of no string");
+                }
                 return Err(Interp::exc(
                     ExcKind::TypeError,
                     format!("expected str object, not '{}'", value.short_type_name()),
@@ -1552,6 +1569,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
+        Value::Obj(object) if let Obj::Path(path) = &**object => Value::Obj(Rc::new(Obj::Path(path.clone()))),
         _ if atomic(v) => v.clone(),
         _ => return unsupported("copying this object"),
     })
@@ -1645,7 +1663,8 @@ fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
             } else {
                 "a bytes-like object is required"
             };
-            return Err(Interp::type_error(format!("{wanted}, not '{}'", other.type_name())));
+            let given = if decode { other.short_type_name() } else { other.type_name() };
+            return Err(Interp::type_error(format!("{wanted}, not '{given}'")));
         }
     };
     let bytes = if decode {

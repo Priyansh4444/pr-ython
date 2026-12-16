@@ -665,10 +665,9 @@ impl Encoder<'_> {
         if matches!(self.opts.invalid_keys, InvalidKeys::Skip) {
             return Ok(None);
         }
-        Err(Interp::exc(
-            ExcKind::TypeError,
-            format!("keys must be str, int, float, bool or None, not {}", key.type_name()),
-        ))
+        // Sorting the keys can fail before.
+        let error = if self.opts.sort_keys { Interp::exc_inexact } else { Interp::exc };
+        Err(error(ExcKind::TypeError, format!("keys must be str, int, float, bool or None, not {}", key.type_name())))
     }
 }
 

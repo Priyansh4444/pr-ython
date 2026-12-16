@@ -2476,10 +2476,20 @@ impl Interp {
             },
             Expr::List(items) => Ok(Value::list(self.eval_items(items, f)?)),
             Expr::Set(items) => {
-                let values = self.eval_items(items, f)?;
                 let mut set = KeySet::default();
-                for v in values {
-                    set.insert(Self::key(v)?);
+                if items.iter().any(|item| matches!(item, Expr::Starred(_))) {
+                    for item in items {
+                        let starred = if let Expr::Starred(inner) = item { Some(inner) } else { None };
+                        let value = self.eval(starred.map_or(item, |inner| inner), f)?;
+                        let values = if starred.is_some() { self.collect_values(&value)? } else { vec![value] };
+                        for value in values {
+                            set.insert(Self::key(value)?);
+                        }
+                    }
+                    return Ok(Value::set(set));
+                }
+                for value in self.eval_items(items, f)? {
+                    set.insert(Self::key(value)?);
                 }
                 Ok(Value::set(set))
             }
@@ -3934,6 +3944,7 @@ impl Interp {
                 Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
             }
             Value::Instance(_) => unsupported("** of a user mapping"),
+            _ if is_mapping_class(value) => unsupported("** of a class with a method keys"),
             _ => Err(Self::type_error(message())),
         }
     }
@@ -3944,6 +3955,9 @@ impl Interp {
         }
         if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
             return unsupported("a user mapping");
+        }
+        if is_mapping_class(value) {
+            return unsupported("a class with a method keys as a mapping");
         }
         self.collect_values(value)?
             .into_iter()
@@ -4200,7 +4214,7 @@ impl Interp {
                 if op == FloorDiv { quotient } else { remainder }
             }
             Pow => {
-                if float_zero(lhs) && rhs < 0.0 {
+                if float_zero(lhs) && rhs < 0.0 && rhs.is_finite() {
                     return Err(Self::exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
                 }
                 if lhs < 0.0 && !float_zero(rhs.fract()) {
@@ -4656,8 +4670,10 @@ impl Interp {
 
     pub fn set_item(&mut self, obj: &Value, index: Value, value: Value) -> R<()> {
         if let Value::Instance(_) = obj {
+            let large = matches!(index, Value::BigInt(_));
             return match super::classes::call_special(self, obj, "__setitem__", [index, value])? {
                 Some(_) => Ok(()),
+                None if large => unsupported("an index beyond 64 bits"),
                 None => Err(Self::type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
             };
         }
@@ -4737,7 +4753,8 @@ impl Interp {
                 | Value::FrozenSet(_)
                 | Value::Range(_)
                 | Value::Instance(_)
-        ) || matches!(obj, Value::Exc(exc) if exc.class.is_some());
+        ) || matches!(obj, Value::Exc(exc) if exc.class.is_some())
+            || matches!(obj, Value::Iter(_)) && obj.type_name().contains('.');
         let not = if sequence && int_like(index).is_some() { "doesn't" } else { "does not" };
         Self::type_error(format!("'{}' object {not} support item deletion", obj.type_name()))
     }
@@ -4801,6 +4818,10 @@ pub fn note_user_eq() {
 
 pub fn take_user_eq() -> bool {
     USER_EQ.with(|f| f.replace(false))
+}
+
+const fn is_mapping_class(value: &Value) -> bool {
+    matches!(value, Value::Type(TypeKind::Dict | TypeKind::DefaultDict | TypeKind::Counter | TypeKind::OrderedDict))
 }
 
 /// Whether the `repr` of a value shows an address, or a path or name that is not known here.
@@ -4872,6 +4893,7 @@ fn not_iterable(value: &Value) -> bool {
         | Value::ExcType(_)
         | Value::Exc(_)
         | Value::Class(_) => true,
+        Value::Obj(object) => matches!(**object, Obj::Match(_)),
         Value::Instance(_) => !["__iter__", "__getitem__"].iter().any(|name| super::classes::has_special(value, name)),
         _ => false,
     }
@@ -4992,7 +5014,7 @@ fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
 /// The truth value of what has no method to ask for it.
 fn plain_truth(value: &Value) -> Option<bool> {
     match value {
-        Value::Instance(_) | Value::Class(_) | Value::Obj(_) => None,
+        Value::Instance(_) | Value::Class(_) | Value::Obj(_) | Value::Builtin(_) => None,
         value => Some(value.truthy()),
     }
 }

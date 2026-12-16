@@ -373,7 +373,7 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
     }
 }
 
-fn callable(value: &Value) -> bool {
+pub fn callable(value: &Value) -> bool {
     match value {
         Value::Builtin(name) => *name != "NotImplemented",
         Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
@@ -1363,6 +1363,9 @@ fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
             Err(Interp::exc_inexact(ExcKind::TypeError, "int() missing string argument"))
         });
     };
+    if base.is_some() && args.len() > 1 {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "int() takes at most 2 arguments"));
+    }
     if let Some(base) = args.get(1).or(base.as_ref()) {
         let base = if matches!(base, Value::BigInt(_)) { -1 } else { expect_int(base, "base")? };
         if base != 0 && !(2..=36).contains(&base) {
@@ -1485,7 +1488,17 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
     };
     let mut map = Map::default();
     if let Some(init) = args.next() {
-        map.extend(interp.mapping_items(&init)?);
+        // Its C code words these errors in other ways, and asks for an attribute `items`.
+        let items = match interp.mapping_items(&init) {
+            _ if matches!((&kind, &init), (DictKind::Ordered, Value::Instance(_))) => {
+                return unsupported("OrderedDict of an instance");
+            }
+            Err(Ex::Py(error)) if matches!(kind, DictKind::Ordered) && error.class.is_none() => {
+                return Err(Interp::exc_inexact(error.kind, error.text()));
+            }
+            items => items?,
+        };
+        map.extend(items);
     }
     map.extend(keyword_items(kw));
     Ok(dict(map, kind))
