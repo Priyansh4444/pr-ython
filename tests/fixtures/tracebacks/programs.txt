@@ -816,3 +816,60 @@ def f(x):
 if (1 and
         f(0)):
     pass
+### repeated
+def g(n):
+    return g(n - 1) + 1 if n else [][n]
+def h(n):
+    if n:
+        h(n - 1)
+    else:
+        g(3)
+h(9)
+### repeated_handled
+def g(n):
+    if n: g(n - 1)
+    else: raise ValueError(n)
+try:
+    g(5)
+except ValueError:
+    g(4)
+### call_shapes
+class B:
+    def __init__(self, *args, **kw):
+        self.check(*args, **kw)
+    def check(self, b, c=1):
+        self.n = b / c
+class C(B):
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+    @property
+    def half(self):
+        return half(self.n)
+half = lambda n: any(n // x for x in (0,))
+C(1)
+C(2, c=2).half
+### compared
+class B:
+    def __lt__(self, other):
+        return self.n < other.n
+def less(a, b):
+    return [a] < [b]
+less(B(), B())
+### truth_of_an_item
+class T:
+    def __init__(self, v): self.v = v
+    def __bool__(self):
+        if self.v > 1: raise ValueError(self.v)
+        return False
+def one(x):
+    return 1 / x
+any(T(v) for v in (0, 1, 2))
+### item_on_its_own_line
+def one(x):
+    return 1 / x
+all(
+    one(x)
+    for x in (3, 2, 0)
+)
+### nested_items
+any(x / y for x in (0, 0) for y in (1, 2, 0))

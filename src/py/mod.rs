@@ -471,18 +471,25 @@ fn format_exception(
     let frames = exc.traceback.borrow();
     if !frames.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
-        for (function, line) in frames.iter() {
-            let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
-            if *file != "<stdin>"
-                && let Some(text) = source_line(source, *line)
-            {
-                let text = text.trim();
-                if !text.is_empty() {
-                    let _ = writeln!(out, "    {text}");
-                    if let Some(mark) = marker {
-                        out.push_str(mark);
+        // A frame the same as the one above is shown three times, then counted.
+        for group in frames.chunk_by(|above, below| above == below) {
+            for (function, line) in group.iter().take(3) {
+                let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
+                if *file != "<stdin>"
+                    && let Some(text) = source_line(source, *line)
+                {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        let _ = writeln!(out, "    {text}");
+                        if let Some(mark) = marker {
+                            out.push_str(mark);
+                        }
                     }
                 }
+            }
+            if let more @ 1.. = group.len().saturating_sub(3) {
+                let _ =
+                    writeln!(out, "  [Previous line repeated {more} more time{}]", if more == 1 { "" } else { "s" });
             }
         }
         let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library));
