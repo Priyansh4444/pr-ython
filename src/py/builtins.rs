@@ -535,7 +535,8 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                     items.reverse();
                     Iter::Values(items.into_iter())
                 }
-                other => return Err(Interp::type_error(format!("'{}' object is not reversible", other.type_name()))),
+                other => super::deque::iter(other, true)
+                    .ok_or_else(|| Interp::type_error(format!("'{}' object is not reversible", other.type_name())))?,
             }
         }
         "enumerate" => {
@@ -641,6 +642,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
             .ok_or_else(|| Interp::exc(ExcKind::OverflowError, "Python int too large to convert to C ssize_t"))?,
         Value::Obj(o) => match &**o {
             Obj::DictView(_, d) => d.borrow().map.len(),
+            Obj::Deque(deque) => deque.borrow().items.len(),
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
         other => {
@@ -1047,15 +1049,7 @@ pub fn sort_values(
         }
         pairs.push((key, item));
     }
-    let scalar = sort_scalars(&mut pairs, |(key, _)| key, reverse);
-    let sorted = if scalar {
-        pairs
-    } else {
-        if reverse {
-            pairs.reverse();
-        }
-        merge_sort(interp, pairs)?
-    };
+    let sorted = sort_pairs(interp, pairs, reverse)?;
     if from_set && key.is_some() {
         // Equal keys normally expose the set's internal order. Distinct NaNs
         // have address-dependent order and identical repr. Keep every object.
@@ -1070,11 +1064,22 @@ pub fn sort_values(
             }
         }
     }
-    let mut out: Vec<_> = sorted.into_iter().map(|(_, value)| value).collect();
-    if reverse && !scalar {
-        out.reverse();
+    Ok(sorted.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Sorts items by their keys, those with equal keys staying in order.
+pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: bool) -> R<Vec<(Value, Value)>> {
+    if sort_scalars(&mut pairs, |(key, _)| key, reverse) {
+        return Ok(pairs);
     }
-    Ok(out)
+    if reverse {
+        pairs.reverse();
+    }
+    let mut sorted = merge_sort(interp, pairs)?;
+    if reverse {
+        sorted.reverse();
+    }
+    Ok(sorted)
 }
 
 fn sort_scalars<T>(items: &mut [T], key: impl Fn(&T) -> &Value, reverse: bool) -> bool {
@@ -1117,7 +1122,7 @@ fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Val
             let mut right = index;
             while let (Some(left), Some((right_key, _))) = (right.checked_sub(1), items.get(right)) {
                 let Some((left_key, _)) = items.get(left) else { break };
-                if !interp.compare(CmpOp::Lt, right_key, left_key)? {
+                if !interp.less(right_key, left_key)? {
                     break;
                 }
                 items.swap(left, right);
@@ -1131,7 +1136,7 @@ fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Val
     let mut right = merge_sort(interp, right)?.into_iter().peekable();
     let mut sorted = Vec::with_capacity(len);
     while let (Some((left_key, _)), Some((right_key, _))) = (left.peek(), right.peek()) {
-        let next = if interp.compare(CmpOp::Lt, right_key, left_key)? { right.next() } else { left.next() };
+        let next = if interp.less(right_key, left_key)? { right.next() } else { left.next() };
         sorted.extend(next);
     }
     sorted.extend(left);
@@ -1213,6 +1218,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::None => TypeKind::NoneType,
         Value::Range(_) => TypeKind::Range,
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::Path,
+        Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
         _ => return None,
     })
 }
@@ -1256,6 +1262,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
             construct_range(&args)
         }
         TypeKind::Path => super::modules::through_library(super::modules::path_new(args, kw)),
+        TypeKind::Deque => super::deque::construct(interp, args, kw),
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
 }
@@ -1970,7 +1977,7 @@ const fn relative_index(index: i64, len: i64) -> i64 {
     if index < 0 { index.saturating_add(len) } else { index }
 }
 
-fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
+pub fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
     let ([needle], bounds) = positional(args, if name == "count" { 1 } else { 3 }, name)?;
     let matches = |value: &Value| same_or_eq(value, needle);
     if name == "count" {

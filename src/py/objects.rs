@@ -1,6 +1,8 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
-use super::value::{DataclassField, Dict, Value, repr_separator, str_repr};
+use super::value::{
+    DataclassField, Dict, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
+};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -40,6 +42,7 @@ pub enum Obj {
     DictWriter(super::csv::DictWriter),
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
+    Deque(RefCell<super::deque::Deque>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,12 +171,14 @@ impl Obj {
             Self::DictWriter(_) => "csv.DictWriter",
             Self::Random(_) => "random.Random",
             Self::TempDir(_) => "tempfile.TemporaryDirectory",
+            Self::Deque(_) => "collections.deque",
         }
     }
 
     pub fn truthy(&self) -> bool {
         match self {
             Self::DictView(_, d) => !d.borrow().map.is_empty(),
+            Self::Deque(deque) => !deque.borrow().items.is_empty(),
             _ => true,
         }
     }
@@ -193,6 +198,20 @@ impl Obj {
         }
     }
 
+    /// Whether any value this object shows as its content passes `test`.
+    pub fn any_content(&self, mut test: impl FnMut(&Value) -> bool) -> bool {
+        match self {
+            Self::Deque(deque) => deque.borrow().items.iter().any(test),
+            Self::DictView(ViewKind::Keys, dict) => dict.borrow().map.keys().any(|key| test(&key.0)),
+            Self::DictView(ViewKind::Values, dict) => dict.borrow().map.values().any(test),
+            Self::DictView(ViewKind::Items, dict) => {
+                dict.borrow().map.iter().any(|(key, value)| test(&key.0) || test(value))
+            }
+            Self::Namespace(fields) => fields.borrow().iter().any(|(_, value)| test(value)),
+            _ => false,
+        }
+    }
+
     pub fn str_string(&self) -> Option<String> {
         match self {
             Self::Path(p) => Some(p.to_string()),
@@ -200,8 +219,10 @@ impl Obj {
         }
     }
 
-    pub fn repr_into(&self, out: &mut String) {
+    pub fn repr_into(&self, out: &mut String, depth: usize) {
+        let depth = depth.saturating_add(1);
         match self {
+            Self::Deque(deque) => deque.borrow().repr_into(out, depth),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");
                 str_repr(&dir.name, out);
@@ -252,13 +273,13 @@ impl Obj {
                 for (i, (k, v)) in d.borrow().map.iter().enumerate() {
                     repr_separator(i, out);
                     match kind {
-                        ViewKind::Keys => k.0.repr_into(out, 1),
-                        ViewKind::Values => v.repr_into(out, 1),
+                        ViewKind::Keys => k.0.repr_into(out, depth),
+                        ViewKind::Values => v.repr_into(out, depth),
                         ViewKind::Items => {
                             out.push('(');
-                            k.0.repr_into(out, 1);
+                            k.0.repr_into(out, depth);
                             out.push_str(", ");
-                            v.repr_into(out, 1);
+                            v.repr_into(out, depth);
                             out.push(')');
                         }
                     }
@@ -283,7 +304,7 @@ impl Obj {
                     repr_separator(i, out);
                     out.push_str(k);
                     out.push('=');
-                    v.repr_into(out, 1);
+                    v.repr_into(out, depth);
                 }
                 out.push(')');
             }
@@ -298,7 +319,7 @@ impl Obj {
 }
 
 impl ViewKind {
-    const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Keys => "dict_keys",
             Self::Values => "dict_values",
@@ -320,15 +341,53 @@ pub fn same(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
     Rc::ptr_eq(a, b) || matches!((&**a, &**b), (Obj::Pattern(a), Obj::Pattern(b)) if Rc::ptr_eq(a, b))
 }
 
+/// Whether a set holds the same items as a view of a dict's keys or items.
+pub fn view_eq_set(object: &Obj, set: &KeySet) -> bool {
+    match object {
+        Obj::DictView(ViewKind::Keys, dict) => {
+            let dict = dict.borrow();
+            dict.map.len() == set.len() && dict.map.keys().all(|key| set.contains(key))
+        }
+        Obj::DictView(ViewKind::Items, dict) => {
+            let dict = dict.borrow();
+            dict.map.len() == set.len()
+                && dict.map.iter().all(|(key, value)| {
+                    let item = Key::new(Value::tuple(vec![key.0.clone(), value.clone()]));
+                    if item.is_err() {
+                        mark_unreproducible("comparing unhashable items");
+                    }
+                    item.is_ok_and(|item| set.contains(&item))
+                })
+        }
+        _ => false,
+    }
+}
+
 pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
     if same(a, b) {
         return true;
     }
     match (&**a, &**b) {
         (Obj::Path(x), Obj::Path(y)) => x == y,
+        (Obj::Deque(x), Obj::Deque(y)) => {
+            let (x, y) = (&x.borrow().items, &y.borrow().items);
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_or_eq(x, y))
+        }
         (Obj::DictView(ViewKind::Keys, x), Obj::DictView(ViewKind::Keys, y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.map.len() == y.map.len() && x.map.keys().all(|k| y.map.contains_key(k))
+        }
+        (Obj::DictView(ViewKind::Items, x), Obj::DictView(ViewKind::Items, y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.map.len() == y.map.len() && x.map.iter().all(|(k, v)| y.map.get(k).is_some_and(|w| same_or_eq(v, w)))
+        }
+        (Obj::Namespace(x), Obj::Namespace(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(name, w)| name == k && same_or_eq(v, w)))
+        }
+        (Obj::Stat(_), Obj::Stat(_)) => {
+            mark_unreproducible("comparing stat results");
+            false
         }
         _ => false,
     }

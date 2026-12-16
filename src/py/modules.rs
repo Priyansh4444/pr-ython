@@ -149,7 +149,10 @@ stdlib! { interp;
         "defaultdict" => Value::Type(TypeKind::DefaultDict),
         "Counter" => Value::Type(TypeKind::Counter),
         "OrderedDict" => Value::Type(TypeKind::OrderedDict),
+        "deque" => Value::Type(TypeKind::Deque),
     },
+    "heapq" => [heappush, heappop, heapify, heappushpop, heapreplace, nlargest, nsmallest],
+    "bisect" => [bisect, bisect_left, bisect_right, insort, insort_left, insort_right],
     "itertools" => [
         count, islice, chain, product, permutations, combinations, combinations_with_replacement, groupby, accumulate,
         zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle,
@@ -216,11 +219,11 @@ pub fn import_from(interp: &Interp, module: &Value, module_name: &str, attr: &st
     }
 }
 
-fn arg(args: &[Value], index: usize) -> R<&Value> {
+pub fn arg(args: &[Value], index: usize) -> R<&Value> {
     args.get(index).ok_or_else(|| Ex::Unsupported("missing positional argument".into()))
 }
 
-fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [Value; N]> {
+pub fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [Value; N]> {
     if let Ok(args) = args.try_into() {
         return Ok(args);
     }
@@ -228,7 +231,7 @@ fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [Value
     unsupported("invalid positional arguments")
 }
 
-fn positional_or_keyword(args: &[Value], index: usize, kw: &mut Kw, name: &str) -> Option<Value> {
+pub fn positional_or_keyword(args: &[Value], index: usize, kw: &mut Kw, name: &str) -> Option<Value> {
     args.get(index).cloned().or_else(|| take_kw(kw, name))
 }
 
@@ -248,8 +251,9 @@ fn stream(fd: u8) -> Value {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" => true,
+        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "bisect" => true,
         "functools" => matches!(func, "reduce" | "partial"),
+        "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
         "hashlib" => func != "new",
         "csv" => matches!(func, "reader" | "writer"),
@@ -345,6 +349,8 @@ fn module_function(
         "tempfile" => super::tempfile::function(interp, func, args, kw),
         "shlex" => super::strings::shlex_function(interp, func, args, kw),
         "difflib" => super::difflib::function(interp, func, args, kw),
+        "heapq" => super::heapq::function(interp, func, &args, kw),
+        "bisect" => super::bisect::function(interp, func, &args, kw),
         _ => unsupported(name),
     }
 }
@@ -419,6 +425,10 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Pattern(p) => Ok(super::re::pattern_attr(p, name)),
         Obj::Completed(c) => Ok(super::process::completed_attr(c, name)),
         Obj::TempDir(dir) => Ok((name == "name").then(|| Value::Str(dir.name.clone()))),
+        Obj::Deque(deque) if name == "maxlen" => Ok(Some(match deque.borrow().maxlen {
+            Some(maxlen) => Value::Int(i64::try_from(maxlen).map_err(|_| overflow())?),
+            None => Value::None,
+        })),
         Obj::Stat(s) => Ok(match name {
             "st_size" => Some(Value::Int(s.size)),
             "st_mtime" => Some(Value::Float(s.mtime)),
@@ -475,6 +485,7 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::CsvReader(_)
             | Obj::CsvWriter(_)
             | Obj::DictView(..)
+            | Obj::Deque(_)
     ) {
         result
     } else {
@@ -499,6 +510,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         }
         Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
         Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
+        Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
@@ -1469,6 +1481,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
             Value::Dict(Rc::new(RefCell::new(Dict { map: d.map.clone(), kind: d.kind.clone() })))
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
+        _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
         Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
             return unsupported("copying library objects");
         }
@@ -1485,6 +1498,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::Dict(d) => Rc::as_ptr(d).cast(),
         Value::Set(s) => Rc::as_ptr(s).cast(),
         Value::Tuple(t) => Rc::as_ptr(t).cast(),
+        Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => Rc::as_ptr(o).cast(),
         Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
             return unsupported("deep-copying library objects");
         }
@@ -1500,6 +1514,16 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
             let out = Value::List(target.clone());
             memo.insert(id, out.clone());
             *target.borrow_mut() = source.borrow().iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
+            return Ok(out);
+        }
+        _ if let Some(source) = super::deque::deque(v) => {
+            let source = source.borrow();
+            let out = super::deque::wrap(super::deque::Deque::empty(source.maxlen));
+            memo.insert(id, out.clone());
+            let items = source.items.iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
+            if let Some(target) = super::deque::deque(&out) {
+                target.borrow_mut().items = items;
+            }
             return Ok(out);
         }
         Value::Dict(source) => {

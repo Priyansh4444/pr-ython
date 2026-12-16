@@ -81,6 +81,7 @@ pub enum TypeKind {
     DefaultDict,
     Counter,
     OrderedDict,
+    Deque,
 }
 
 impl TypeKind {
@@ -103,6 +104,7 @@ impl TypeKind {
             Self::DefaultDict => "collections.defaultdict",
             Self::Counter => "collections.Counter",
             Self::OrderedDict => "collections.OrderedDict",
+            Self::Deque => "collections.deque",
         }
     }
 }
@@ -614,7 +616,7 @@ impl Value {
                 out.push(')');
             }
             Self::Iter(_) => out.push_str("<iterator object>"),
-            Self::Obj(o) => o.repr_into(out),
+            Self::Obj(o) => o.repr_into(out, depth),
             Self::Class(c) => {
                 let _ = match &c.qualname {
                     Some(q) => write!(out, "<class '__main__.{q}'>"),
@@ -740,7 +742,7 @@ pub fn unreproducible() -> Option<&'static str> {
     UNREPRODUCIBLE.with(Cell::get)
 }
 
-fn mark_unreproducible(reason: &'static str) {
+pub fn mark_unreproducible(reason: &'static str) {
     UNREPRODUCIBLE.with(|flag| flag.set(Some(reason)));
 }
 
@@ -951,6 +953,10 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
             lx == ly && (lx == 0 || (x.0 == y.0 && (lx == 1 || x.2 == y.2)))
         }
         (Value::Obj(x), Value::Obj(y)) => super::objects::obj_eq(x, y),
+        (Value::Obj(x), Value::Set(y)) | (Value::Set(y), Value::Obj(x)) => super::objects::view_eq_set(x, &y.borrow()),
+        (Value::Obj(x), Value::FrozenSet(y)) | (Value::FrozenSet(y), Value::Obj(x)) => {
+            super::objects::view_eq_set(x, y)
+        }
         (Value::Instance(_), _) | (_, Value::Instance(_)) => {
             let alike = matches!((a, b), (Value::Instance(a), Value::Instance(b)) if Rc::ptr_eq(&a.class, &b.class));
             if defines_eq(a) || !alike && defines_eq(b) {

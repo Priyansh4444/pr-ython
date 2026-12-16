@@ -128,6 +128,7 @@ pub enum Iter {
     Map(Value, Vec<Value>),
     Filter(Value, Value),
     Reversed(Rc<RefCell<Vec<Value>>>, usize),
+    Deque(super::deque::Cursor),
     Chain(Vec<Value>, usize),
     Count(i64, i64),
     Islice(Value, i64, i64, i64, i64),
@@ -211,6 +212,7 @@ impl Iter {
                 *current = next;
                 Some(Value::Int(value))
             }
+            Self::Deque(cursor) => return Some(cursor.next()),
             Self::Done | Self::GenDone => None,
             Self::Running => return Some(Err(Interp::exc(ExcKind::ValueError, "generator already executing"))),
             _ => return None,
@@ -228,6 +230,7 @@ impl Iter {
             | Self::Str(..)
             | Self::Bytes(..)
             | Self::Dict(..)
+            | Self::Deque(_)
             | Self::Reversed(..) => true,
             // The count cannot run out between here and the end of a zip.
             Self::Enumerate(inner, count) => *count < i64::MAX >> 1 && is_simple(inner),
@@ -246,6 +249,7 @@ impl Iter {
                 usize::try_from(range_len(*start, *end, *step).min(1_000_000)).unwrap_or_default()
             }
             Self::Enumerate(inner, _) => remaining(inner),
+            Self::Deque(cursor) => cursor.remaining(),
             Self::Zip(iters, _) => iters.iter().map(remaining).min().unwrap_or_default(),
             _ => 0,
         }
@@ -2268,6 +2272,9 @@ impl Interp {
                 let items = self.collect_values(&rhs)?;
                 list.borrow_mut().extend(items);
             }
+            (Value::Obj(_), BinOp::Add) if let Some(deque) = super::deque::deque(&current) => {
+                super::deque::add_to(self, deque, &rhs)?;
+            }
             (Value::List(list), BinOp::Mul) if let Value::Int(n) = rhs => {
                 let count = usize::try_from(n.max(0)).map_err(|_| integer_overflow())?;
                 let items = repeat_items(&list.borrow(), count)?;
@@ -2896,6 +2903,16 @@ impl Interp {
                     let item = self.eval(arg, f)?;
                     return self.invocation(line, |_| {
                         list.borrow_mut().push(item);
+                        Ok(Value::None)
+                    });
+                }
+                Value::Obj(_)
+                    if &**name == "append"
+                        && let Some(deque) = super::deque::deque(&receiver) =>
+                {
+                    let item = self.eval(arg, f)?;
+                    return self.invocation(line, |_| {
+                        deque.borrow_mut().append(item);
                         Ok(Value::None)
                     });
                 }
@@ -3541,7 +3558,7 @@ impl Interp {
             Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
             Value::Range(range) => Iter::Range(range.0, range.1, range.2),
             Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
-            _ => return None,
+            _ => return super::deque::iter(value, false),
         })
     }
 
@@ -3787,6 +3804,7 @@ impl Interp {
                 values.extend(range_iter(start, end, step).map(Value::Int));
                 Ok(values)
             }
+            _ if let Some(deque) = super::deque::deque(value) => Ok(deque.borrow().items.iter().cloned().collect()),
             _ => {
                 let mut it = self.item_stream(value)?;
                 let mut out = Vec::new();
@@ -3862,11 +3880,9 @@ impl Interp {
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
             }
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) if super::classes::contains_user_objects(value, 0) => {
-                self.repr(value)
-            }
-            // Only `python -b` warns here, and that flag (like PYTHONWARNINGS) goes to CPython.
-            Value::Bytes(_) => self.repr(value),
+            // Only `python -b` warns about bytes, and that flag (like PYTHONWARNINGS) goes to CPython.
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) => self.repr(value),
+            Value::Obj(object) if object.any_content(|_| true) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
         }
@@ -3881,7 +3897,7 @@ impl Interp {
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) => {
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Obj(_) => {
                 if contains_opaque(value, 0) {
                     return unsupported("repr() of a container with opaque objects");
                 }
@@ -3985,6 +4001,9 @@ impl Interp {
             | (BitOr, _, Value::Type(_) | Value::Class(_) | Value::ExcType(_)) => unsupported("type union"),
             _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
                 super::classes::binop(self, op, left, right)
+            }
+            _ if super::deque::deque(&left).is_some() || super::deque::deque(&right).is_some() => {
+                super::deque::binop(self, op, &left, &right)
             }
             (Mul, other, Str(_) | List(_) | Tuple(_) | Bytes(_)) if !matches!(other, Value::Obj(_)) => {
                 sequence_error(op, &left, &right).map_or_else(|| Err(Self::binop_type_error("*", &left, &right)), Err)
@@ -4235,7 +4254,10 @@ impl Interp {
 
     fn order_sequence(&mut self, lhs: &[Value], rhs: &[Value], op: CmpOp) -> R<Option<Ordering>> {
         for (left, right) in lhs.iter().zip(rhs) {
-            if !same_or_eq(left, right) {
+            let equal = same_or_eq(left, right);
+            let equal =
+                if take_user_eq() { super::classes::rich_compare(self, CmpOp::Eq, left, right)? } else { equal };
+            if !equal {
                 return self.order(left, right, op);
             }
         }
@@ -4350,6 +4372,7 @@ impl Interp {
                     let key = Self::key(key)?;
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, &value)))
                 }
+                Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
                 _ => unsupported("membership test on library object"),
             },
             Value::Iter(_) => self.iter_contains(container, item, false),
@@ -4407,6 +4430,7 @@ impl Interp {
             }
             Value::Obj(o) => match &**o {
                 Obj::Match(m) => super::modules::match_group(m, index),
+                Obj::Deque(deque) => super::deque::get(deque, index),
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
             Value::Type(_) | Value::Builtin(_) => unsupported("generic alias subscript"),
@@ -4522,6 +4546,7 @@ impl Interp {
                 d.borrow_mut().map.insert(key, value);
                 Ok(())
             }
+            _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
             Value::Obj(_) => unsupported("item assignment on library object"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
         }
@@ -4562,6 +4587,7 @@ impl Interp {
                 }
                 Ok(())
             }
+            _ if let Some(deque) = super::deque::deque(obj) => super::deque::delete(deque, index),
             Value::Obj(_) => unsupported("item deletion on library object"),
             other => Err(Self::type_error(format!("'{}' object doesn't support item deletion", other.type_name()))),
         }
@@ -4657,9 +4683,10 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
     match value {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
         Value::Exc(e) => !e.exact,
-        Value::Obj(o) => {
-            matches!(&**o, Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_))
-        }
+        Value::Obj(o) => match &**o {
+            Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) => true,
+            object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
+        },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
         Value::Tuple(t) => t.iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
         Value::Dict(d) => d.borrow().map.iter().any(|(k, v)| {
@@ -5146,7 +5173,7 @@ pub fn as_int(v: &Value) -> i64 {
     int_like(v).unwrap_or_default()
 }
 
-fn int_like(v: &Value) -> Option<i64> {
+pub fn int_like(v: &Value) -> Option<i64> {
     match v {
         Value::Int(i) => Some(*i),
         Value::Bool(b) => Some(i64::from(*b)),

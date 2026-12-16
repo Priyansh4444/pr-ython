@@ -5,10 +5,10 @@ use super::ast::{BinOp, ClassDef, CmpOp};
 use super::attrs::{AttrMap, AttrName, Found, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
-use super::objects::Obj;
+use super::objects::{Obj, ViewKind};
 use super::value::{
     ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Hasher64,
-    Instance, Key, Map, TypeKind, Value, intern_type_name, repr_separator,
+    Instance, Key, Map, TypeKind, Value, intern_type_name, py_eq, repr_separator,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -679,6 +679,42 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
             repr_sequence(interp, &items, out, depth, false)?;
         }
         Value::Tuple(tuple) => repr_sequence(interp, tuple, out, depth, true)?,
+        Value::Obj(object) => match &**object {
+            Obj::Deque(deque) => {
+                let items = Vec::from(deque.borrow().items.clone());
+                out.push_str("deque(");
+                repr_sequence(interp, &items, out, depth, false)?;
+                deque.borrow().repr_end(out);
+            }
+            Obj::DictView(kind, dict) => {
+                let items: Vec<Value> = dict
+                    .borrow()
+                    .map
+                    .iter()
+                    .map(|(key, value)| match kind {
+                        ViewKind::Keys => key.0.clone(),
+                        ViewKind::Values => value.clone(),
+                        ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
+                    })
+                    .collect();
+                out.push_str(kind.name());
+                out.push('(');
+                repr_sequence(interp, &items, out, depth, false)?;
+                out.push(')');
+            }
+            Obj::Namespace(fields) => {
+                let fields = fields.borrow().clone();
+                out.push_str("namespace(");
+                for (index, (name, value)) in fields.iter().enumerate() {
+                    repr_separator(index, out);
+                    out.push_str(name);
+                    out.push('=');
+                    repr_container(interp, value, out, depth)?;
+                }
+                out.push(')');
+            }
+            _ => out.push_str(&interp.repr(v)?),
+        },
         Value::Dict(dict) => {
             let items = plain_dict_items(dict, "repr of a dict subclass holding user objects")?;
             out.push('{');
@@ -747,6 +783,7 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
             d.borrow().map.iter().any(|(k, x)| contains_user_objects(&k.0, depth) || contains_user_objects(x, depth))
         }
         Value::Set(s) => s.borrow().iter().any(|k| contains_user_objects(&k.0, depth)),
+        Value::Obj(object) => object.any_content(|value| contains_user_objects(value, depth)),
         _ => false,
     }
 }
@@ -880,6 +917,9 @@ pub fn rich_compare_value(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) 
     if let (Value::Tuple(_) | Value::List(_), Value::Tuple(_) | Value::List(_)) = (a, b) {
         return sequence_compare(interp, op, a, b).map(Value::Bool);
     }
+    if !is_user(a) && !is_user(b) && !matches!((a, b), (Value::Class(_), _) | (_, Value::Class(_))) {
+        return container_compare(interp, op, a, b).map(Value::Bool);
+    }
     let mut attempts = [(op, a, b), (comparison(op).0, b, a)];
     if refines(b, a) {
         attempts.reverse();
@@ -892,6 +932,34 @@ pub fn rich_compare_value(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) 
         }
     }
     comparison_fallback(op, a, b, a.is(b)).map(Value::Bool)
+}
+
+/// Compares containers other than lists and tuples, one of which holds user objects.
+fn container_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
+    if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        return interp.compare(op, a, b);
+    }
+    let equal = py_eq(a, b);
+    if !super::interp::take_user_eq() {
+        return Ok(equal == (op == CmpOp::Eq));
+    }
+    let (Value::Dict(x), Value::Dict(y)) = (a, b) else {
+        return unsupported("comparing library objects that hold user objects");
+    };
+    let reason = "comparing dict subclasses that hold user objects";
+    let (x, y_len) = (plain_dict_items(x, reason)?, plain_dict_items(y, reason)?.len());
+    let mut equal = x.len() == y_len;
+    for (key, value) in x {
+        if !equal {
+            break;
+        }
+        let other = y.borrow().map.get(&Interp::key_ref(&key)?).cloned();
+        equal = match other {
+            Some(other) => value.is(&other) || rich_compare(interp, CmpOp::Eq, &value, &other)?,
+            None => false,
+        };
+    }
+    Ok(equal == (op == CmpOp::Eq))
 }
 
 fn comparison_fallback(op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> {
