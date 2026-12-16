@@ -143,7 +143,14 @@ fn stray_underscore(digits: &str) -> bool {
 }
 
 pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
-    tokenize_with(source, |_| {})
+    tokenize_at(source, 1)
+}
+
+/// The tokens of a source whose lines count from `line`.
+pub fn tokenize_at(source: &str, line: u32) -> LexResult<Vec<Token>> {
+    let mut lexer = Lexer { line, ..Lexer::new(source) };
+    lexer.run(|_, _| {})?;
+    Ok(lexer.tokens)
 }
 
 /// Observe token boundaries on a single line. Parsing a program needs no offset table.

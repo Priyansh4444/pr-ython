@@ -282,3 +282,13 @@ impl Stmt {
 pub struct Module {
     pub body: Vec<Stmt>,
 }
+
+impl Module {
+    /// `__doc__`.
+    pub fn doc(&self) -> Value {
+        match self.body.first().map(|statement| &statement.kind) {
+            Some(StmtKind::Expr(Expr::Const(doc @ Value::Str(_)))) => doc.clone(),
+            _ => Value::None,
+        }
+    }
+}

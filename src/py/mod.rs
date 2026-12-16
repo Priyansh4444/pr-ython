@@ -34,6 +34,7 @@ mod format;
 mod fs;
 mod generator;
 mod heapq;
+pub mod imports;
 mod interp;
 mod json;
 mod lexer;
@@ -168,11 +169,6 @@ pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok() || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
 
-fn shadowed(dir: &Path, module: &str) -> bool {
-    let top = module.split('.').next().unwrap_or(module);
-    dir.join(format!("{top}.py")).exists() || dir.join(top).is_dir()
-}
-
 fn display_file(mode: &Mode) -> String {
     match mode {
         Mode::File(path) => absolute(path).to_string_lossy().into_owned(),
@@ -250,46 +246,6 @@ fn interpreter_panic_never_requests_a_replay() {
     assert!(matches!(result, Outcome::Exit(1)));
 }
 
-fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, String> {
-    if let Some(name) = resolved.unbound.first() {
-        return Err(format!("name '{name}' is not provided natively"));
-    }
-    let search_dir = if resolved.imports.is_empty() {
-        None
-    } else {
-        match mode {
-            Mode::File(path) => {
-                std::fs::canonicalize(path).unwrap_or_else(|_| absolute(path)).parent().map(Path::to_path_buf)
-            }
-            _ => std::env::current_dir().ok(),
-        }
-    };
-    for import in &resolved.imports {
-        let module = &*import.module;
-        if module != "__future__" && search_dir.as_deref().is_some_and(|d| shadowed(d, module)) {
-            return Err(format!("module {module} is shadowed by a local file"));
-        }
-        if modules::module_static(module).is_none() {
-            return Err(format!("module {module} is not provided natively"));
-        }
-        if let Some(member) = &import.member
-            && !modules::has_attr(module, member)
-        {
-            return Err(format!("{module}.{member} is not provided natively"));
-        }
-    }
-    if let Some(attr) = &resolved.missing {
-        return Err(format!("{attr} is not provided natively"));
-    }
-    if !resolved.has_classes
-        && let Some(attr) =
-            resolved.attrs.iter().filter(|attr| !attr_supported(attr) && !resolved.user_attrs.contains(*attr)).min()
-    {
-        return Err(format!("attribute .{attr} is not provided natively"));
-    }
-    Ok(search_dir)
-}
-
 /// Ends a run whose output may differ from `CPython`'s: hand off when nothing has happened yet,
 /// otherwise stop with an error rather than finish with a possibly wrong answer.
 fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
@@ -312,7 +268,7 @@ fn syntax_error(request: &Request) -> Option<Outcome> {
     // A program on the command line gets a line break at its end.
     let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
     let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
-    let mut interp = Interp::new(Vec::new(), Vec::new());
+    let mut interp = Interp::new(&[], Vec::new());
     interp.write_stderr(&report);
     interp.out.finish().then_some(Outcome::Exit(1))
 }
@@ -329,20 +285,19 @@ fn run_inner(request: Request) -> Outcome {
         Ok(resolved) => resolved,
         Err(message) => return Outcome::Fallback(message),
     };
-    let search_dir = match check(&resolved, &request.mode) {
-        Ok(directory) => directory,
-        Err(message) => return Outcome::Fallback(message),
-    };
+    let mut interp = Interp::new(&resolved.globals, request.argv);
+    let search = (!resolved.imports.is_empty()).then(|| imports::script_directory(&request.mode)).flatten();
+    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&resolved, search.as_deref()) {
+        return Outcome::Fallback(message);
+    }
     if request.check_only {
         return Outcome::Exit(0);
     }
 
     let file = display_file(&request.mode);
-    let mut interp = Interp::new(resolved.globals, request.argv);
     interp.strict = request.strict;
     interp.out.strict = request.strict;
     interp.optimize = request.optimize;
-    interp.script_dir = search_dir;
 
     for (line, ch) in warnings {
         let mut text = format!(
@@ -363,11 +318,7 @@ fn run_inner(request: Request) -> Outcome {
     if let Mode::File(path) = &request.mode {
         interp.set_global("__file__", Value::string(absolute(path).to_string_lossy().into_owned()));
     }
-    let doc = match module.body.first().map(|s| &s.kind) {
-        Some(ast::StmtKind::Expr(ast::Expr::Const(Value::Str(s)))) => Value::Str(s.clone()),
-        _ => Value::None,
-    };
-    interp.set_global("__doc__", doc);
+    interp.set_global("__doc__", module.doc());
 
     let result = interp.run_module(&module, resolved.has_jit_sites);
     // CPython does so after a program from a file, and before it reports an exception.
@@ -509,9 +460,12 @@ fn format_exception(
         // A frame the same as the one above is shown three times, then counted.
         for group in frames.chunk_by(|above, below| above == below) {
             for (function, line) in group.iter().take(3) {
+                let (module, line) = imports::place(*line);
+                let module = module.and_then(|index| interp.imports.get(index));
+                let (file, source) = module.map_or((*file, *source), |module| (&module.file, &module.source));
                 let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
-                if *file != "<stdin>"
-                    && let Some(text) = source_line(source, *line)
+                if file != "<stdin>"
+                    && let Some(text) = source_line(source, line)
                 {
                     let text = text.trim();
                     if !text.is_empty() {

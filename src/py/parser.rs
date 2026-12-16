@@ -6,7 +6,7 @@ use super::ast::{
     ScopeInfo, Stmt, StmtKind, UnaryOp,
 };
 use super::attrs::AttrName;
-use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, unescape};
+use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, tokenize_at, unescape};
 use super::shared::{Shared, Text};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
@@ -31,7 +31,12 @@ const AUG_OPS: [(&str, BinOp); 12] = [
 ];
 
 pub fn parse_module(source: &str) -> ParseResult<Module> {
-    let mut parser = Parser::new(tokenize(source)?);
+    parse_module_at(source, 1)
+}
+
+/// Parses a source whose lines count from `line`.
+pub fn parse_module_at(source: &str, line: u32) -> ParseResult<Module> {
+    let mut parser = Parser::new(tokenize_at(source, line)?);
     let mut body = Vec::new();
     while !parser.at(&Tok::Eof) {
         if !parser.eat(&Tok::Newline) {
@@ -166,6 +171,18 @@ fn other_exception(kind: &Expr) -> bool {
 
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
+}
+
+/// `sys.path` where the program adds to it or looks for an entry, and cannot see all of it.
+fn search_path(expr: Expr) -> Expr {
+    match expr {
+        Expr::Attr(object, name)
+            if &*name.id == "path" && matches!(&*object, Expr::Name(object) if &*object.id == "sys") =>
+        {
+            Expr::Attr(object, Box::new(AttrName::new(super::imports::SEARCH_PATH.into())))
+        }
+        other => other,
+    }
 }
 
 impl Parser {
@@ -985,7 +1002,8 @@ impl Parser {
         let left = self.binary(0)?;
         let mut ops = Vec::new();
         while let Some(op) = self.comparison_op() {
-            ops.push((op, self.binary(0)?));
+            let right = self.binary(0)?;
+            ops.push((op, if matches!(op, CmpOp::In | CmpOp::NotIn) { search_path(right) } else { right }));
         }
         if ops.is_empty() {
             return Ok(left);
@@ -1063,7 +1081,8 @@ impl Parser {
             if self.eat_op(".") {
                 named = self.line();
                 let name = self.ident()?;
-                expr = Expr::Attr(boxed(expr), Box::new(AttrName::new(name)));
+                let object = if matches!(&*name, "insert" | "append") { search_path(expr) } else { expr };
+                expr = Expr::Attr(boxed(object), Box::new(AttrName::new(name)));
             } else if self.eat_op("(") {
                 if matches!(
                     expr,

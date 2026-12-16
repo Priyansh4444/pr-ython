@@ -1755,7 +1755,10 @@ fn target_names<'e>(t: &'e Expr, f: &mut dyn FnMut(&'e Name)) {
 }
 
 /// Globals bound exactly once, by an unconditional top-level statement.
-pub fn constant_globals(module: &Module, count: usize) -> Vec<bool> {
+/// `module` has those of the first `count` ones that start at `first`.
+pub fn constant_globals(module: &Module, first: usize, count: usize) -> Vec<bool> {
+    let count = count.saturating_sub(first);
+    let index = |slot| index(slot).wrapping_sub(first);
     let mut stores = vec![0u32; count];
     let mut top = vec![false; count];
     for stmt in &module.body {

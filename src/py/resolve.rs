@@ -2,6 +2,7 @@
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
 use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
+use super::imports::SEARCH_PATH;
 use super::shared::Text;
 use super::value::Hasher64;
 
@@ -20,8 +21,10 @@ pub struct Resolved {
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Text>,
-    /// An attribute of a module the program reads and that is not provided natively.
+    /// An attribute of a module that is read or assigned and not provided natively.
     pub missing: Option<String>,
+    /// Whether it adds to `sys.path`.
+    pub extends_path: bool,
 }
 
 pub struct Import {
@@ -56,6 +59,7 @@ struct Resolver<'a> {
     scopes: Vec<Scope<'a>>,
     globals: HashMap<Text, u32>,
     global_order: Vec<Text>,
+    first_global: usize,
     module_bound: HashSet<Text>,
     imports: Vec<Import>,
     attrs: HashSet<Text>,
@@ -75,6 +79,8 @@ struct Modules<'a> {
     /// Names bound to anything else, anywhere in the program.
     rebound: HashSet<Text>,
     reads: Vec<(&'a Expr, &'a str)>,
+    /// Objects of which an attribute is assigned or deleted.
+    changed: Vec<&'a Expr>,
 }
 
 impl<'a> Modules<'a> {
@@ -97,21 +103,42 @@ impl<'a> Modules<'a> {
         }
     }
 
+    /// Whether the program reads `sys.path` to add to it or to look for an entry.
+    fn extends_path(&self) -> bool {
+        self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
+    }
+
     fn missing(&self) -> Option<String> {
-        self.reads.iter().find_map(|(expr, attr)| {
-            let module = self.module(expr)?;
-            (!super::modules::has_attr(&module, attr)).then(|| format!("{module}.{attr}"))
+        let changed = self.changed.iter().find_map(|object| self.module(object));
+        changed.map(|module| format!("assignment to an attribute of module {module}")).or_else(|| {
+            self.reads.iter().find_map(|(expr, attr)| {
+                let module = self.module(expr);
+                let module = module.as_deref().or_else(|| (*attr == SEARCH_PATH).then_some("another object's path"))?;
+                let missing = if super::modules::module_static(module).is_some() {
+                    !super::modules::has_attr(module, attr)
+                } else {
+                    attr.starts_with("__") && !matches!(*attr, "__name__" | "__file__" | "__doc__")
+                        || *attr == SEARCH_PATH
+                };
+                missing.then(|| format!("{module}.{attr}"))
+            })
         })
     }
 }
 
 pub fn resolve(module: &Module) -> Result<Resolved, String> {
+    resolve_at(module, 0)
+}
+
+/// Resolves a module whose variables start at `first` in the table of globals.
+pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
     let module_bound = Bindings::collect(&module.body)?.names;
     let module_names = ["__name__", "__file__", "__doc__"];
     let mut resolver = Resolver {
         scopes: Vec::new(),
         globals: HashMap::default(),
         global_order: Vec::new(),
+        first_global: first,
         module_bound,
         imports: Vec::new(),
         attrs: HashSet::default(),
@@ -135,6 +162,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         .collect();
     Ok(Resolved {
         missing: resolver.modules.missing(),
+        extends_path: resolver.modules.extends_path(),
         globals: resolver.global_order,
         imports: resolver.imports,
         attrs: resolver.attrs,
@@ -372,7 +400,7 @@ impl<'a> Resolver<'a> {
         if let Some(slot) = self.globals.get(name) {
             return Ok(Var::Global(*slot));
         }
-        let slot = slot_index(self.global_order.len())?;
+        let slot = slot_index(self.global_order.len().saturating_add(self.first_global))?;
         self.globals.insert(name.clone(), slot);
         self.global_order.push(name.clone());
         Ok(Var::Global(slot))
@@ -708,6 +736,7 @@ impl<'a> Resolver<'a> {
             }
             Expr::Starred(inner) => self.target(inner),
             Expr::Attr(obj, attr) => {
+                self.modules.changed.push(obj);
                 self.attrs.insert(attr.id.clone());
                 self.user_attrs.insert(attr.id.clone());
                 self.expr(obj)

@@ -54,7 +54,7 @@ macro_rules! stdlib {
                 $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, name) }
         }
     };
 }
@@ -62,6 +62,8 @@ macro_rules! stdlib {
 stdlib! { interp;
     "sys" => [exit, getrecursionlimit] {
         "argv" => interp.argv.clone(),
+        // `sys.path`, where its library entries cannot be seen.
+        "path for imports" => interp.search_path()?,
         "stdin" => stream(0),
         "stdout" => stream(1),
         "stderr" => stream(2),
@@ -210,25 +212,10 @@ stdlib! { interp;
     },
 }
 
-pub fn import(_interp: &Interp, name: &str) -> R<Value> {
-    module_static(name).map_or_else(|| unsupported(format!("import {name}")), |m| Ok(Value::Module(m)))
-}
-
 /// `__import__(name)` returns the top-level package, as `import a.b` binds `a`.
-pub fn dynamic_import(name: &str) -> R<Value> {
-    let top = name.split('.').next().unwrap_or(name);
-    match (module_static(name), module_static(top)) {
-        (Some(_), Some(top)) => Ok(Value::Module(top)),
-        _ => unsupported(format!("import {name}")),
-    }
-}
-
-pub fn import_from(interp: &Interp, module: &Value, module_name: &str, attr: &str) -> R<Value> {
-    if let Value::Module(m) = module {
-        module_attr(interp, m, attr)
-    } else {
-        unsupported(format!("from {module_name} import"))
-    }
+pub fn dynamic_import(interp: &mut Interp, name: &str) -> R<Value> {
+    let module = interp.import(name)?;
+    name.split_once('.').map_or(Ok(module), |(top, _)| interp.import(top))
 }
 
 pub fn arg(args: &[Value], index: usize) -> R<&Value> {

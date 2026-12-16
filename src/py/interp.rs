@@ -733,7 +733,8 @@ pub struct Interp {
     environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>>,
-    pub script_dir: Option<std::path::PathBuf>,
+    /// The Python files the program imports.
+    pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
     pub file: String,
     /// The lines that have shown a warning, and which.
@@ -767,12 +768,12 @@ impl Drop for Interp {
 }
 
 impl Interp {
-    pub fn new(global_names: Vec<Text>, argv: Vec<String>) -> Self {
+    pub fn new(global_names: &[Text], argv: Vec<String>) -> Self {
         Self {
             strict: false,
             globals: vec![Value::Undef; global_names.len()],
             builtins: global_names.iter().map(|name| super::builtins::builtin_value(name)).collect(),
-            global_names,
+            global_names: global_names.to_vec(),
             out: Output::new(),
             stack: Vec::new(),
             no_items: Shared::from([]),
@@ -783,7 +784,7 @@ impl Interp {
             environ: std::cell::OnceCell::new(),
             optimize: false,
             regex_cache: HashMap::new(),
-            script_dir: None,
+            imports: super::imports::Imports::default(),
             file: String::new(),
             warned: Vec::new(),
             stdin_consumed: false,
@@ -799,6 +800,12 @@ impl Interp {
                 Effects::Native
             },
         }
+    }
+
+    /// Makes room for the variables of an imported module.
+    pub fn add_globals(&mut self, names: &[Text]) {
+        self.globals.resize(self.globals.len().saturating_add(names.len()), Value::Undef);
+        self.builtins.extend(names.iter().map(|name| super::builtins::builtin_value(name)));
     }
 
     /// `os.environ`: the process environment as it was when the program first looked.
@@ -860,6 +867,7 @@ impl Interp {
         if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
+        self.settle_imports()?;
         // Whatever a partly read file holds must be known before the first effect: a decoding
         // problem found later could no longer go to CPython.
         for file in std::mem::take(&mut self.lazy_files) {
@@ -1141,18 +1149,27 @@ impl Interp {
 
     pub fn run_module(&mut self, module: &Module, has_jit_sites: bool) -> R<()> {
         let mut frame = Frame::empty();
-        if has_jit_sites && super::native::layout_ok() {
-            let mode = std::env::var_os("PR_YTHON_JIT");
-            if mode.as_ref().is_none_or(|v| v != "0") {
-                let eager = mode.is_some_and(|v| v == "eager");
-                self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len(), eager)));
-            }
+        if has_jit_sites || self.imports.jit_sites {
+            self.start_native_code(Some(module));
         }
         self.stack.push(("<module>", 0));
         match self.block(&module.body, &mut frame)? {
             Flow::Normal => Ok(()),
             _ => unsupported("unexpected control flow at module level"),
         }
+    }
+
+    /// Starts the native tier for the program and the modules loaded so far.
+    pub fn start_native_code(&mut self, program: Option<&Module>) {
+        let mode = std::env::var_os("PR_YTHON_JIT");
+        if mode.as_ref().is_some_and(|mode| mode == "0") || !super::native::layout_ok() {
+            return;
+        }
+        let mut native = super::native::Jit::new(mode.is_some_and(|mode| mode == "eager"));
+        for (module, first) in program.map(|module| (module, 0)).into_iter().chain(self.imports.bodies()) {
+            native.add_module(module, first, self.globals.len());
+        }
+        self.native = Some(Box::new(native));
     }
 
     pub fn block(&mut self, body: &[Stmt], f: &mut Frame) -> R<Flow> {
@@ -1574,22 +1591,18 @@ impl Interp {
             }
             StmtKind::Import(names) => {
                 for (module, bound, full) in names {
-                    let value = super::modules::import(self, module)?;
-                    let value = if *full {
-                        value
-                    } else {
-                        super::modules::import(
-                            self,
-                            module.split_once('.').map_or_else(|| module.as_ref(), |(head, _)| head),
-                        )?
+                    let whole = self.import(module)?;
+                    let value = match module.split_once('.') {
+                        Some((head, _)) if !full => self.import(head)?,
+                        _ => whole,
                     };
                     self.store(bound, value, f);
                 }
             }
             StmtKind::ImportFrom(module, names) => {
-                let value = super::modules::import(self, module)?;
+                let value = self.import(module)?;
                 for (attr, bound) in names {
-                    let item = super::modules::import_from(self, &value, module, attr)?;
+                    let item = self.import_member(&value, attr)?;
                     self.store(bound, item, f);
                 }
             }
@@ -4159,7 +4172,7 @@ impl Interp {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
             }
             // Only `python -b` warns about bytes, and that flag (like PYTHONWARNINGS) goes to CPython.
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) => self.repr(value),
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) | Value::Module(_) => self.repr(value),
             Value::Obj(object) if object.any_content(|_| true) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
@@ -4183,6 +4196,7 @@ impl Interp {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
             Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
+            Value::Module(module) => self.module_repr(module),
             Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
@@ -4210,6 +4224,10 @@ impl Interp {
     /// Shows a `DeprecationWarning` at the line that runs, once, as the program itself sees them.
     pub fn deprecated(&mut self, message: &'static str) {
         let line = self.line();
+        // Only the program's own lines show one.
+        if super::imports::place(line).0.is_some() {
+            return;
+        }
         if self.warned.contains(&(line, message)) {
             return;
         }

@@ -192,7 +192,7 @@ builtin_functions! {
         no_kw(&kw, name)?;
         match args.as_slice() {
             // The static check vetted literal names; other names could be shadowed by local files.
-            [Value::Str(module)] => super::modules::dynamic_import(module),
+            [Value::Str(module)] => super::modules::dynamic_import(interp, module),
             _ => unsupported("__import__ with a computed name or extra arguments"),
         }
     },
@@ -2058,7 +2058,10 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     }
     match name {
         "__name__" => Ok(Value::Str(function.def.name.clone())),
-        "__module__" => Ok(Value::str("__main__")),
+        "__module__" => {
+            let Some(statement) = function.def.body.first() else { return unsupported("the module of a lambda") };
+            Ok(Value::str(interp.module_name(statement.line)))
+        }
         "__qualname__" => function
             .owner
             .borrow()

@@ -122,6 +122,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
         id: super::attrs::next_class_id(),
         name: def.name.clone(),
         type_name: intern_type_name(&def.name),
+        module: interp.module_name(interp.line()),
         qualname: (!def.nested.get()).then(|| def.name.clone()),
         mro,
         annotations: def.fields.clone(),
@@ -389,7 +390,7 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
                 .as_ref()
                 .map_or_else(|| unsupported("qualified name of a nested class"), |name| Ok(Value::Str(name.clone())));
         }
-        "__module__" => return Ok(Value::str("__main__")),
+        "__module__" => return Ok(Value::str(class.module)),
         "__doc__" if class.dict.borrow().get("__doc__").is_none() => return Ok(Value::None),
         _ => {}
     }
@@ -662,7 +663,7 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
         Value::Class(c) => c
             .qualname
             .as_ref()
-            .map_or_else(|| unsupported("repr of a nested class"), |name| Ok(format!("<class '__main__.{name}'>"))),
+            .map_or_else(|| unsupported("repr of a nested class"), |name| Ok(format!("<class '{}.{name}'>", c.module))),
         Value::Bound(_) => unsupported("repr of a bound method"),
         _ => Ok(v.repr_string()),
     }

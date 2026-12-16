@@ -497,6 +497,54 @@ fn corpus_regressions_match_cpython() {
     fixtures_match_cpython("regressions");
 }
 
+/// Python files next to the program, or in a directory it adds to `sys.path`.
+#[test]
+fn local_modules_match_cpython() {
+    let fixture = Fixture::new();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/imports");
+    let run = |launcher: bool, jit: &str, args: &[&str]| {
+        let mut command = fixture.command(launcher, launcher);
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        if launcher {
+            command.env_remove("PYTHONDONTWRITEBYTECODE").env("PR_YTHON_JIT", jit).arg("--native");
+        }
+        command.args(args).current_dir(&dir).output().unwrap()
+    };
+    for args in [
+        ["main.py"].as_slice(),
+        &["./main.py"],
+        &["-c", "import units; print(units.__file__, units.TABLE)"],
+        &["-c", "import first; print(first.both(), first.second.both(), first)"],
+        &["-c", "from units import scale as s, FACTOR\nprint(s(FACTOR))"],
+        &["-c", "import os, sys\nsys.path.insert(0, 'extra/')\nimport helper\nprint(helper.__file__, 'x' in sys.path)"],
+        &["-c", "import os, sys\nsys.path.insert(1, os.getcwd() + '/extra')\nfrom helper import HERE\nprint(HERE)"],
+        &["-c", "def f():\n    import units\n    return units.scale(2)\nprint(f(), f())"],
+        &["-c", "print(__import__('units').scale(5))"],
+        &["-c", "try:\n    import broken\nexcept ZeroDivisionError:\n    print('caught')"],
+    ] {
+        let expected = run(false, "", args);
+        assert!(expected.status.success(), "{args:?}: {expected:?}");
+        for jit in ["", "eager"] {
+            assert_same(&args.join(" "), &expected, &run(true, jit, args));
+        }
+    }
+    // What cannot be sure to match goes to CPython before anything happens.
+    for code in [
+        "import os, sys\nos.mkdir('never')\nsys.path.insert(0, 'extra')\nimport helper",
+        "import sys\nsys.path.append('extra')\nimport helper",
+        "import sys\nprint(sys.path)",
+        "import sys\nprint(sys.path[0])",
+        "import units\nunits.FACTOR = 2",
+        "import units\nprint(units.__dict__)",
+        "import missing",
+        "import sys\nsys.path.insert(0, 'extra')\nimport missing",
+    ] {
+        let output = run(true, "", &["-c", code]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("PRY006"), "{code}: {output:?}");
+        assert!(!dir.join("never").exists(), "{code}");
+    }
+}
+
 /// The tree tests/fixtures/filesystem expects: unwritable and unreadable entries for the error
 /// paths, then a symlink, modes and timestamps for what copies keep.
 const FILESYSTEM_TREE: &str = "
@@ -534,7 +582,7 @@ fn filesystem_operations_match_cpython() {
         Command::new("chmod").args(["-R", "u+rwx"]).arg(&tree).status().unwrap();
         output
     };
-    for script in ["errors.py", "results.py"] {
+    for script in ["errors.py", "results.py", "moved_links.py", "common_paths.py"] {
         let expected = run(false, script, &format!("cpython-{script}"));
         assert!(expected.status.success(), "{script}: {expected:?}");
         assert_same(script, &expected, &run(true, script, &format!("native-{script}")));
