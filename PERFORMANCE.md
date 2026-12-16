@@ -584,6 +584,39 @@ taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --roun
 python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
+## Calls, attributes and short generators
+
+Arguments are evaluated straight into the frame of the function they are for,
+names, constants and plain attributes are read by reference where the operation
+only looks at them, and a generator that `any`, `sum` and the like consume at
+once runs in the frame of its caller. User-mode cycles per operation, loop
+included, on one efficiency core; both pr-ython builds are plain release builds,
+not trained ones. [operations.py](benchmarks/interpreter/operations.py) measures
+these and some thirty others.
+
+| Operation | CPython | Previous | Updated |
+|---|---:|---:|---:|
+| Call with two arguments | 154 | 192 | 189 |
+| Call that uses a default | 165 | 346 | 254 |
+| Call with two keywords | 208 | 406 | 335 |
+| Call into `*args` | 219 | 343 | 310 |
+| `f(*t)` into plain parameters | 163 | 342 | 238 |
+| Method call with an argument | 129 | 283 | 212 |
+| Property | 114 | 269 | 180 |
+| `__init__` that sets three attributes | 267 | 601 | 453 |
+| The same through `super().__init__` | 405 | 1157 | 745 |
+| `any` over four items | 665 | 1067 | 696 |
+| `any` over four items with a call each | 810 | 1604 | 1188 |
+| Sort four instances with `__lt__` | 1102 | 3358 | 1975 |
+| List comprehension over four items | 263 | 736 | 537 |
+| Slice of 100 items | 390 | 1199 | 948 |
+| Recursive `fib(12)` | 38823 | 120774 | 103138 |
+| Expression `in` a set of ints | 143 | 165 | 178 |
+
+Most calls still cost 1.2 to 1.8 times as much as in CPython, and recursion 2.7
+times. The last row got slower: reading the left operand by reference is tried
+first and fails for a compound expression. With a name there it is 22% faster.
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |
