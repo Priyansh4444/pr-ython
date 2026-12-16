@@ -4,10 +4,12 @@
 //     nm PROGRAM | awk 'NF == 3 && tolower($2) ~ /[tiw]/' | sort -u -k1,1 > SYMBOLS
 //     ./layout SYMBOLS OUT PROGRAM [ARG ...]
 //
-// The program runs one instruction at a time, so this needs no special build and no
-// permission, and sees the C library's startup too. It stops when the program starts another.
+// Every function starts out with a breakpoint, which goes away when it is first hit. So the
+// program runs at nearly its full speed, needs no special build, and shows the C library's
+// startup too. It must have a fixed address. Tracing ends if it starts a thread or a process.
 #define _GNU_SOURCE
 #include <elf.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,15 +21,34 @@
 #include <unistd.h>
 
 #if defined(__x86_64__)
+typedef unsigned char instruction;
+static const instruction BREAK = 0xcc;
 #define PC rip
-#else
+#define PAST 1  // the address reported is past the breakpoint
+#elif defined(__aarch64__)
+typedef unsigned int instruction;
+static const instruction BREAK = 0xd4200000;
 #define PC pc
+#define PAST 0
+#else
+#error "layout.c knows x86-64 and AArch64"
 #endif
 
-enum { SYMBOLS = 1 << 17, STEPS = 1500000 };
+enum { SYMBOLS = 1 << 17 };
 static unsigned long start[SYMBOLS];
 static char *name[SYMBOLS];
-static char seen[SYMBOLS];
+static instruction original[SYMBOLS];
+static size_t count;
+
+static long find(unsigned long address) {
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t middle = (low + high) / 2;
+        if (start[middle] < address) low = middle + 1;
+        else high = middle;
+    }
+    return low < count && start[low] == address ? (long)low : -1;
+}
 
 int main(int argc, char **argv) {
     if (argc < 4) {
@@ -40,14 +61,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     static char line[1 << 16];
-    size_t count = 0;
     while (count < SYMBOLS && fgets(line, sizeof line, symbols)) {
         char *rest;
         start[count] = strtoul(line, &rest, 16);
         line[strcspn(line, "\n")] = 0;
         name[count++] = strdup(rest + 3);
     }
-    if (count < 2) return 1;
     pid_t child = fork();
     if (child == 0) {
         fclose(out);
@@ -57,28 +76,36 @@ int main(int argc, char **argv) {
     }
     int status;
     waitpid(child, &status, 0);
-    ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL);
-    size_t current = 0;
-    for (long step = 0; step < STEPS && WIFSTOPPED(status) && status >> 16 != PTRACE_EVENT_EXEC; step++) {
+    if (!WIFSTOPPED(status)) return 1;
+    ptrace(PTRACE_SETOPTIONS, child, 0,
+           PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_EXITKILL);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/mem", child);
+    int memory = open(path, O_RDWR);
+    for (size_t i = 0; i < count; i++) {
+        if (pread(memory, &original[i], sizeof BREAK, start[i]) != sizeof BREAK
+            || pwrite(memory, &BREAK, sizeof BREAK, start[i]) != sizeof BREAK) {
+            fprintf(stderr, "layout: cannot set a breakpoint at %s\n", name[i]);
+            kill(child, SIGKILL);
+            return 1;
+        }
+    }
+    int pending = 0;
+    while (ptrace(PTRACE_CONT, child, 0, pending) == 0 && waitpid(child, &status, 0) == child && WIFSTOPPED(status)) {
+        if (status >> 16) break;
+        pending = WSTOPSIG(status);
+        if (pending != SIGTRAP) continue;
         struct user_regs_struct registers;
         struct iovec area = {&registers, sizeof registers};
         if (ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &area)) break;
-        unsigned long at = registers.PC;
-        if (at >= start[0] && at < start[count - 1] && !(at >= start[current] && at < start[current + 1])) {
-            size_t low = 0, high = count - 1;
-            while (high - low > 1) {
-                size_t middle = (low + high) / 2;
-                if (start[middle] <= at) low = middle;
-                else high = middle;
-            }
-            current = low;
-            if (!seen[current]) fprintf(out, "%s\n", name[current]);
-            seen[current] = 1;
-        }
-        int signal = WSTOPSIG(status);
-        if (ptrace(PTRACE_SINGLESTEP, child, 0, signal == SIGTRAP ? 0 : signal)) break;
-        if (waitpid(child, &status, 0) < 0) break;
+        long hit = find(registers.PC - PAST);
+        if (hit < 0) break;
+        fprintf(out, "%s\n", name[hit]);
+        if (pwrite(memory, &original[hit], sizeof BREAK, start[hit]) != sizeof BREAK) break;
+        registers.PC -= PAST;
+        if (ptrace(PTRACE_SETREGSET, child, NT_PRSTATUS, &area)) break;
+        pending = 0;
     }
-    if (WIFSTOPPED(status)) kill(child, SIGKILL);
+    if (!WIFEXITED(status) && !WIFSIGNALED(status)) kill(child, SIGKILL);
     return fclose(out) != 0;
 }

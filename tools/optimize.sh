@@ -26,35 +26,42 @@ build() {
         --config "target.$target.rustflags=[$2]"
 }
 
-# train PROGRAM-PREFIX...: runs each training program. They are synthetic and take milliseconds.
+# link PROGRAM: makes PROGRAM the first python3 on PATH, as an installed pr-ython is.
+link() {
+    mkdir -p "$work/shims"
+    ln -sf "$1" "$work/shims/python3"
+}
+
+# train: runs each training program. They are synthetic and take milliseconds.
 train() {
     scratch=$(mktemp -d)
     for program in "$root"/tools/training/*.py "$root"/tests/fixtures/*/*.py; do
-        (cd "$scratch" && "$@" "$program" < /dev/null > /dev/null 2>&1) || true
+        (cd "$scratch" && "$work/shims/python3" "$program" < /dev/null > /dev/null 2>&1) || true
     done
-    (cd "$scratch" && "$@" -c 'import json, sys
+    (cd "$scratch" && "$work/shims/python3" -c 'import json, sys
 print(json.dumps({"a": [1, 2.5, None], "b": "x"}), len(sys.argv))' > /dev/null 2>&1) || true
-    (cd "$scratch" && "$@" - < "$root/tools/training/report.py" > /dev/null 2>&1) || true
+    (cd "$scratch" && "$work/shims/python3" - < "$root/tools/training/report.py" > /dev/null 2>&1) || true
     rm -rf "$scratch"
 }
 
 rm -rf "$work/raw"
 unset PR_YTHON_LAYOUT || true
 build count "'-Cprofile-generate=$work/raw'"
+link "$work/count/$target/release/pr-ython"
+PATH="$work/shims:$PATH"
+export PATH
 LLVM_PROFILE_FILE="$work/raw/%4m.profraw"
 export LLVM_PROFILE_FILE
 # The programs a script most resembles count the most.
 for _ in 1 2 3 4 5 6 7 8; do
     for program in "$root"/tools/training/*.py; do
-        (cd "$work" && "$work/count/$target/release/pr-ython" --native "$program" > /dev/null 2>&1) || true
+        (cd "$work" && "$work/shims/python3" "$program" > /dev/null 2>&1) || true
     done
 done
-train "$work/count/$target/release/pr-ython" --native
+train
 unset LLVM_PROFILE_FILE
 "$llvm/llvm-profdata" merge -o "$work/merged.profdata" "$work"/raw/*.profraw
-# Blocks that ran less often than the typical programs did are ones that only the tests need.
-# They move out of their functions, to the end of the code.
-flags="'-Cprofile-use=$work/merged.profdata','-Cllvm-args=-enable-split-machine-functions -mfs-psi-cutoff=0 -mfs-count-threshold=9'"
+flags="'-Cprofile-use=$work/merged.profdata'"
 build use "$flags"
 binary=$work/use/$target/release/pr-ython
 
@@ -62,15 +69,13 @@ case $target in
     *-linux-*)
         cc -O2 -o "$work/layout" tools/layout.c
         nm "$binary" | awk 'NF == 3 && tolower($2) ~ /[tiw]/' | sort -u -k1,1 > "$work/symbols"
-        rm -rf "$work/order" "$work/shims"
-        mkdir "$work/order" "$work/shims"
-        # Launch as an installed pr-ython is: through a link named python3, ahead of CPython.
-        ln -s "$binary" "$work/shims/python3"
+        rm -rf "$work/order"
+        mkdir "$work/order"
+        link "$binary"
         trace() {
             index=$((index + 1))
-            (cd "$work" && PATH="$work/shims:$PATH" timeout 120 ./layout symbols "order/$1-$(printf %03d $index)" \
-                "$work/shims/python3" "$2" ${3+"$3"} < /dev/null > /dev/null 2>&1) &
-            [ $((index % 8)) -ne 0 ] || wait
+            (cd "$work" && ./layout symbols "order/$1-$(printf %03d $index)" \
+                "$work/shims/python3" "$2" ${3+"$3"} < /dev/null > /dev/null 2>&1) || true
         }
         index=0
         trace 1 -c 'print(sum(i * i for i in range(10)))'
@@ -78,11 +83,10 @@ case $target in
         trace 1 -c 'import sys; print(sys.argv[1:], "a b".split())'
         for program in "$root"/tools/training/*.py; do trace 1 "$program"; done
         for program in "$root"/tests/fixtures/*/*.py; do trace 2 "$program"; done
-        wait
-        # Functions that more of the programs need come first, and the typical programs count ten
-        # times as much as the tests. Among equals, the one needed sooner comes first.
+        # Functions that more of the programs need come first, and a typical program counts for
+        # more than all the tests. Among equals, the one needed sooner comes first.
         (cd "$work/order" && awk '
-            FNR == 1 { file++; weight = FILENAME ~ /^1/ ? 10 : 1 }
+            FNR == 1 { file++; weight = FILENAME ~ /^1/ ? 1000 : 1 }
             { if (!($0 in first)) first[$0] = file * 1000000 + FNR; uses[$0] += weight }
             END { for (name in first) printf "%d %d %s\n", uses[name], first[name], name }' *) \
             | sort -k1,1nr -k2,2n | cut -d" " -f3- > "$work/layout.txt"

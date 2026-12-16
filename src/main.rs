@@ -68,6 +68,7 @@ enum Source {
 
 #[cfg(not(all(target_os = "linux", not(test))))]
 fn main() -> std::process::ExitCode {
+    alloc::Allocator::serve_this_thread();
     launch(env::args_os(), true).into()
 }
 
@@ -77,6 +78,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(all(target_os = "linux", not(test)))]
 #[unsafe(no_mangle)]
 extern "C" fn main(count: libc::c_int, arguments: *const *const libc::c_char) -> libc::c_int {
+    alloc::Allocator::serve_this_thread();
     let intact = prepare_process();
     let arguments = (0..usize::try_from(count).unwrap_or(0)).map(|index| {
         // SAFETY: the C library passes `count` pointers to strings that live as long as the process.
