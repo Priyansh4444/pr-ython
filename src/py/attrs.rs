@@ -188,12 +188,36 @@ pub struct Found {
     place: Option<(u32, u32)>,
 }
 
+/// The methods of lists, deques and sets that programs call most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quick {
+    Append,
+    AppendLeft,
+    Add,
+    Pop,
+    PopLeft,
+}
+
+impl Quick {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "append" => Self::Append,
+            "appendleft" => Self::AppendLeft,
+            "add" => Self::Add,
+            "pop" => Self::Pop,
+            "popleft" => Self::PopLeft,
+            _ => return None,
+        })
+    }
+}
+
 /// An attribute name in the program, with what the expression last found under it.
 #[derive(Debug)]
 pub struct AttrName {
     pub id: Rc<str>,
     /// Whether it looks like `__this__`.
     pub special: bool,
+    pub quick: Option<Quick>,
     found: Cell<Found>,
     place: Cell<usize>,
     /// A module and the full name of the function it has under this name.
@@ -207,8 +231,8 @@ impl Found {
 impl AttrName {
     /// The name must come from `intern`.
     pub fn new(id: Rc<str>) -> Self {
-        let special = is_special(&id);
-        Self { id, special, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
+        let (special, quick) = (is_special(&id), Quick::of(&id));
+        Self { id, special, quick, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
     }
 
     /// The full name of the function that `module` has under this name.

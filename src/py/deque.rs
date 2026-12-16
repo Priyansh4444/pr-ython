@@ -20,7 +20,7 @@ pub struct Deque {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
+pub enum Side {
     Left,
     Right,
 }
@@ -34,12 +34,8 @@ impl Deque {
         self.changes = self.changes.wrapping_add(1);
     }
 
-    /// Adds an item at the end, pushing one out on the left of a full deque.
-    pub fn append(&mut self, item: Value) {
-        self.push(item, Side::Right);
-    }
-
-    fn push(&mut self, item: Value, side: Side) {
+    /// Adds an item at an end, pushing one out at the other of a full deque.
+    pub fn push(&mut self, item: Value, side: Side) {
         self.changed();
         if self.maxlen == Some(self.items.len()) {
             let other = if side == Side::Left { self.items.pop_back() } else { self.items.pop_front() };
@@ -53,13 +49,13 @@ impl Deque {
         }
     }
 
-    fn take(&mut self, side: Side) -> R<Value> {
+    /// Removes an item from an end, if there is one.
+    pub fn take(&mut self, side: Side) -> Option<Value> {
         let item = if side == Side::Left { self.items.pop_front() } else { self.items.pop_back() };
-        let Some(item) = item else {
-            return Err(Interp::exc(ExcKind::IndexError, "pop from an empty deque"));
-        };
-        self.changed();
-        Ok(item)
+        if item.is_some() {
+            self.changed();
+        }
+        item
     }
 
     fn rotate(&mut self, steps: i64) {
@@ -269,7 +265,8 @@ pub fn method(interp: &mut Interp, deque: &RefCell<Deque>, name: &str, args: Vec
         }
         "pop" | "popleft" => {
             let [] = exact_args(&args, name)?;
-            return deque.borrow_mut().take(if name == "pop" { Side::Right } else { Side::Left });
+            let item = deque.borrow_mut().take(if name == "pop" { Side::Right } else { Side::Left });
+            return item.ok_or_else(|| Interp::exc(ExcKind::IndexError, "pop from an empty deque"));
         }
         "extend" | "extendleft" => {
             let [items] = exact_args(&args, name)?;

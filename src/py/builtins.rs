@@ -664,6 +664,20 @@ fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
     }
 }
 
+/// How many items a builtin container has.
+#[inline]
+pub fn items_in(value: &Value) -> Option<usize> {
+    Some(match value {
+        Value::Str(text) => super::strindex::shape(text).1,
+        Value::List(items) => items.borrow().len(),
+        Value::Tuple(items) => items.len(),
+        Value::Dict(dict) => dict.borrow().map.len(),
+        Value::Set(set) => set.borrow().len(),
+        Value::Obj(_) => super::deque::deque(value)?.borrow().items.len(),
+        _ => return None,
+    })
+}
+
 pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
     if let Value::Instance(_) = v {
         return match super::classes::call_special(interp, v, "__len__", Vec::new())? {

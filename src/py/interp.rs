@@ -5,8 +5,9 @@ use super::ast::{
     Arg, BinOp, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt,
     StmtKind, UnaryOp, Var,
 };
-use super::attrs::AttrName;
+use super::attrs::{AttrName, Quick};
 use super::classes::Attr;
+use super::deque::{Side, deque};
 use super::generator::Generator;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
@@ -2838,6 +2839,50 @@ impl Interp {
         text.is_ascii().then_some(text.len())
     }
 
+    /// Calls a method that adds an item to a list, deque or set or takes one from its end. `None`
+    /// has changed nothing.
+    fn quick_method(
+        &mut self,
+        (quick, receiver): (Quick, &Value),
+        args: &[Arg],
+        line: u32,
+        f: &mut Frame,
+    ) -> Option<R<Value>> {
+        match args {
+            [] => match (quick, receiver) {
+                (Quick::Pop, Value::List(list)) => list.borrow_mut().pop(),
+                (Quick::Pop, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Right),
+                (Quick::PopLeft, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Left),
+                _ => None,
+            }
+            .map(Ok),
+            [Arg::Pos(arg)] => {
+                let mut push = |add: &dyn Fn(Value)| {
+                    Some(self.eval(arg, f).map(|item| {
+                        add(item);
+                        Value::None
+                    }))
+                };
+                match (quick, receiver) {
+                    (Quick::Append, Value::List(list)) => push(&|item| list.borrow_mut().push(item)),
+                    (Quick::Append | Quick::AppendLeft, Value::Obj(_)) => {
+                        let deque = deque(receiver)?;
+                        let side = if quick == Quick::Append { Side::Right } else { Side::Left };
+                        push(&|item| deque.borrow_mut().push(item, side))
+                    }
+                    (Quick::Add, Value::Set(set)) => Some(self.eval(arg, f).and_then(|item| {
+                        self.invocation(line, |_| {
+                            let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
+                            super::builtins::method_result("add", added.map(|_| Value::None))
+                        })
+                    })),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
@@ -2862,6 +2907,11 @@ impl Interp {
         }
         let receiver = self.eval(obj, f)?;
         feedback!("method {}.{name}", shape!(&receiver));
+        if let Some(quick) = attr.quick
+            && let Some(result) = self.quick_method((quick, &receiver), args, line, f)
+        {
+            return result;
+        }
         if let Value::Str(text) = &receiver {
             let mut pos = SmallVec::<[Value; 2]>::new();
             if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
@@ -2916,6 +2966,13 @@ impl Interp {
             })
         {
             return self.eval_function(&func, None, args, line, f);
+        }
+        if let (Expr::Name(name), [Arg::Pos(arg)]) = (func, args)
+            && &*name.id == "len"
+            && let Some(true) = self.peek_name(name, f, |callee| Some(matches!(callee, Value::Builtin("len"))))
+            && let Some(len) = self.peek(arg, f, super::builtins::items_in)
+        {
+            return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
         }
         if args.is_empty() && self.is_super(func) {
             return super::classes::make_super(self, f.owner.clone(), first_argument(f));
@@ -2996,35 +3053,6 @@ impl Interp {
         {
             let callee = self.read_attr(&receiver, attr)?;
             return self.eval_callee(callee, args, line, f);
-        }
-        if let [Arg::Pos(arg)] = args {
-            match &receiver {
-                Value::List(list) if &**name == "append" => {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        list.borrow_mut().push(item);
-                        Ok(Value::None)
-                    });
-                }
-                Value::Obj(_)
-                    if &**name == "append"
-                        && let Some(deque) = super::deque::deque(&receiver) =>
-                {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        deque.borrow_mut().append(item);
-                        Ok(Value::None)
-                    });
-                }
-                Value::Set(set) if &**name == "add" => {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
-                        super::builtins::method_result(name, added.map(|_| Value::None))
-                    });
-                }
-                _ => {}
-            }
         }
         let mut pos = Vec::with_capacity(args.len());
         let kw = self.eval_args(args, &mut pos, f)?;
