@@ -2772,7 +2772,7 @@ impl Interp {
             return self.eval_function(&method, first, args, line, f);
         }
         // Descriptors can run code and arguments can rebind the method.
-        if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
+        if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_) | Value::None)
             || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
         {
             let callee = self.read_attr(&receiver, attr)?;
@@ -2947,6 +2947,10 @@ impl Interp {
                     let v = self.eval(e, f)?;
                     for (k, v) in self.mapping_items(&v)? {
                         match k.0 {
+                            Value::Str(s) if kw.iter().any(|(name, _)| *name == s) => {
+                                let message = format!("got multiple values for keyword argument '{s}'");
+                                return Err(Self::exc_inexact(ExcKind::TypeError, message));
+                            }
                             Value::Str(s) => kw.push((s, v)),
                             _ => return Err(Self::type_error("keywords must be strings")),
                         }

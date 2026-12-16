@@ -187,3 +187,44 @@ def same(x):
 
 
 print(same(x := 5), x, same([y * 2 for y in l]), list(same(y for y in l)), same(*[[1]]))
+
+
+# A keyword-only parameter after *args is still missing however many positional arguments come.
+def after(a, *rest, key, other=4):
+    return a, rest, key, other
+
+
+for call in (lambda: after(1, 2, 3), lambda: after(1, 2, 3, other=5), lambda: after(1, 2, 3, 4, key=5), lambda: after(1, key=2)):
+    try:
+        print(call())
+    except TypeError:
+        print("TypeError")
+
+
+# The same keyword twice is an error even where **kw would take it, before later arguments run.
+def collect(**kw):
+    return kw
+
+
+def noisy(x):
+    print("noisy", x)
+    return {"z": x}
+
+
+for call in (
+    lambda: collect(a=1, **{"a": 2}),
+    lambda: collect(**{"a": 1}, **{"a": 2}, **noisy(3)),
+    lambda: collect(a=1, **{"b": 2}, **noisy(4)),
+    lambda: dict(a=1, **{"a": 2}),
+    lambda: None.missing(noisy(5)) if collect() else None,
+):
+    try:
+        print(call())
+    except TypeError:
+        print("TypeError")
+
+nothing = None
+try:
+    nothing.lower(noisy(6))
+except AttributeError as error:
+    print(error)
