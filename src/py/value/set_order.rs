@@ -1,11 +1,11 @@
 //! Reconstruct the table only when Python code observes a numeric set's order.
 //! The ordinary membership and insertion paths still use the runtime's hash function.
 
-use super::{Hasher64, Key, Value};
+use super::{Key, KeyState, Value};
 use indexmap::IndexSet;
 use std::ops::Deref;
 
-type Keys = IndexSet<Key, Hasher64>;
+type Keys = IndexSet<Key, KeyState>;
 
 #[derive(Debug, Default)]
 pub struct KeySet {
@@ -37,7 +37,7 @@ impl FromIterator<Key> for KeySet {
 impl KeySet {
     /// The interpreter has seen every insertion since the table was empty.
     pub fn incremental(capacity: usize) -> Self {
-        Self { keys: Keys::with_capacity_and_hasher(capacity, Hasher64::default()), incremental: true }
+        Self { keys: Keys::with_capacity_and_hasher(capacity, KeyState::default()), incremental: true }
     }
 
     pub fn insert(&mut self, key: Key) -> bool {

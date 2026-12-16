@@ -550,7 +550,9 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
         "zip" => {
             let strict = take_kw(&mut kw, "strict").is_some_and(|v| v.truthy());
             no_kw(&kw, name)?;
-            Iter::Zip(args.iter().map(|value| interp.iter_value(value)).collect::<R<_>>()?, strict)
+            let iters = args.iter().map(|value| interp.iter_value(value)).collect::<R<Vec<_>>>()?;
+            let sources = super::interp::Sources::of(&iters, strict);
+            Iter::Zip(iters, sources)
         }
         "map" => {
             no_kw(&kw, name)?;

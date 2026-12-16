@@ -13,7 +13,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
-pub type Map = IndexMap<Key, Value, Hasher64>;
+pub type Map = IndexMap<Key, Value, KeyState>;
+mod key_hash;
+pub use key_hash::KeyState;
 mod set_order;
 pub use set_order::KeySet;
 
@@ -1010,7 +1012,7 @@ impl Eq for Key {}
 
 impl Hash for Key {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_value(&self.0, state);
+        hash_key(&self.0, state);
     }
 }
 
@@ -1028,7 +1030,7 @@ impl Equivalent<Key> for KeyRef<'_> {
 
 impl Hash for KeyRef<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_value(self.0, state);
+        hash_key(self.0, state);
     }
 }
 
@@ -1047,6 +1049,14 @@ impl Hash for StrKey<'_> {
 }
 
 #[inline]
+fn hash_key<H: Hasher>(value: &Value, state: &mut H) {
+    match key_hash::integer(value) {
+        Some(number) => state.write_i64(number),
+        None => hash_value(value, state),
+    }
+}
+
+/// Hash what may be a part of a key only: numbers as words, which `KeyHasher` mixes.
 fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
     match value {
         Value::Instance(i) => {
@@ -1058,21 +1068,16 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
             state.write_usize(Rc::as_ptr(c).addr());
         }
         Value::None => state.write_u8(0),
-        Value::Bool(b) => state.write_i64(i64::from(*b)),
-        Value::Int(i) => state.write_i64(*i),
-        // Equal numeric keys must hash alike, including integral floats outside i64.
+        // Equal numbers must hash alike, including integral floats outside i64.
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => match (key_hash::integer(value), value) {
+            (Some(number), _) => state.write_u64(number.cast_unsigned()),
+            (None, Value::Float(f)) => match <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(*f) {
+                Some(int) if key_hash::is_whole(*f) => int.hash(state),
+                _ => state.write_u64(f.to_bits()),
+            },
+            _ => {}
+        },
         Value::BigInt(i) => i.hash(state),
-        Value::Float(f) => {
-            if f.fract().partial_cmp(&0.0) == Some(Ordering::Equal) {
-                if let Some(int) = f.to_i64() {
-                    state.write_i64(int);
-                } else if let Some(int) = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(*f) {
-                    int.hash(state);
-                }
-            } else {
-                state.write_u64(f.to_bits());
-            }
-        }
         Value::Str(s) => StrKey(s).hash(state),
         Value::Bytes(b) => {
             state.write_u8(2);
@@ -1091,7 +1096,7 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
         }
         Value::Range(r) => {
             state.write_u8(5);
-            state.write_i64(r.0);
+            state.write_u64(r.0.cast_unsigned());
         }
         Value::Obj(o) => o.hash_into(state),
         Value::Type(t) => {

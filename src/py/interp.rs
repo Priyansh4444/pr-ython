@@ -92,7 +92,7 @@ pub enum Iter {
     Bytes(Rc<[u8]>, usize),
     Dict(Rc<RefCell<Dict>>, usize, usize, ViewKind),
     Gen(Box<GenState>),
-    Zip(Vec<Value>, bool),
+    Zip(Vec<Value>, Sources),
     Enumerate(Value, i64),
     EnumerateOverflow(Value),
     Map(Value, Vec<Value>),
@@ -201,8 +201,9 @@ impl Iter {
             | Self::Bytes(..)
             | Self::Dict(..)
             | Self::Reversed(..) => true,
-            Self::Enumerate(inner, count) => *count < i64::MAX && is_simple(inner),
-            Self::Zip(iters, strict) => !strict && !iters.is_empty() && iters.iter().all(is_simple),
+            // The count cannot run out between here and the end of a zip.
+            Self::Enumerate(inner, count) => *count < i64::MAX >> 1 && is_simple(inner),
+            Self::Zip(_, sources) => matches!(sources, Sources::Simple),
             _ => false,
         }
     }
@@ -261,6 +262,25 @@ impl Iter {
             _ => return None,
         }
         Some(Ok(true))
+    }
+}
+
+/// What a `zip` knows about its iterators.
+pub enum Sources {
+    Any,
+    /// All of them answer `next_simple`, and go on doing so.
+    Simple,
+    /// They must have the same length.
+    Strict,
+}
+
+impl Sources {
+    pub fn of(iters: &[Value], strict: bool) -> Self {
+        match strict {
+            true => Self::Strict,
+            false if !iters.is_empty() && iters.iter().all(is_simple) => Self::Simple,
+            false => Self::Any,
+        }
     }
 }
 
@@ -2888,7 +2908,7 @@ impl Interp {
             }
             CompKind::Dict => {
                 let capacity = capacity.min(1 << 20);
-                let mut out = Map::with_capacity_and_hasher(capacity, super::value::Hasher64::default());
+                let mut out = Map::with_capacity_and_hasher(capacity, super::value::KeyState::default());
                 let value_expr =
                     comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
                 while let Some(key) = next(self, frame)? {
@@ -3103,11 +3123,13 @@ impl Interp {
     fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
             Iter::Gen(g) => self.gen_next(g),
-            Iter::Zip(iters, strict) => {
+            Iter::Zip(iters, sources) => {
                 if iters.is_empty() {
                     return Ok(None);
                 }
-                Ok(self.next_many(iters, *strict)?.map(|items| Value::short_tuple(&mut items.into())))
+                Ok(self
+                    .next_many(iters, matches!(sources, Sources::Strict))?
+                    .map(|items| Value::short_tuple(&mut items.into())))
             }
             Iter::Enumerate(inner, count) => {
                 let Some(value) = self.next(inner)? else {
