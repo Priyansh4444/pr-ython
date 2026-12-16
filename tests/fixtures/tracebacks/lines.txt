@@ -136,3 +136,29 @@ programs after a `!` are left to CPython.
 ! {}.pop('x')
 ! a, b = [1]
 ! import statistics; statistics.median([])
+# Errors of the tokenizer, reported where it stops if all before that is valid.
+  print(\"a\")
+  x = 1\nif x:\n    print('b', \"a\")
+  x = f'{d[\"k\"]} {x}'
+  x = 1\ny = [f"{x:>3}{{}} {d[\'k\']}", 2
+  x = "abc
+  x = 1\ndef f():\n    return 'it's'
+  x = "abc\"\nprint(x)
+  x = rb'abc
+  x = """abc\nprint(x)\n
+! print(1)\necho $HOME
+  x = $HOME
+  $x = 1
+! x = [1, $x]
+! if x $y:\n    pass
+! if x:\n$y
+! print x \"a\"
+! f() = \"a\"
+! x = 'é' + t"abc
+! print(1))
+  (\n\"a\"
+! x = 1\\n
+  import os\nprint(os.sep \n)\nx = 'a
+! # comment\n\"a\"
+! f() = \"a\"
+! x.as = \"a\"

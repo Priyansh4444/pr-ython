@@ -136,21 +136,38 @@ const fn operator_text(start: (u8, u8, u8)) -> Option<&'static str> {
     })
 }
 
+/// Whether an underscore in `digits` is not between two of them.
+fn stray_underscore(digits: &str) -> bool {
+    digits.starts_with('_') || digits.ends_with('_') || digits.contains("__")
+}
+
 pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
     tokenize_with(source, |_| {})
 }
 
 /// Observe token boundaries on a single line. Parsing a program needs no offset table.
 pub fn tokenize_with(source: &str, mut observe: impl FnMut(std::ops::Range<usize>)) -> LexResult<Vec<Token>> {
-    let mut lexer = Lexer {
-        rest: source.strip_prefix('\u{feff}').unwrap_or(source),
-        line: 1,
-        tokens: Vec::new(),
-        indents: vec![0],
-        depth: 0,
-    };
+    let mut lexer = Lexer::new(source);
     lexer.run(|before, after| observe(source.len().saturating_sub(before)..source.len().saturating_sub(after)))?;
     Ok(lexer.tokens)
+}
+
+/// Where a lexer gave up.
+pub struct Stop {
+    /// The start of the token it was reading.
+    pub start: usize,
+    /// What it had not read.
+    pub rest: usize,
+    pub line: u32,
+}
+
+/// The tokens before the first error, and where that is.
+pub fn tokenize_until(source: &str, mut observe: impl FnMut(std::ops::Range<usize>)) -> (Vec<Token>, Option<Stop>) {
+    let mut lexer = Lexer::new(source);
+    let place = |rest: usize| source.len().saturating_sub(rest);
+    let failed = lexer.run(|before, after| observe(place(before)..place(after))).is_err();
+    let stop = Stop { start: place(lexer.start), rest: place(lexer.rest.len()), line: lexer.line };
+    (lexer.tokens, failed.then_some(stop))
 }
 
 struct Lexer<'a> {
@@ -159,9 +176,22 @@ struct Lexer<'a> {
     tokens: Vec<Token>,
     indents: Vec<usize>,
     depth: usize,
+    /// How much was left to read where the last token starts.
+    start: usize,
 }
 
 impl<'a> Lexer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            rest: source.strip_prefix('\u{feff}').unwrap_or(source),
+            line: 1,
+            tokens: Vec::new(),
+            indents: vec![0],
+            depth: 0,
+            start: 0,
+        }
+    }
+
     fn err<T>(&self, message: impl Into<String>) -> LexResult<T> {
         Err((self.line, message.into()))
     }
@@ -213,6 +243,7 @@ impl<'a> Lexer<'a> {
             }
             let Some(c) = self.rest.chars().next() else { break };
             let before = self.rest.len();
+            self.start = before;
             let count = self.tokens.len();
             match c {
                 ' ' | '\t' | '\x0c' | '\r' => {
@@ -228,6 +259,9 @@ impl<'a> Lexer<'a> {
                     }
                     self.take(skip.saturating_add(1));
                     self.newline();
+                    if self.rest.is_empty() {
+                        return self.err("unexpected end after line continuation");
+                    }
                 }
                 '\n' => {
                     if self.depth == 0 {
@@ -348,8 +382,11 @@ impl<'a> Lexer<'a> {
         };
         if radix != 10 {
             self.take(2);
-            let digits = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_').replace('_', "");
-            return self.integer(&digits, radix);
+            let digits = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
+            if stray_underscore(digits.strip_prefix('_').unwrap_or(digits)) {
+                return self.err("invalid underscore in a number");
+            }
+            return self.integer(&digits.replace('_', ""), radix);
         }
         let start = self.rest;
         let mut is_float = false;
@@ -371,7 +408,11 @@ impl<'a> Lexer<'a> {
             return self.err("unsupported numeric literal");
         }
         let len = start.len().saturating_sub(self.rest.len());
-        let text = start.get(..len).unwrap_or_default().replace('_', "");
+        let text = start.get(..len).unwrap_or_default();
+        if text.split(['.', 'e', 'E', '+', '-']).any(stray_underscore) {
+            return self.err("invalid underscore in a number");
+        }
+        let text = text.replace('_', "");
         if is_float {
             let value = text.parse().map_err(|_| (self.line, "bad float".to_string()))?;
             self.push(Tok::Float(value));
@@ -387,7 +428,7 @@ impl<'a> Lexer<'a> {
         let raw = prefix.contains('r');
         let bytes = prefix.contains('b');
         let format = prefix.contains('f');
-        if (bytes && format) || prefix == "ur" || prefix == "ru" {
+        if !matches!(prefix, "" | "r" | "b" | "f" | "u" | "br" | "rb" | "fr" | "rf") {
             return self.err("invalid string prefix");
         }
         let quote = self.peek(0);

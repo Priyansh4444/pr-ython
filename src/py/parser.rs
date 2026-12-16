@@ -40,6 +40,18 @@ pub fn parse_module(source: &str) -> ParseResult<Module> {
     Ok(Module { body })
 }
 
+/// How many of the tokens can begin a program, or the expression in a replacement field.
+pub fn reach(tokens: &[Token], field: bool) -> usize {
+    let mut parser = Parser::new(tokens.to_vec());
+    let mut body = Vec::new();
+    if field {
+        let _ = parser.star_expressions();
+        return parser.pos;
+    }
+    while parser.pos < tokens.len() && (parser.eat(&Tok::Newline) || parser.statement(&mut body).is_ok()) {}
+    parser.pos
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -549,14 +561,11 @@ impl Parser {
                 Ok(StmtKind::AnnAssign(first, value, classvar))
             }
             "=" => {
-                let mut targets = vec![first];
-                let mut value = self.assigned_value()?;
+                let (mut targets, mut value) = (Vec::new(), first);
                 while self.at_op("=") {
+                    self.check(&value, true)?;
                     targets.push(value);
                     value = self.assigned_value()?;
-                }
-                for target in &targets {
-                    self.check(target, true)?;
                 }
                 Ok(StmtKind::Assign(targets, value))
             }
@@ -959,8 +968,7 @@ impl Parser {
             let operator = self.pos;
             if self.eat_op(".") {
                 named = self.line();
-                let Tok::Name(name) = self.tok().clone() else { return self.err("expected attribute name") };
-                self.advance(1);
+                let name = self.ident()?;
                 expr = Expr::Attr(boxed(expr), Box::new(AttrName::new(name)));
             } else if self.eat_op("(") {
                 if matches!(

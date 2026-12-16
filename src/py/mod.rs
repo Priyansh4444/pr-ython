@@ -48,6 +48,7 @@ mod resolve;
 mod strindex;
 mod strings;
 mod structs;
+mod syntax;
 mod tempfile;
 mod traceback;
 mod value;
@@ -290,10 +291,25 @@ fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
     Outcome::Exit(1)
 }
 
+/// Reports the error in a program that does not parse, if `CPython`'s report is certain.
+fn syntax_error(request: &Request) -> Option<Outcome> {
+    if request.check_only || colored_traceback() {
+        return None;
+    }
+    // A program on the command line gets a line break at its end.
+    let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
+    let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
+    let mut interp = Interp::new(Vec::new(), Vec::new());
+    interp.write_stderr(&report);
+    interp.out.finish().then_some(Outcome::Exit(1))
+}
+
 fn run_inner(request: Request) -> Outcome {
     let module = match parser::parse_module(&request.source) {
         Ok(module) => module,
-        Err((line, message)) => return Outcome::Fallback(format!("line {line}: {message}")),
+        Err((line, message)) => {
+            return syntax_error(&request).unwrap_or_else(|| Outcome::Fallback(format!("line {line}: {message}")));
+        }
     };
     let warnings = lexer::take_warnings();
     let resolved = match resolve::resolve(&module) {
