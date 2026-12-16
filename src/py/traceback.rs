@@ -2,19 +2,24 @@
 //! parsed again. Never evaluate an expression twice to determine which one failed.
 
 use super::ast::{Expr, StmtKind};
-use super::library::Trace;
-use super::parser::{Site, statement_sites};
-use super::value::{ExcKind, ExcObj};
+use super::library::Frames;
+use super::parser::{Line, Site, parse_line};
+use super::value::{ExcKind, ExcObj, Value};
+
+/// Functions in C that raise an `OSError` naming a file.
+const FILE_CALLS: &[&str] = &[
+    "chdir", "listdir", "lstat", "mkdir", "open", "readlink", "remove", "rename", "replace", "rmdir", "scandir",
+    "stat", "unlink",
+];
 
 /// `None` means an exact traceback needs `CPython`. An empty string means `CPython`
 /// prints the source line without a marker.
 pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
-    let frames = exc.traceback.borrow();
-    let [(function, line)] = frames.as_slice() else { return None };
+    let traceback = exc.traceback.borrow();
+    let [(function, line)] = traceback.as_slice() else { return None };
     if &**function != "<module>"
         || !exc.exact
         || exc.class.is_some()
-        || !matches!(exc.library.get(), Trace::None)
         || exc.cause.borrow().is_some()
         || exc.context.borrow().is_some()
     {
@@ -25,13 +30,37 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
     if !text.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
         return None;
     }
-    let (statement, sites) = statement_sites(text)?;
-    if !matches!(statement, StmtKind::Expr(_) | StmtKind::Assign(..) | StmtKind::AugAssign(..)) {
+    let line = parse_line(text)?;
+    let frames = exc.library.get().frames()?;
+    if !frames.is_empty() || exc.attr("filename").is_some_and(|name| !matches!(name, Value::None)) {
+        return render(text, &line, call_site(text, &line, frames, exc)?);
+    }
+    match line.statements.as_slice() {
+        [StmtKind::Assert(..)] if exc.kind == ExcKind::AssertionError => return assertion(text, &line),
+        [StmtKind::Raise(Some(_), None)] if raises_itself(text, &line, exc) => return Some(String::new()),
+        _ => {}
+    }
+    let simple = |statement: &StmtKind| {
+        matches!(
+            statement,
+            StmtKind::Expr(_)
+                | StmtKind::Assign(..)
+                | StmtKind::AugAssign(..)
+                | StmtKind::Import(_)
+                | StmtKind::ImportFrom(..)
+        )
+    };
+    if !line.statements.iter().all(simple) {
         return None;
     }
+    render(text, &line, operator_site(text, &line, exc)?)
+}
+
+/// The one site whose operator can have raised `exc` itself.
+fn operator_site<'a>(text: &str, line: &'a Line, exc: &ExcObj) -> Option<&'a Site> {
     let message = exc.text();
     let mut target = None;
-    for site in &sites {
+    for site in &line.sites {
         let operator = text.get(site.operator.clone())?;
         let left = text.get(site.expression.start..site.operator.start)?.trim_end();
         if operator == "(" && !matches!(left, "int" | "float" | "print" | "str") {
@@ -60,14 +89,85 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
             }
             _ => return None,
         };
-        if possible && target.replace(site).is_some() {
+        if possible && (target.replace(site).is_some() || line.formats.iter().any(|format| format.contains(operator))) {
             return None;
         }
     }
-    render(text, &statement, target?)
+    target
 }
 
-fn render(text: &str, statement: &StmtKind, site: &Site) -> Option<String> {
+/// The call that failed inside `frames` of the library or, without any, in a C function given
+/// a file name: the only mention of such a function that can be it, next to calls of nothing
+/// unknown.
+fn call_site<'a>(text: &str, line: &'a Line, frames: Frames, exc: &ExcObj) -> Option<&'a Site> {
+    let outer = frames.first().map(super::library::Frame::function);
+    let wanted = outer.as_ref().map_or(FILE_CALLS, std::slice::from_ref);
+    let mentions = line.names.iter().filter(|(name, _)| wanted.contains(&&**name)).count();
+    if line.formats.iter().any(|format| wanted.iter().any(|name| format.contains(name))) {
+        return None;
+    }
+    let (mut calls, mut target) = (0_usize, None);
+    for site in &line.sites {
+        if text.get(site.operator.clone())? != "(" {
+            continue;
+        }
+        // Another name could stand for the function that failed.
+        let (name, callee) = line.names.iter().rfind(|(_, name)| name.end <= site.operator.start)?;
+        let between = text.get(callee.end..site.operator.start)?;
+        if !between.trim().is_empty() || !(super::builtins::is_builtin_name(name) || super::attr_supported(name)) {
+            return None;
+        }
+        if wanted.contains(&&**name) {
+            calls = calls.saturating_add(1);
+            let arguments = text.get(site.operator.end..site.expression.end)?;
+            let other = outer.is_none()
+                && matches!((literal(arguments), exc.attr("filename")), (Some(given), Some(Value::Str(name))) if *given != *name);
+            if !other && target.replace(site).is_some() {
+                return None;
+            }
+        }
+    }
+    target.filter(|_| calls == mentions)
+}
+
+/// The first argument of a call, when it is a plain string literal.
+fn literal(arguments: &str) -> Option<&str> {
+    let quote = arguments.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+    let (value, rest) = arguments.get(1..)?.split_once(quote)?;
+    (!value.contains('\\') && rest.trim_start().starts_with([',', ')'])).then_some(value)
+}
+
+/// The marker under the condition of a failed `assert`.
+fn assertion(text: &str, line: &Line) -> Option<String> {
+    let range = line.test.clone()?;
+    let condition = text.get(range.clone())?;
+    // The range of `(a == b)` is without its parentheses, and `**` has no site.
+    if condition.starts_with('(') || condition.contains("**") {
+        return None;
+    }
+    if let Some(site) = line.sites.iter().find(|site| site.expression == range) {
+        return render(text, line, site);
+    }
+    Some(format!("    {}{}\n", " ".repeat(range.start), "^".repeat(range.len())))
+}
+
+/// Whether `raise Kind(...)` itself raised `exc`, rather than something in the arguments.
+fn raises_itself(text: &str, line: &Line, exc: &ExcObj) -> bool {
+    let Some(raised) = text.strip_prefix("raise ") else { return false };
+    let name = exc.kind.name();
+    let quiet = |format: &String| !format.contains(['(', '[', ':', '!', '/', '%', '.']);
+    match line.sites.as_slice() {
+        [] => raised == name,
+        [call] => {
+            text.get(call.expression.start..call.operator.start) == Some(name)
+                && call.expression.end == text.len()
+                && line.formats.iter().all(quiet)
+        }
+        _ => false,
+    }
+}
+
+fn render(text: &str, line: &Line, site: &Site) -> Option<String> {
     let op = text.get(site.operator.clone())?;
     let start = site.expression.start;
     let end = site.expression.end;
@@ -79,10 +179,11 @@ fn render(text: &str, statement: &StmtKind, site: &Site) -> Option<String> {
         }
         marker.push_str(&"^".repeat(end.checked_sub(start)?));
     } else {
-        if op == "("
-            && let StmtKind::Assign(targets, Expr::Call(..)) = statement
+        // `name = call()` is shown without a marker, when nothing inside the call failed.
+        let value = line.first.checked_sub(1).and_then(|last| line.sites.get(last));
+        if let Some(StmtKind::Assign(targets, Expr::Call(..))) = line.statements.first()
             && matches!(targets.as_slice(), [Expr::Name(_)])
-            && text.get(..start)?.trim_end_matches([' ', '(']).ends_with('=')
+            && value.is_some_and(|value| value.expression == site.expression)
         {
             return Some(String::new());
         }

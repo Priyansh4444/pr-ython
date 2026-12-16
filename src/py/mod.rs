@@ -433,9 +433,9 @@ struct Program<'a> {
     marker: Option<String>,
 }
 
-/// Standard input has no source lines. A file also needs the failing expression's exact range.
+/// Standard input has no source lines. Other programs need the failing expression's exact range.
 fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut program: Program<'_>) -> bool {
-    if matches!(mode, Mode::File(_)) {
+    if !matches!(mode, Mode::Stdin) {
         program.marker = traceback::file_marker(program.source, exc);
     }
     let reproducible = (matches!(mode, Mode::Stdin) || program.marker.is_some())

@@ -47,11 +47,12 @@ struct Parser {
     locations: Option<Box<Locations>>,
 }
 
-/// Only populated when reparsing a failed statement for a file traceback.
+/// Only populated when reparsing a failed line for a traceback.
 #[derive(Default)]
 struct Locations {
     tokens: Vec<Range<usize>>,
     sites: Vec<Site>,
+    test: Option<Range<usize>>,
 }
 
 pub struct Site {
@@ -59,16 +60,56 @@ pub struct Site {
     pub operator: Range<usize>,
 }
 
-pub fn statement_sites(text: &str) -> Option<(StmtKind, Vec<Site>)> {
+/// A source line parsed by itself.
+pub struct Line {
+    pub statements: Vec<StmtKind>,
+    pub sites: Vec<Site>,
+    /// How many of the sites are in the first statement.
+    pub first: usize,
+    /// The condition of its `assert`.
+    pub test: Option<Range<usize>>,
+    /// Every identifier, with where it stands.
+    pub names: Vec<(Rc<str>, Range<usize>)>,
+    /// The texts of its f-strings, whose expressions have no sites.
+    pub formats: Vec<String>,
+}
+
+/// `None` unless the line is one or more complete statements, or the header of an `if`,
+/// `while`, `for` or `with`.
+pub fn parse_line(text: &str) -> Option<Line> {
     let mut locations = Box::<Locations>::default();
-    let tokens = super::lexer::tokenize_with(text, |range| locations.tokens.push(range)).ok()?;
+    let header = text.ends_with(':').then(|| format!("{text} pass"));
+    let tokens =
+        super::lexer::tokenize_with(header.as_deref().unwrap_or(text), |range| locations.tokens.push(range)).ok()?;
+    let (mut names, mut formats) = (Vec::new(), Vec::new());
+    for (token, range) in tokens.iter().zip(&locations.tokens) {
+        match &token.tok {
+            Tok::Name(name) if !token.keyword => names.push((name.clone(), range.clone())),
+            Tok::Str(StrTok::Format { body, .. }) => formats.push(body.clone()),
+            _ => {}
+        }
+    }
     let mut parser = Parser::new(tokens);
     parser.locations = Some(locations);
-    let statement = parser.small_statement().ok()?;
-    if !parser.at(&Tok::Newline) {
-        return None;
+    let (mut statements, mut first) = (Vec::new(), None);
+    if matches!(parser.tok(), Tok::Name(word) if matches!(&**word, "if" | "while" | "for" | "with")) {
+        let mut body = Vec::new();
+        parser.statement(&mut body).ok()?;
+        statements.extend(body.into_iter().map(|statement| statement.kind));
+    } else {
+        loop {
+            statements.push(parser.small_statement().ok()?);
+            first = first.or_else(|| parser.locations.as_ref().map(|locations| locations.sites.len()));
+            if !parser.eat_op(";") || parser.at(&Tok::Newline) {
+                break;
+            }
+        }
+        if !parser.eat(&Tok::Newline) {
+            return None;
+        }
     }
-    Some((statement, parser.locations?.sites))
+    let Locations { sites, test, .. } = *parser.locations.take()?;
+    parser.at(&Tok::Eof).then_some(Line { statements, sites, first: first.unwrap_or_default(), test, names, formats })
 }
 
 /// How tightly a binary operator binds, and what it does. `**` is read with its operands.
@@ -573,7 +614,14 @@ impl Parser {
             }
             "assert" => {
                 let starts_here = self.starts_here();
+                let start = self.pos;
                 let test = self.test()?;
+                if let Some(locations) = &mut self.locations
+                    && let Some(first) = locations.tokens.get(start)
+                    && let Some(last) = locations.tokens.get(self.pos.saturating_sub(1))
+                {
+                    locations.test = Some(first.start..last.end);
+                }
                 if matches!(&test, Expr::Tuple(items) if !items.is_empty()) {
                     return self.err("assertion on a tuple emits a SyntaxWarning");
                 }

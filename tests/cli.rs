@@ -278,7 +278,7 @@ fn path_and_handoff_skip_the_shim_and_keep_the_traceback() {
     assert!(interpreter.is_absolute());
     assert_ne!(interpreter, shim);
 
-    let code = "raise ValueError('original error')";
+    let code = "raise ValueError('original error') from KeyError('cause')";
     let expected = clean_command(interpreter).args(["-c", code]).output().unwrap();
     let explained =
         clean_command(&shim).env("PATH", path).env("PR_YTHON_EXPLAIN", "1").args(["-c", code]).output().unwrap();
@@ -555,7 +555,7 @@ fn python_file_runs_compiled_instructions_without_cpython() {
 fn unsupported_file_uses_original_cpython_or_native_diagnostic() {
     let fixture = Fixture::new();
     let path = fixture.0.join("fallback.py");
-    fs::write(&path, "n = 10\nprint(n)\nraise ValueError('original')\n").unwrap();
+    fs::write(&path, "n = 10\nprint(n)\nraise ValueError('original') from KeyError(n)\n").unwrap();
     assert_same(
         &clean_command("python").arg(&path).output().unwrap(),
         &clean_command(BIN).arg(&path).output().unwrap(),
@@ -687,6 +687,45 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
     }
 }
 
+/// Runs `code` from standard input, and as `prog.py`, in a new directory with some files.
+fn run_among_files(interpreter: &str, args: &[&str], code: &str) -> (std::process::ExitStatus, Vec<u8>, String) {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::create_dir(root.join("d")).unwrap();
+    fs::write(root.join("d/x"), "1").unwrap();
+    fs::write(root.join("f"), "not json").unwrap();
+    fs::write(root.join("bad"), "{\"a\": 1,\n \"b\" 2}").unwrap();
+    fs::write(root.join("bin"), b"\xff\xfe\x00abc").unwrap();
+    fs::write(root.join("prog.py"), code).unwrap();
+    let input = if args.contains(&"-") { code.as_bytes() } else { b"" };
+    let output = run_with_input(clean_command(interpreter).args(args).current_dir(root), input);
+    let shown = String::from_utf8(output.stderr).unwrap().replace(root.to_str().unwrap(), "ROOT");
+    (output.status, output.stdout, shown)
+}
+
+/// The marks `CPython` puts under the part of a source line that failed.
+#[test]
+fn uncaught_errors_of_commands_and_files_match_cpython() {
+    let lines =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/lines.txt")).unwrap();
+    let mut failures = String::new();
+    for line in lines.lines().filter(|line| line.starts_with([' ', '!'])) {
+        let (mark, code) = line.split_at(2);
+        let code = code.replace("\\n", "\n");
+        for program in [["-c", code.as_str()].as_slice(), &["prog.py"]] {
+            let expected = run_among_files("python3", program, &code);
+            for strict in [false, true] {
+                let args = [if strict { ["--native"].as_slice() } else { &[] }, program].concat();
+                let actual = run_among_files(BIN, &args, &code);
+                if actual != expected && !(strict && mark == "! ") {
+                    writeln!(failures, "{args:?}: {actual:?}\n  expected {expected:?}").unwrap();
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
+}
+
 /// Frames of pathlib, subprocess and json, the line a traceback names, and what re-raising,
 /// `finally` and `__context__` do to it.
 #[test]
@@ -697,21 +736,9 @@ fn uncaught_library_errors_match_cpython_and_stay_native() {
     let mut failures = String::new();
     for program in programs.split("### ").skip(1) {
         let (title, code) = program.split_once('\n').unwrap();
-        let run = |interpreter: &str, args: &[&str]| {
-            let fixture = Fixture::new();
-            let root = &fixture.0;
-            fs::create_dir(root.join("d")).unwrap();
-            fs::write(root.join("d/x"), "1").unwrap();
-            fs::write(root.join("f"), "not json").unwrap();
-            fs::write(root.join("bad"), "{\"a\": 1,\n \"b\" 2}").unwrap();
-            fs::write(root.join("bin"), b"\xff\xfe\x00abc").unwrap();
-            let output = run_with_input(clean_command(interpreter).args(args).current_dir(root), code.as_bytes());
-            let shown = String::from_utf8(output.stderr).unwrap().replace(root.to_str().unwrap(), "ROOT");
-            (output.status, output.stdout, shown)
-        };
-        let expected = run("python3", &["-"]);
+        let expected = run_among_files("python3", &["-"], code);
         for args in [["-"].as_slice(), &["--native", "-"]] {
-            let actual = run(BIN, args);
+            let actual = run_among_files(BIN, args, code);
             if actual != expected && !(args.len() == 2 && title.ends_with(" handoff")) {
                 writeln!(failures, "{title} {args:?}: {actual:?}\n  expected {expected:?}").unwrap();
             }
