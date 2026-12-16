@@ -13,6 +13,8 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod patterns;
+
 pub type ParseResult<T> = Result<T, (u32, String)>;
 
 const AUG_OPS: [(&str, BinOp); 12] = [
@@ -315,8 +317,11 @@ impl Parser {
 
     fn statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
         let outside = std::mem::take(&mut self.yields);
+        let before = out.len();
         let result = self.any_statement(out);
+        // Those on one line know it themselves.
         if self.yields
+            && !out.iter().skip(before).any(|stmt| stmt.yields)
             && let Some(stmt) = out.last_mut()
         {
             stmt.yields = true;
@@ -366,9 +371,8 @@ impl Parser {
             "with" => self.with_stmt()?,
             "def" => self.def_stmt(Vec::new())?,
             "class" => self.class_stmt(Vec::new())?,
-            "async" | "match" if self.statement_keyword() => {
-                return self.err(format!("'{word}' statements are unsupported"));
-            }
+            "async" => return self.err("'async' statements are unsupported"),
+            "match" if let Some(kind) = self.match_stmt()? => kind,
             _ => return self.simple_statements(out),
         };
         out.push(Stmt::new(line, spans, kind));
@@ -499,11 +503,6 @@ impl Parser {
             nested: Cell::new(false),
         };
         Ok(StmtKind::Class(Name::new(name), Rc::new(def)))
-    }
-
-    /// `match` is a soft keyword: a statement only when not used as a name.
-    fn statement_keyword(&self) -> bool {
-        !self.at_kw("match") || !matches!(self.token_at(1).tok, Tok::Op("=" | "." | "(" | "[" | ",") | Tok::Newline)
     }
 
     fn if_rest(&mut self) -> ParseResult<StmtKind> {

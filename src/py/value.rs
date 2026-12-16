@@ -991,7 +991,8 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y) || seq_eq(&x.borrow(), &y.borrow()),
-        (Value::Tuple(x), Value::Tuple(y)) => seq_eq(x, y),
+        // Tuples of other lengths are compared as far as both go, which an `__eq__` may notice.
+        (Value::Tuple(x), Value::Tuple(y)) => x.iter().zip(&**y).all(|(a, b)| same_or_eq(a, b)) && x.len() == y.len(),
         (Value::Dict(x), Value::Dict(y)) => {
             if Rc::ptr_eq(x, y) {
                 return true;

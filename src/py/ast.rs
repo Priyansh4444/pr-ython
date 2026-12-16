@@ -201,6 +201,71 @@ pub struct ExceptClause {
 }
 
 #[derive(Debug)]
+pub enum Pattern {
+    /// `_`
+    Any,
+    /// A name for what matches the pattern before its `as`, if it has one.
+    Bind(Option<Box<Self>>, Name),
+    /// Anything equal to this.
+    Value(Expr),
+    /// `None`, `True` or `False` itself.
+    Is(Value),
+    Or(Vec<Self>),
+    Sequence(Vec<Self>),
+    /// The `*name` of a sequence, without a name for `*_`.
+    Star(Option<Name>),
+    /// Keys with the patterns for their values, and the name of `**rest`.
+    Mapping(Vec<(Expr, Self)>, Option<Name>),
+    /// The class, then positional and keyword patterns.
+    Class(Expr, Vec<Self>, Vec<(Text, Self)>),
+}
+
+impl Pattern {
+    /// Calls `visit` on the pattern and those inside of it, in evaluation order.
+    pub fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
+        visit(self);
+        match self {
+            Self::Bind(Some(inner), _) => inner.walk(visit),
+            Self::Or(parts) | Self::Sequence(parts) => parts.iter().for_each(|part| part.walk(visit)),
+            Self::Mapping(items, _) => items.iter().for_each(|(_, part)| part.walk(visit)),
+            Self::Class(_, positional, keywords) => {
+                positional.iter().chain(keywords.iter().map(|(_, part)| part)).for_each(|part| part.walk(visit));
+            }
+            Self::Bind(None, _) | Self::Any | Self::Value(_) | Self::Is(_) | Self::Star(_) => {}
+        }
+    }
+
+    /// The name this pattern itself binds.
+    pub const fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Bind(_, name) => Some(name),
+            Self::Star(name) | Self::Mapping(_, name) => name.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The expressions this pattern itself evaluates.
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let (one, keys) = match self {
+            Self::Value(expr) | Self::Class(expr, ..) => (Some(expr), [].as_slice()),
+            Self::Mapping(items, _) => (None, items.as_slice()),
+            _ => (None, [].as_slice()),
+        };
+        one.into_iter().chain(keys.iter().map(|(key, _)| key))
+    }
+}
+
+#[derive(Debug)]
+pub struct Case {
+    pub line: u32,
+    /// As for a statement, whether the `case` line spans several lines.
+    pub spans: bool,
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug)]
 pub enum StmtKind {
     Expr(Expr),
     Assign(Vec<Expr>, Expr),
@@ -211,6 +276,7 @@ pub enum StmtKind {
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>, Vec<Stmt>),
     For(Expr, Expr, Vec<Stmt>, Vec<Stmt>),
+    Match(Expr, Vec<Case>),
     Break,
     Continue,
     Pass,

@@ -1,7 +1,9 @@
 //! Resolve every name to a frame slot, closure cell or module global, following
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
-use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
+use super::ast::{
+    Arg, Case, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, Pattern, ScopeInfo, Stmt, StmtKind, Var,
+};
 use super::shared::Text;
 use super::value::Hasher64;
 
@@ -154,98 +156,102 @@ impl Bindings {
 
     fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
         for stmt in body {
+            visit_statement(stmt, &mut |expr| walrus_bindings(expr, &mut self.names))?;
             match &stmt.kind {
-                StmtKind::Assign(targets, value) => {
-                    for t in targets {
-                        target_bindings(t, &mut self.names);
-                    }
-                    walrus_bindings(value, &mut self.names)?;
-                }
-                StmtKind::AugAssign(t, _, value) => {
-                    target_bindings(t, &mut self.names);
-                    walrus_bindings(value, &mut self.names)?;
-                }
-                StmtKind::AnnAssign(t, value, _) => {
-                    target_bindings(t, &mut self.names);
-                    if let Some(v) = value {
-                        walrus_bindings(v, &mut self.names)?;
+                StmtKind::Assign(targets, _) | StmtKind::Del(targets) | StmtKind::Yield { targets, .. } => {
+                    for target in targets {
+                        target_bindings(target, &mut self.names);
                     }
                 }
-                StmtKind::If(cond, a, b) | StmtKind::While(cond, a, b) => {
-                    walrus_bindings(cond, &mut self.names)?;
+                StmtKind::AugAssign(target, ..) | StmtKind::AnnAssign(target, ..) => {
+                    target_bindings(target, &mut self.names);
+                }
+                StmtKind::If(_, a, b) | StmtKind::While(_, a, b) => {
                     self.block(a)?;
                     self.block(b)?;
                 }
-                StmtKind::For(t, iter, a, b) => {
-                    target_bindings(t, &mut self.names);
-                    walrus_bindings(iter, &mut self.names)?;
+                StmtKind::For(target, _, a, b) => {
+                    target_bindings(target, &mut self.names);
                     self.block(a)?;
                     self.block(b)?;
                 }
                 StmtKind::Try { body, handlers, orelse, finally } => {
                     self.block(body)?;
                     for h in handlers {
-                        if let Some(n) = &h.name {
-                            self.names.insert(n.id.clone());
-                        }
+                        self.names.extend(h.name.iter().map(|name| name.id.clone()));
                         self.block(&h.body)?;
                     }
                     self.block(orelse)?;
                     self.block(finally)?;
                 }
                 StmtKind::With(items, body) => {
-                    for (ctx, t) in items {
-                        walrus_bindings(ctx, &mut self.names)?;
-                        if let Some(t) = t {
-                            target_bindings(t, &mut self.names);
-                        }
-                    }
+                    items.iter().flat_map(|(_, target)| target).for_each(|t| target_bindings(t, &mut self.names));
                     self.block(body)?;
                 }
-                StmtKind::Def(name, _, decorators) => {
-                    for d in decorators {
-                        walrus_bindings(d, &mut self.names)?;
+                StmtKind::Match(_, cases) => {
+                    for case in cases {
+                        case.pattern.walk(&mut |part| self.names.extend(part.name().map(|name| name.id.clone())));
+                        self.block(&case.body)?;
                     }
+                }
+                StmtKind::Def(name, ..) | StmtKind::Class(name, _) => {
                     self.names.insert(name.id.clone());
                 }
-                StmtKind::Class(name, _) => {
-                    self.names.insert(name.id.clone());
-                }
-                StmtKind::Import(names) => {
-                    for (_, bound, _) in names {
-                        self.names.insert(bound.id.clone());
-                    }
-                }
-                StmtKind::ImportFrom(_, names) => {
-                    for (_, bound) in names {
-                        self.names.insert(bound.id.clone());
-                    }
-                }
+                StmtKind::Import(names) => self.names.extend(names.iter().map(|(_, bound, _)| bound.id.clone())),
+                StmtKind::ImportFrom(_, names) => self.names.extend(names.iter().map(|(_, bound)| bound.id.clone())),
                 StmtKind::Global(names) => self.globals.extend(names.iter().cloned()),
                 StmtKind::Nonlocal(names) => self.nonlocals.extend(names.iter().cloned()),
-                StmtKind::Del(targets) => {
-                    for t in targets {
-                        target_bindings(t, &mut self.names);
-                    }
-                }
-                StmtKind::Yield { targets, value, .. } => {
-                    for t in targets {
-                        target_bindings(t, &mut self.names);
-                    }
-                    if let Some(value) = value {
-                        walrus_bindings(value, &mut self.names)?;
-                    }
-                }
-                StmtKind::Expr(e)
-                | StmtKind::Return(Some(e))
-                | StmtKind::Raise(Some(e), _)
-                | StmtKind::Assert(e, ..) => {
-                    walrus_bindings(e, &mut self.names)?;
-                }
-                _ => {}
+                StmtKind::Expr(_)
+                | StmtKind::Return(_)
+                | StmtKind::Raise(..)
+                | StmtKind::Assert(..)
+                | StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Pass => {}
             }
         }
         Ok(())
+    }
+}
+
+/// Visit the expressions that a statement itself evaluates, other than names that it binds.
+fn visit_statement<'a>(stmt: &'a Stmt, visit: &mut impl FnMut(&'a Expr) -> Result<(), String>) -> Result<(), String> {
+    match &stmt.kind {
+        StmtKind::Assign(targets, value) => {
+            visit(value)?;
+            targets.iter().try_for_each(visit)
+        }
+        StmtKind::AugAssign(a, _, b) | StmtKind::For(a, b, ..) => [b, a].into_iter().try_for_each(visit),
+        StmtKind::AnnAssign(target, value, _) => value.iter().chain([target]).try_for_each(visit),
+        StmtKind::Yield { targets, value, .. } => value.iter().chain(targets).try_for_each(visit),
+        StmtKind::Expr(expr) | StmtKind::If(expr, ..) | StmtKind::While(expr, ..) => visit(expr),
+        StmtKind::Return(value) => value.iter().try_for_each(visit),
+        StmtKind::Raise(error, cause) => error.iter().chain(cause).try_for_each(visit),
+        StmtKind::Assert(test, message, _) => std::iter::once(test).chain(message).try_for_each(visit),
+        StmtKind::Try { handlers, .. } => handlers.iter().flat_map(|handler| &handler.kind).try_for_each(visit),
+        StmtKind::With(items, _) => {
+            items.iter().flat_map(|(context, target)| std::iter::once(context).chain(target)).try_for_each(visit)
+        }
+        StmtKind::Match(subject, cases) => {
+            visit(subject)?;
+            cases.iter().flat_map(|case| &case.guard).try_for_each(visit)
+        }
+        StmtKind::Def(_, def, decorators) => {
+            decorators.iter().try_for_each(&mut *visit)?;
+            visit_defaults(def, visit)
+        }
+        StmtKind::Class(_, def) => {
+            let keywords = def.keywords.iter().map(|(_, value)| value);
+            def.decorators.iter().chain(&def.bases).chain(keywords).try_for_each(visit)
+        }
+        StmtKind::Del(targets) => targets.iter().try_for_each(visit),
+        StmtKind::Import(_)
+        | StmtKind::ImportFrom(..)
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Pass => Ok(()),
     }
 }
 
@@ -544,10 +550,7 @@ impl<'a> Resolver<'a> {
                 self.expr(value)?;
                 return targets.iter().try_for_each(|target| self.target(target));
             }
-            StmtKind::AugAssign(t, _, value) => {
-                self.expr(value)?;
-                self.expr(t)?;
-            }
+            StmtKind::AugAssign(t, _, value) => [value, t].into_iter().try_for_each(|expr| self.expr(expr))?,
             StmtKind::AnnAssign(t, value, _) => {
                 if let Some(v) = value {
                     self.expr(v)?;
@@ -570,6 +573,10 @@ impl<'a> Resolver<'a> {
                 self.target(t)?;
                 self.loop_blocks(a, b)?;
             }
+            StmtKind::Match(subject, cases) => {
+                self.expr(subject)?;
+                cases.iter().try_for_each(|case| self.case(case))?;
+            }
             StmtKind::Break | StmtKind::Continue if self.loop_depth == 0 => {
                 return Err(format!("line {line}: 'break' or 'continue' outside loop"));
             }
@@ -588,9 +595,7 @@ impl<'a> Resolver<'a> {
             | StmtKind::Continue
             | StmtKind::Return(None) => {}
             StmtKind::Raise(exc, cause) => {
-                for expr in [exc, cause].into_iter().flatten() {
-                    self.expr(expr)?;
-                }
+                [exc, cause].into_iter().flatten().try_for_each(|expr| self.expr(expr))?;
             }
             StmtKind::Try { body, handlers, orelse, finally } => self.try_blocks(body, handlers, orelse, finally)?,
             StmtKind::With(items, body) => {
@@ -630,10 +635,7 @@ impl<'a> Resolver<'a> {
             }
             StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),
             StmtKind::Assert(test, msg, _) => {
-                self.expr(test)?;
-                if let Some(m) = msg {
-                    self.expr(m)?;
-                }
+                std::iter::once(test).chain(msg).try_for_each(|expr| self.expr(expr))?;
             }
         }
         Ok(())
@@ -669,6 +671,20 @@ impl<'a> Resolver<'a> {
         self.loop_depth = depth;
         result?;
         self.block(otherwise)
+    }
+
+    fn case(&mut self, case: &'a Case) -> Result<(), String> {
+        let mut parts = Vec::new();
+        case.pattern.walk(&mut |part| parts.push(part));
+        for part in parts {
+            part.expressions().try_for_each(|expr| self.expr(expr))?;
+            if let Pattern::Class(_, _, keywords) = part {
+                self.attrs.extend(keywords.iter().map(|(name, _)| name.clone()));
+            }
+            part.name().map_or(Ok(()), |name| self.bind_name(name))?;
+        }
+        case.guard.iter().try_for_each(|guard| self.expr(guard))?;
+        self.block(&case.body)
     }
 
     fn yielded(&mut self, targets: &'a [Expr], value: Option<&'a Expr>) -> Result<(), String> {

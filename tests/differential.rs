@@ -746,6 +746,12 @@ fn generated_generators_match_cpython() {
     mostly_native("fuzz_generators.py", 300, 65);
 }
 
+/// Patterns that nearly match, nested in each other.
+#[test]
+fn generated_matches_match_cpython() {
+    mostly_native("fuzz_match.py", 200, 90);
+}
+
 /// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs
 /// natively; when it hands off, `CPython` must get the same stdin back: a rewound regular file, or
 /// a pipe with the same bytes, with no extra child process left behind.

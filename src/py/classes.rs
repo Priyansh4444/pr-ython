@@ -22,7 +22,7 @@ const UNMODELED: &[&str] = &[
     "__deepcopy__", "__del__", "__delattr__", "__delete__", "__delitem__", "__dir__", "__float__", "__format__",
     "__get__", "__getattribute__", "__getstate__", "__hash__", "__iadd__", "__iand__", "__ifloordiv__", "__ilshift__",
     "__imod__", "__imul__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__invert__", "__ior__",
-    "__ipow__", "__irshift__", "__isub__", "__itruediv__", "__ixor__", "__length_hint__", "__match_args__",
+    "__ipow__", "__irshift__", "__isub__", "__itruediv__", "__ixor__", "__length_hint__",
     "__missing__", "__neg__", "__new__", "__pos__", "__post_init__", "__reduce__", "__reversed__", "__round__",
     "__set__", "__set_name__", "__setattr__", "__setstate__", "__slots__", "__subclasscheck__",
 ];
@@ -987,6 +987,11 @@ fn comparison_fallback(op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> 
 fn sequence_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
     let (left, right) = match (a, b) {
         (Value::Tuple(x), Value::Tuple(y)) => (x.to_vec(), y.to_vec()),
+        (Value::List(x), Value::List(y))
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) && x.borrow().len() != y.borrow().len() =>
+        {
+            return comparison_fallback(op, a, b, false);
+        }
         (Value::List(x), Value::List(y)) => (x.borrow().clone(), y.borrow().clone()),
         _ => return comparison_fallback(op, a, b, false),
     };
@@ -1073,6 +1078,10 @@ pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> 
     names.extend(["__lt__", "__le__", "__gt__", "__ge__"].map(|name| (order, name)));
     if names.into_iter().any(|(generates, name)| generates && class.lookup(name).is_some()) {
         return unsupported("a dataclass method over an inherited one");
+    }
+    if !own("__match_args__") {
+        let names = fields.iter().filter(|field| field.init).map(|field| Value::Str(field.name.clone())).collect();
+        class.set(&intern("__match_args__"), Value::tuple(names));
     }
     let info = DataclassInfo::new(fields, generated);
     *class.dataclass.borrow_mut() = Some(Rc::new(info));

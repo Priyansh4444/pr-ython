@@ -32,6 +32,8 @@ enum Around {
     /// The first or the other block of an `if`, or the `else` of a loop or a `try`, which is the
     /// other as well.
     Branch(bool),
+    /// The `case` of that number.
+    Case(usize),
     While,
     For(Cursor),
     Try,
@@ -85,6 +87,7 @@ impl Around {
                 Self::Branch(false),
             ) => body,
             (StmtKind::Try { handlers, .. }, Self::Handler(at, _)) => &handlers.get(*at)?.body,
+            (StmtKind::Match(_, cases), Self::Case(at)) => &cases.get(*at)?.body,
             _ => return None,
         })
     }
@@ -270,6 +273,10 @@ impl Interp {
                 let items = self.eval(iter, f)?;
                 let mut items = self.cursor(items)?;
                 if items.bind(self, target, f)? { Around::For(items) } else { Around::Branch(false) }
+            }
+            StmtKind::Match(subject, cases) => {
+                let Some(at) = self.matching_case(subject, cases, f)? else { return Ok(Step::Done) };
+                Around::Case(at)
             }
             StmtKind::Try { .. } => Around::Try,
             StmtKind::With(items, _) => Around::With(self.open_files(items, f)?),

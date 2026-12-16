@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+mod patterns;
+
 pub enum Ex {
     Py(Rc<ExcObj>),
     Unsupported(String),
@@ -1190,9 +1192,14 @@ impl Interp {
     /// Notes that an error leaves `stmt`.
     #[cold]
     pub(super) fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
+        self.leave_line(stmt.spans, error)
+    }
+
+    /// Notes that an error leaves the current line, which may be one of several that a statement spans.
+    fn leave_line(&mut self, spans: bool, error: Ex) -> Ex {
         if let Ex::Py(exc) = &error {
             self.record(exc);
-            if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
+            if std::mem::take(&mut self.raised) == Raised::Within && spans {
                 exc.library.set(Trace::Unknown);
             }
         }
@@ -1551,6 +1558,10 @@ impl Interp {
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
                     LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
                 };
+            }
+            StmtKind::Match(subject, cases) => {
+                let case = self.matching_case(subject, cases, f)?.and_then(|at| cases.get(at));
+                return case.map_or(Ok(Flow::Normal), |case| self.block(&case.body, f));
             }
             StmtKind::Break => return Ok(Flow::Break),
             StmtKind::Continue => return Ok(Flow::Continue),
