@@ -101,11 +101,15 @@ one machine type for the whole region.
 Loops can also work on lists whose elements share one of those types, and on
 ASCII strings: `xs[i]`, `xs[i] = v`, `xs[i] += v`, `len(xs)`, `for x in xs`
 and character comparisons such as `a[i] == b[j]` or `s[i] == "x"` all run in
-machine code. Statements outside that subset, such as `d[k] = v`,
-`print(...)`, `lst.append(x)` or `cur = [0] * n`, stay in the loop and run in
-the interpreter as callouts, so one dict insert does not stop a loop from
-compiling. If a list's element type changes under a compiled loop, the
-program hands off to CPython, as any other unsupported case does.
+machine code. So do loops over `enumerate`, `zip`, tuples and dicts and their
+`items()`, `keys()` and `values()`, which bind their targets without making a
+tuple per item, and comprehensions over them. Statements outside that subset,
+such as `d[k] = v`, `print(...)`, `lst.append(x)` or `cur = [0] * n`, stay in
+the loop and run in the interpreter as callouts, so one dict insert does not
+stop a loop from compiling. When a compiled loop meets an item of another type or an int past
+64 bits, the interpreter goes on from that statement. Only in a nested loop
+that has already had effects does the program hand off to CPython, as any
+other unsupported case does.
 
 The compiled code follows the interpreter exactly. Integer overflow,
 division by zero, `math.sqrt` of a negative number and similar edge cases

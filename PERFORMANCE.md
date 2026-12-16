@@ -61,8 +61,7 @@ The card game simulation above takes 6.9 G cycles against 6.1 G in CPython
 its time creating generators over two or three items, each calling a small
 function, and the interpreter's setup for those outweighs the work. The second
 simulation had the same problem and is now slightly ahead, at 5.7 G against
-6.0 G. Comprehensions that build dictionaries are slower than CPython's as
-well. Scripts handed to CPython pay for the hand-off on top of
+6.0 G. Scripts handed to CPython pay for the hand-off on top of
 CPython's own time.
 
 ## Compiled comprehensions
@@ -90,24 +89,43 @@ items. Other work ran on the machine, so small differences mean nothing:
 | `sum(1 for … if …)` | 46.7 | 23.8 | 1.3 |
 | Primes with a nested `all` | 111.3 | 56.0 | 7.2 |
 | List of strings | 138.1 | 87.8 | 89.3 |
+| List of pairs from `zip` | 93.4 | 110.6 | 111.5 |
+| Dictionary from `zip` | 67.8 | 206.9 | 166.8 |
 
-Comprehensions that build tuples or dictionaries do not compile. `zip`,
-`enumerate` and `.items()` now hand their items straight to the names that
-unpack them, without a tuple in between, and dictionaries keep the table
-entries of consecutive integers next to each other. For 12 runs over 300,000
-items, in millions of user-mode cycles on an efficiency core:
-
-| Comprehension | CPython 3.15.3 | Before | After |
-| --- | ---: | ---: | ---: |
-| List of pairs from `zip` | 667 | 1,001 | 632 |
-| Dictionary from `zip` | 520 | 2,197 | 810 |
-
-Dictionaries still lose to CPython.
+The last two did not compile then. They do now, as the next section tells.
 
 Short loop and function bodies without loops or calls of their own now wait
 until compiling them can pay off, after 3,000 to 12,000 runs. A loop of 2,000
 iterations takes about half the cycles it did. The price is paid by small
 functions called 8,000 to 16,000 times, which take 20 to 30% more.
+
+## Loops that unpack
+
+Loops and comprehensions over `enumerate`, `zip`, tuples and dicts compile too,
+nested in each other as well. The compiled code reads the items where they are
+and binds each target to its part, so no tuple is made. An item of another type,
+or a dict that changed its size, ends the compiled code before that item and the
+interpreter goes on there. An int that leaves 64 bits ends it at the start of the
+statement, with the variables as they were.
+
+User-mode M cycles on an efficiency core for 3,000,000 items, process start
+and building the data included:
+
+| Loop | CPython 3.15.3 | Before | After |
+| --- | ---: | ---: | ---: |
+| `for i, x in enumerate(t)` with item stores | 409 | 796 | 46 |
+| `for a, b in zip(xs, ys)`, summing products | 633 | 717 | 32 |
+| `for a, b in points`, a list of pairs | 581 | 723 | 38 |
+| `for x in t`, a tuple | 232 | 522 | 16 |
+| `for k, v in d.items()`, int keys | 544 | 791 | 80 |
+| `for k, v in d.items()`, string keys | 646 | 712 | 225 |
+| `[(x, y) for x, y in zip(xs, ys)]` | 559 | 692 | 176 |
+| `{x: i for i, x in enumerate(xs)}` | 491 | 800 | 307 |
+| `for i in range(n)`, summing, 30,000,000 items | 5,195 | 63 | 43 |
+
+Loops over the characters of a string and loops that call `len` on their items
+still run in the interpreter and take about twice as long as in CPython. A range
+loop around a nested loop of three iterations got 9% slower.
 
 ## Standard streams
 
