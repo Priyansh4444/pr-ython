@@ -2658,8 +2658,7 @@ impl Interp {
                 map.insert(Self::key(key)?, value);
             } else {
                 let other = self.eval(value, f)?;
-                let given = other.full_type_name();
-                let message = || format!("'{given}' object is not a mapping");
+                let message = || format!("'{}' object is not a mapping", other.full_type_name());
                 map.extend(Self::unpacked_mapping(&other, message)?);
             }
         }
@@ -2748,9 +2747,7 @@ impl Interp {
     fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             // To others the slice itself is a key, if they take any.
-            Expr::Slice(..) if !matches!(obj, Value::List(_)) => {
-                unsupported(format!("changing a slice of {}", obj.type_name()))
-            }
+            Expr::Slice(..) if !matches!(obj, Value::List(_)) => unsupported("changing a slice of no list"),
             Expr::Slice(lo, hi, step) => {
                 self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
@@ -2767,17 +2764,28 @@ impl Interp {
         f: &mut Frame,
         sliced: Option<&Value>,
     ) -> R<Slice> {
-        let mut invalid = None;
-        let mut part = |expr: Option<&Expr>| -> R<Option<i64>> {
-            let Some(value) = expr.map(|e| self.eval(e, f)).transpose()? else { return Ok(None) };
-            let index = int_like(&value);
-            if index.is_none() && !matches!(value, Value::None) {
-                invalid.get_or_insert(value);
-            }
-            Ok(index)
+        let mut part = |expr: Option<&Expr>, seen: usize| match expr.map(|e| self.eval(e, f)).transpose()? {
+            None | Some(Value::None) => Ok(None),
+            Some(value) => match int_like(&value) {
+                Some(index) => Ok(Some(index)),
+                None => Err(self.invalid_slice(&value, [hi, step], seen, f, sliced)),
+            },
         };
-        let parts = (part(lo)?, part(hi)?, part(step)?);
-        invalid.map_or(Ok(parts), |value| Err(Self::slice_error(sliced, &value)))
+        Ok((part(lo, 0)?, part(hi, 1)?, part(step, 2)?))
+    }
+
+    /// The error for `bound` in a slice, whose other parts are evaluated before it is raised.
+    #[cold]
+    fn invalid_slice(
+        &mut self,
+        bound: &Value,
+        rest: [Option<&Expr>; 2],
+        seen: usize,
+        f: &mut Frame,
+        sliced: Option<&Value>,
+    ) -> Ex {
+        let rest = rest.into_iter().skip(seen).flatten().try_for_each(|part| self.eval(part, f).map(drop));
+        rest.err().unwrap_or_else(|| Self::slice_error(sliced, bound))
     }
 
     #[cold]
@@ -3160,8 +3168,7 @@ impl Interp {
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
                     let v = self.eval(e, f)?;
-                    let given = v.full_type_name();
-                    let message = || format!("Value after ** must be a mapping, not {given}");
+                    let message = || format!("Value after ** must be a mapping, not {}", v.full_type_name());
                     for (k, v) in Self::unpacked_mapping(&v, message)? {
                         match k.0 {
                             Value::Str(s) if kw.iter().any(|(name, _)| *name == s) => {
@@ -4613,10 +4620,10 @@ impl Interp {
     }
 
     pub fn get_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
-        if step == Some(0) && !matches!(obj, Value::List(_) | Value::Tuple(_) | Value::Bytes(_) | Value::Str(_)) {
-            return Self::get_slice(obj, None, None, None).and_then(|_| Self::slice_step(step)).map(Value::Int);
+        if step == Some(0) {
+            return Err(Self::zero_step(obj));
         }
-        let step = Self::slice_step(step)?;
+        let step = step.unwrap_or(1);
         match obj {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
             Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
@@ -4660,6 +4667,13 @@ impl Interp {
             Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),
             other => Err(Self::not_subscriptable(other)),
         }
+    }
+
+    /// The error for a step of zero, unless `obj` takes no slices at all.
+    #[cold]
+    fn zero_step(obj: &Value) -> Ex {
+        let error = Self::exc(ExcKind::ValueError, "slice step cannot be zero");
+        Self::get_slice(obj, None, None, None).err().unwrap_or(error)
     }
 
     fn slice_step(step: Option<i64>) -> R<i64> {
