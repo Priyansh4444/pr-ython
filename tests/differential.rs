@@ -654,16 +654,13 @@ fn file_errors_match_cpython_without_handoff() {
     assert_same("ambiguous index error", &fixture.output(false, false, &[file]), &fixture.output(true, false, &[file]));
 }
 
-/// Every generated script must match `CPython` through the launcher, including scripts that
-/// need a handoff. Also require native parity and a minimum number of native runs. Set
-/// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to soak other programs.
-#[test]
-fn generated_programs_match_cpython() {
-    let fixture = Fixture::new();
+/// Programs that `tool` generates and what `CPython` makes of each, checked through the launcher.
+/// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` choose others, to soak.
+fn generated(fixture: &Fixture, tool: &str, count: usize) -> (String, Vec<(PathBuf, Output)>) {
     let seed = env::var("PR_YTHON_FUZZ_SEED").unwrap_or_else(|_| "0".into());
-    let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(1000, |n| n.parse().unwrap());
+    let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(count, |n| n.parse().unwrap());
     let dir = fixture.0.join("fuzz");
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz.py");
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join(tool);
     let made = fixture.output(
         false,
         false,
@@ -673,12 +670,25 @@ fn generated_programs_match_cpython() {
     let mut programs: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     programs.sort();
     assert_eq!(programs.len(), count);
+    let programs = programs.into_iter().map(|path| {
+        let name = path.to_str().unwrap();
+        let expected = fixture.capped("python3", &[name]);
+        assert_same(name, &expected, &fixture.capped(BIN, &["--as", "python3", name]));
+        (path, expected)
+    });
+    (seed, programs.collect())
+}
+
+/// Every generated script must match `CPython` through the launcher, including scripts that
+/// need a handoff. Also require native parity and a minimum number of native runs.
+#[test]
+fn generated_programs_match_cpython() {
+    let fixture = Fixture::new();
+    let (seed, programs) = generated(&fixture, "fuzz.py", 1000);
+    let count = programs.len();
     let mut native = 0;
-    for (index, path) in programs.iter().enumerate() {
+    for (index, (path, expected)) in programs.iter().enumerate() {
         let path = path.to_str().unwrap();
-        let expected = fixture.capped("python3", &[path]);
-        let automatic = fixture.capped(BIN, &["--as", "python3", path]);
-        assert_same(path, &expected, &automatic);
         let actual = fixture.capped(BIN, &["--native", path]);
         if actual.stderr.starts_with(b"error[PRY006]") {
             let reason = String::from_utf8_lossy(&actual.stderr);
@@ -689,10 +699,28 @@ fn generated_programs_match_cpython() {
             continue;
         }
         native += 1;
-        assert_same(path, &expected, &actual);
+        assert_same(path, expected, &actual);
     }
     eprintln!("{native} of {count} generated programs ran natively and matched CPython");
     assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
+}
+
+/// Calls of every shape, right and wrong, with classes, operators and short generators.
+#[test]
+fn generated_object_programs_match_cpython() {
+    let fixture = Fixture::new();
+    let (_, programs) = generated(&fixture, "fuzz_objects.py", 200);
+    let count = programs.len();
+    let mut native = 0;
+    for (path, expected) in &programs {
+        let path = path.to_str().unwrap();
+        let actual = fixture.capped(BIN, &["--native", path]);
+        if !actual.stderr.starts_with(b"error[PRY006]") {
+            native += 1;
+            assert_same(path, expected, &actual);
+        }
+    }
+    assert!(native * 10 >= count * 9, "only {native} of {count} generated programs ran natively");
 }
 
 /// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs
