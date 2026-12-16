@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         if target == std::env::var("HOST")? && std::env::var("PROFILE")? == "release" {
             scalar_entry(&dir)?;
         }
-        // Functions to place first, one name per line: see tools/layout.sh.
+        // Functions to place first, one name per line: tools/optimize.sh finds them.
         println!("cargo::rerun-if-env-changed=PR_YTHON_LAYOUT");
         if let Ok(order) = std::env::var("PR_YTHON_LAYOUT") {
             println!("cargo::rerun-if-changed={order}");

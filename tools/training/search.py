@@ -1,5 +1,4 @@
 from functools import lru_cache
-from heapq import heappop, heappush
 
 grid = ["S.#.....#.", ".##.###.#.", "....#...#.", "###.#.#...", "....#.###.", ".####.#...", "......#.#E"]
 cells = {(r, c): ch for r, row in enumerate(grid) for c, ch in enumerate(row)}
@@ -26,16 +25,17 @@ def bfs():
 
 
 def dijkstra():
-    heap, best = [(0, start)], {start: 0}
-    while heap:
-        cost, cell = heappop(heap)
+    edge, best = {(0, start)}, {start: 0}
+    while edge:
+        cost, cell = nearest = min(edge)
+        edge.remove(nearest)
         if cell == goal:
             return cost
         for there in neighbours(cell):
             step = cost + 1 + (there[0] * there[1]) % 3
             if step < best.get(there, 1 << 30):
                 best[there] = step
-                heappush(heap, (step, there))
+                edge.add((step, there))
     return None
 
 

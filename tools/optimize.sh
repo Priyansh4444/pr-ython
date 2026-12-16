@@ -1,12 +1,12 @@
 #!/bin/sh
 # Builds the release binary the way CPython's own releases are built: compile it to count what
 # runs, train it on the programs in tools/training and tests/fixtures, and compile it again with
-# the counts. Then order the machine code so that what nearly every script runs is in one place,
-# which spares a launch a third of its page faults.
+# the counts. On x86-64 Linux, then order the machine code so that what nearly every script runs is
+# in one place, which spares a launch page faults.
 #
 #     tools/optimize.sh TARGET OUT      # for example x86_64-unknown-linux-gnu ./pr-ython
 #
-# Needs `rustup component add llvm-tools`, and on Linux a C compiler for tools/layout.c. Run it
+# Needs `rustup component add llvm-tools`, and on x86-64 Linux a C compiler for tools/layout.c. Run it
 # on the architecture it builds for. CARGO_FLAGS adds flags to each build.
 set -eu
 
@@ -62,11 +62,21 @@ train
 unset LLVM_PROFILE_FILE
 "$llvm/llvm-profdata" merge -o "$work/merged.profdata" "$work"/raw/*.profraw
 flags="'-Cprofile-use=$work/merged.profdata'"
+case $target in
+    # Copy a structure of up to 128 bytes word by word. The alternative on x86-64 is REP MOVS,
+    # which takes 30 cycles to start, and a profile makes LLVM prefer it outside the hottest code.
+    x86_64-*) flags="$flags,'-Cllvm-args=-max-store-memcpy=16'" ;;
+esac
 build use "$flags"
 binary=$work/use/$target/release/pr-ython
+# A program handed to CPython would have trained nothing.
+for program in "$root"/tools/training/*.py; do
+    (cd "$work" && "$binary" --native "$program" < /dev/null > /dev/null 2>&1) \
+        || { echo "$program does not run natively" >&2; exit 1; }
+done
 
 case $target in
-    *-linux-*)
+    x86_64-*-linux-*)
         cc -O2 -o "$work/layout" tools/layout.c
         nm "$binary" | awk 'NF == 3 && tolower($2) ~ /[tiw]/' | sort -u -k1,1 > "$work/symbols"
         rm -rf "$work/order"

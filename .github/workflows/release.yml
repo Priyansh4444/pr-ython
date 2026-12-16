@@ -4,6 +4,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Builds and checks the same binaries without publishing them.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,22 +17,47 @@ jobs:
       matrix:
         include:
           # Ubuntu 22.04 keeps the glibc requirement old enough for most distributions.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, optimize: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, optimize: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, optimize: true }
+          # An ARM runner cannot train this one at its real speed, so it is a plain build.
+          - { target: x86_64-apple-darwin, os: macos-latest, optimize: false }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      # The training programs hand anything unsupported to this CPython.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools --target ${{ matrix.target }} && rustup default stable
+      - name: build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          if ${{ matrix.optimize }}; then
+            tools/optimize.sh "$TARGET" "$PWD/dist/pr-ython"
+          else
+            cargo build --release --locked --target "$TARGET"
+            cp "target/$TARGET/release/pr-ython" dist/pr-ython
+          fi
+      # The build just trained on these, so this checks the exact binary that is published.
+      - name: compare with CPython
+        if: matrix.optimize
+        run: |
+          for program in tools/training/*.py; do
+            python3 "$program" > expected < /dev/null
+            dist/pr-ython --native "$program" > actual < /dev/null
+            cmp expected actual
+          done
       - name: package
         shell: bash
         run: |
           name=pr-ython-${{ matrix.target }}
-          tar -czf "$name.tar.gz" -C target/${{ matrix.target }}/release pr-ython
+          tar -czf "$name.tar.gz" -C dist pr-ython
           if command -v sha256sum > /dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
       - name: upload
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash

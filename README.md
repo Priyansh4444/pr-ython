@@ -259,8 +259,8 @@ The path query prints an absolute PATH candidate and skips the launcher
 and byte-identical copies. Set `PR_YTHON_CPYTHON` to an absolute interpreter
 path to bind fallback explicitly. That also disables the automatic native
 path. Direct CPython is preferable when startup hooks or precise process
-semantics matter. The Rust launcher can normalize closed standard file
-descriptors and pass an absolute path as the interpreter's process name.
+semantics matter. The Rust launcher can pass an absolute path as the
+interpreter's process name.
 
 ## Code standards
 
@@ -269,6 +269,18 @@ The crate builds with clippy's pedantic and nursery groups denied, plus
 `as_conversions`, `string_slice` and `panic`, with no `#[allow]` escapes.
 Integer overflow, bad indexes and similar conditions become ordinary
 fallbacks to CPython instead of panics.
+
+## Release builds
+
+Published binaries are trained on sample programs before the final compile,
+which takes a few minutes and makes them about 10% faster than a plain
+`cargo build --release`. To build one yourself:
+
+```sh
+rustup component add llvm-tools
+tools/optimize.sh x86_64-unknown-linux-gnu ./pr-ython
+PR_YTHON_BINARY=./pr-ython sh install.sh
+```
 
 ## Measurements
 

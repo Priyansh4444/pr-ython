@@ -14,6 +14,69 @@ launcher was within measurement noise of `/usr/bin/true` at 0.680 ms.
 For the stdin JSON fixture, direct CPython took 14.724 ms and static
 fallback took 15.531 ms. These are workload-specific process latencies.
 
+## Trained and laid out release builds
+
+`tools/optimize.sh` builds the published binaries as CPython builds its own:
+compile, count what runs on the synthetic programs in `tools/training` and
+the test fixtures, then compile again with the counts. On x86-64 Linux it then
+traces which functions each of those programs enters and links the common ones
+next to each other, because most of a launch is page faults. Structures of 72
+to 128 bytes are now copied word by word. LLVM had chosen `REP MOVS` for
+them, which takes about 30 cycles to start, and did so more often when it had
+a profile.
+
+The same round added a free-list allocator for small blocks, a single function
+for all binary operator levels in the parser, cached argument matching for
+calls, and a C `main` that skips the parts of process start-up a script
+cannot observe.
+
+Median µs to first output, 400 randomized rounds on CPU 2 of an Intel Core
+Ultra 7 255H. Other builds were running, so compare the columns and not the
+absolute values. "Before" is the build of December 13.
+
+| Command | Before | Plain build | Trained build |
+|---|---:|---:|---:|
+| Print a string | 112 | 109 | 114 |
+| Parse JSON with `-c` | 485 | 327 | 292 |
+| Script with argv | 485 | 320 | 278 |
+| 14-line script using json, re, Counter and f-strings | 1,910 | 641 | 598 |
+
+User-mode cost of real scripts, which shared load does not distort:
+
+| Programs | Before | Trained build |
+|---|---:|---:|
+| 400 sampled agent scripts, M instructions | 452 | 241 |
+| 400 sampled agent scripts, M cycles | 381 | 260 |
+| Card game simulation with short generators, G cycles | 12.97 | 7.71 |
+| Second simulation of that kind, G cycles | 10.03 | 5.78 |
+
+Training costs something: a launch that prints one literal gains nothing, and
+hot functions grow because more is inlined into them, which takes back part of
+the page faults the layout saves.
+
+### What still loses to CPython
+
+The card game simulation above takes 7.7 G cycles against 6.1 G in CPython.
+It spends its time creating generators over two or three items, each calling
+a small function, and the interpreter's setup for those outweighs the work.
+The second simulation had the same problem and is now slightly ahead, at 5.8 G
+against 6.0 G. Scripts handed to CPython pay for the hand-off on top of
+CPython's own time.
+
+## Standard streams
+
+Output now follows CPython's own buffering: 8 KB of text over a buffer of
+128 KB or the file's block size, with standard error flushed by line. Output
+of both streams into one file interleaves as it does under CPython. A full
+disk or a closed stream produces CPython's message and exit status; before,
+output could be lost with status 0. One difference remains: when the reader
+of a pipe quits early, as in `| head`, the status matches but the traceback
+CPython prints to standard error can be missing.
+
+CPython 3.15.3 rounds a float `sum()` that contains booleans differently from
+3.15.2. Where the two rules disagree, pr-ython hands the script to the
+installed CPython.
+
 ## Fixed address and text-sized regexes
 
 Every script starts through the full runtime except the bounded commands of

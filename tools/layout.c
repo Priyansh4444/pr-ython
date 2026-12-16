@@ -6,7 +6,7 @@
 //
 // Every function starts out with a breakpoint, which goes away when it is first hit. So the
 // program runs at nearly its full speed, needs no special build, and shows the C library's
-// startup too. It must have a fixed address. Tracing ends if it starts a thread or a process.
+// startup too. For x86-64 Linux programs with a fixed address. Tracing ends if it starts a thread or a process.
 #define _GNU_SOURCE
 #include <elf.h>
 #include <fcntl.h>
@@ -20,24 +20,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(__x86_64__)
-typedef unsigned char instruction;
-static const instruction BREAK = 0xcc;
-#define PC rip
-#define PAST 1  // the address reported is past the breakpoint
-#elif defined(__aarch64__)
-typedef unsigned int instruction;
-static const instruction BREAK = 0xd4200000;
-#define PC pc
-#define PAST 0
-#else
-#error "layout.c knows x86-64 and AArch64"
-#endif
-
+static const unsigned char BREAK = 0xcc;
 enum { SYMBOLS = 1 << 17 };
 static unsigned long start[SYMBOLS];
 static char *name[SYMBOLS];
-static instruction original[SYMBOLS];
+static unsigned char original[SYMBOLS];
 static size_t count;
 
 static long find(unsigned long address) {
@@ -83,8 +70,8 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "/proc/%d/mem", child);
     int memory = open(path, O_RDWR);
     for (size_t i = 0; i < count; i++) {
-        if (pread(memory, &original[i], sizeof BREAK, start[i]) != sizeof BREAK
-            || pwrite(memory, &BREAK, sizeof BREAK, start[i]) != sizeof BREAK) {
+        if (pread(memory, &original[i], 1, start[i]) != 1
+            || pwrite(memory, &BREAK, 1, start[i]) != 1) {
             fprintf(stderr, "layout: cannot set a breakpoint at %s\n", name[i]);
             kill(child, SIGKILL);
             return 1;
@@ -98,11 +85,10 @@ int main(int argc, char **argv) {
         struct user_regs_struct registers;
         struct iovec area = {&registers, sizeof registers};
         if (ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &area)) break;
-        long hit = find(registers.PC - PAST);
+        long hit = find(--registers.rip);
         if (hit < 0) break;
         fprintf(out, "%s\n", name[hit]);
-        if (pwrite(memory, &original[hit], sizeof BREAK, start[hit]) != sizeof BREAK) break;
-        registers.PC -= PAST;
+        if (pwrite(memory, &original[hit], 1, start[hit]) != 1) break;
         if (ptrace(PTRACE_SETREGSET, child, NT_PRSTATUS, &area)) break;
         pending = 0;
     }
