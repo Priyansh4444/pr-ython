@@ -3370,6 +3370,7 @@ impl Interp {
                     ExcKind::CalledProcessError
                         | ExcKind::TimeoutExpired
                         | ExcKind::JSONDecodeError
+                        | ExcKind::TomlDecodeError
                         | ExcKind::UnicodeDecodeError
                 ) || kind.is_subclass(ExcKind::OSError) && args.len() > 1
                 {

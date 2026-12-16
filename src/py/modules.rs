@@ -205,6 +205,9 @@ stdlib! { interp;
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff],
+    "tomllib" => [load, loads] {
+        "TOMLDecodeError" => Value::ExcType(ExcKind::TomlDecodeError),
+    },
     "zipfile" => [ZipFile, is_zipfile] {
         "BadZipFile" | "BadZipfile" | "error" => Value::ExcType(ExcKind::BadZipFile),
         "ZIP_STORED" => Value::Int(0),
@@ -425,6 +428,7 @@ fn module_function(
         "heapq" => super::heapq::function(interp, func, &args, kw),
         "bisect" => super::bisect::function(interp, func, &args, kw),
         "struct" => super::structs::function(interp, func, &args, kw),
+        "tomllib" => super::toml::function(func, &args, kw),
         "zipfile" => super::archive::zipfile_function(func, &args, &kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
         "zlib" => super::archive::zlib_function(func, &args, &kw),

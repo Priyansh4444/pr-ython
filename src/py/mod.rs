@@ -56,6 +56,7 @@ mod structs;
 mod syntax;
 mod tempfile;
 mod timefmt;
+mod toml;
 mod traceback;
 mod value;
 
