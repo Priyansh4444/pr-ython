@@ -28,6 +28,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -45,6 +46,7 @@ MEASURE = ROOT / "target/measure"
 UNSUPPORTED = b"error[PRY006]: not runnable natively"
 STUCK = b"cannot continue natively after side effects"
 WRITABLE = False
+WRITES = re.compile(r"""open\(.*['"][wax]b?\+?b?['"]|write_(text|bytes)|mkdir|makedirs|unlink|os\.(remove|rename|replace)|shutil|\.save|to_csv""")
 
 
 def reference_python():
@@ -362,7 +364,10 @@ def classify(key, mode, cpython, pr):
 
 def replay(opts):
     meta = json.loads((CORPUS / "meta.json").read_text())
-    keys = sorted(meta)[: opts.limit] if opts.limit else sorted(meta)
+    keys = sorted(meta)
+    if WRITABLE:  # The others cannot tell this replay from one on a read-only root.
+        keys = [key for key in keys if WRITES.search((CORPUS / "src" / f"{key}.py").read_text())]
+    keys = keys[: opts.limit] if opts.limit else keys
     cpython = CPYTHON
     pr = str(Path(opts.binary).resolve())
     results = {}

@@ -734,6 +734,10 @@ pub struct Interp {
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>>,
     pub script_dir: Option<std::path::PathBuf>,
+    /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
+    pub file: String,
+    /// The lines that have shown a warning, and which.
+    warned: Vec<(u32, &'static str)>,
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
@@ -780,6 +784,8 @@ impl Interp {
             optimize: false,
             regex_cache: HashMap::new(),
             script_dir: None,
+            file: String::new(),
+            warned: Vec::new(),
             stdin_consumed: false,
             stdin_buffer: None,
             native: None,
@@ -4195,6 +4201,26 @@ impl Interp {
         self.check_stdout()
     }
 
+    /// Shows a `DeprecationWarning` at the line that runs, once, as the program itself sees them.
+    pub fn deprecated(&mut self, message: &'static str) {
+        let line = self.line();
+        if self.warned.contains(&(line, message)) {
+            return;
+        }
+        self.warned.push((line, message));
+        let mut text = format!("{}:{line}: DeprecationWarning: {message}\n", self.file);
+        // CPython reads the line at this point too.
+        if self.file.starts_with('/')
+            && let Ok(source) = std::fs::read_to_string(&self.file)
+            && let Some(source) = super::source_line(&source, line).map(str::trim).filter(|source| !source.is_empty())
+        {
+            text.push_str("  ");
+            text.push_str(source);
+            text.push('\n');
+        }
+        self.write_stderr(&text);
+    }
+
     pub fn write_stderr(&mut self, text: &str) {
         self.out.text(2, text.as_bytes());
     }
@@ -4997,12 +5023,7 @@ const fn is_mapping_class(value: &Value) -> bool {
 /// Whether the `repr` of a value shows an address, or a path or name that is not known here.
 fn address_repr(value: &Value) -> bool {
     match value {
-        Value::Func(_)
-        | Value::Iter(_)
-        | Value::Method(_)
-        | Value::Builtin(_)
-        | Value::Module(_)
-        | Value::Type(TypeKind::Path) => true,
+        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
         Value::Obj(obj) => {
             matches!(
                 &**obj,
@@ -5027,12 +5048,7 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         return true;
     }
     match value {
-        Value::Func(_)
-        | Value::Iter(_)
-        | Value::Method(_)
-        | Value::Builtin(_)
-        | Value::Module(_)
-        | Value::Type(TypeKind::Path) => true,
+        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
         Value::Exc(e) => !e.exact,
         Value::Obj(o) => match &**o {
             Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) => true,

@@ -1276,6 +1276,7 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         Value::Type(TypeKind::Object) => Ok(true),
         Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
+        Value::Type(TypeKind::Path) => Ok(builtin_type(v) == Some(TypeKind::PosixPath)),
         Value::Type(kind) => {
             let own = builtin_type(v);
             Ok(own == Some(*kind) || (*kind, own) == (TypeKind::Date, Some(TypeKind::DateTime)))
@@ -1337,7 +1338,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::Bytes(_) => TypeKind::Bytes,
         Value::None => TypeKind::NoneType,
         Value::Range(_) => TypeKind::Range,
-        Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::Path,
+        Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::PosixPath,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
         _ if let Some(time) = super::datetime::of(v) => return time.kind(),
         _ => return None,
@@ -1382,7 +1383,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
             no_kw(&kw, "range")?;
             construct_range(&args)
         }
-        TypeKind::Path => super::modules::through_library(super::modules::path_new(args, kw)),
+        TypeKind::Path | TypeKind::PosixPath => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Deque => super::deque::construct(interp, args, kw),
         TypeKind::DateTime | TypeKind::Date | TypeKind::TimeDelta | TypeKind::TimeZone => {
             super::datetime::construct(kind, args, kw)
@@ -1886,7 +1887,9 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 _ => unsupported(format!("bound method attribute {name}")),
             };
         }
-        Value::Builtin(n) if name == "__name__" && !n.contains('.') => return Ok(Value::str(n)),
+        Value::Builtin(n) if name == "__name__" && !n.contains('.') && **n != "NotImplemented" => {
+            return Ok(Value::str(n));
+        }
         Value::Dict(d) if name == "default_factory" => {
             if let DictKind::Default(factory) = &d.borrow().kind {
                 return Ok(factory.clone());
@@ -2211,7 +2214,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
-        Value::None => {
+        Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
         Value::Module(module) => {
@@ -2236,20 +2239,21 @@ fn call_type_method(
     }
     match (kind, name) {
         (TypeKind::Dict, "fromkeys") => {
+            no_kw(&kw, name)?;
             let mut map = Map::default();
-            let value = args.get(1).unwrap_or(&Value::None);
-            let keys = args.first().unwrap_or(&Value::None);
+            let ([keys], value) = positional(&args, 2, name)?;
+            let value = value.first().unwrap_or(&Value::None);
             for key in interp.collect_values(keys)? {
                 map.insert(Interp::key(key)?, value.clone());
             }
             Ok(Value::dict(map))
         }
-        (TypeKind::Path, "home") => super::modules::path_home(interp),
-        (TypeKind::Path, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Path | TypeKind::PosixPath, "home") => super::modules::path_home(interp),
+        (TypeKind::Path | TypeKind::PosixPath, "cwd") => super::modules::path_cwd(),
         (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
-            if args.is_empty() {
+            if args.is_empty() || name.starts_with("__") {
                 return unsupported("unbound method without receiver");
             }
             let instance = args.remove(0);
@@ -2399,17 +2403,16 @@ fn dict_method(
             let default = tail.first();
             if name == "setdefault" {
                 let default = default.cloned().unwrap_or(Value::None);
-                Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
-            } else {
-                let mut dict = dict.borrow_mut();
-                dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
-                    // OrderedDict raises KeyError(*key) where the key is a tuple.
-                    Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
-                        Ex::Unsupported("KeyError of an OrderedDict".into())
-                    }
-                    _ => missing_key(value),
-                })
+                return Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()));
             }
+            let mut dict = dict.borrow_mut();
+            dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
+                // OrderedDict raises KeyError(*key) where the key is a tuple.
+                Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
+                    Ex::Unsupported("KeyError of an OrderedDict".into())
+                }
+                _ => missing_key(value),
+            })
         }
         "keys" | "values" | "items" => {
             let kind = match name {

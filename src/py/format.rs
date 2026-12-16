@@ -112,9 +112,7 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
         // It can be a digit, as of a width.
         (_, Some(ty)) if !ty.is_ascii() => return unsupported("a format type outside ASCII"),
         (Some(_), Some(',' | '_')) => return unsupported("two kinds of grouping"),
-        (Some(separator), Some(ty))
-            if !("defgEFG%".contains(ty) || separator == '_' && matches!(ty, 'b' | 'o' | 'x' | 'X')) =>
-        {
+        (Some(separator), Some(ty)) if !(if separator == '_' { "defgEFG%boxX" } else { "defgEFG%" }).contains(ty) => {
             return Err(Interp::exc(ExcKind::ValueError, format!("Cannot specify '{separator}' with '{ty}'.")));
         }
         _ => {}

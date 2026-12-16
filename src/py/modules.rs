@@ -103,7 +103,8 @@ stdlib! { interp;
         "error" | "PatternError" => Value::ExcType(ExcKind::ReError),
     },
     "pathlib" => [] {
-        "Path" | "PurePath" | "PosixPath" | "PurePosixPath" => Value::Type(TypeKind::Path),
+        "Path" => Value::Type(TypeKind::Path),
+        "PosixPath" => Value::Type(TypeKind::PosixPath),
     },
     "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput] {
         "PIPE" => Value::Int(super::process::PIPE),

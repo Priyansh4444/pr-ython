@@ -169,6 +169,7 @@ parents = Path("/usr/lib/x").parents
 attempt(
     lambda: (counts, counts.update(None), parents, parents[0], parents[-1], parents[:2], len(parents), [*parents]),
     lambda: Path("/usr") in parents,
+    lambda: (type(Path()) is Path, type(Path()), Path, isinstance(Path(), Path), type(Path()).__name__),
     lambda: (found.groups("-"), found.groupdict(), found.span("name"), found.start(2)),
     lambda: re.compile("a").split("bab", 1),
     lambda: "a".center(5, 1),

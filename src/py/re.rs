@@ -815,17 +815,30 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
         }
         _ => {
             // The pattern-taking functions. Positional count, maxsplit and the flags after them
-            // raise DeprecationWarning; the matching functions take flags positionally.
+            // show a DeprecationWarning; the matching functions take flags positionally.
+            let mut args = args;
             let (max_positional, flags_position) = match name {
-                "sub" | "subn" => (3, None),
-                "split" => (2, None),
+                "sub" | "subn" => {
+                    deprecated_positions(
+                        interp,
+                        &mut args,
+                        &mut kw,
+                        3,
+                        ("count", "'count' is passed as positional argument"),
+                    )?;
+                    (3, None)
+                }
+                "split" => {
+                    let option = ("maxsplit", "'maxsplit' is passed as positional argument");
+                    deprecated_positions(interp, &mut args, &mut kw, 2, option)?;
+                    (2, None)
+                }
                 "match" | "search" | "fullmatch" | "findall" | "finditer" => (3, Some(2)),
                 _ => return unsupported(format!("re.{name}")),
             };
             if args.len() > max_positional {
                 return unsupported("re function with positional count or maxsplit");
             }
-            let mut args = args;
             let positional_flags = if flags_position == Some(args.len().saturating_sub(1)) { args.pop() } else { None };
             let keyword_flags = take_kw(&mut kw, "flags");
             if positional_flags.is_some() && keyword_flags.is_some() {
@@ -845,6 +858,30 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             pattern_method(interp, &p, name, args.collect(), kw)
         }
     }
+}
+
+/// Makes the positional arguments from `at` on, an option and the flags, the keyword ones they
+/// should have been.
+fn deprecated_positions(
+    interp: &mut Interp,
+    args: &mut Vec<Value>,
+    kw: &mut Kw,
+    at: usize,
+    (option, warning): (&str, &'static str),
+) -> R<()> {
+    if args.len() <= at {
+        return Ok(());
+    }
+    let names = [option, "flags"];
+    let given = args.drain(at..).collect::<Vec<_>>();
+    if given.len() > names.len()
+        || names.iter().zip(&given).any(|(name, _)| kw.iter().any(|(other, _)| **other == **name))
+    {
+        return unsupported("re function with too many arguments");
+    }
+    interp.deprecated(warning);
+    kw.extend(names.into_iter().zip(given).map(|(name, value)| (Text::from(name), value)));
+    Ok(())
 }
 
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

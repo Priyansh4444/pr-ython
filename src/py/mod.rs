@@ -354,6 +354,7 @@ fn run_inner(request: Request) -> Outcome {
         }
         interp.write_stderr(&text);
     }
+    interp.file.clone_from(&file);
 
     interp.set_global("__name__", Value::str("__main__"));
     if let Mode::File(path) = &request.mode {
