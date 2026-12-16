@@ -134,6 +134,10 @@ pub struct ClassObj {
     pub(super) dict: RefCell<AttrMap>,
     /// Where `__init__` is.
     pub(super) init: Cell<Found>,
+    /// Where special methods looked up lately are.
+    pub(super) specials: [Cell<(&'static str, Found)>; 4],
+    /// Whether an instance may have an attribute named like a method of its class.
+    pub(super) hidden_methods: Cell<bool>,
     /// How many attributes the last instance ended up with once made.
     pub(super) instance_size: Cell<usize>,
     pub(super) annotations: Vec<(Rc<str>, bool)>,

@@ -27,6 +27,9 @@ pub enum Ex {
 
 pub type R<T> = Result<T, Ex>;
 type Keywords = Vec<(Rc<str>, Value)>;
+type Closure = Rc<[Rc<RefCell<Value>>]>;
+/// The variables of a frame. A call's positional arguments start out as these.
+type Slots = SmallVec<[Value; 2]>;
 type Slice = (Option<i64>, Option<i64>, Option<i64>);
 
 #[derive(Default)]
@@ -74,9 +77,9 @@ pub enum Flow {
 }
 
 pub struct Frame {
-    pub slots: SmallVec<[Value; 2]>,
-    pub closure: Rc<[Rc<RefCell<Value>>]>,
-    /// Class that defined the running method, for zero-argument `super()`.
+    pub slots: Slots,
+    pub closure: Closure,
+    /// Class that defined the running method, if that calls `super()` without arguments.
     pub owner: Option<Rc<ClassObj>>,
     /// The list, set or dict comprehension this is for, which `CPython` runs in the frame of
     /// the enclosing function.
@@ -307,14 +310,14 @@ fn next_of(iter: &Value) -> Option<R<Option<Value>>> {
 }
 
 pub struct GenState {
-    pub comp: Rc<Comp>,
-    pub frame: Frame,
+    comp: Rc<Comp>,
+    frame: Frame,
     stack: SmallVec<[Cursor; 1]>,
 }
 
 /// What a generator expression comes to.
 enum Generated {
-    Items(Value),
+    State(GenState),
     /// The result of the builtin that consumes it.
     Answer(Value),
 }
@@ -649,6 +652,9 @@ pub struct Interp {
     pub stack: Vec<(Rc<str>, u32)>,
     /// The frame name of a generator expression, shared by every one.
     genexpr: Rc<str>,
+    /// The closure of everything that captures nothing, and the empty tuple.
+    no_cells: Closure,
+    no_items: Rc<[Value]>,
     pub handling: Vec<Rc<ExcObj>>,
     raised: Raised,
     pub argv: Value,
@@ -695,6 +701,8 @@ impl Interp {
             out: Output::new(),
             stack: Vec::new(),
             genexpr: Rc::from("<genexpr>"),
+            no_cells: Rc::from([]),
+            no_items: Rc::from([]),
             handling: Vec::new(),
             raised: Raised::Within,
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
@@ -1080,20 +1088,17 @@ impl Interp {
             if self.out.overflowed {
                 return unsupported("native output buffer limit exceeded");
             }
+            if let StmtKind::Return(Some(value)) = &stmt.kind {
+                self.set_line(stmt.line);
+                return self.eval(value, f).map(Flow::Return).map_err(|error| self.leave(stmt, error));
+            }
             if self.simple_update(stmt, f).is_some() {
                 continue;
             }
             match self.stmt(stmt, f) {
                 Ok(Flow::Normal) => {}
                 Ok(flow) => return Ok(flow),
-                Err(Ex::Py(exc)) => {
-                    self.record(&exc);
-                    if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
-                        exc.library.set(Trace::Unknown);
-                    }
-                    return Err(Ex::Py(exc));
-                }
-                Err(other) => return Err(other),
+                Err(error) => return Err(self.leave(stmt, error)),
             }
         }
         Ok(Flow::Normal)
@@ -1115,6 +1120,18 @@ impl Interp {
             }
         }
         None
+    }
+
+    /// Notes that an error leaves `stmt`.
+    #[cold]
+    fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
+        if let Ex::Py(exc) = &error {
+            self.record(exc);
+            if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
+                exc.library.set(Trace::Unknown);
+            }
+        }
+        error
     }
 
     /// Borrow operands directly for updates that cannot call Python or raise.
@@ -1710,7 +1727,7 @@ impl Interp {
             .iter()
             .map(|param| param.default.as_ref().map(|expr| self.eval(expr, f)).transpose())
             .collect::<R<Vec<_>>>()?;
-        let closure = Self::capture(&def.scope, f);
+        let closure = self.capture(&def.scope, f);
         Ok(Value::Func(Rc::new(Function {
             def: def.clone(),
             defaults,
@@ -1720,10 +1737,12 @@ impl Interp {
         })))
     }
 
-    pub fn capture(scope: &ScopeInfo, f: &Frame) -> Rc<[Rc<RefCell<Value>>]> {
-        scope
-            .captures
-            .borrow()
+    pub fn capture(&self, scope: &ScopeInfo, f: &Frame) -> Closure {
+        let captures = scope.captures.borrow();
+        if captures.is_empty() {
+            return self.no_cells.clone();
+        }
+        captures
             .iter()
             .map(|source| {
                 match *source {
@@ -1740,85 +1759,122 @@ impl Interp {
             .collect()
     }
 
-    pub fn new_frame(scope: &ScopeInfo, closure: Rc<[Rc<RefCell<Value>>]>) -> Frame {
-        let mut slots = smallvec![Value::Undef; slot_index(scope.slots.get())];
+    pub fn new_frame(scope: &ScopeInfo, closure: Closure) -> Frame {
+        Frame { slots: Self::full_slots(scope, Slots::new()), closure, owner: None, inlined: None }
+    }
+
+    /// Adds the variables without a value yet, and moves those that inner scopes capture to cells.
+    fn full_slots(scope: &ScopeInfo, mut slots: Slots) -> Slots {
+        let size = slot_index(scope.slots.get());
+        if slots.len() < size {
+            slots.resize(size, Value::Undef);
+        }
         for &cell in scope.cells.borrow().iter() {
             if let Some(slot) = slots.get_mut(slot_index(cell)) {
-                *slot = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
+                let value = std::mem::replace(slot, Value::Undef);
+                *slot = Value::Cell(Rc::new(RefCell::new(value)));
             }
         }
-        Frame { slots, closure, owner: None, inlined: None }
+        slots
     }
 
-    pub fn call_function(&mut self, func: &Rc<Function>, args: Vec<Value>, kwargs: Keywords) -> R<Value> {
-        self.invoke(func, None, args, kwargs)
-    }
-
+    /// Calls a function with a receiver, if any, before its other arguments.
     pub(super) fn invoke(
         &mut self,
         func: &Function,
         receiver: Option<Value>,
-        args: impl AsRef<[Value]> + IntoIterator<Item = Value>,
+        args: impl IntoIterator<Item = Value>,
         kwargs: Keywords,
     ) -> R<Value> {
-        let positional = args.as_ref();
-        if receiver.is_none()
+        let args = args.into_iter();
+        let slots = slot_index(func.def.scope.slots.get()).max(args.size_hint().0.saturating_add(1));
+        let mut slots = Slots::with_capacity(slots);
+        let bound = receiver.is_some();
+        if let Some(receiver) = receiver {
+            slots.push(receiver);
+        }
+        slots.extend(args);
+        self.invoke_slots(func, bound, slots, kwargs)
+    }
+
+    fn invoke_slots(&mut self, func: &Function, bound: bool, mut slots: Slots, kwargs: Keywords) -> R<Value> {
+        if !bound
             && kwargs.is_empty()
-            && !positional.is_empty()
             && self.native.is_some()
-            && positional.iter().all(|a| matches!(a, Value::Int(_) | Value::Float(_) | Value::Bool(_)))
-            && let Some(result) = super::native::call(self, func, positional)
+            && let Some(result) = self.call_compiled(func, &slots)
         {
             return result;
         }
         let def = &func.def;
-        let mut frame = Self::new_frame(&def.scope, func.closure.clone());
-        frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-        let count = positional.len().saturating_add(usize::from(receiver.is_some()));
-        if count == def.positional
-            && count == def.params.len()
-            && kwargs.is_empty()
-            && def.vararg.is_none()
-            && def.kwarg.is_none()
-        {
-            for (slot, arg) in frame.slots.iter_mut().zip(receiver.into_iter().chain(args)) {
-                write_slot(slot, arg);
-            }
-        } else {
-            let args = receiver.into_iter().chain(args).collect();
-            Self::bind_arguments(func, args, kwargs, &mut frame)?;
+        if slots.len() != def.params.len() || slots.len() != def.positional || def.collects() || !kwargs.is_empty() {
+            self.bind_arguments(func, &mut slots, kwargs)?;
         }
-        self.run_body(def, &mut frame)
+        self.enter(func, slots)
     }
 
-    fn bind_arguments(func: &Function, mut args: Vec<Value>, kwargs: Keywords, frame: &mut Frame) -> R<()> {
+    /// The result of a call with numbers alone, if the function is compiled for them.
+    fn call_compiled(&mut self, func: &Function, args: &[Value]) -> Option<R<Value>> {
+        let scalar = |arg: &Value| matches!(arg, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+        if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
+    }
+
+    /// Runs a function, its arguments at the start of `slots`.
+    fn enter(&mut self, func: &Function, slots: Slots) -> R<Value> {
+        let def = &*func.def;
+        if self.stack.len() >= MAX_DEPTH {
+            return unsupported("recursion depth beyond the native limit");
+        }
+        let owner = if def.scope.calls_super.get() {
+            func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+        } else {
+            None
+        };
+        let slots = Self::full_slots(&def.scope, slots);
+        let mut frame = Frame { slots, closure: func.closure.clone(), owner, inlined: None };
+        self.stack.push((def.name.clone(), 0));
+        let result = self.block(&def.body, &mut frame);
+        self.stack.pop();
+        match result? {
+            Flow::Return(value) => Ok(value),
+            _ => Ok(Value::None),
+        }
+    }
+
+    /// The arguments from `at` on, as the tuple for `*args`.
+    fn take_rest(&self, slots: &mut Slots, at: usize) -> Rc<[Value]> {
+        let rest = match slots.get_mut(at..) {
+            None | Some([]) => return self.no_items.clone(),
+            Some(rest) => rest.iter_mut().map(|value| std::mem::replace(value, Value::Undef)).collect(),
+        };
+        slots.truncate(at);
+        rest
+    }
+
+    /// Fills the slots of all parameters, given the positional arguments at the start.
+    fn bind_arguments(&self, func: &Function, slots: &mut Slots, kwargs: Keywords) -> R<()> {
         let def = &func.def;
-        let params = def.params.len();
-        let provided = args.len().min(def.positional);
-        let extra = args.split_off(provided);
-        if !extra.is_empty() && def.vararg.is_none() {
+        if slots.len() > def.positional && def.vararg.is_none() {
             return Err(Self::exc_inexact(
                 ExcKind::TypeError,
                 format!("{}() takes {} positional arguments but more were given", def.name, def.positional),
             ));
         }
-        for (slot, arg) in frame.slots.iter_mut().zip(args) {
-            write_slot(slot, arg);
-        }
-        let mut extra_kw = Map::default();
+        let rest = def.vararg.is_some().then(|| self.take_rest(slots, def.positional));
+        let provided = slots.len();
+        slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
+        let mut extra = Map::default();
         for (name, value) in kwargs {
-            if let Some(index) = def.params.iter().position(|param| param.name.id == name) {
-                let slot =
-                    frame.slots.get_mut(index).ok_or_else(|| Ex::Unsupported("invalid parameter slot".into()))?;
-                if slot_is_bound(slot) {
+            if let Some(index) = def.parameter(&name) {
+                let slot = slots.get_mut(index).ok_or_else(|| Ex::Unsupported("invalid parameter slot".into()))?;
+                if !matches!(slot, Value::Undef) {
                     return Err(Self::exc_inexact(
                         ExcKind::TypeError,
                         format!("{}() got multiple values for argument '{name}'", def.name),
                     ));
                 }
-                write_slot(slot, value);
+                *slot = value;
             } else if def.kwarg.is_some() {
-                extra_kw.insert(Key(Value::Str(name)), value);
+                extra.insert(Key(Value::Str(name)), value);
             } else {
                 return Err(Self::exc_inexact(
                     ExcKind::TypeError,
@@ -1826,23 +1882,20 @@ impl Interp {
                 ));
             }
         }
-        for (slot, (param, default)) in frame.slots.iter_mut().zip(def.params.iter().zip(&func.defaults)).skip(provided)
-        {
-            if !slot_is_bound(slot) {
+        for (slot, (param, default)) in slots.iter_mut().zip(def.params.iter().zip(&func.defaults)).skip(provided) {
+            if matches!(slot, Value::Undef) {
                 let Some(value) = default else {
                     return Err(Self::exc_inexact(
                         ExcKind::TypeError,
                         format!("{}() missing required argument: '{}'", def.name, param.name.id),
                     ));
                 };
-                write_slot(slot, value.clone());
+                *slot = value.clone();
             }
         }
-        if def.vararg.is_some() {
-            put_slot(frame, params, Value::tuple(extra));
-        }
-        if def.kwarg.is_some() {
-            put_slot(frame, params.saturating_add(usize::from(def.vararg.is_some())), Value::dict(extra_kw));
+        let collected = rest.map(Value::Tuple).into_iter().chain(def.kwarg.is_some().then(|| Value::dict(extra)));
+        for (slot, value) in slots.iter_mut().skip(def.params.len()).zip(collected) {
+            *slot = value;
         }
         Ok(())
     }
@@ -2397,6 +2450,15 @@ impl Interp {
     fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Expr::Attr(obj, attr) = func {
             let name = &attr.id;
+            if let Expr::Call(callee, none, _) = &**obj
+                && none.is_empty()
+                && self.is_super(callee)
+                && let Some(owner) = &f.owner
+                && let Some(first) = first_argument(f)
+                && let Some(method) = super::classes::super_method(owner, &first, attr)
+            {
+                return self.eval_function(&method, Some(first), args, line, f);
+            }
             if args.is_empty()
                 && &**name == "lower"
                 && let Some(text) = self.trimmed_str(obj, f)
@@ -2437,24 +2499,16 @@ impl Interp {
             }
             return self.eval_method(receiver, attr, args, line, f);
         }
-        if args.is_empty()
-            && let Expr::Name(n) = func
-            && &*n.id == "super"
-            && matches!(n.var.get(), Var::Global(slot) if matches!(self.globals.get(slot_index(slot)), Some(Value::Undef)))
-        {
-            let first = match f.slots.first() {
-                Some(Value::Cell(c)) => Some(c.borrow().clone()),
-                Some(Value::Undef) | None => None,
-                Some(v) => Some(v.clone()),
-            };
-            return super::classes::make_super(self, f.owner.clone(), first);
+        if args.is_empty() && self.is_super(func) {
+            return super::classes::make_super(self, f.owner.clone(), first_argument(f));
         }
         let callee = self.eval(func, f)?;
-        if let Value::Func(func) = &callee
-            && takes_exactly(&func.def, args, 0)
-            && !returns_item(&func.def)
-        {
-            return self.call_in_place(func, None, args, line, f);
+        match &callee {
+            Value::Func(func) if args.len() != 1 || !returns_item(&func.def) => {
+                return self.eval_function(func, None, args, line, f);
+            }
+            Value::Bound(_) | Value::Class(_) => return self.eval_callee(callee, args, line, f),
+            _ => {}
         }
         if let [Arg::Pos(arg)] = args {
             if matches!(callee, Value::Builtin("len"))
@@ -2464,52 +2518,123 @@ impl Interp {
             }
             let value = match (&callee, arg) {
                 (Value::Builtin(name), Expr::Comp(comp)) if comp.kind == CompKind::Gen => {
-                    match self.generator(comp, f, super::native::Builtin::reducer(name))? {
-                        Generated::Items(items) => items,
-                        Generated::Answer(answer) => return self.invocation(line, |_| Ok(answer)),
+                    let reducer = super::native::Builtin::reducer(name);
+                    match (self.generator(comp, f, reducer)?, reducer) {
+                        (Generated::Answer(answer), _) => return self.invocation(line, |_| Ok(answer)),
+                        (Generated::State(mut items), Some(reducer)) => {
+                            return self.invocation(line, |this| super::builtins::reduce(this, reducer, &mut items));
+                        }
+                        (Generated::State(items), None) => Self::make_iter(Iter::Gen(Box::new(items))),
                     }
                 }
                 _ => self.eval(arg, f)?,
             };
             return self.invocation(line, |this| this.call_one(callee, value));
         }
-        if let (Value::Builtin(name @ ("min" | "max")), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args) {
+        if let (Value::Builtin(name @ ("min" | "max" | "isinstance")), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args) {
             let (a, b) = (self.eval(a, f)?, self.eval(b, f)?);
+            if *name == "isinstance" {
+                return self.invocation(line, |this| super::builtins::isinstance(this, &a, &b).map(Value::Bool));
+            }
             if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
                 return Ok(Value::Int(if *name == "max" { *a.max(b) } else { *a.min(b) }));
             }
             return self.invocation(line, |this| this.call(callee, vec![a, b], Vec::new()));
         }
         let (pos, kw) = self.eval_args(args, f)?;
-        self.invocation(line, |this| this.call(callee, pos, kw))
+        self.invocation(line, |this| this.call(callee, pos.into_vec(), kw))
+    }
+
+    /// Whether `callee` names the builtin `super`.
+    fn is_super(&self, callee: &Expr) -> bool {
+        matches!(callee, Expr::Name(name) if &*name.id == "super"
+            && matches!(name.var.get(), Var::Global(slot)
+                if matches!(self.globals.get(slot_index(slot)), Some(Value::Undef))))
     }
 
     fn eval_method(&mut self, receiver: Value, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         let name = &attr.id;
-        if let Value::Instance(inst) = &receiver
-            && !inst.dict.borrow().contains_key(name)
-            && let Some(Value::Func(method)) = inst.class.lookup_name(attr)
-        {
-            // Plain method call: skip creating a bound method.
-            if takes_exactly(&method.def, args, 1) {
-                return self.call_in_place(&method, Some(receiver), args, line, f);
-            }
-            let (pos, kw) = self.eval_args(args, f)?;
-            return self.invocation(line, |this| this.invoke(&method, Some(receiver), pos, kw));
-        }
+        let receiver = match super::classes::method(receiver, attr) {
+            Ok((method, first)) => return self.eval_function(&method, first, args, line, f),
+            Err(receiver) => receiver,
+        };
         // Descriptors can run code and arguments can rebind the method.
         if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
             || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
         {
             let callee = self.read_attr(&receiver, attr)?;
-            let (pos, kw) = self.eval_args(args, f)?;
-            return self.invocation(line, |this| this.call(callee, pos, kw));
+            return self.eval_callee(callee, args, line, f);
+        }
+        if let [Arg::Pos(arg)] = args {
+            match &receiver {
+                Value::List(list) if &**name == "append" => {
+                    let item = self.eval(arg, f)?;
+                    return self.invocation(line, |_| {
+                        list.borrow_mut().push(item);
+                        Ok(Value::None)
+                    });
+                }
+                Value::Set(set) if &**name == "add" => {
+                    let item = self.eval(arg, f)?;
+                    return self.invocation(line, |_| {
+                        let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
+                        super::builtins::method_result(name, added.map(|_| Value::None))
+                    });
+                }
+                _ => {}
+            }
         }
         let (pos, kw) = self.eval_args(args, f)?;
-        self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
+        self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos.into_vec(), kw))
     }
 
-    /// Calls a function that `takes_exactly` these arguments, evaluating them into its frame.
+    /// Calls what is most often a user's function or class.
+    fn eval_callee(&mut self, callee: Value, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        match &callee {
+            Value::Func(func) => return self.eval_function(func, None, args, line, f),
+            Value::Bound(bound) if let Value::Func(func) = &bound.1 => {
+                return self.eval_function(func, Some(bound.0.clone()), args, line, f);
+            }
+            Value::Class(class)
+                if class.exc_base.is_none()
+                    && let Some(Value::Func(init)) = class.lookup_cached("__init__", &class.init)
+                    && fits(&init, args, 1) =>
+            {
+                let instance = super::classes::blank_instance(class);
+                let receiver = Value::Instance(instance.clone());
+                let result = self.call_in_place(&init, Some(receiver), args, line, f)?;
+                if !matches!(result, Value::None) {
+                    return self.invocation(line, |_| super::classes::init_returned(&result).map(|()| Value::None));
+                }
+                class.instance_size.set(instance.dict.borrow().len());
+                return Ok(Value::Instance(instance));
+            }
+            _ => {}
+        }
+        let (pos, kw) = self.eval_args(args, f)?;
+        self.invocation(line, |this| this.call(callee, pos.into_vec(), kw))
+    }
+
+    fn eval_function(
+        &mut self,
+        func: &Function,
+        receiver: Option<Value>,
+        args: &[Arg],
+        line: u32,
+        f: &mut Frame,
+    ) -> R<Value> {
+        if fits(func, args, usize::from(receiver.is_some())) {
+            return self.call_in_place(func, receiver, args, line, f);
+        }
+        let bound = receiver.is_some();
+        let (mut slots, kw) = self.eval_args(args, f)?;
+        if let Some(receiver) = receiver {
+            slots.insert(0, receiver);
+        }
+        self.invocation(line, |this| this.invoke_slots(func, bound, slots, kw))
+    }
+
+    /// Calls a function these arguments `fits`, evaluating them into its frame.
     fn call_in_place(
         &mut self,
         func: &Function,
@@ -2519,51 +2644,59 @@ impl Interp {
         f: &mut Frame,
     ) -> R<Value> {
         let def = &func.def;
-        let size = slot_index(def.scope.slots.get());
-        let mut frame = Frame {
-            slots: SmallVec::with_capacity(size),
-            closure: func.closure.clone(),
-            owner: func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade),
-            inlined: None,
-        };
-        let mut scalars = receiver.is_none() && !args.is_empty();
-        frame.slots.extend(receiver);
+        let mut slots = Slots::with_capacity(slot_index(def.scope.slots.get()));
+        let free = receiver.is_none();
+        if let Some(receiver) = receiver {
+            slots.push(receiver);
+        }
         for arg in args {
-            let Arg::Pos(arg) = arg else { return unsupported("argument form") };
-            let value = self.eval(arg, f)?;
-            scalars &= matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_));
-            frame.slots.push(value);
+            let Arg::Pos(arg) = arg else { break };
+            slots.push(self.eval(arg, f)?);
+        }
+        let given = slots.len();
+        if given != def.params.len() || def.collects() {
+            self.fill_parameters(func, &mut slots, args, f)?;
         }
         self.invocation(line, |this| {
-            if scalars
+            if free
                 && this.native.is_some()
-                && let Some(result) = super::native::call(this, func, &frame.slots)
+                && !def.collects()
+                && !matches!(args.last(), Some(Arg::Kw(..)))
+                && let Some(result) = this.call_compiled(func, slots.get(..given).unwrap_or_default())
             {
                 return result;
             }
-            frame.slots.resize(size, Value::Undef);
-            for &cell in def.scope.cells.borrow().iter() {
-                if let Some(slot) = frame.slots.get_mut(slot_index(cell)) {
-                    let value = std::mem::replace(slot, Value::Undef);
-                    *slot = Value::Cell(Rc::new(RefCell::new(value)));
-                }
-            }
-            this.run_body(def, &mut frame)
+            this.enter(func, slots)
         })
     }
 
-    /// Runs a function's body in its frame, the arguments bound.
-    fn run_body(&mut self, def: &FuncDef, frame: &mut Frame) -> R<Value> {
-        if self.stack.len() >= MAX_DEPTH {
-            return unsupported("recursion depth beyond the native limit");
+    /// Evaluates the keyword arguments of a call that `fits` into the slots of its parameters,
+    /// and gives the others their defaults.
+    fn fill_parameters(&mut self, func: &Function, slots: &mut Slots, args: &[Arg], f: &mut Frame) -> R<()> {
+        let def = &func.def;
+        let rest = def.vararg.is_some().then(|| self.take_rest(slots, def.positional));
+        let provided = slots.len();
+        slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
+        let mut extra = Map::default();
+        for arg in args {
+            let Arg::Kw(name, value) = arg else { continue };
+            let value = self.eval(value, f)?;
+            if let Some(slot) = def.parameter(name).and_then(|index| slots.get_mut(index)) {
+                *slot = value;
+            } else {
+                extra.insert(Key(Value::Str(name.clone())), value);
+            }
         }
-        self.stack.push((def.name.clone(), 0));
-        let result = self.block(&def.body, frame);
-        self.stack.pop();
-        match result? {
-            Flow::Return(value) => Ok(value),
-            _ => Ok(Value::None),
+        for (slot, default) in slots.iter_mut().zip(&func.defaults).skip(provided) {
+            if let (Value::Undef, Some(default)) = (&*slot, default) {
+                *slot = default.clone();
+            }
         }
+        let collected = rest.map(Value::Tuple).into_iter().chain(def.kwarg.is_some().then(|| Value::dict(extra)));
+        for (slot, value) in slots.iter_mut().skip(def.params.len()).zip(collected) {
+            *slot = value;
+        }
+        Ok(())
     }
 
     /// Runs a call, its arguments evaluated, so that an error out of it names `line`.
@@ -2576,15 +2709,19 @@ impl Interp {
         result
     }
 
-    fn eval_args(&mut self, args: &[Arg], f: &mut Frame) -> R<(Vec<Value>, Keywords)> {
-        let mut pos = Vec::with_capacity(args.len());
+    fn eval_args(&mut self, args: &[Arg], f: &mut Frame) -> R<(Slots, Keywords)> {
+        let mut pos = Slots::with_capacity(args.len());
         let mut kw = Vec::new();
         for arg in args {
             match arg {
                 Arg::Pos(e) => pos.push(self.eval(e, f)?),
                 Arg::Star(e) => {
                     let v = self.eval(e, f)?;
-                    pos.extend(self.collect_values(&v)?);
+                    match &v {
+                        Value::Tuple(items) => pos.extend(items.iter().cloned()),
+                        Value::List(items) => pos.extend(items.borrow().iter().cloned()),
+                        _ => pos.extend(self.collect_values(&v)?),
+                    }
                 }
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
@@ -2634,7 +2771,7 @@ impl Interp {
             }
         );
         match callee {
-            Value::Func(func) => self.call_function(&func, args, kwargs),
+            Value::Func(func) => self.invoke(&func, None, args, kwargs),
             Value::Builtin(name) => super::builtins::call_builtin(self, name, args, kwargs),
             Value::Method(m) => {
                 let (receiver, name) = (m.0.clone(), m.1.clone());
@@ -2732,7 +2869,7 @@ impl Interp {
         use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let source = self.loop_source(&first.iter, f)?;
-        let frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        let frame = Self::new_frame(&comp.scope, self.capture(&comp.scope, f));
         let mut cursor = match source {
             LoopSource::SplitLines(text) => Cursor::SplitLines(text),
             LoopSource::Iterable(iterable)
@@ -2748,18 +2885,19 @@ impl Interp {
         {
             return Ok(Generated::Answer(answer));
         }
-        let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
-        Ok(Generated::Items(Self::make_iter(Iter::Gen(Box::new(state)))))
+        Ok(Generated::State(GenState { comp: comp.clone(), frame, stack: smallvec![cursor] }))
     }
 
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
         if comp.kind == CompKind::Gen {
-            let (Generated::Items(value) | Generated::Answer(value)) = self.generator(comp, f, None)?;
-            return Ok(value);
+            return Ok(match self.generator(comp, f, None)? {
+                Generated::State(state) => Self::make_iter(Iter::Gen(Box::new(state))),
+                Generated::Answer(value) => value,
+            });
         }
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let iterable = self.eval(&first.iter, f)?;
-        let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        let mut frame = Self::new_frame(&comp.scope, self.capture(&comp.scope, f));
         frame.inlined = Some(comp.clone());
         if let [clause] = comp.fors.as_slice() {
             if comp.kind == CompKind::List
@@ -2850,89 +2988,83 @@ impl Interp {
         }
     }
 
-    fn with_generator<T>(source: &Value, consume: impl FnOnce(&Comp, &Cursor) -> Option<T>) -> Option<T> {
+    /// Lets `consume` use up a generator that nothing else refers to, or leave it as it is.
+    pub(super) fn with_generator<T>(source: &Value, consume: impl FnOnce(&GenState) -> Option<T>) -> Option<T> {
         let Value::Iter(cell) = source else { return None };
         if Rc::strong_count(cell) != 1 {
             return None;
         }
         let mut iter = cell.try_borrow_mut().ok()?;
-        let Iter::Gen(generator) = &mut *iter else { return None };
-        let [cursor] = generator.stack.as_slice() else { return None };
-        let result = consume(&generator.comp, cursor)?;
+        let Iter::Gen(generator) = &*iter else { return None };
+        let result = consume(generator)?;
         *iter = Iter::GenDone;
         Some(result)
     }
 
     /// Sum a pure integer projection over a private range, with k counting from zero.
-    pub(super) fn sum_range_projection(source: &Value, initial: i64) -> Option<R<Value>> {
-        Self::with_generator(source, |comp, cursor| {
-            let Cursor::Simple(Iter::Range(start, end, step)) = *cursor else { return None };
-            let [clause] = comp.fors.as_slice() else { return None };
-            let Expr::Name(target) = &clause.target else { return None };
-            if !clause.ifs.is_empty() || !matches!(target.var.get(), Var::Local(_)) {
-                return None;
-            }
-            let [a, b, c] = quadratic(&comp.elt, target.var.get(), [i128::from(start), i128::from(step), 0])?;
-            let n = range_len(start, end, step);
-            // Sum a + b*k + c*k² for 0 <= k < n. Factor out n/6 to keep division exact.
-            let slope = b.checked_mul(3)?.checked_add(c.checked_mul(n.checked_mul(2)?.checked_sub(1)?)?)?;
-            let scaled = a.checked_mul(6)?.checked_add(slope.checked_mul(n.checked_sub(1)?)?)?;
-            let total = scaled.checked_mul(n)?.checked_div(6)?.checked_add(i128::from(initial))?;
-            Some(i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n))))
-        })
+    pub(super) fn sum_range_projection(source: &GenState, initial: i64) -> Option<R<Value>> {
+        let [Cursor::Simple(Iter::Range(start, end, step))] = *source.stack.as_slice() else { return None };
+        let [clause] = source.comp.fors.as_slice() else { return None };
+        let Expr::Name(target) = &clause.target else { return None };
+        if !clause.ifs.is_empty() || !matches!(target.var.get(), Var::Local(_)) {
+            return None;
+        }
+        let [a, b, c] = quadratic(&source.comp.elt, target.var.get(), [i128::from(start), i128::from(step), 0])?;
+        let n = range_len(start, end, step);
+        // Sum a + b*k + c*k² for 0 <= k < n. Factor out n/6 to keep division exact.
+        let slope = b.checked_mul(3)?.checked_add(c.checked_mul(n.checked_mul(2)?.checked_sub(1)?)?)?;
+        let scaled = a.checked_mul(6)?.checked_add(slope.checked_mul(n.checked_sub(1)?)?)?;
+        let total = scaled.checked_mul(n)?.checked_div(6)?.checked_add(i128::from(initial))?;
+        Some(i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n))))
     }
 
     /// Reduce a constant integer projection over strings without making a Python object per match.
-    pub(super) fn sum_string_matches(&mut self, source: &Value, initial: i64) -> Option<R<Value>> {
-        Self::with_generator(source, |comp, items| {
-            let [clause] = comp.fors.as_slice() else { return None };
-            let Expr::Const(Value::Int(increment)) = &comp.elt else { return None };
-            let [condition] = clause.ifs.as_slice() else { return None };
-            let count = with_string_filter(&clause.target, condition, |test| count_strings(items, test))?;
-            // A file may have been consumed. Propagate read failures and promote
-            // the result instead of ever retrying an exhausted iterator.
-            Some(self.in_generator(comp.lines, |_| count).and_then(|count| {
-                let count = i128::try_from(count).map_err(|_| integer_overflow())?;
-                // An i64 times a count of at most 64 bits plus an i64 fits i128.
-                let total = i128::from(*increment).wrapping_mul(count).wrapping_add(i128::from(initial));
-                i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n)))
-            }))
-        })
+    pub(super) fn sum_string_matches(&mut self, source: &GenState, initial: i64) -> Option<R<Value>> {
+        let ([clause], [items]) = (source.comp.fors.as_slice(), source.stack.as_slice()) else { return None };
+        let Expr::Const(Value::Int(increment)) = &source.comp.elt else { return None };
+        let [condition] = clause.ifs.as_slice() else { return None };
+        let count = with_string_filter(&clause.target, condition, |test| count_strings(items, test))?;
+        // A file may have been consumed. Propagate read failures and promote
+        // the result instead of ever retrying an exhausted iterator.
+        Some(self.in_generator(source.comp.lines, |_| count).and_then(|count| {
+            let count = i128::try_from(count).map_err(|_| integer_overflow())?;
+            // An i64 times a count of at most 64 bits plus an i64 fits i128.
+            let total = i128::from(*increment).wrapping_mul(count).wrapping_add(i128::from(initial));
+            i64::try_from(total).map_or_else(|_| super::bigint::narrow(total.into()), |n| Ok(Value::Int(n)))
+        }))
     }
 
     /// Project numeric fields from dictionary rows, preserving the sum builtin's numeric reduction.
     pub(super) fn sum_row_fields(
-        source: &Value,
+        source: &GenState,
         reduce: impl FnOnce(&mut dyn Iterator<Item = R<Value>>) -> R<Value>,
     ) -> Option<Value> {
-        Self::with_generator(source, |comp, cursor| {
-            let Cursor::Simple(Iter::List(items, 0)) = cursor else { return None };
-            let items = items.borrow();
-            let [clause] = comp.fors.as_slice() else { return None };
-            let Expr::Name(target) = &clause.target else { return None };
-            let (key, name) = row_field(&comp.elt, target)?;
-            let filter = match clause.ifs.as_slice() {
-                [] => None,
-                [condition] => Some(row_field(condition, target)?),
-                _ => return None,
-            };
-            let mut values = items.iter().filter_map(|item| {
-                let Value::Dict(row) = item else { return Some(unsupported("non-dictionary row")) };
-                let row = row.borrow();
-                if let Some((key, name)) = &filter {
-                    match dict_field(&row.map, key, name) {
-                        Some(Value::Bool(true)) => {}
-                        Some(Value::Bool(false)) => return None,
-                        _ => return Some(unsupported("non-boolean row filter")),
-                    }
+        let [Cursor::Simple(Iter::List(items, 0))] = source.stack.as_slice() else { return None };
+        let items = items.borrow();
+        let [clause] = source.comp.fors.as_slice() else { return None };
+        let Expr::Name(target) = &clause.target else { return None };
+        let (key, name) = row_field(&source.comp.elt, target)?;
+        let filter = match clause.ifs.as_slice() {
+            [] => None,
+            [condition] => Some(row_field(condition, target)?),
+            _ => return None,
+        };
+        let mut values = items.iter().filter_map(|item| {
+            let Value::Dict(row) = item else { return Some(unsupported("non-dictionary row")) };
+            let row = row.borrow();
+            if let Some((key, name)) = &filter {
+                match dict_field(&row.map, key, name) {
+                    Some(Value::Bool(true)) => {}
+                    Some(Value::Bool(false)) => return None,
+                    _ => return Some(unsupported("non-boolean row filter")),
                 }
-                Some(match dict_field(&row.map, &key, name) {
-                    Some(n @ (Value::Int(_) | Value::Bool(_) | Value::Float(_))) => Ok(n.clone()),
-                    _ => unsupported("non-numeric row field"),
-                })
-            });
-            reduce(&mut values).ok()
-        })
+            }
+            Some(match dict_field(&row.map, &key, name) {
+                Some(n @ (Value::Int(_) | Value::Bool(_) | Value::Float(_))) => Ok(n.clone()),
+                _ => unsupported("non-numeric row field"),
+            })
+        });
+        reduce(&mut values).ok()
     }
 
     fn materialize_comp(
@@ -2995,7 +3127,7 @@ impl Interp {
     }
 
     /// The next item of a generator expression, which runs in a frame of its own as in `CPython`.
-    fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
+    pub(super) fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
         self.in_generator(g.comp.lines, |this| {
             if let [clause] = g.comp.fors.as_slice()
                 && let Some(cursor) = g.stack.first_mut()
@@ -3759,7 +3891,7 @@ impl Interp {
 
     pub fn contains(&mut self, container: &Value, item: &Value) -> R<bool> {
         if let Value::Instance(_) = container {
-            if let Some(r) = super::classes::call_special(self, container, "__contains__", vec![item.clone()])? {
+            if let Some(r) = super::classes::call_special(self, container, "__contains__", [item.clone()])? {
                 return self.truthy(&r);
             }
             if !super::classes::has_special(container, "__iter__")
@@ -3880,7 +4012,7 @@ impl Interp {
     pub fn get_item(&mut self, obj: &Value, index: &Value) -> R<Value> {
         feedback!("subscript {} {}", shape!(obj), shape!(index));
         if let Value::Instance(_) = obj {
-            return super::classes::call_special(self, obj, "__getitem__", vec![index.clone()])?
+            return super::classes::call_special(self, obj, "__getitem__", [index.clone()])?
                 .ok_or_else(|| Self::type_error(format!("'{}' object is not subscriptable", obj.type_name())));
         }
         if let Value::Class(_) = obj {
@@ -4017,7 +4149,7 @@ impl Interp {
 
     pub fn set_item(&mut self, obj: &Value, index: Value, value: Value) -> R<()> {
         if let Value::Instance(_) = obj {
-            return match super::classes::call_special(self, obj, "__setitem__", vec![index, value])? {
+            return match super::classes::call_special(self, obj, "__setitem__", [index, value])? {
                 Some(_) => Ok(()),
                 None => Err(Self::type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
             };
@@ -4258,6 +4390,15 @@ fn dict_field<'a>(map: &'a Map, key: &StrKey<'_>, name: &Name) -> Option<&'a Val
     Some(value)
 }
 
+/// The first argument of the running function, as `super()` finds it.
+fn first_argument(f: &Frame) -> Option<Value> {
+    match f.slots.first() {
+        Some(Value::Cell(cell)) => Some(cell.borrow().clone()),
+        Some(Value::Undef) | None => None,
+        Some(value) => Some(value.clone()),
+    }
+}
+
 fn slot_index(index: u32) -> usize {
     usize::try_from(index).unwrap_or(usize::MAX)
 }
@@ -4268,21 +4409,30 @@ fn put_slot(frame: &mut Frame, index: usize, value: Value) {
     }
 }
 
-fn slot_is_bound(slot: &Value) -> bool {
-    match slot {
-        Value::Cell(cell) => !matches!(*cell.borrow(), Value::Undef),
-        other => !matches!(other, Value::Undef),
+/// Whether these arguments, after `bound` others, can be evaluated straight into the frame of a
+/// call: positional ones, then keywords, that together are just what the function takes.
+fn fits(func: &Function, args: &[Arg], bound: usize) -> bool {
+    let def = &func.def;
+    let given = args.iter().take_while(|arg| matches!(arg, Arg::Pos(_))).count();
+    let positional = given.saturating_add(bound);
+    if given == args.len() && positional == def.positional && positional == def.params.len() {
+        return true;
     }
-}
-
-/// Whether a call with these arguments, after `bound` others, fills every parameter in order.
-fn takes_exactly(def: &FuncDef, args: &[Arg], bound: usize) -> bool {
-    let count = args.len().saturating_add(bound);
-    count == def.positional
-        && count == def.params.len()
-        && def.vararg.is_none()
-        && def.kwarg.is_none()
-        && args.iter().all(|arg| matches!(arg, Arg::Pos(_)))
+    if positional > def.positional && def.vararg.is_none() || def.params.len() > 64 {
+        return false;
+    }
+    let mut named = 0u64;
+    for arg in args.iter().skip(given) {
+        let Arg::Kw(name, _) = arg else { return false };
+        match def.parameter(name) {
+            Some(index) if index < positional || named & (1 << index) != 0 => return false,
+            Some(index) => named |= 1 << index,
+            None if def.kwarg.is_none() => return false,
+            None => {}
+        }
+    }
+    let mut rest = func.defaults.iter().enumerate().skip(positional);
+    rest.all(|(index, default)| default.is_some() || named & (1 << index) != 0)
 }
 
 /// Whether the function is only `return something[...]`, which `call_one` may have a shortcut for.
@@ -4741,15 +4891,31 @@ fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
-fn slice_items<T: Clone>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
+fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
     let indices = slice_indices(items.len(), lo, hi, step);
     if step == 1
         && let Ok(range) = contiguous_slice(indices.0, indices.1)
         && let Some(slice) = items.get(range)
     {
-        return slice.to_vec();
+        return T::copies(slice);
     }
     slice_positions(indices).filter_map(|pos| items.get(pos).cloned()).collect()
+}
+
+/// Elements of sequences, which are mostly copied in bulk.
+trait Copies: Clone {
+    fn copies(items: &[Self]) -> Vec<Self> {
+        items.to_vec()
+    }
+}
+
+impl Copies for u8 {}
+impl Copies for char {}
+impl Copies for Value {
+    fn copies(items: &[Self]) -> Vec<Self> {
+        // Numbers need no call.
+        items.iter().map(|item| if let Self::Int(n) = item { Self::Int(*n) } else { item.clone() }).collect()
+    }
 }
 
 pub fn split_lines_keep(text: &str) -> Vec<String> {

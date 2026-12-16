@@ -2,13 +2,13 @@
 //! exceptions subclasses, `super()`, and dataclasses.
 
 use super::ast::{BinOp, ClassDef, CmpOp};
-use super::attrs::{AttrMap, AttrName};
+use super::attrs::{AttrMap, AttrName, Found, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
 use super::objects::Obj;
 use super::value::{
-    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Hasher64, Instance, Key,
-    Map, TypeKind, Value, intern_type_name, repr_separator,
+    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Hasher64,
+    Instance, Key, Map, TypeKind, Value, intern_type_name, repr_separator,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -126,6 +126,8 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
         annotations: def.fields.clone(),
         dict: RefCell::new(dict),
         init: Cell::default(),
+        specials: [const { Cell::new(("", Found::NONE)) }; 4],
+        hidden_methods: Cell::new(false),
         instance_size: Cell::new(0),
         exc_base,
         dataclass: RefCell::new(None),
@@ -143,7 +145,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
 
 fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrMap> {
     // Execute the body in its own frame.
-    let closure = Interp::capture(&def.scope, enclosing);
+    let closure = interp.capture(&def.scope, enclosing);
     let mut frame = Interp::new_frame(&def.scope, closure);
     interp.stack.push((def.name.clone(), 0));
     let flow = interp.block(&def.body, &mut frame);
@@ -203,10 +205,7 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
         }
         return Ok(receiver);
     }
-    let instance = Rc::new(Instance {
-        class: class.clone(),
-        dict: RefCell::new(AttrMap::with_capacity(class.instance_size.get())),
-    });
+    let instance = blank_instance(class);
     let receiver = Value::Instance(instance.clone());
     if let Some(init) = init {
         run_init(interp, init, &receiver, args, kw)?;
@@ -219,6 +218,12 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
     Ok(receiver)
 }
 
+/// An instance before its `__init__` runs.
+pub fn blank_instance(class: &Rc<ClassObj>) -> Rc<Instance> {
+    let dict = RefCell::new(AttrMap::with_capacity(class.instance_size.get()));
+    Rc::new(Instance { class: class.clone(), dict })
+}
+
 fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
     let result = if let Value::Func(func) = init {
         interp.invoke(&func, Some(receiver.clone()), args, kw)?
@@ -228,6 +233,10 @@ fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>
         call_args.extend(args);
         interp.call(init, call_args, kw)?
     };
+    init_returned(&result)
+}
+
+pub fn init_returned(result: &Value) -> R<()> {
     if matches!(result, Value::None) {
         Ok(())
     } else {
@@ -244,7 +253,7 @@ fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: 
             (Obj::StaticMethod(f), _) => f.clone(),
             (Obj::ClassMethod(f), _) => f.clone().bound_to(&Value::Class(class.clone())),
             (Obj::Property(get, _), Some((interp, receiver))) => {
-                return interp.call(get.clone(), vec![receiver.clone()], Vec::new());
+                return interp.call_one(get.clone(), receiver.clone());
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
             _ => attr,
@@ -265,6 +274,11 @@ pub fn instance_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>,
 
 /// `instance_attr` for a name spelled out in the program.
 pub fn read_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, name: &AttrName) -> R<Value> {
+    if !inst.class.has_name(name)
+        && let Some(value) = inst.dict.borrow().get_hinted(name)
+    {
+        return Ok(value.clone());
+    }
     let class_attr = inst.class.lookup_name(name);
     if !is_property(class_attr.as_ref())
         && let Some(value) = inst.dict.borrow().get_hinted(name)
@@ -272,6 +286,42 @@ pub fn read_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, nam
         return Ok(value.clone());
     }
     inherited_attr(interp, receiver, inst, &name.id, class_attr)
+}
+
+/// The function that calling `receiver.name(...)` runs and what it gets as its first argument,
+/// where neither takes running code to find out: a plain, static or class method. Otherwise
+/// gives `receiver` back.
+pub fn method(receiver: Value, name: &AttrName) -> Result<(Rc<Function>, Option<Value>), Value> {
+    let class = match &receiver {
+        Value::Instance(inst) => &inst.class,
+        Value::Class(class) if !name.special || &*name.id == "__init__" => class,
+        _ => return Err(receiver),
+    };
+    match (class.lookup_name(name), &receiver) {
+        (Some(Value::Func(function)), Value::Instance(inst)) if !inst.hides(name) => Ok((function, Some(receiver))),
+        (Some(Value::Func(function)), Value::Class(_)) => Ok((function, None)),
+        (Some(Value::Obj(_)), Value::Instance(inst)) if inst.owns(name) => Err(receiver),
+        (Some(Value::Obj(obj)), _) => match &*obj {
+            Obj::StaticMethod(Value::Func(function)) => Ok((function.clone(), None)),
+            Obj::ClassMethod(Value::Func(function)) => Ok((function.clone(), Some(Value::Class(class.clone())))),
+            _ => Err(receiver),
+        },
+        _ => Err(receiver),
+    }
+}
+
+/// `method` for `super().name(...)` in a method that `owner` defines.
+pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> Option<Rc<Function>> {
+    let class = match receiver {
+        Value::Instance(inst) => &inst.class,
+        Value::Exc(exc) => exc.class.as_ref()?,
+        _ => return None,
+    };
+    let mut chain = std::iter::once(class).chain(&class.mro).skip_while(|base| !Rc::ptr_eq(base, owner)).skip(1);
+    match chain.find_map(|base| base.dict.borrow().get_named(name).cloned())? {
+        Value::Func(function) => Some(function),
+        _ => None,
+    }
 }
 
 /// Properties go ahead of an instance's own attributes.
@@ -350,22 +400,26 @@ pub fn set_instance_attr(
     if is_property(class_attr.as_ref()) || is_special(name) {
         return set_unusual_attr(interp, inst, receiver, name, value, class_attr.as_ref());
     }
-    inst.dict.borrow_mut().insert(name, value);
+    if matches!(class_attr, Some(Value::Func(_))) {
+        inst.class.hidden_methods.set(true);
+    }
+    inst.dict.borrow_mut().insert(&intern(name), value);
     Ok(())
 }
 
 /// `set_instance_attr` for a name spelled out in the program.
 pub fn write_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &AttrName, value: Value) -> R<()> {
-    let class_attr = inst.class.lookup_name(name);
-    if is_property(class_attr.as_ref()) || is_special(&name.id) {
-        return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
+    if name.special || inst.class.has_name(name) {
+        let class_attr = inst.class.lookup_name(name);
+        if name.special || is_property(class_attr.as_ref()) {
+            return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
+        }
+        if matches!(class_attr, Some(Value::Func(_))) {
+            inst.class.hidden_methods.set(true);
+        }
     }
     inst.dict.borrow_mut().insert_hinted(name, value);
     Ok(())
-}
-
-fn is_special(name: &str) -> bool {
-    name.starts_with("__") && name.ends_with("__")
 }
 
 fn set_unusual_attr(
@@ -397,7 +451,7 @@ pub fn set_class_attr(class: &Rc<ClassObj>, name: &Rc<str>, value: Value) -> R<(
         return unsupported(format!("assigning class attribute {name}"));
     }
     set_owner(&value, &Rc::downgrade(class));
-    class.set(name, value);
+    class.set(&intern(name), value);
     Ok(())
 }
 
@@ -495,27 +549,35 @@ pub fn call_base_method(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
 
 // ------------------------------------------------------------------ special methods
 
-fn special_method<'a>(receiver: &'a Value, name: &str) -> Option<(&'a Rc<ClassObj>, Value)> {
+fn special_method<'a>(receiver: &'a Value, name: &'static str) -> Option<(&'a Rc<ClassObj>, Value)> {
     let class = match receiver {
         Value::Instance(inst) => &inst.class,
         Value::Exc(exc) => exc.class.as_ref()?,
         _ => return None,
     };
-    Some((class, class.lookup(name)?))
+    Some((class, class.lookup_special(name)?))
 }
 
 /// Call a special method defined by the receiver's user class. `None` if not defined.
-pub fn call_special(interp: &mut Interp, receiver: &Value, name: &str, args: Vec<Value>) -> R<Option<Value>> {
+pub fn call_special(
+    interp: &mut Interp,
+    receiver: &Value,
+    name: &'static str,
+    args: impl IntoIterator<Item = Value>,
+) -> R<Option<Value>> {
     let Some((class, method)) = special_method(receiver, name) else { return Ok(None) };
+    if let Value::Func(function) = &method {
+        return interp.invoke(function, Some(receiver.clone()), args, Vec::new()).map(Some);
+    }
     let callee = bind_descriptor(method, Some((interp, receiver)), class)?;
-    interp.call(callee, args, Vec::new()).map(Some)
+    interp.call(callee, args.into_iter().collect(), Vec::new()).map(Some)
 }
 
-pub fn has_special(receiver: &Value, name: &str) -> bool {
+pub fn has_special(receiver: &Value, name: &'static str) -> bool {
     special_method(receiver, name).is_some()
 }
 
-fn special_string(interp: &mut Interp, value: &Value, name: &str) -> R<Option<String>> {
+fn special_string(interp: &mut Interp, value: &Value, name: &'static str) -> R<Option<String>> {
     match call_special(interp, value, name, Vec::new())? {
         None => Ok(None),
         Some(Value::Str(text)) => Ok(Some(text.to_string())),
@@ -679,13 +741,13 @@ pub fn is_user(v: &Value) -> bool {
 
 pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     let (forward, reflected, symbol) = binop_names(op);
-    if let Some(result) = call_special(interp, &a, forward, vec![b.clone()])?
+    if let Some(result) = call_special(interp, &a, forward, [b.clone()])?
         && !is_not_implemented(&result)
     {
         return Ok(result);
     }
     if !same_class(&a, &b)
-        && let Some(result) = call_special(interp, &b, reflected, vec![a.clone()])?
+        && let Some(result) = call_special(interp, &b, reflected, [a.clone()])?
         && !is_not_implemented(&result)
     {
         return Ok(result);
@@ -724,12 +786,11 @@ const fn comparison(op: CmpOp) -> (CmpOp, &'static str, &'static str) {
 /// One direction of a rich comparison, including generated dataclass methods.
 fn try_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Option<Value>> {
     let (_, name, _) = comparison(op);
-    if has_special(a, name) {
-        return call_special(interp, a, name, vec![b.clone()]);
+    if let Some(result) = call_special(interp, a, name, [b.clone()])? {
+        return Ok(Some(result));
     }
     if op == CmpOp::Ne
-        && has_special(a, "__eq__")
-        && let Some(eq) = call_special(interp, a, "__eq__", vec![b.clone()])?
+        && let Some(eq) = call_special(interp, a, "__eq__", [b.clone()])?
     {
         if is_not_implemented(&eq) {
             return Ok(Some(eq));
@@ -885,6 +946,9 @@ pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> 
             ));
         }
         seen_default |= has_default;
+    }
+    if fields.iter().any(|field| matches!(class.lookup(&field.name), Some(Value::Func(_)))) {
+        class.hidden_methods.set(true);
     }
     let own = |name: &str| class.dict.borrow().contains_key(name);
     let info =

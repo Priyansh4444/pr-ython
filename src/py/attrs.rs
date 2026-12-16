@@ -1,14 +1,32 @@
 //! Attribute storage for classes and instances, and the caches that find attributes in it.
 //!
 //! Nearly every object has a handful of attributes, read through names the program spells out.
-//! Within a source file, repeated identifiers share storage. Hints can compare pointers on a
-//! hit, while the general lookup also accepts names built at runtime or in another file.
+//! Equal names that came through `intern` share storage, which those of the program and of every
+//! attribute here did: such names are compared by pointer alone. Only names built at runtime to
+//! read an attribute are compared as text.
 
-use super::value::{ClassObj, Hasher64, Value};
+use super::value::{ClassObj, Hasher64, Instance, Value};
 use indexmap::IndexSet;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+thread_local! {
+    static NAMES: RefCell<HashSet<Rc<str>, Hasher64>> = RefCell::default();
+}
+
+/// The one copy of `name` that the program and all attributes share.
+pub fn intern(name: &str) -> Rc<str> {
+    NAMES.with_borrow_mut(|names| {
+        if let Some(name) = names.get(name) {
+            return name.clone();
+        }
+        let name: Rc<str> = Rc::from(name);
+        names.insert(name.clone());
+        name
+    })
+}
 
 /// Beyond this many attributes a hash index finds them.
 const SCANNED: usize = 16;
@@ -42,6 +60,18 @@ impl AttrMap {
         self.at(self.position(name)?)
     }
 
+    /// `position` for a name the program spells out.
+    fn place(&self, name: &AttrName) -> Option<usize> {
+        if let Some(index) = &self.index {
+            return index.get_index_of(&name.id);
+        }
+        self.keys().position(|key| Rc::ptr_eq(key, &name.id))
+    }
+
+    pub fn get_named(&self, name: &AttrName) -> Option<&Value> {
+        self.at(self.place(name)?)
+    }
+
     fn at(&self, position: usize) -> Option<&Value> {
         self.entries.get(position).map(|(_, value)| value)
     }
@@ -50,8 +80,13 @@ impl AttrMap {
         self.position(name).is_some()
     }
 
+    /// Assigns an attribute, whose name must come from `intern`.
     pub fn insert(&mut self, name: &Rc<str>, value: Value) -> usize {
-        if let Some(position) = self.position(name)
+        self.put(self.position(name), name, value)
+    }
+
+    fn put(&mut self, position: Option<usize>, name: &Rc<str>, value: Value) -> usize {
+        if let Some(position) = position
             && let Some((_, slot)) = self.entries.get_mut(position)
         {
             *slot = value;
@@ -94,11 +129,11 @@ impl AttrMap {
     /// Like `get`, trying the place `name` had in the last object this expression read.
     pub fn get_hinted(&self, name: &AttrName) -> Option<&Value> {
         if let Some((key, value)) = self.entries.get(name.place.get())
-            && name.matches(key)
+            && Rc::ptr_eq(key, &name.id)
         {
             return Some(value);
         }
-        let position = self.position(&name.id)?;
+        let position = self.place(name)?;
         name.place.set(position);
         self.at(position)
     }
@@ -106,12 +141,12 @@ impl AttrMap {
     /// Like `insert`, trying the place `name` had in the last object this expression wrote.
     pub fn insert_hinted(&mut self, name: &AttrName, value: Value) {
         if let Some((key, slot)) = self.entries.get_mut(name.place.get())
-            && name.matches(key)
+            && Rc::ptr_eq(key, &name.id)
         {
             *slot = value;
             return;
         }
-        name.place.set(self.insert(&name.id, value));
+        name.place.set(self.put(self.place(name), &name.id, value));
     }
 }
 
@@ -119,6 +154,9 @@ impl AttrMap {
 /// a name on a base can affect all its subclasses. Replacing a value moves nothing.
 static CLASS_IDS: AtomicU64 = AtomicU64::new(1);
 static SHAPES: AtomicU64 = AtomicU64::new(1);
+/// Whether a class may have gained a method after its definition. Instances made before that
+/// may have had an attribute of the same name already.
+static LATE_METHODS: AtomicBool = AtomicBool::new(false);
 
 pub fn next_class_id() -> u64 {
     CLASS_IDS.fetch_add(1, Ordering::Relaxed)
@@ -136,17 +174,36 @@ pub struct Found {
 #[derive(Debug)]
 pub struct AttrName {
     pub id: Rc<str>,
+    /// Whether it looks like `__this__`.
+    pub special: bool,
     found: Cell<Found>,
     place: Cell<usize>,
 }
 
+impl Found {
+    pub const NONE: Self = Self { class: 0, shape: 0, place: None };
+}
+
 impl AttrName {
-    fn matches(&self, key: &Rc<str>) -> bool {
-        Rc::ptr_eq(key, &self.id) || key == &self.id
+    /// The name must come from `intern`.
+    pub fn new(id: Rc<str>) -> Self {
+        let special = is_special(&id);
+        Self { id, special, found: Cell::default(), place: Cell::new(0) }
+    }
+}
+
+pub fn is_special(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
+impl Instance {
+    /// Whether an attribute of the instance hides the method `name` of its class.
+    pub fn hides(&self, name: &AttrName) -> bool {
+        (self.class.hidden_methods.get() || LATE_METHODS.load(Ordering::Relaxed)) && self.owns(name)
     }
 
-    pub const fn new(id: Rc<str>) -> Self {
-        Self { id, found: Cell::new(Found { class: 0, shape: 0, place: None }), place: Cell::new(0) }
+    pub fn owns(&self, name: &AttrName) -> bool {
+        self.dict.borrow().place(name).is_some()
     }
 }
 
@@ -174,27 +231,50 @@ impl ClassObj {
 
     /// `lookup` through a cache.
     pub fn lookup_cached(&self, name: &str, cache: &Cell<Found>) -> Option<Value> {
+        let (class, attribute) = self.find_cached(name, cache)?;
+        self.found_at(usize::try_from(class).ok()?, usize::try_from(attribute).ok()?)
+    }
+
+    fn find_cached(&self, name: &str, cache: &Cell<Found>) -> Option<(u32, u32)> {
         let found = cache.get();
         let shape = SHAPES.load(Ordering::Relaxed);
-        let place = if found.class == self.id && found.shape == shape {
-            found.place
-        } else {
-            let place = match self.find(name) {
-                None => None,
-                Some((class, attribute)) => Some((u32::try_from(class).ok()?, u32::try_from(attribute).ok()?)),
-            };
-            cache.set(Found { class: self.id, shape, place });
-            place
+        if found.class == self.id && found.shape == shape {
+            return found.place;
+        }
+        let place = match self.find(name) {
+            None => None,
+            Some((class, attribute)) => Some((u32::try_from(class).ok()?, u32::try_from(attribute).ok()?)),
         };
-        let (class, attribute) = place?;
-        self.found_at(usize::try_from(class).ok()?, usize::try_from(attribute).ok()?)
+        cache.set(Found { class: self.id, shape, place });
+        place
     }
 
     pub fn lookup_name(&self, name: &AttrName) -> Option<Value> {
         self.lookup_cached(&name.id, &name.found)
     }
 
+    /// Whether the class or one of its bases has the attribute.
+    pub fn has_name(&self, name: &AttrName) -> bool {
+        self.find_cached(&name.id, &name.found).is_some()
+    }
+
+    /// Looks up a special method the interpreter itself calls.
+    pub fn lookup_special(&self, name: &'static str) -> Option<Value> {
+        let letter = name.as_bytes().get(2).copied().map_or(0, usize::from);
+        let Some(cache) = self.specials.get(name.len().wrapping_add(letter) & 3) else {
+            return self.lookup(name);
+        };
+        let (cached, found) = cache.get();
+        let found = Cell::new(if std::ptr::eq(cached, name) { found } else { Found::NONE });
+        let method = self.lookup_cached(name, &found);
+        cache.set((name, found.get()));
+        method
+    }
+
     pub fn set(&self, name: &Rc<str>, value: Value) {
+        if matches!(value, Value::Func(_)) {
+            LATE_METHODS.store(true, Ordering::Relaxed);
+        }
         let mut dict = self.dict.borrow_mut();
         let before = dict.len();
         dict.insert(name, value);
@@ -204,6 +284,8 @@ impl ClassObj {
     }
 
     pub fn remove(&self, name: &str) {
+        // A method of a base may come into view.
+        LATE_METHODS.store(true, Ordering::Relaxed);
         self.dict.borrow_mut().remove(name);
         SHAPES.fetch_add(1, Ordering::Relaxed);
     }

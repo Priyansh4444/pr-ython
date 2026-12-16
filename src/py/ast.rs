@@ -123,6 +123,8 @@ pub struct ScopeInfo {
     pub cells: RefCell<Vec<u32>>,
     /// Where each closure cell comes from in the defining scope.
     pub captures: RefCell<Vec<Var>>,
+    /// Whether it calls `super()`, so that its frames need the class that defines the method.
+    pub calls_super: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -144,6 +146,18 @@ pub struct FuncDef {
     /// The native tier's progress towards compiling it, or `u32::MAX` once that failed: functions
     /// are nearly always called with one signature, so one failure stops the attempts.
     pub native_calls: std::cell::Cell<u32>,
+}
+
+impl FuncDef {
+    /// Whether it has a `*args` or `**kwargs` parameter.
+    pub const fn collects(&self) -> bool {
+        self.vararg.is_some() || self.kwarg.is_some()
+    }
+
+    /// The index of the parameter `name`, which is also that of its slot.
+    pub fn parameter(&self, name: &Rc<str>) -> Option<usize> {
+        self.params.iter().position(|param| param.name.id == *name)
+    }
 }
 
 #[derive(Debug)]

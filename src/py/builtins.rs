@@ -1,7 +1,8 @@
 //! Builtin functions, constructors, and methods of the core types.
 
 use super::ast::{BinOp, CmpOp};
-use super::interp::{Ex, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
+use super::interp::{Ex, GenState, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
+use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
 use super::value::{
     Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
@@ -163,15 +164,12 @@ macro_rules! builtin_functions {
         }
 
         pub fn call_builtin($interp: &mut Interp, $name: &'static str, $args: Vec<Value>, $kw: Kw) -> R<Value> {
-            if $name.contains('.') {
-                return if $name.starts_with("BaseException.") || $name.starts_with("object.") {
-                    super::classes::call_base_method($name, $args, $kw)
-                } else {
-                    super::modules::call_module_function($interp, $name, $args, $kw)
-                };
-            }
             match $name {
                 $($($function)|+ => $body,)+
+                _ if $name.starts_with("BaseException.") || $name.starts_with("object.") => {
+                    super::classes::call_base_method($name, $args, $kw)
+                }
+                _ if $name.contains('.') => super::modules::call_module_function($interp, $name, $args, $kw),
                 _ => unsupported(format!("builtin {}", $name)),
             }
         }
@@ -738,10 +736,7 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         let total = count.checked_mul(endpoints).and_then(|sum| sum.checked_add(i128::from(*initial)));
         return py_int(total.ok_or_else(integer_overflow)?);
     }
-    if let Value::Int(initial) = &result
-        && let Some(total) =
-            Interp::sum_range_projection(source, *initial).or_else(|| interp.sum_string_matches(source, *initial))
-    {
+    if let Some(total) = Interp::with_generator(source, |items| sum_at_once(interp, items, &result)) {
         return total;
     }
     let numeric = match source {
@@ -756,14 +751,52 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         let mut items = interp.collect_unordered(source)?.into_iter();
         return sum_items(interp, result, true, |_| Ok(items.next()));
     }
-    if matches!(result, Value::Int(_) | Value::Float(_) | Value::Bool(_))
-        && let Some(total) =
-            Interp::sum_row_fields(source, |rows| sum_items(interp, result.clone(), false, |_| rows.next().transpose()))
-    {
-        return Ok(total);
-    }
     let mut items = interp.item_stream(source)?;
     sum_items(interp, result, false, |interp| items.next(interp))
+}
+
+/// The sum of a generator's items, for those that need not run to find it.
+fn sum_at_once(interp: &mut Interp, items: &GenState, start: &Value) -> Option<R<Value>> {
+    if let Value::Int(initial) = start
+        && let Some(total) =
+            Interp::sum_range_projection(items, *initial).or_else(|| interp.sum_string_matches(items, *initial))
+    {
+        return Some(total);
+    }
+    if !matches!(start, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
+        return None;
+    }
+    Interp::sum_row_fields(items, |rows| sum_items(interp, start.clone(), false, |_| rows.next().transpose())).map(Ok)
+}
+
+/// Calls a builtin whose only argument is a generator expression written in the call.
+pub fn reduce(interp: &mut Interp, builtin: Reducer, items: &mut GenState) -> R<Value> {
+    match builtin {
+        Reducer::Sum => {
+            let zero = Value::Int(0);
+            sum_at_once(interp, items, &zero)
+                .unwrap_or_else(|| sum_items(interp, zero, false, |interp| interp.gen_next(items)))
+        }
+        Reducer::Min | Reducer::Max => {
+            let (name, op) = if matches!(builtin, Reducer::Max) { ("max", CmpOp::Gt) } else { ("min", CmpOp::Lt) };
+            let mut best = None;
+            while let Some(item) = interp.gen_next(items)? {
+                if best.as_ref().map_or(Ok(true), |best| interp.compare(op, &item, best))? {
+                    best = Some(item);
+                }
+            }
+            best.ok_or_else(|| Interp::exc(ExcKind::ValueError, format!("{name}() iterable argument is empty")))
+        }
+        _ => {
+            let want = matches!(builtin, Reducer::Any);
+            while let Some(value) = interp.gen_next(items)? {
+                if interp.truthy(&value)? == want {
+                    return Ok(Value::Bool(want));
+                }
+            }
+            Ok(Value::Bool(!want))
+        }
+    }
 }
 
 /// No Python code can run while the list is borrowed. A guard failure leaves

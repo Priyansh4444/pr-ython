@@ -451,7 +451,7 @@ impl<'a> Resolver<'a> {
         let mut slot_names = vec![Rc::<str>::from(""); scope.names.len()];
         for (name, slot) in scope.names {
             let index = usize::try_from(slot).map_err(|_| "invalid class slot")?;
-            *slot_names.get_mut(index).ok_or("invalid class slot")? = name;
+            *slot_names.get_mut(index).ok_or("invalid class slot")? = super::attrs::intern(&name);
         }
         *def.slot_names.borrow_mut() = slot_names;
         Ok(())
@@ -659,6 +659,13 @@ impl<'a> Resolver<'a> {
                     && let [Arg::Pos(Expr::Const(super::value::Value::Str(module)))] = args.as_slice() =>
             {
                 self.imports.push(Import { module: module.clone(), member: None });
+            }
+            Expr::Call(func, args, _)
+                if args.is_empty() && matches!(&**func, Expr::Name(name) if &*name.id == "super") =>
+            {
+                if let Some(scope) = self.scopes.last() {
+                    scope.info.calls_super.set(true);
+                }
             }
             _ => {}
         }

@@ -1,7 +1,7 @@
 //! Tokenize Python source, including indentation, implicit line joining and string prefixes.
 
+use super::attrs::intern;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +146,6 @@ pub fn tokenize_with(source: &str, mut observe: impl FnMut(std::ops::Range<usize
         rest: source.strip_prefix('\u{feff}').unwrap_or(source),
         line: 1,
         tokens: Vec::new(),
-        names: HashSet::default(),
         indents: vec![0],
         depth: 0,
     };
@@ -158,7 +157,6 @@ struct Lexer<'a> {
     rest: &'a str,
     line: u32,
     tokens: Vec<Token>,
-    names: HashSet<Rc<str>, super::value::Hasher64>,
     indents: Vec<usize>,
     depth: usize,
 }
@@ -311,14 +309,7 @@ impl<'a> Lexer<'a> {
         if is_prefix && matches!(self.peek(0), b'"' | b'\'') {
             return self.string(&word.to_ascii_lowercase());
         }
-        let name = if let Some(name) = self.names.get(word) {
-            name.clone()
-        } else {
-            let name: Rc<str> = Rc::from(word);
-            self.names.insert(name.clone());
-            name
-        };
-        self.tokens.push(Token { tok: Tok::Name(name), line: self.line, keyword: is_keyword(word) });
+        self.tokens.push(Token { tok: Tok::Name(intern(word)), line: self.line, keyword: is_keyword(word) });
         Ok(())
     }
 
