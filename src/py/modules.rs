@@ -174,6 +174,8 @@ stdlib! { interp;
         contains, getitem, not_, truth, concat,
     ],
     "textwrap" => [dedent, indent],
+    "gettext" => [gettext, ngettext],
+    "_colorize" => [can_colorize, get_theme, decolor],
     "string" => [capwords] {
         "ascii_letters" => Value::str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
         "ascii_lowercase" => Value::str("abcdefghijklmnopqrstuvwxyz"),
@@ -206,10 +208,24 @@ stdlib! { interp;
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
-    "difflib" => [unified_diff],
+    "difflib" => [unified_diff, get_close_matches],
     "struct" => [pack, unpack, unpack_from, iter_unpack, calcsize] {
         "error" => Value::ExcType(ExcKind::StructError),
     },
+}
+
+/// `gettext` without a catalog, which returns the messages as they are.
+fn gettext_function(interp: &Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    if !kw.is_empty() {
+        return unsupported("gettext keyword arguments");
+    }
+    interp.no_message_catalog()?;
+    if name == "gettext" {
+        let [message] = exact_args(args, name)?;
+        return Ok(message.clone());
+    }
+    let [one, many, count] = exact_args(args, name)?;
+    Ok(if matches!(count, Value::Int(1)) { one.clone() } else { many.clone() })
 }
 
 /// `__import__(name)` returns the top-level package, as `import a.b` binds `a`.
@@ -228,6 +244,11 @@ pub fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [V
     }
     arity(args, N, N, name)?;
     unsupported("invalid positional arguments")
+}
+
+/// Fails for a call with other arguments than the keywords already taken.
+pub fn no_kw_args(kw: &Kw, args: &[Value], name: &str) -> R<()> {
+    if kw.is_empty() && args.is_empty() { Ok(()) } else { unsupported(format!("{name}() with these arguments")) }
 }
 
 pub fn positional_or_keyword(args: &[Value], index: usize, kw: &mut Kw, name: &str) -> Option<Value> {
@@ -365,6 +386,8 @@ fn module_function(
         "dataclasses" => dataclasses_function(interp, func, args, kw),
         "operator" => operator_function(interp, func, args, &kw),
         "textwrap" => textwrap_function(interp, func, &args, kw),
+        "_colorize" => super::colorize::function(interp, func, &args, kw),
+        "gettext" => gettext_function(interp, func, &args, &kw),
         "string" => capwords(interp, &args, kw),
         "typing" if func == "cast" => {
             let [_, value] = exact_args(&args, func)?;

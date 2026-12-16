@@ -1031,6 +1031,9 @@ impl Interp {
             Var::Global(slot) => match self.globals.get(slot_index(slot)) {
                 Some(Value::Undef) => {
                     let builtin = self.builtins.get(slot_index(slot)).cloned().flatten();
+                    if builtin.is_none() && self.imports.in_library(self.line()) {
+                        return unsupported(format!("name '{}' in the library", name.id));
+                    }
                     return builtin
                         .ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)));
                 }
@@ -1589,8 +1592,12 @@ impl Interp {
                 let class = super::classes::define_class(self, def, f)?;
                 self.store(name, class, f);
             }
-            StmtKind::Import(names) => {
+            StmtKind::Import(names, lazy) => {
                 for (module, bound, full) in names {
+                    if *lazy && let Some(value) = self.import_lazily(module)? {
+                        self.store(bound, value, f);
+                        continue;
+                    }
                     let whole = self.import(module)?;
                     let value = match module.split_once('.') {
                         Some((head, _)) if !full => self.import(head)?,
@@ -2468,6 +2475,10 @@ impl Interp {
                     Subscript::Index(index) => Self::del_item(&obj, &index),
                     Subscript::Slice((lo, hi, step)) => Self::del_slice(&obj, lo, hi, step),
                 }
+            }
+            Expr::Attr(object, name) => {
+                let object = self.eval(object, f)?;
+                super::classes::delete_attr(&object, &name.id)
             }
             _ => unsupported("del target"),
         }
@@ -4198,6 +4209,8 @@ impl Interp {
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
             Value::Module(module) => self.module_repr(module),
             Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
+            // `argparse` makes one in case a function has no name.
+            other if address_repr(other) && self.imports.in_library(self.line()) => Ok(value.repr_string()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
@@ -5025,8 +5038,14 @@ impl Interp {
 
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {
         feedback!("attr {}.{name}", obj.type_name());
+        if super::attrs::is_snapshot(name) {
+            return super::classes::snapshot(obj);
+        }
         match obj {
-            Value::Module(m) => super::modules::module_attr(self, m, name),
+            Value::Module(m) => {
+                self.finish_lazy_import(m)?;
+                super::modules::module_attr(self, m, name)
+            }
             Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),
             Value::Class(class) => super::classes::class_attr(class, name),
             _ => super::builtins::get_attr(self, obj, name),

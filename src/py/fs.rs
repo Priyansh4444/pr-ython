@@ -1882,8 +1882,32 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
     }
 }
 
+/// `shutil.get_terminal_size()`, as an object with the two attributes.
+fn terminal_size(interp: &Interp) -> Value {
+    let Value::Dict(environ) = interp.environ() else { return Value::None };
+    let environ = environ.borrow();
+    let given = |name: &str| match environ.map.get(&super::value::StrKey(name)) {
+        Some(Value::Str(text)) => text.trim().parse::<i64>().ok().filter(|size| *size > 0),
+        _ => None,
+    };
+    let (mut columns, mut lines) = (given("COLUMNS"), given("LINES"));
+    if columns.is_none() || lines.is_none() {
+        // SAFETY: an all-zero winsize is valid, and the call writes no more than one.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            (libc::ioctl(1, libc::TIOCGWINSZ, &raw mut size) == 0).then_some(size)
+        };
+        let known = |size: Option<u16>| size.map(i64::from).filter(|size| *size > 0);
+        columns = columns.or_else(|| known(size.map(|size| size.ws_col)));
+        lines = lines.or_else(|| known(size.map(|size| size.ws_row)));
+    }
+    let size = [("columns", columns.unwrap_or(80)), ("lines", lines.unwrap_or(24))];
+    Value::Obj(Rc::new(Obj::Namespace(size.map(|(name, size)| (name.into(), Value::Int(size))).to_vec().into())))
+}
+
 pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
+        "get_terminal_size" if args.is_empty() && kw.is_empty() => Ok(terminal_size(interp)),
         "which" => {
             reject_kw(kw, name)?;
             which(interp, one_path(args, name)?)

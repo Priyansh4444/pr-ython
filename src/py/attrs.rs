@@ -46,6 +46,15 @@ pub fn label(name: &str) -> &'static str {
 const SCANNED: usize = 16;
 
 /// Attributes in the order they were first assigned.
+/// The attribute names the parser gives an object's `__dict__` and what `vars` returns where the
+/// program only looks at them for a moment.
+pub const DICT_SNAPSHOT: &str = "__dict__ for reading";
+pub const VARS_SNAPSHOT: &str = "vars for reading";
+
+pub fn is_snapshot(name: &str) -> bool {
+    matches!(name, DICT_SNAPSHOT | VARS_SNAPSHOT)
+}
+
 #[derive(Debug, Default)]
 pub struct AttrMap {
     entries: Vec<(Text, Value)>,

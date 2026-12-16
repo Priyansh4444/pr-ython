@@ -233,7 +233,8 @@ pub enum StmtKind {
     Def(Name, Rc<FuncDef>, Vec<Expr>),
     Class(Name, Rc<ClassDef>),
     /// Dotted module, bound name, and whether the binding is the full dotted module (`as`).
-    Import(Vec<(Text, Name, bool)>),
+    /// The last field says whether it is a `lazy import`.
+    Import(Vec<(Text, Name, bool)>, bool),
     /// Module, then (imported attribute, bound name).
     ImportFrom(Text, Vec<(Text, Name)>),
     Global(Vec<Text>),

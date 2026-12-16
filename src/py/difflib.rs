@@ -5,6 +5,7 @@ use super::builtins::{Kw, expect_int, take_kw};
 use super::interp::{Interp, Iter, R, unsupported};
 use super::shared::Text;
 use super::value::Value;
+use num_traits::AsPrimitive as _;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,7 +244,40 @@ fn lines(interp: &mut Interp, value: &Value) -> R<Vec<Text>> {
         .collect()
 }
 
+/// `get_close_matches` among strings.
+fn close_matches(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
+    let [Value::Str(word), candidates, rest @ ..] = args else { return unsupported("difflib.get_close_matches") };
+    let mut rest = rest.iter().cloned();
+    let limit = rest.next().or_else(|| take_kw(&mut kw, "n")).map_or(Ok(3), |n| expect_int(&n, "n"))?;
+    let cutoff = match rest.next().or_else(|| take_kw(&mut kw, "cutoff")) {
+        None => 0.6,
+        Some(Value::Float(cutoff)) if (0.0..=1.0).contains(&cutoff) => cutoff,
+        Some(_) => return unsupported("difflib.get_close_matches with this cutoff"),
+    };
+    let Some(limit) = usize::try_from(limit).ok().filter(|limit| *limit > 0 && rest.next().is_none() && kw.is_empty())
+    else {
+        return unsupported("difflib.get_close_matches with these arguments");
+    };
+    let letters = |text: &str| Vec::from_iter(text.chars().map(|letter| u32::from(letter).as_()));
+    let mut found = Vec::new();
+    for candidate in interp.collect_values(candidates)? {
+        let Value::Str(text) = candidate else { return unsupported("difflib.get_close_matches of other values") };
+        let matcher = Matcher::new(letters(&text), letters(word));
+        let length: f64 = add(matcher.a.len(), matcher.b.len()).as_();
+        let same: f64 = matcher.matching_blocks().iter().map(|(_, _, size)| size).sum::<usize>().as_();
+        let ratio = if length == 0.0 { 1.0 } else { 2.0 * same / length };
+        if ratio >= cutoff {
+            found.push((ratio, text));
+        }
+    }
+    found.sort_by(|(x, a), (y, b)| y.total_cmp(x).then_with(|| b.cmp(a)));
+    Ok(Value::list(found.into_iter().take(limit).map(|(_, text)| Value::Str(text)).collect()))
+}
+
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if name == "get_close_matches" {
+        return close_matches(interp, &args, kw);
+    }
     if name != "unified_diff" {
         return unsupported(format!("difflib.{name}"));
     }

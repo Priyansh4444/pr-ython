@@ -67,7 +67,7 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
             StmtKind::Expr(_)
                 | StmtKind::Assign(..)
                 | StmtKind::AugAssign(..)
-                | StmtKind::Import(_)
+                | StmtKind::Import(..)
                 | StmtKind::ImportFrom(..)
         )
     };

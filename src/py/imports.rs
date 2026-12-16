@@ -20,6 +20,14 @@ use std::time::SystemTime;
 /// an entry. Other uses could see that the list lacks the library's directories.
 pub const SEARCH_PATH: &str = "path for imports";
 
+/// Modules that run from the source in `CPython`'s own library.
+const LIBRARY: &[&str] = &["argparse", "textwrap"];
+
+/// Whether `name` runs from the source in `CPython`'s library.
+pub fn is_library_file(name: &str) -> bool {
+    LIBRARY.contains(&name)
+}
+
 /// The bits of a line number that are the line. Those above are the module, 0 for the program.
 const LINE_BITS: u32 = 20;
 const MODULE_LIMIT: usize = 1 << (32 - LINE_BITS);
@@ -33,6 +41,8 @@ pub fn place(line: u32) -> (Option<usize>, u32) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Loaded,
+    /// Imported with `lazy import` and not used yet.
+    Lazy,
     Running,
     Done,
 }
@@ -47,6 +57,8 @@ pub struct Imported {
     first: usize,
     state: State,
     stamp: (u64, Option<SystemTime>),
+    /// Whether it is part of `CPython`.
+    library: bool,
 }
 
 #[derive(Default)]
@@ -56,6 +68,13 @@ pub struct Imports {
     modules: Vec<Imported>,
     /// Modules that are not in the directories searched at the start of a program that adds more.
     pending: Vec<Text>,
+    /// The interpreter whose library is used, and its library directory once that is needed.
+    cpython: Option<PathBuf>,
+    library: std::cell::OnceCell<Option<PathBuf>>,
+    /// Whether there are no translations for `gettext`, once known.
+    untranslated: std::cell::Cell<bool>,
+    /// Whether the program has a `lazy import` of a Python file.
+    lazy: bool,
     /// Whether the program changes `sys.path`.
     extends: bool,
     /// Whether a module has code worth compiling.
@@ -67,6 +86,11 @@ impl Imports {
         self.modules.get(index)
     }
 
+    /// Whether `line` is in `CPython`'s library.
+    pub fn in_library(&self, line: u32) -> bool {
+        place(line).0.and_then(|index| self.get(index)).is_some_and(|module| module.library)
+    }
+
     /// The modules' code, and where their variables start.
     pub fn bodies(&self) -> impl Iterator<Item = (&Module, usize)> {
         self.modules.iter().map(|module| (&*module.body, module.first))
@@ -74,6 +98,10 @@ impl Imports {
 
     fn named(&self, name: &str) -> Option<usize> {
         self.modules.iter().position(|module| **module.name == *name)
+    }
+
+    fn library(&self) -> Option<&Path> {
+        self.library.get_or_init(|| super::library::directory(self.cpython.as_deref()?)).as_deref()
     }
 
     /// The directories searched before the library's, and whether others follow those.
@@ -128,7 +156,8 @@ fn stamp(file: &str) -> (u64, Option<SystemTime>) {
 
 impl Interp {
     /// Prepares the modules a program imports, or says why it cannot run natively.
-    pub fn prepare_imports(&mut self, program: &Resolved, search: Option<&Path>) -> R<()> {
+    pub fn prepare_imports(&mut self, program: &Resolved, search: Option<&Path>, cpython: Option<&Path>) -> R<()> {
+        self.imports.cpython = cpython.map(Path::to_path_buf);
         self.imports.extends = program.extends_path;
         if let Some(directory) = search {
             let Some(directory) = directory.to_str() else { return unsupported("the script directory's name") };
@@ -151,6 +180,10 @@ impl Interp {
                 if let Some(member) = &import.member
                     && !super::modules::has_attr(name, member)
                 {
+                    if is_library_file(name) {
+                        self.load_source(name, features)?;
+                        continue;
+                    }
                     return unsupported(format!("{name}.{member} is not provided natively"));
                 }
             } else if self.imports.named(name).is_none() {
@@ -163,10 +196,22 @@ impl Interp {
                 }
             }
         }
+        for name in &resolved.from_source {
+            self.load_source(name, features)?;
+        }
         if let Some(attribute) = &resolved.missing {
             return unsupported(format!("{attribute} is not provided natively"));
         }
         features.add(resolved);
+        Ok(())
+    }
+
+    /// Loads the source of a library module that is partly built in as well.
+    fn load_source(&mut self, name: &str, features: &mut Features) -> R<()> {
+        if self.imports.named(name).is_none() {
+            let Some(file) = self.find(name)? else { return unsupported(format!("the source of module {name}")) };
+            self.load_module(name, file, features)?;
+        }
         Ok(())
     }
 
@@ -200,6 +245,11 @@ impl Interp {
                 return Ok(Some(file));
             }
         }
+        if is_library_file(name)
+            && let Some(library) = self.imports.library().and_then(Path::to_str)
+        {
+            return Ok(Some(format!("{library}/{name}.py")));
+        }
         if more {
             return unsupported(format!("module {name} may be installed or in a directory searched last"));
         }
@@ -214,6 +264,7 @@ impl Interp {
             return unsupported("too many modules");
         };
         let stamp = stamp(&file);
+        let library = self.imports.library().is_some_and(|library| Path::new(&file).starts_with(library));
         let failed = |reason: String| Ex::Unsupported(format!("module {name}: {reason}"));
         let source = crate::read_source(Path::new(&file)).map_err(|error| failed(error.to_string()))?;
         if source.lines().count() >= 1 << LINE_BITS {
@@ -243,8 +294,14 @@ impl Interp {
             first,
             state: State::Loaded,
             stamp,
+            library,
         });
-        self.check(&resolved, features)?;
+        if library {
+            // What a library module needs beyond what pr-ython has is found when it is used.
+            features.has_classes = true;
+        } else {
+            self.check(&resolved, features)?;
+        }
         if resolved.has_jit_sites {
             self.imports.jit_sites = true;
         }
@@ -289,8 +346,16 @@ impl Interp {
             if self.imports.extends {
                 self.unshadowed(name)?;
             }
+            if is_library_file(name) && (self.imports.named(name).is_some() || self.imports.in_library(self.line())) {
+                // What is not built in comes from the source.
+                self.import_file(name)?;
+            }
             return Ok(Value::Module(module));
         }
+        self.import_file(name)
+    }
+
+    fn import_file(&mut self, name: &str) -> R<Value> {
         let index = match self.imports.named(name) {
             Some(index) => index,
             None => self.load_now(name)?,
@@ -299,10 +364,59 @@ impl Interp {
             Some(module) => (module.name, module.state),
             None => return unsupported(format!("import {name}")),
         };
-        if state == State::Loaded {
+        if matches!(state, State::Loaded | State::Lazy) {
             self.run_imported(index)?;
         }
         Ok(Value::Module(module))
+    }
+
+    /// `lazy import name` of a Python file, which runs when the program first uses it.
+    pub fn import_lazily(&mut self, name: &str) -> R<Option<Value>> {
+        if super::modules::module_static(name).is_some() {
+            return Ok(None);
+        }
+        let known = self.imports.named(name);
+        let index = if let Some(index) = known { index } else { self.load_now(name)? };
+        let Some(module) = self.imports.modules.get_mut(index) else { return Ok(None) };
+        if module.state == State::Loaded {
+            module.state = State::Lazy;
+            self.imports.lazy = true;
+        }
+        Ok(Some(Value::Module(module.name)))
+    }
+
+    /// Runs `module` if it was imported lazily and not used so far.
+    pub fn finish_lazy_import(&mut self, module: &str) -> R<()> {
+        if !self.imports.lazy || super::modules::module_static(module).is_some() {
+            return Ok(());
+        }
+        let state = self.imports.named(module).and_then(|index| self.imports.get(index)).map(|module| module.state);
+        if state == Some(State::Lazy) { self.import(module).map(|_| ()) } else { Ok(()) }
+    }
+
+    /// Fails if `gettext` may find translations. It looks in the installation's directory for the
+    /// languages the environment names.
+    pub fn no_message_catalog(&self) -> R<()> {
+        if self.imports.untranslated.get() {
+            return Ok(());
+        }
+        let Some(prefix) = self.imports.library().and_then(|library| library.parent()?.parent()) else {
+            return unsupported("the installation's translations");
+        };
+        let directory = prefix.join("share/locale");
+        let languages = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"].into_iter().filter_map(std::env::var_os);
+        for language in languages.filter_map(|languages| languages.into_string().ok()) {
+            for language in language.split(':').filter(|language| !language.is_empty()) {
+                let short = |end: char| language.split(end).next().unwrap_or(language);
+                for name in [language, short('.'), short('@'), short('_')] {
+                    if directory.join(name).join("LC_MESSAGES/messages.mo").exists() {
+                        return unsupported("messages translated by gettext");
+                    }
+                }
+            }
+        }
+        self.imports.untranslated.set(true);
+        Ok(())
     }
 
     fn run_imported(&mut self, index: usize) -> R<()> {
@@ -351,7 +465,11 @@ impl Interp {
     /// `module.name` of a module that is a Python file.
     pub fn imported_attr(&self, module: &str, name: &str) -> R<Value> {
         let Some(module) = self.imports.named(module).and_then(|index| self.imports.get(index)) else {
-            return unsupported(format!("{module}.{name}"));
+            return if self.imports.in_library(self.line()) {
+                library_attr(module, name)
+            } else {
+                unsupported(format!("{module}.{name}"))
+            };
         };
         match module.names.get(name).and_then(|slot| self.globals.get(*slot)) {
             Some(Value::Undef) | None if name.starts_with("__") => unsupported(format!("{}.{name}", module.name)),
@@ -395,6 +513,20 @@ impl Interp {
         };
         Ok(format!("<module '{}' from {}>", module.name, Value::str(&module.file).repr_string()))
     }
+}
+
+/// What only `CPython`'s own library may read, in the ways it does.
+fn library_attr(module: &str, name: &str) -> R<Value> {
+    Ok(match (module, name) {
+        ("sys", "modules") => {
+            let program = super::objects::Obj::Namespace(vec![("__spec__".into(), Value::None)].into());
+            let mut modules = super::value::Map::default();
+            modules.insert(super::value::Key(Value::str("__main__")), Value::Obj(Rc::new(program)));
+            Value::dict(modules)
+        }
+        ("shutil", "get_terminal_size") => Value::Builtin(&"shutil.get_terminal_size"),
+        _ => return unsupported(format!("{module}.{name}")),
+    })
 }
 
 /// The attribute names all modules loaded together use, of which any may define some.

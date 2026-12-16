@@ -23,6 +23,7 @@ mod bigint;
 mod bisect;
 mod builtins;
 mod classes;
+mod colorize;
 mod counter;
 mod csv;
 mod datetime;
@@ -120,7 +121,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
         {
             return None;
         }
-        if module != "sqlite3" && modules::module_static(module).is_none() {
+        if module != "sqlite3" && modules::module_static(module).is_none() && !imports::is_library_file(module) {
             return Some(module);
         }
         let tail = tail.trim_start_matches(space);
@@ -134,7 +135,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 /// Attribute and method names the runtime implements on any object.
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    "__cause__", "__class__", "__context__", "__func__", "__init__", "__module__", "__name__", "__next__",
+    "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__",
     "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor",
     "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length",
     "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close",
@@ -160,7 +161,7 @@ const ATTRS: &[&str] = &[
     "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "timeout", "timestamp", "title",
     "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes",
     "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink",
-    "update", "upper", "utc", "utcoffset", "value", "values", "weekday", "with_name", "with_stem", "with_suffix",
+    "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix",
     "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow",
     "writerows", "year", "zfill",
 ];
@@ -287,7 +288,8 @@ fn run_inner(request: Request) -> Outcome {
     };
     let mut interp = Interp::new(&resolved.globals, request.argv);
     let search = (!resolved.imports.is_empty()).then(|| imports::script_directory(&request.mode)).flatten();
-    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&resolved, search.as_deref()) {
+    let library = request.cpython.as_deref();
+    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&resolved, search.as_deref(), library) {
         return Outcome::Fallback(message);
     }
     if request.check_only {

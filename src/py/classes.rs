@@ -351,6 +351,41 @@ pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> 
     }
 }
 
+/// A copy of the `__dict__` of an object, for a program that looks at it once.
+pub fn snapshot(object: &Value) -> R<Value> {
+    let mut copy = super::value::Map::default();
+    match object {
+        Value::Instance(inst) => {
+            let attributes = inst.dict.borrow();
+            for (name, value) in attributes.keys().zip(attributes.values()) {
+                copy.insert(super::value::Key(Value::Str(name.clone())), value.clone());
+            }
+        }
+        Value::Obj(object) if let Obj::Namespace(fields) = &**object => {
+            for (name, value) in fields.borrow().iter() {
+                copy.insert(super::value::Key(Value::Str(name.clone())), value.clone());
+            }
+        }
+        _ => return unsupported(format!("__dict__ of {}", object.type_name())),
+    }
+    Ok(Value::dict(copy))
+}
+
+/// `del receiver.name` or `delattr`.
+pub fn delete_attr(object: &Value, name: &str) -> R<()> {
+    let Value::Instance(inst) = object else { return unsupported(format!("del on {}", object.type_name())) };
+    if is_special(name) || is_property(inst.class.lookup(name).as_ref()) {
+        return unsupported(format!("deleting {name}"));
+    }
+    let mut attributes = inst.dict.borrow_mut();
+    if attributes.get(name).is_none() {
+        let message = format!("'{}' object has no attribute '{name}'", inst.class.name);
+        return Err(Interp::exc(ExcKind::AttributeError, message));
+    }
+    attributes.remove(name);
+    Ok(())
+}
+
 /// Properties go ahead of an instance's own attributes.
 fn is_property(attr: Option<&Value>) -> bool {
     matches!(attr, Some(Value::Obj(obj)) if matches!(&**obj, Obj::Property(..)))
@@ -370,6 +405,7 @@ fn inherited_attr(
     match name {
         "__class__" => return Ok(Value::Class(inst.class.clone())),
         "__dict__" => return unsupported("instance __dict__"),
+        super::attrs::DICT_SNAPSHOT | super::attrs::VARS_SNAPSHOT => return snapshot(receiver),
         _ => {}
     }
     if let Some(getattr) = inst.class.lookup_special("__getattr__") {
@@ -659,6 +695,7 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
         return Ok(out);
     }
     match v {
+        Value::Instance(_) | Value::Bound(_) if interp.imports.in_library(interp.line()) => Ok(v.repr_string()),
         Value::Instance(_) => unsupported("default repr includes an address"),
         Value::Class(c) => c
             .qualname

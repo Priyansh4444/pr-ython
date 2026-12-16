@@ -2,7 +2,7 @@
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
 use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
-use super::imports::SEARCH_PATH;
+use super::imports::{SEARCH_PATH, is_library_file};
 use super::shared::Text;
 use super::value::Hasher64;
 
@@ -23,6 +23,8 @@ pub struct Resolved {
     pub unbound: Vec<Text>,
     /// An attribute of a module that is read or assigned and not provided natively.
     pub missing: Option<String>,
+    /// Library modules of which it uses more than what is built in.
+    pub from_source: Vec<Text>,
     /// Whether it adds to `sys.path`.
     pub extends_path: bool,
 }
@@ -81,6 +83,8 @@ struct Modules<'a> {
     reads: Vec<(&'a Expr, &'a str)>,
     /// Objects of which an attribute is assigned or deleted.
     changed: Vec<&'a Expr>,
+    /// Whether it calls `vars`, which the parser took for the builtin.
+    calls_vars: bool,
 }
 
 impl<'a> Modules<'a> {
@@ -103,18 +107,31 @@ impl<'a> Modules<'a> {
         }
     }
 
+    /// Library modules of which the program reads attributes that are not built in, but which
+    /// can run from source.
+    fn partly_built_in(&self) -> Vec<Text> {
+        let reads = self.reads.iter().filter_map(|(object, attr)| Some((self.module(object)?, *attr)));
+        reads
+            .filter(|(module, attr)| is_library_file(module) && !super::modules::has_attr(module, attr))
+            .map(|(module, _)| module)
+            .collect()
+    }
+
     /// Whether the program reads `sys.path` to add to it or to look for an entry.
     fn extends_path(&self) -> bool {
         self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
     }
 
     fn missing(&self) -> Option<String> {
+        if self.calls_vars && self.rebound.contains("vars") {
+            return Some("a function called vars".into());
+        }
         let changed = self.changed.iter().find_map(|object| self.module(object));
         changed.map(|module| format!("assignment to an attribute of module {module}")).or_else(|| {
             self.reads.iter().find_map(|(expr, attr)| {
                 let module = self.module(expr);
                 let module = module.as_deref().or_else(|| (*attr == SEARCH_PATH).then_some("another object's path"))?;
-                let missing = if super::modules::module_static(module).is_some() {
+                let missing = if super::modules::module_static(module).is_some() && !is_library_file(module) {
                     !super::modules::has_attr(module, attr)
                 } else {
                     attr.starts_with("__") && !matches!(*attr, "__name__" | "__file__" | "__doc__")
@@ -162,6 +179,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         .collect();
     Ok(Resolved {
         missing: resolver.modules.missing(),
+        from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),
         globals: resolver.global_order,
         imports: resolver.imports,
@@ -239,7 +257,7 @@ impl Bindings {
                 StmtKind::Class(name, _) => {
                     self.names.insert(name.id.clone());
                 }
-                StmtKind::Import(names) => {
+                StmtKind::Import(names, _) => {
                     for (_, bound, _) in names {
                         self.names.insert(bound.id.clone());
                     }
@@ -644,7 +662,7 @@ impl<'a> Resolver<'a> {
                 self.class(def)?;
                 self.bind_name(name)?;
             }
-            StmtKind::Import(names) => {
+            StmtKind::Import(names, _) => {
                 for (module, bound, full) in names {
                     let top = module.split_once('.').map_or(&**module, |(top, _)| top);
                     self.import(module, None, bound, Some(if *full { module } else { top }))?;
@@ -753,6 +771,7 @@ impl<'a> Resolver<'a> {
         match expr {
             Expr::Name(name) => return self.load_name(name),
             Expr::Attr(object, attr) => {
+                self.modules.calls_vars |= &*attr.id == super::attrs::VARS_SNAPSHOT;
                 self.attrs.insert(attr.id.clone());
                 if matches!(&**object, Expr::Name(_) | Expr::Attr(..)) {
                     self.modules.reads.push((&**object, &*attr.id));

@@ -497,6 +497,24 @@ fn corpus_regressions_match_cpython() {
     fixtures_match_cpython("regressions");
 }
 
+/// Modules that run from the source in `CPython`'s library, which has to be found.
+#[test]
+fn library_sources_run_natively() {
+    let fixture = Fixture::new();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/library");
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let args = [path.to_str().unwrap()];
+        for (name, value) in [("COLUMNS", "100"), ("FORCE_COLOR", "1"), ("LANG", "de_DE.UTF-8")] {
+            let expected = fixture.command(false, false).env(name, value).args(args).output().unwrap();
+            assert!(expected.status.success(), "{path:?}: {expected:?}");
+            let mut command = fixture.command(true, false);
+            let native = command.env(name, value).arg("--native").args(args).output().unwrap();
+            assert_same(&format!("{} with {name}={value}", path.display()), &expected, &native);
+        }
+    }
+}
+
 /// Python files next to the program, or in a directory it adds to `sys.path`.
 #[test]
 fn local_modules_match_cpython() {
