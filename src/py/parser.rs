@@ -656,6 +656,7 @@ impl Parser {
     /// Parameters for `def` (closed by ')') or `lambda` (closed by ':').
     fn params(&mut self, close: &str, name: Rc<str>, lambda: bool) -> ParseResult<FuncDef> {
         let mut def = FuncDef {
+            label: super::attrs::label(&name),
             name,
             params: Vec::new(),
             vararg: None,

@@ -423,7 +423,7 @@ impl World<'_> {
 
 pub fn eligible(func: &Function) -> bool {
     let def = &func.def;
-    func.closure.is_empty()
+    func.closure.cells().is_empty()
         && func.owner.borrow().is_none()
         && def.vararg.is_none()
         && def.kwarg.is_none()

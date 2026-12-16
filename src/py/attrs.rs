@@ -28,6 +28,19 @@ pub fn intern(name: &str) -> Rc<str> {
     })
 }
 
+/// `name` for the rest of the run, as the stack of running functions needs it.
+pub fn label(name: &str) -> &'static str {
+    thread_local!(static LABELS: RefCell<HashSet<&'static str, Hasher64>> = RefCell::default());
+    LABELS.with_borrow_mut(|labels| {
+        if let Some(label) = labels.get(name) {
+            return *label;
+        }
+        let label = &*Box::leak(Box::from(name));
+        labels.insert(label);
+        label
+    })
+}
+
 /// Beyond this many attributes a hash index finds them.
 const SCANNED: usize = 16;
 
@@ -202,6 +215,20 @@ impl Instance {
         (self.class.hidden_methods.get() || LATE_METHODS.load(Ordering::Relaxed)) && self.owns(name)
     }
 
+    /// `look` at an attribute of the instance that no property of its class can stand in for.
+    pub fn peek<T>(&self, name: &AttrName, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        if self.class.has_name(name) { None } else { look(self.dict.borrow().get_hinted(name)?) }
+    }
+
+    /// Assigns an attribute that the class has nothing of the same name for, taking `value`.
+    pub fn write(&self, name: &AttrName, value: &mut Option<Value>) -> Option<()> {
+        if name.special || self.class.has_name(name) {
+            return None;
+        }
+        self.dict.borrow_mut().insert_hinted(name, value.take()?);
+        Some(())
+    }
+
     pub fn owns(&self, name: &AttrName) -> bool {
         self.dict.borrow().place(name).is_some()
     }
@@ -222,11 +249,21 @@ impl ClassObj {
     }
 
     fn found_at(&self, class: usize, attribute: usize) -> Option<Value> {
+        self.peek_at(class, attribute, |value| Some(value.clone()))
+    }
+
+    fn peek_at<T>(&self, class: usize, attribute: usize, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
         let class = match class.checked_sub(1) {
             None => self,
             Some(base) => self.mro.get(base)?,
         };
-        class.dict.borrow().at(attribute).cloned()
+        look(class.dict.borrow().at(attribute)?)
+    }
+
+    /// `look` at what the class or one of its bases has under `name`.
+    pub fn peek<T>(&self, name: &AttrName, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        let (class, attribute) = self.find_cached(&name.id, &name.found)?;
+        self.peek_at(usize::try_from(class).ok()?, usize::try_from(attribute).ok()?, look)
     }
 
     /// `lookup` through a cache.
@@ -258,17 +295,24 @@ impl ClassObj {
         self.find_cached(&name.id, &name.found).is_some()
     }
 
-    /// Looks up a special method the interpreter itself calls.
-    pub fn lookup_special(&self, name: &'static str) -> Option<Value> {
+    fn find_special(&self, name: &'static str) -> Option<(u32, u32)> {
         let letter = name.as_bytes().get(2).copied().map_or(0, usize::from);
-        let Some(cache) = self.specials.get(name.len().wrapping_add(letter) & 3) else {
-            return self.lookup(name);
-        };
+        let cache = self.specials.get(name.len().wrapping_add(letter) & 3)?;
         let (cached, found) = cache.get();
         let found = Cell::new(if std::ptr::eq(cached, name) { found } else { Found::NONE });
-        let method = self.lookup_cached(name, &found);
+        let place = self.find_cached(name, &found);
         cache.set((name, found.get()));
-        method
+        place
+    }
+
+    /// Looks up a special method the interpreter itself calls.
+    pub fn lookup_special(&self, name: &'static str) -> Option<Value> {
+        let (class, attribute) = self.find_special(name)?;
+        self.found_at(usize::try_from(class).ok()?, usize::try_from(attribute).ok()?)
+    }
+
+    pub fn has_special(&self, name: &'static str) -> bool {
+        self.find_special(name).is_some()
     }
 
     pub fn set(&self, name: &Rc<str>, value: Value) {

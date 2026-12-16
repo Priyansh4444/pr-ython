@@ -151,9 +151,9 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
 
 fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrMap> {
     // Execute the body in its own frame.
-    let closure = interp.capture(&def.scope, enclosing);
+    let closure = Interp::capture(&def.scope, enclosing);
     let mut frame = Interp::new_frame(&def.scope, closure);
-    interp.stack.push((def.name.clone(), 0));
+    interp.stack.push((super::attrs::label(&def.name), 0));
     let flow = interp.block(&def.body, &mut frame);
     interp.stack.pop();
     match flow? {
@@ -278,12 +278,34 @@ pub fn instance_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>,
     inherited_attr(interp, receiver, inst, name, class_attr)
 }
 
+/// What reading an attribute leads to without running code.
+pub enum Attr {
+    Value(Value),
+    /// The function of a property and the object to call it with.
+    Getter(Rc<Function>, Value),
+}
+
+/// The most common cases of reading an attribute spelled out in the program.
+#[inline]
+pub fn plain_attr(receiver: &Value, name: &AttrName) -> Option<Attr> {
+    let Value::Instance(inst) = receiver else { return None };
+    let value = inst.peek(name, |value| Some(Attr::Value(value.clone())));
+    value.or_else(|| {
+        inst.class.peek(name, |attr| match attr {
+            Value::Obj(obj) => match &**obj {
+                Obj::Property(Value::Func(getter), _) => Some(Attr::Getter(getter.clone(), receiver.clone())),
+                _ => None,
+            },
+            Value::Func(_) => None,
+            attr => Some(Attr::Value(inst.dict.borrow().get_named(name).unwrap_or(attr).clone())),
+        })
+    })
+}
+
 /// `instance_attr` for a name spelled out in the program.
 pub fn read_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, name: &AttrName) -> R<Value> {
-    if !inst.class.has_name(name)
-        && let Some(value) = inst.dict.borrow().get_hinted(name)
-    {
-        return Ok(value.clone());
+    if let Some(value) = inst.peek(name, |value| Some(value.clone())) {
+        return Ok(value);
     }
     let class_attr = inst.class.lookup_name(name);
     if !is_property(class_attr.as_ref())
@@ -295,25 +317,26 @@ pub fn read_attr(interp: &mut Interp, receiver: &Value, inst: &Rc<Instance>, nam
 }
 
 /// The function that calling `receiver.name(...)` runs and what it gets as its first argument,
-/// where neither takes running code to find out: a plain, static or class method. Otherwise
-/// gives `receiver` back.
-pub fn method(receiver: Value, name: &AttrName) -> Result<(Rc<Function>, Option<Value>), Value> {
-    let class = match &receiver {
+/// where neither takes running code to find out: a plain, static or class method.
+pub fn method(receiver: &Value, name: &AttrName) -> Option<(Rc<Function>, Option<Value>)> {
+    let class = match receiver {
         Value::Instance(inst) => &inst.class,
         Value::Class(class) if !name.special || &*name.id == "__init__" => class,
-        _ => return Err(receiver),
+        _ => return None,
     };
-    match (class.lookup_name(name), &receiver) {
-        (Some(Value::Func(function)), Value::Instance(inst)) if !inst.hides(name) => Ok((function, Some(receiver))),
-        (Some(Value::Func(function)), Value::Class(_)) => Ok((function, None)),
-        (Some(Value::Obj(_)), Value::Instance(inst)) if inst.owns(name) => Err(receiver),
-        (Some(Value::Obj(obj)), _) => match &*obj {
-            Obj::StaticMethod(Value::Func(function)) => Ok((function.clone(), None)),
-            Obj::ClassMethod(Value::Func(function)) => Ok((function.clone(), Some(Value::Class(class.clone())))),
-            _ => Err(receiver),
+    class.peek(name, |attr| match (attr, receiver) {
+        (Value::Func(function), Value::Instance(inst)) if !inst.hides(name) => {
+            Some((function.clone(), Some(receiver.clone())))
+        }
+        (Value::Func(function), Value::Class(_)) => Some((function.clone(), None)),
+        (Value::Obj(_), Value::Instance(inst)) if inst.owns(name) => None,
+        (Value::Obj(obj), _) => match &**obj {
+            Obj::StaticMethod(Value::Func(function)) => Some((function.clone(), None)),
+            Obj::ClassMethod(Value::Func(function)) => Some((function.clone(), Some(Value::Class(class.clone())))),
+            _ => None,
         },
-        _ => Err(receiver),
-    }
+        _ => None,
+    })
 }
 
 /// `method` for `super().name(...)` in a method that `owner` defines.
@@ -347,7 +370,7 @@ fn inherited_attr(
         "__dict__" => return unsupported("instance __dict__"),
         _ => {}
     }
-    if let Some(getattr) = inst.class.lookup("__getattr__") {
+    if let Some(getattr) = inst.class.lookup_special("__getattr__") {
         return interp.call(getattr, vec![receiver.clone(), Value::str(name)], Vec::new());
     }
     if name.starts_with("__") && name.ends_with("__") {

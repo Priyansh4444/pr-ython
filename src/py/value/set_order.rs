@@ -35,6 +35,11 @@ impl FromIterator<Key> for KeySet {
 }
 
 impl KeySet {
+    /// As the default, with room for `capacity` elements.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { incremental: false, ..Self::incremental(capacity) }
+    }
+
     /// The interpreter has seen every insertion since the table was empty.
     pub fn incremental(capacity: usize) -> Self {
         Self { keys: Keys::with_capacity_and_hasher(capacity, KeyState::default()), incremental: true }

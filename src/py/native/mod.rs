@@ -129,7 +129,7 @@ pub struct Ctx {
     /// One of them has other entries in place of removed ones.
     reordered: bool,
     /// Native function frames unwound by an error, innermost first.
-    frames: Vec<(Rc<str>, u32)>,
+    frames: Vec<(&'static str, u32)>,
     /// The error is in a statement that spans several lines.
     unclear: bool,
 }
@@ -781,7 +781,7 @@ pub fn comprehension(
     comp: &Comp,
     reduce: Option<Builtin>,
     source: &Iter,
-    closure: &Rc<[Rc<RefCell<Value>>]>,
+    closure: &super::interp::Closure,
 ) -> Option<Value> {
     let heat = comp.native_items.get();
     if heat == REJECTED {
@@ -796,8 +796,9 @@ pub fn comprehension(
         return None;
     }
     let target = &comp.fors.first()?.target;
-    let captured = closure.iter().map(|cell| cell.borrow().clone()).collect();
-    let mut frame = Frame { slots: captured, closure: closure.clone(), owner: None, inlined: None };
+    let captured = closure.cells().iter().map(|cell| cell.borrow().clone()).collect();
+    let mut frame = Frame::new(closure.clone());
+    frame.slots = captured;
     let key = addr(comp);
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
     // The interpreter has to find out that a zip is uneven.
@@ -1155,7 +1156,7 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
     ctx.unclear |= line < 0;
     let line = u32::try_from(line.unsigned_abs()).unwrap_or(0);
     if def == emit::GENEXPR {
-        ctx.frames.push(("<genexpr>".into(), line));
+        ctx.frames.push(("<genexpr>", line));
         return 0;
     }
     match usize::try_from(def) {
@@ -1167,7 +1168,7 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
         Ok(def) => {
             // SAFETY: `def` was exposed from a function definition the JIT keeps alive.
             let def = unsafe { &*std::ptr::with_exposed_provenance::<FuncDef>(def) };
-            ctx.frames.push((def.name.clone(), line));
+            ctx.frames.push((def.label, line));
         }
     }
     0

@@ -112,7 +112,7 @@ pub struct Function {
     pub def: Rc<FuncDef>,
     /// Defaults aligned with `def.params`.
     pub defaults: Vec<Option<Value>>,
-    pub closure: Rc<[Rc<RefCell<Value>>]>,
+    pub closure: super::interp::Closure,
     /// The class whose body defined this function (for zero-argument `super()`).
     pub owner: RefCell<Option<std::rc::Weak<ClassObj>>>,
     /// Function copied by `functools.wraps`, for `__name__` and `__wrapped__`.
@@ -328,7 +328,7 @@ pub struct ExcObj {
     pub exact: bool,
     /// Extra attributes, such as `returncode`, `errno` or `filename`.
     pub attrs: Vec<(&'static str, Value)>,
-    pub traceback: RefCell<Vec<(Rc<str>, u32)>>,
+    pub traceback: RefCell<Vec<(&'static str, u32)>>,
     pub context: RefCell<Option<Rc<Self>>>,
     pub cause: RefCell<Option<Rc<Self>>>,
     pub suppress_context: std::cell::Cell<bool>,
@@ -952,7 +952,8 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         }
         (Value::Obj(x), Value::Obj(y)) => super::objects::obj_eq(x, y),
         (Value::Instance(_), _) | (_, Value::Instance(_)) => {
-            if defines_eq(a) || defines_eq(b) {
+            let alike = matches!((a, b), (Value::Instance(a), Value::Instance(b)) if Rc::ptr_eq(&a.class, &b.class));
+            if defines_eq(a) || !alike && defines_eq(b) {
                 super::interp::note_user_eq();
             }
             a.is(b)
@@ -964,8 +965,7 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
 fn defines_eq(v: &Value) -> bool {
     match v {
         Value::Instance(i) => {
-            i.class.lookup("__eq__").is_some()
-                || i.class.dataclass_info().is_some_and(|d| d.generates(DataclassMethod::Eq))
+            i.class.has_special("__eq__") || i.class.dataclass_info().is_some_and(|d| d.generates(DataclassMethod::Eq))
         }
         _ => false,
     }
@@ -1000,8 +1000,7 @@ pub fn is_hashable(value: &Value) -> bool {
         Value::Tuple(items) => items.iter().all(is_hashable),
         Value::Obj(o) => o.hashable(),
         Value::Instance(i) => {
-            i.class.lookup("__eq__").is_none()
-                && i.class.dataclass_info().is_none_or(|d| !d.generates(DataclassMethod::Eq))
+            !i.class.has_special("__eq__") && i.class.dataclass_info().is_none_or(|d| !d.generates(DataclassMethod::Eq))
         }
         _ => true,
     }

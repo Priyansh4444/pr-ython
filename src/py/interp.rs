@@ -6,6 +6,7 @@ use super::ast::{
     StmtKind, UnaryOp, Var,
 };
 use super::attrs::AttrName;
+use super::classes::Attr;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::value::{
@@ -27,9 +28,23 @@ pub enum Ex {
 
 pub type R<T> = Result<T, Ex>;
 type Keywords = Vec<(Rc<str>, Value)>;
-type Closure = Rc<[Rc<RefCell<Value>>]>;
+/// The variables of enclosing functions that a function or comprehension uses. Most use none,
+/// and then there is nothing to count references to.
+#[derive(Clone, Debug, Default)]
+pub struct Closure(Option<Rc<[Rc<RefCell<Value>>]>>);
+
+impl Closure {
+    pub fn cells(&self) -> &[Rc<RefCell<Value>>] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    fn get(&self, index: usize) -> Option<&Rc<RefCell<Value>>> {
+        self.0.as_ref()?.get(index)
+    }
+}
+
 /// The variables of a frame. A call's positional arguments start out as these.
-type Slots = SmallVec<[Value; 2]>;
+type Slots = SmallVec<[Value; 3]>;
 type Slice = (Option<i64>, Option<i64>, Option<i64>);
 
 #[derive(Default)]
@@ -87,8 +102,13 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[inline]
+    pub fn new(closure: Closure) -> Self {
+        Self { slots: Slots::new(), closure, owner: None, inlined: None }
+    }
+
     pub fn empty() -> Self {
-        Self { slots: SmallVec::new(), closure: Rc::from(Vec::new()), owner: None, inlined: None }
+        Self::new(Closure::default())
     }
 }
 
@@ -649,11 +669,8 @@ pub struct Interp {
     /// The builtin each global name refers to while it is unassigned.
     builtins: Vec<Option<Value>>,
     pub out: Output,
-    pub stack: Vec<(Rc<str>, u32)>,
-    /// The frame name of a generator expression, shared by every one.
-    genexpr: Rc<str>,
-    /// The closure of everything that captures nothing, and the empty tuple.
-    no_cells: Closure,
+    pub stack: Vec<(&'static str, u32)>,
+    /// The empty tuple.
     no_items: Rc<[Value]>,
     pub handling: Vec<Rc<ExcObj>>,
     raised: Raised,
@@ -700,8 +717,6 @@ impl Interp {
             global_names,
             out: Output::new(),
             stack: Vec::new(),
-            genexpr: Rc::from("<genexpr>"),
-            no_cells: Rc::from([]),
             no_items: Rc::from([]),
             handling: Vec::new(),
             raised: Raised::Within,
@@ -998,10 +1013,6 @@ impl Interp {
     }
 
     fn assign_stmt(&mut self, targets: &[Expr], value: &Expr, frame: &mut Frame) -> R<()> {
-        if let [target] = targets {
-            let value = self.eval(value, frame)?;
-            return self.assign(target, value, frame);
-        }
         let value = self.eval(value, frame)?;
         targets.iter().try_for_each(|target| self.assign(target, value.clone(), frame))
     }
@@ -1076,7 +1087,7 @@ impl Interp {
                 self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len(), eager)));
             }
         }
-        self.stack.push((Rc::from("<module>"), 0));
+        self.stack.push(("<module>", 0));
         match self.block(&module.body, &mut frame)? {
             Flow::Normal => Ok(()),
             _ => unsupported("unexpected control flow at module level"),
@@ -1087,13 +1098,6 @@ impl Interp {
         for stmt in body {
             if self.out.overflowed {
                 return unsupported("native output buffer limit exceeded");
-            }
-            if let StmtKind::Return(Some(value)) = &stmt.kind {
-                self.set_line(stmt.line);
-                return self.eval(value, f).map(Flow::Return).map_err(|error| self.leave(stmt, error));
-            }
-            if self.simple_update(stmt, f).is_some() {
-                continue;
             }
             match self.stmt(stmt, f) {
                 Ok(Flow::Normal) => {}
@@ -1137,7 +1141,6 @@ impl Interp {
     /// Borrow operands directly for updates that cannot call Python or raise.
     /// All guards precede the store. If any fails, normal dispatch still has
     /// the original operands, line information and exception handlers.
-    #[inline]
     fn simple_update(&mut self, stmt: &Stmt, f: &mut Frame) -> Option<()> {
         use BinOp::{Add, Mul, Sub};
         let stmt = match &stmt.kind {
@@ -1202,6 +1205,109 @@ impl Interp {
         }
     }
 
+    /// `look` at the value of a name, constant or attribute where reading it can neither fail nor
+    /// run code. `None` has changed nothing: the caller evaluates the expression as usual.
+    #[inline]
+    fn peek<T>(&self, expr: &Expr, f: &Frame, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        match expr {
+            Expr::Const(value) => look(value),
+            Expr::Name(name) => self.peek_name(name, f, look),
+            Expr::Attr(object, attr) => {
+                let Expr::Name(name) = &**object else { return None };
+                self.peek_name(name, f, |object| peek_attr(object, attr, look))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn peek_name<T>(&self, name: &Name, f: &Frame, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        let cell = match name.var.get() {
+            Var::Local(slot) => match f.slots.get(slot_index(slot))? {
+                Value::Undef => return None,
+                Value::Cell(cell) => cell,
+                value => return look(value),
+            },
+            Var::Global(slot) => {
+                return self
+                    .globals
+                    .get(slot_index(slot))
+                    .filter(|value| !matches!(value, Value::Undef))
+                    .and_then(look);
+            }
+            Var::Free(index) => f.closure.get(slot_index(index))?,
+            Var::Unresolved => return None,
+        };
+        let value = cell.borrow();
+        if matches!(&*value, Value::Undef) { None } else { look(&value) }
+    }
+
+    /// A comparison of plain values that are at hand.
+    fn peek_compare(&self, first: &Expr, rest: &[(CmpOp, Expr)], f: &Frame) -> Option<bool> {
+        let [(op, second)] = rest else { return None };
+        self.peek(first, f, |a| {
+            self.peek(second, f, |b| {
+                let result = plain_compare(*op, a, b)?;
+                feedback!("compare {op:?} {} {}", shape!(a), shape!(b));
+                Some(result)
+            })
+        })
+    }
+
+    /// Arithmetic on numbers that are at hand.
+    fn peek_arithmetic(&self, op: BinOp, a: &Expr, b: &Expr, f: &Frame) -> Option<Value> {
+        self.peek(a, f, |a| {
+            self.peek(b, f, |b| {
+                let result = match (op, a, b) {
+                    (BinOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_add(*b)?),
+                    (BinOp::Sub, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_sub(*b)?),
+                    (BinOp::Mul, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b)?),
+                    (BinOp::Add, Value::Float(a), Value::Float(b)) => Value::new_float(a + b),
+                    (BinOp::Sub, Value::Float(a), Value::Float(b)) => Value::new_float(a - b),
+                    (BinOp::Mul, Value::Float(a), Value::Float(b)) => Value::new_float(a * b),
+                    _ => return None,
+                };
+                feedback!("binop {op:?} {} {}", shape!(a), shape!(b));
+                Some(result)
+            })
+        })
+    }
+
+    /// An integer that is at hand, or the sum, difference or product of two.
+    fn peek_int(&self, expr: &Expr, f: &Frame) -> Option<i64> {
+        let int = |value: &Value| if let Value::Int(n) = value { Some(*n) } else { None };
+        match expr {
+            Expr::Bin(op, a, b) => int(&self.peek_arithmetic(*op, a, b, f)?),
+            _ => self.peek(expr, f, int),
+        }
+    }
+
+    /// An item of a list or tuple at hand.
+    fn peek_item(&self, object: &Expr, index: &Expr, f: &Frame) -> Option<Value> {
+        self.peek(object, f, |object| {
+            let item = |items: &[Value]| items.get(item_place(self.peek_int(index, f)?, items.len())?).cloned();
+            let item = match object {
+                Value::List(items) => item(&items.borrow())?,
+                Value::Tuple(items) => item(items)?,
+                _ => return None,
+            };
+            feedback!("subscript {} int", shape!(object));
+            Some(item)
+        })
+    }
+
+    /// Replaces an item of a list at hand, taking `value`.
+    fn replace_item(&self, object: &Expr, index: &Expr, value: &mut Option<Value>, f: &Frame) -> Option<()> {
+        self.peek(object, f, |object| {
+            let Value::List(items) = object else { return None };
+            let mut items = items.borrow_mut();
+            let place = item_place(self.peek_int(index, f)?, items.len())?;
+            let slot = items.get_mut(place)?;
+            *slot = value.take()?;
+            Some(())
+        })
+    }
+
     /// Records where a new exception was raised and which one was being handled then.
     fn record(&self, exc: &Rc<ExcObj>) {
         if exc.traceback.borrow().is_empty() {
@@ -1229,7 +1335,7 @@ impl Interp {
         let mut traceback = exc.traceback.borrow_mut();
         if !traceback.is_empty() {
             let outer = self.stack.get(..frames).unwrap_or_default();
-            traceback.splice(..0, outer.iter().cloned());
+            traceback.splice(..0, outer.iter().copied());
         }
     }
 
@@ -1244,20 +1350,46 @@ impl Interp {
         }
     }
 
+    /// Runs the statements that are short and frequent without the frame of the others.
+    #[inline]
     pub fn stmt(&mut self, stmt: &Stmt, f: &mut Frame) -> R<Flow> {
+        match &stmt.kind {
+            StmtKind::Return(Some(value)) => {
+                self.set_line(stmt.line);
+                self.eval(value, f).map(Flow::Return)
+            }
+            StmtKind::Return(None) => Ok(Flow::Return(Value::None)),
+            StmtKind::Expr(value) => {
+                self.set_line(stmt.line);
+                self.eval(value, f).map(|_| Flow::Normal)
+            }
+            StmtKind::If(cond, body, orelse) => {
+                self.set_line(stmt.line);
+                let body = if self.test(cond, f)? { body } else { orelse };
+                if body.is_empty() { Ok(Flow::Normal) } else { self.block(body, f) }
+            }
+            StmtKind::Assign(targets, value) if let [target] = targets.as_slice() => {
+                if matches!(target, Expr::Sub(..)) && self.simple_update(stmt, f).is_some() {
+                    return Ok(Flow::Normal);
+                }
+                self.set_line(stmt.line);
+                let value = self.eval(value, f)?;
+                self.assign(target, value, f).map(|()| Flow::Normal)
+            }
+            StmtKind::AugAssign(..) | StmtKind::Try { .. } if self.simple_update(stmt, f).is_some() => Ok(Flow::Normal),
+            _ => self.other_stmt(stmt, f),
+        }
+    }
+
+    #[inline(never)]
+    fn other_stmt(&mut self, stmt: &Stmt, f: &mut Frame) -> R<Flow> {
         self.set_line(stmt.line);
         match &stmt.kind {
-            StmtKind::Expr(e) => {
-                self.eval(e, f)?;
-            }
             StmtKind::Assign(targets, value) => self.assign_stmt(targets, value, f)?,
             StmtKind::AugAssign(target, op, value) => self.aug_assign(target, *op, value, f)?,
             StmtKind::AnnAssign(target, Some(value), _) => {
                 let value = self.eval(value, f)?;
                 self.assign(target, value, f)?;
-            }
-            StmtKind::If(cond, body, orelse) => {
-                return if self.test(cond, f)? { self.block(body, f) } else { self.block(orelse, f) };
             }
             StmtKind::While(cond, body, orelse) => {
                 return self.while_loop(stmt, cond, body, orelse, f);
@@ -1273,13 +1405,7 @@ impl Interp {
             }
             StmtKind::Break => return Ok(Flow::Break),
             StmtKind::Continue => return Ok(Flow::Continue),
-            StmtKind::Return(value) => {
-                let value = match value {
-                    Some(e) => self.eval(e, f)?,
-                    None => Value::None,
-                };
-                return Ok(Flow::Return(value));
-            }
+            StmtKind::Return(_) | StmtKind::Expr(_) | StmtKind::If(..) => return self.stmt(stmt, f),
             StmtKind::Raise(exc, cause) => {
                 let error = self.raise(exc.as_ref(), cause.as_ref(), f)?;
                 self.raised = Raised::Here;
@@ -1727,7 +1853,7 @@ impl Interp {
             .iter()
             .map(|param| param.default.as_ref().map(|expr| self.eval(expr, f)).transpose())
             .collect::<R<Vec<_>>>()?;
-        let closure = self.capture(&def.scope, f);
+        let closure = Self::capture(&def.scope, f);
         Ok(Value::Func(Rc::new(Function {
             def: def.clone(),
             defaults,
@@ -1737,12 +1863,12 @@ impl Interp {
         })))
     }
 
-    pub fn capture(&self, scope: &ScopeInfo, f: &Frame) -> Closure {
+    pub fn capture(scope: &ScopeInfo, f: &Frame) -> Closure {
         let captures = scope.captures.borrow();
         if captures.is_empty() {
-            return self.no_cells.clone();
+            return Closure::default();
         }
-        captures
+        let cells = captures
             .iter()
             .map(|source| {
                 match *source {
@@ -1756,15 +1882,18 @@ impl Interp {
                 .cloned()
                 .unwrap_or_else(|| Rc::new(RefCell::new(Value::Undef)))
             })
-            .collect()
+            .collect();
+        Closure(Some(cells))
     }
 
     pub fn new_frame(scope: &ScopeInfo, closure: Closure) -> Frame {
-        Frame { slots: Self::full_slots(scope, Slots::new()), closure, owner: None, inlined: None }
+        let mut frame = Frame::new(closure);
+        Self::fill_slots(scope, &mut frame.slots);
+        frame
     }
 
     /// Adds the variables without a value yet, and moves those that inner scopes capture to cells.
-    fn full_slots(scope: &ScopeInfo, mut slots: Slots) -> Slots {
+    fn fill_slots(scope: &ScopeInfo, slots: &mut Slots) {
         let size = slot_index(scope.slots.get());
         if slots.len() < size {
             slots.resize(size, Value::Undef);
@@ -1775,7 +1904,6 @@ impl Interp {
                 *slot = Value::Cell(Rc::new(RefCell::new(value)));
             }
         }
-        slots
     }
 
     /// Calls a function with a receiver, if any, before its other arguments.
@@ -1787,29 +1915,29 @@ impl Interp {
         kwargs: Keywords,
     ) -> R<Value> {
         let args = args.into_iter();
-        let slots = slot_index(func.def.scope.slots.get()).max(args.size_hint().0.saturating_add(1));
-        let mut slots = Slots::with_capacity(slots);
+        let mut frame = Self::call_frame(func);
         let bound = receiver.is_some();
         if let Some(receiver) = receiver {
-            slots.push(receiver);
+            frame.slots.push(receiver);
         }
-        slots.extend(args);
-        self.invoke_slots(func, bound, slots, kwargs)
+        frame.slots.extend(args);
+        self.invoke_frame(func, bound, &mut frame, kwargs)
     }
 
-    fn invoke_slots(&mut self, func: &Function, bound: bool, mut slots: Slots, kwargs: Keywords) -> R<Value> {
+    fn invoke_frame(&mut self, func: &Function, bound: bool, frame: &mut Frame, kwargs: Keywords) -> R<Value> {
+        let slots = &mut frame.slots;
         if !bound
             && kwargs.is_empty()
             && self.native.is_some()
-            && let Some(result) = self.call_compiled(func, &slots)
+            && let Some(result) = self.call_compiled(func, slots)
         {
             return result;
         }
         let def = &func.def;
         if slots.len() != def.params.len() || slots.len() != def.positional || def.collects() || !kwargs.is_empty() {
-            self.bind_arguments(func, &mut slots, kwargs)?;
+            self.bind_arguments(func, slots, kwargs)?;
         }
-        self.enter(func, slots)
+        self.enter(func, frame)
     }
 
     /// The result of a call with numbers alone, if the function is compiled for them.
@@ -1818,21 +1946,26 @@ impl Interp {
         if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
     }
 
-    /// Runs a function, its arguments at the start of `slots`.
-    fn enter(&mut self, func: &Function, slots: Slots) -> R<Value> {
+    /// The frame for a call, without the arguments.
+    #[inline]
+    fn call_frame(func: &Function) -> Frame {
+        let mut frame = Frame::new(func.closure.clone());
+        frame.slots.reserve(slot_index(func.def.scope.slots.get()));
+        frame
+    }
+
+    /// Runs a function, its arguments at the start of the slots.
+    fn enter(&mut self, func: &Function, frame: &mut Frame) -> R<Value> {
         let def = &*func.def;
         if self.stack.len() >= MAX_DEPTH {
             return unsupported("recursion depth beyond the native limit");
         }
-        let owner = if def.scope.calls_super.get() {
-            func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade)
-        } else {
-            None
-        };
-        let slots = Self::full_slots(&def.scope, slots);
-        let mut frame = Frame { slots, closure: func.closure.clone(), owner, inlined: None };
-        self.stack.push((def.name.clone(), 0));
-        let result = self.block(&def.body, &mut frame);
+        if def.scope.calls_super.get() {
+            frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        }
+        Self::fill_slots(&def.scope, &mut frame.slots);
+        self.stack.push((def.label, 0));
+        let result = self.block(&def.body, frame);
         self.stack.pop();
         match result? {
             Flow::Return(value) => Ok(value),
@@ -1902,14 +2035,23 @@ impl Interp {
 
     // -------------------------------------------------------------- assignment
 
+    #[inline]
     pub fn assign(&mut self, target: &Expr, value: Value, f: &mut Frame) -> R<()> {
+        if let Expr::Name(name) = target {
+            self.store(name, value, f);
+            return Ok(());
+        }
+        self.assign_part(target, value, f)
+    }
+
+    /// Assigns to what is not a name.
+    fn assign_part(&mut self, target: &Expr, value: Value, f: &mut Frame) -> R<()> {
         match target {
-            Expr::Name(name) => {
-                self.store(name, value, f);
-                Ok(())
-            }
             Expr::Tuple(items) | Expr::List(items) => self.unpack(items, &value, f),
             Expr::Sub(obj, index) => {
+                let mut value = Some(value);
+                self.replace_item(obj, index, &mut value, f);
+                let Some(value) = value else { return Ok(()) };
                 let obj = self.eval(obj, f)?;
                 match self.eval_subscript(index, f)? {
                     Subscript::Index(index) => self.set_item(&obj, index, value),
@@ -1917,6 +2059,12 @@ impl Interp {
                 }
             }
             Expr::Attr(obj, name) => {
+                let mut value = Some(value);
+                self.peek(obj, f, |obj| match obj {
+                    Value::Instance(instance) => instance.write(name, &mut value),
+                    _ => None,
+                });
+                let Some(value) = value else { return Ok(()) };
                 let obj = self.eval(obj, f)?;
                 self.write_attr(&obj, name, value)
             }
@@ -1993,6 +2141,9 @@ impl Interp {
                 self.set_item(&obj, index, result)?;
             }
             Expr::Attr(obj, name) => {
+                if let Some(result) = self.peek_arithmetic(op, target, value, f) {
+                    return self.assign_part(target, result, f);
+                }
                 let obj = self.eval(obj, f)?;
                 let current = self.read_attr(&obj, name)?;
                 let rhs = self.eval(value, f)?;
@@ -2098,6 +2249,9 @@ impl Interp {
     pub fn test(&mut self, e: &Expr, f: &mut Frame) -> R<bool> {
         match e {
             Expr::Compare(first, rest) => {
+                if let Some(result) = self.peek_compare(first, rest, f) {
+                    return Ok(result);
+                }
                 let mut left = self.eval(first, f)?;
                 for (op, right) in rest {
                     let right = self.eval(right, f)?;
@@ -2112,6 +2266,9 @@ impl Interp {
             Expr::Or(a, b) => Ok(self.test(a, f)? || self.test(b, f)?),
             Expr::Unary(UnaryOp::Not, operand) => Ok(!self.test(operand, f)?),
             _ => {
+                if let Some(truth) = self.peek(e, f, plain_truth) {
+                    return Ok(truth);
+                }
                 let value = self.eval(e, f)?;
                 self.truthy(&value)
             }
@@ -2166,73 +2323,10 @@ impl Interp {
         }
     }
 
-    fn eval_complex(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+    /// Tuple, list, set and dict displays and f-strings.
+    #[inline(never)]
+    fn eval_display(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
         match e {
-            Expr::Const(v) => Ok(v.clone()),
-            Expr::Name(name) => self.load(name, f),
-            Expr::Attr(obj, name) => {
-                let obj = self.eval(obj, f)?;
-                self.read_attr(&obj, name)
-            }
-            Expr::Sub(obj, index) => {
-                if let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**index)
-                    && let Some(obj) = self.direct_slot(name, f)
-                    && let Some(value) = dict_item_hint(obj, key, name)
-                {
-                    return Ok(value);
-                }
-                if let Some(value) = self.split_item(obj, index, f) {
-                    return value;
-                }
-                let obj = self.eval(obj, f)?;
-                match &**index {
-                    Expr::Const(index) => self.get_item(&obj, index),
-                    Expr::Slice(lo, hi, step) => {
-                        let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f)?;
-                        Self::get_slice(&obj, lo, hi, step)
-                    }
-                    index => {
-                        let index = self.eval(index, f)?;
-                        self.get_item(&obj, &index)
-                    }
-                }
-            }
-            Expr::Slice(..) => unsupported("slice objects"),
-            Expr::Call(func, args, line) => self.eval_call(func, args, *line, f),
-            Expr::Bin(op, a, b) => {
-                let a = self.eval(a, f)?;
-                let b = self.eval(b, f)?;
-                feedback!("binop {op:?} {} {}", shape!(&a), shape!(&b));
-                match (op, a, b) {
-                    (BinOp::Add, Value::Int(a), Value::Int(b)) => {
-                        a.checked_add(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
-                    }
-                    (BinOp::Sub, Value::Int(a), Value::Int(b)) => {
-                        a.checked_sub(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
-                    }
-                    (BinOp::Mul, Value::Int(a), Value::Int(b)) => {
-                        a.checked_mul(b).map_or_else(|| super::bigint::promote(*op, a, b), |v| Ok(Value::Int(v)))
-                    }
-                    (op, a, b) => self.binop(*op, a, b),
-                }
-            }
-            Expr::Unary(op, operand) => {
-                let value = self.eval(operand, f)?;
-                self.unary(*op, value)
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                let left = self.eval(a, f)?;
-                if self.truthy(&left)? == matches!(e, Expr::And(..)) { self.eval(b, f) } else { Ok(left) }
-            }
-            Expr::Compare(first, rest) => self.eval_compare(first, rest, f),
-            Expr::IfExp(cond, a, b) => {
-                if self.test(cond, f)? {
-                    self.eval(a, f)
-                } else {
-                    self.eval(b, f)
-                }
-            }
-            Expr::Lambda(def) => self.make_function(def, f),
             Expr::Tuple(items) => match items.as_slice() {
                 [a, b] if !matches!((a, b), (Expr::Starred(_), _) | (_, Expr::Starred(_))) => {
                     let a = self.eval(a, f)?;
@@ -2254,17 +2348,120 @@ impl Interp {
                 Ok(Value::set(set))
             }
             Expr::Dict(items) => self.eval_dict(items, f),
-            Expr::Starred(_) => unsupported("starred expression"),
-            Expr::Comp(comp) => self.eval_comp(comp, f),
             Expr::FStr(parts) => {
                 let mut out = FString::default();
                 self.fstring(parts, f, &mut out)?;
                 Ok(Value::str(out.as_str()))
             }
+            _ => unsupported("expression"),
+        }
+    }
+
+    /// Every kind of expression has a function of its own, so that none pays for the stack frame
+    /// of another.
+    fn eval_complex(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+        match e {
+            Expr::Const(value) => Ok(value.clone()),
+            Expr::Name(name) => self.load(name, f),
+            Expr::Attr(obj, name) => self.eval_attr(obj, name, f),
+            Expr::Sub(obj, index) => self.eval_item(obj, index, f),
+            Expr::Slice(..) => unsupported("slice objects"),
+            Expr::Call(func, args, line) => match &**func {
+                Expr::Attr(obj, attr) => self.eval_attr_call(obj, attr, args, *line, f),
+                func => self.eval_call(func, args, *line, f),
+            },
+            Expr::Bin(op, a, b) => self.eval_bin(*op, a, b, f),
+            Expr::Compare(first, rest) => self.eval_compare(first, rest, f),
+            Expr::Comp(comp) => self.eval_comp(comp, f),
+            Expr::IfExp(..) | Expr::Unary(..) | Expr::And(..) | Expr::Or(..) => self.eval_logic(e, f),
+            Expr::Tuple(_) | Expr::List(_) | Expr::Set(_) | Expr::Dict(_) | Expr::FStr(_) => self.eval_display(e, f),
+            Expr::Lambda(def) => self.make_function(def, f),
+            Expr::Starred(_) => unsupported("starred expression"),
             Expr::Walrus(name, value) => {
                 let v = self.eval(value, f)?;
                 self.store(name, v.clone(), f);
                 Ok(v)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_attr(&mut self, obj: &Expr, name: &AttrName, f: &mut Frame) -> R<Value> {
+        match self.peek(obj, f, |obj| super::classes::plain_attr(obj, name)) {
+            Some(Attr::Value(value)) => Ok(value),
+            Some(Attr::Getter(getter, receiver)) => self.invoke(&getter, Some(receiver), [], Vec::new()),
+            None => {
+                let obj = self.eval(obj, f)?;
+                self.read_attr(&obj, name)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_bin(&mut self, op: BinOp, a: &Expr, b: &Expr, f: &mut Frame) -> R<Value> {
+        if let Some(result) = self.peek_arithmetic(op, a, b, f) {
+            return Ok(result);
+        }
+        let a = self.eval(a, f)?;
+        let b = self.eval(b, f)?;
+        feedback!("binop {op:?} {} {}", shape!(&a), shape!(&b));
+        match (op, a, b) {
+            (BinOp::Add, Value::Int(a), Value::Int(b)) => {
+                a.checked_add(b).map_or_else(|| super::bigint::promote(op, a, b), |v| Ok(Value::Int(v)))
+            }
+            (BinOp::Sub, Value::Int(a), Value::Int(b)) => {
+                a.checked_sub(b).map_or_else(|| super::bigint::promote(op, a, b), |v| Ok(Value::Int(v)))
+            }
+            (BinOp::Mul, Value::Int(a), Value::Int(b)) => {
+                a.checked_mul(b).map_or_else(|| super::bigint::promote(op, a, b), |v| Ok(Value::Int(v)))
+            }
+            (op, a, b) => self.binop(op, a, b),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_logic(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+        match e {
+            Expr::Unary(op, operand) => {
+                let value = self.eval(operand, f)?;
+                self.unary(*op, value)
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let left = self.eval(a, f)?;
+                if self.truthy(&left)? == matches!(e, Expr::And(..)) { self.eval(b, f) } else { Ok(left) }
+            }
+            Expr::IfExp(cond, a, b) => {
+                let chosen = if self.test(cond, f)? { a } else { b };
+                self.eval(chosen, f)
+            }
+            _ => unsupported("expression"),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_item(&mut self, obj: &Expr, index: &Expr, f: &mut Frame) -> R<Value> {
+        if let Some(item) = self.peek_item(obj, index, f) {
+            return Ok(item);
+        }
+        if let (Expr::Name(name), Expr::Const(Value::Str(key))) = (obj, index)
+            && let Some(obj) = self.direct_slot(name, f)
+            && let Some(value) = dict_item_hint(obj, key, name)
+        {
+            return Ok(value);
+        }
+        if let Some(value) = self.split_item(obj, index, f) {
+            return value;
+        }
+        let obj = self.eval(obj, f)?;
+        match index {
+            Expr::Const(index) => self.get_item(&obj, index),
+            Expr::Slice(lo, hi, step) => {
+                let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f)?;
+                Self::get_slice(&obj, lo, hi, step)
+            }
+            index => {
+                let index = self.eval(index, f)?;
+                self.get_item(&obj, &index)
             }
         }
     }
@@ -2447,57 +2644,71 @@ impl Interp {
         text.is_ascii().then_some(text.len())
     }
 
-    fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
-        if let Expr::Attr(obj, attr) = func {
-            let name = &attr.id;
-            if let Expr::Call(callee, none, _) = &**obj
-                && none.is_empty()
-                && self.is_super(callee)
-                && let Some(owner) = &f.owner
-                && let Some(first) = first_argument(f)
-                && let Some(method) = super::classes::super_method(owner, &first, attr)
-            {
-                return self.eval_function(&method, Some(first), args, line, f);
-            }
-            if args.is_empty()
-                && &**name == "lower"
-                && let Some(text) = self.trimmed_str(obj, f)
-            {
-                let result = super::strings::case_convert(text, "lower");
-                return super::builtins::method_result(name, result);
-            }
-            let receiver = self.eval(obj, f)?;
-            feedback!("method {}.{name}", shape!(&receiver));
-            if let Value::Str(text) = &receiver {
-                let mut pos = SmallVec::<[Value; 2]>::new();
-                if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
-                    for arg in args {
-                        if let Arg::Pos(expr) = arg {
-                            pos.push(self.eval(expr, f)?);
-                        }
+    #[inline(never)]
+    fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
+            return self.eval_function(&method, first, args, line, f);
+        }
+        let name = &attr.id;
+        if let Expr::Call(callee, none, _) = obj
+            && none.is_empty()
+            && self.is_super(callee)
+            && let Some(owner) = &f.owner
+            && let Some(first) = first_argument(f)
+            && let Some(method) = super::classes::super_method(owner, &first, attr)
+        {
+            return self.eval_function(&method, Some(first), args, line, f);
+        }
+        if args.is_empty()
+            && &**name == "lower"
+            && let Some(text) = self.trimmed_str(obj, f)
+        {
+            let result = super::strings::case_convert(text, "lower");
+            return super::builtins::method_result(name, result);
+        }
+        let receiver = self.eval(obj, f)?;
+        feedback!("method {}.{name}", shape!(&receiver));
+        if let Value::Str(text) = &receiver {
+            let mut pos = SmallVec::<[Value; 2]>::new();
+            if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
+                for arg in args {
+                    if let Arg::Pos(expr) = arg {
+                        pos.push(self.eval(expr, f)?);
                     }
-                    return self.invocation(line, |this| {
-                        let result = super::strings::str_method(this, text, name, &pos, Vec::new());
-                        super::builtins::method_result(name, result)
-                    });
                 }
-            }
-            if let Value::Dict(dict) = &receiver
-                && &**name == "get"
-                && let [Arg::Pos(key), tail @ ..] = args
-                && matches!(tail, [] | [Arg::Pos(_)])
-            {
-                let key = self.eval(key, f)?;
-                let default = match tail {
-                    [Arg::Pos(default)] => Some(self.eval(default, f)?),
-                    _ => None,
-                };
-                return self.invocation(line, |_| {
-                    let result = super::builtins::dict_get(dict, &key, default.as_ref());
+                return self.invocation(line, |this| {
+                    let result = super::strings::str_method(this, text, name, &pos, Vec::new());
                     super::builtins::method_result(name, result)
                 });
             }
-            return self.eval_method(receiver, attr, args, line, f);
+        }
+        if let Value::Dict(dict) = &receiver
+            && &**name == "get"
+            && let [Arg::Pos(key), tail @ ..] = args
+            && matches!(tail, [] | [Arg::Pos(_)])
+        {
+            let key = self.eval(key, f)?;
+            let default = match tail {
+                [Arg::Pos(default)] => Some(self.eval(default, f)?),
+                _ => None,
+            };
+            return self.invocation(line, |_| {
+                let result = super::builtins::dict_get(dict, &key, default.as_ref());
+                super::builtins::method_result(name, result)
+            });
+        }
+        self.eval_method(receiver, attr, args, line, f)
+    }
+
+    #[inline(never)]
+    fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        if let Expr::Name(name) = func
+            && let Some(func) = self.peek_name(name, f, |callee| match callee {
+                Value::Func(func) if args.len() != 1 || !returns_item(&func.def) => Some(func.clone()),
+                _ => None,
+            })
+        {
+            return self.eval_function(&func, None, args, line, f);
         }
         if args.is_empty() && self.is_super(func) {
             return super::classes::make_super(self, f.owner.clone(), first_argument(f));
@@ -2541,8 +2752,9 @@ impl Interp {
             }
             return self.invocation(line, |this| this.call(callee, vec![a, b], Vec::new()));
         }
-        let (pos, kw) = self.eval_args(args, f)?;
-        self.invocation(line, |this| this.call(callee, pos.into_vec(), kw))
+        let mut pos = Vec::with_capacity(args.len());
+        let kw = self.eval_args(args, &mut pos, f)?;
+        self.invocation(line, |this| this.call(callee, pos, kw))
     }
 
     /// Whether `callee` names the builtin `super`.
@@ -2554,10 +2766,9 @@ impl Interp {
 
     fn eval_method(&mut self, receiver: Value, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         let name = &attr.id;
-        let receiver = match super::classes::method(receiver, attr) {
-            Ok((method, first)) => return self.eval_function(&method, first, args, line, f),
-            Err(receiver) => receiver,
-        };
+        if let Some((method, first)) = super::classes::method(&receiver, attr) {
+            return self.eval_function(&method, first, args, line, f);
+        }
         // Descriptors can run code and arguments can rebind the method.
         if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_))
             || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
@@ -2584,8 +2795,9 @@ impl Interp {
                 _ => {}
             }
         }
-        let (pos, kw) = self.eval_args(args, f)?;
-        self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos.into_vec(), kw))
+        let mut pos = Vec::with_capacity(args.len());
+        let kw = self.eval_args(args, &mut pos, f)?;
+        self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
     }
 
     /// Calls what is most often a user's function or class.
@@ -2611,8 +2823,9 @@ impl Interp {
             }
             _ => {}
         }
-        let (pos, kw) = self.eval_args(args, f)?;
-        self.invocation(line, |this| this.call(callee, pos.into_vec(), kw))
+        let mut pos = Vec::with_capacity(args.len());
+        let kw = self.eval_args(args, &mut pos, f)?;
+        self.invocation(line, |this| this.call(callee, pos, kw))
     }
 
     fn eval_function(
@@ -2627,11 +2840,10 @@ impl Interp {
             return self.call_in_place(func, receiver, args, line, f);
         }
         let bound = receiver.is_some();
-        let (mut slots, kw) = self.eval_args(args, f)?;
-        if let Some(receiver) = receiver {
-            slots.insert(0, receiver);
-        }
-        self.invocation(line, |this| this.invoke_slots(func, bound, slots, kw))
+        let mut frame = Self::call_frame(func);
+        frame.slots.extend(receiver);
+        let kw = self.eval_args(args, &mut frame.slots, f)?;
+        self.invocation(line, |this| this.invoke_frame(func, bound, &mut frame, kw))
     }
 
     /// Calls a function these arguments `fits`, evaluating them into its frame.
@@ -2644,7 +2856,8 @@ impl Interp {
         f: &mut Frame,
     ) -> R<Value> {
         let def = &func.def;
-        let mut slots = Slots::with_capacity(slot_index(def.scope.slots.get()));
+        let mut frame = Self::call_frame(func);
+        let slots = &mut frame.slots;
         let free = receiver.is_none();
         if let Some(receiver) = receiver {
             slots.push(receiver);
@@ -2655,18 +2868,18 @@ impl Interp {
         }
         let given = slots.len();
         if given != def.params.len() || def.collects() {
-            self.fill_parameters(func, &mut slots, args, f)?;
+            self.fill_parameters(func, slots, args, f)?;
         }
         self.invocation(line, |this| {
             if free
                 && this.native.is_some()
                 && !def.collects()
                 && !matches!(args.last(), Some(Arg::Kw(..)))
-                && let Some(result) = this.call_compiled(func, slots.get(..given).unwrap_or_default())
+                && let Some(result) = this.call_compiled(func, frame.slots.get(..given).unwrap_or_default())
             {
                 return result;
             }
-            this.enter(func, slots)
+            this.enter(func, &mut frame)
         })
     }
 
@@ -2677,7 +2890,8 @@ impl Interp {
         let rest = def.vararg.is_some().then(|| self.take_rest(slots, def.positional));
         let provided = slots.len();
         slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
-        let mut extra = Map::default();
+        let capacity = if def.kwarg.is_some() { args.len() } else { 0 };
+        let mut extra = Map::with_capacity_and_hasher(capacity, super::value::KeyState::default());
         for arg in args {
             let Arg::Kw(name, value) = arg else { continue };
             let value = self.eval(value, f)?;
@@ -2709,12 +2923,12 @@ impl Interp {
         result
     }
 
-    fn eval_args(&mut self, args: &[Arg], f: &mut Frame) -> R<(Slots, Keywords)> {
-        let mut pos = Slots::with_capacity(args.len());
+    /// Adds the positional arguments to `pos` and gives the others.
+    fn eval_args(&mut self, args: &[Arg], pos: &mut impl Extend<Value>, f: &mut Frame) -> R<Keywords> {
         let mut kw = Vec::new();
         for arg in args {
             match arg {
-                Arg::Pos(e) => pos.push(self.eval(e, f)?),
+                Arg::Pos(e) => pos.extend([self.eval(e, f)?]),
                 Arg::Star(e) => {
                     let v = self.eval(e, f)?;
                     match &v {
@@ -2735,7 +2949,7 @@ impl Interp {
                 }
             }
         }
-        Ok((pos, kw))
+        Ok(kw)
     }
 
     pub(super) fn call_one(&mut self, callee: Value, value: Value) -> R<Value> {
@@ -2814,7 +3028,7 @@ impl Interp {
                     other => self.call(other, args, kwargs),
                 }
             }
-            Value::Instance(ref inst) if let Some(method) = inst.class.lookup("__call__") => {
+            Value::Instance(ref inst) if let Some(method) = inst.class.lookup_special("__call__") => {
                 if let Value::Func(method) = method {
                     return self.invoke(&method, Some(callee), args, kwargs);
                 }
@@ -2869,7 +3083,7 @@ impl Interp {
         use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let source = self.loop_source(&first.iter, f)?;
-        let frame = Self::new_frame(&comp.scope, self.capture(&comp.scope, f));
+        let frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
         let mut cursor = match source {
             LoopSource::SplitLines(text) => Cursor::SplitLines(text),
             LoopSource::Iterable(iterable)
@@ -2888,6 +3102,7 @@ impl Interp {
         Ok(Generated::State(GenState { comp: comp.clone(), frame, stack: smallvec![cursor] }))
     }
 
+    #[inline(never)]
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
         if comp.kind == CompKind::Gen {
             return Ok(match self.generator(comp, f, None)? {
@@ -2897,7 +3112,7 @@ impl Interp {
         }
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let iterable = self.eval(&first.iter, f)?;
-        let mut frame = Self::new_frame(&comp.scope, self.capture(&comp.scope, f));
+        let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
         frame.inlined = Some(comp.clone());
         if let [clause] = comp.fors.as_slice() {
             if comp.kind == CompKind::List
@@ -3083,7 +3298,7 @@ impl Interp {
                 Ok(Value::list(out))
             }
             CompKind::Set => {
-                let mut out = KeySet::default();
+                let mut out = KeySet::with_capacity(capacity.min(64));
                 while let Some(value) = next(self, frame)? {
                     out.insert(Self::key(value)?);
                 }
@@ -3140,7 +3355,7 @@ impl Interp {
     }
 
     fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        self.stack.push((Rc::clone(&self.genexpr), start));
+        self.stack.push(("<genexpr>", start));
         let result = run(self);
         if let Err(Ex::Py(exc)) = &result {
             if exc.traceback.borrow().is_empty() {
@@ -3246,7 +3461,7 @@ impl Interp {
 
     fn user_iter(&mut self, value: &Value) -> R<Value> {
         match super::classes::call_special(self, value, "__iter__", Vec::new())? {
-            Some(Value::Instance(instance)) if instance.class.lookup("__next__").is_some() => {
+            Some(Value::Instance(instance)) if instance.class.has_special("__next__") => {
                 Ok(Self::make_iter(Iter::User(Value::Instance(instance))))
             }
             Some(it @ Value::Iter(_)) => Ok(it),
@@ -3740,7 +3955,11 @@ impl Interp {
     }
 
     /// A comparison chain's value: it stops at the first false link and evaluates to it.
+    #[inline(never)]
     fn eval_compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)], f: &mut Frame) -> R<Value> {
+        if let Some(result) = self.peek_compare(first, rest, f) {
+            return Ok(Value::Bool(result));
+        }
         let mut left = self.eval(first, f)?;
         let mut result = Value::Bool(true);
         for (op, right) in rest {
@@ -3766,16 +3985,10 @@ impl Interp {
     }
 
     pub fn compare(&mut self, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
-        if let (Value::Int(a), Value::Int(b)) = (a, b) {
-            match op {
-                CmpOp::Eq => return Ok(a == b),
-                CmpOp::Ne => return Ok(a != b),
-                CmpOp::Lt => return Ok(a < b),
-                CmpOp::Le => return Ok(a <= b),
-                CmpOp::Gt => return Ok(a > b),
-                CmpOp::Ge => return Ok(a >= b),
-                CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn => {}
-            }
+        if let (Value::Int(a), Value::Int(b)) = (a, b)
+            && let Some(result) = ordered(op, a, b)
+        {
+            return Ok(result);
         }
         match op {
             CmpOp::Eq | CmpOp::Ne => {
@@ -4390,6 +4603,50 @@ fn dict_field<'a>(map: &'a Map, key: &StrKey<'_>, name: &Name) -> Option<&'a Val
     Some(value)
 }
 
+#[inline]
+fn peek_attr<T>(object: &Value, name: &AttrName, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+    let Value::Instance(instance) = object else { return None };
+    instance.peek(name, look)
+}
+
+fn ordered<T: PartialOrd + ?Sized>(op: CmpOp, a: &T, b: &T) -> Option<bool> {
+    Some(match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn => return None,
+    })
+}
+
+/// `a op b` for common operands whose comparison runs no code.
+fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => ordered(op, a, b),
+        (Value::Float(a), Value::Float(b)) => ordered(op, a, b),
+        (Value::Str(a), Value::Str(b)) => match op {
+            CmpOp::Eq if Rc::ptr_eq(a, b) => Some(true),
+            _ => ordered(op, &**a, &**b),
+        },
+        (Value::None, _) | (_, Value::None) | (Value::Instance(_), Value::Instance(_)) => match op {
+            CmpOp::Is => Some(a.is(b)),
+            CmpOp::IsNot => Some(!a.is(b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The truth value of what has no method to ask for it.
+fn plain_truth(value: &Value) -> Option<bool> {
+    match value {
+        Value::Instance(_) | Value::Class(_) | Value::Obj(_) => None,
+        value => Some(value.truthy()),
+    }
+}
+
 /// The first argument of the running function, as `super()` finds it.
 fn first_argument(f: &Frame) -> Option<Value> {
     match f.slots.first() {
@@ -4397,6 +4654,11 @@ fn first_argument(f: &Frame) -> Option<Value> {
         Some(Value::Undef) | None => None,
         Some(value) => Some(value.clone()),
     }
+}
+
+/// Where the item `index` of a sequence is, if there is one.
+fn item_place(index: i64, len: usize) -> Option<usize> {
+    usize::try_from(index).ok().or_else(|| len.checked_sub(usize::try_from(index.unsigned_abs()).ok()?))
 }
 
 fn slot_index(index: u32) -> usize {

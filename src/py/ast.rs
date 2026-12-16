@@ -136,6 +136,8 @@ pub struct Param {
 #[derive(Debug)]
 pub struct FuncDef {
     pub name: Rc<str>,
+    /// The name as tracebacks show it.
+    pub label: &'static str,
     pub params: Vec<Param>,
     pub vararg: Option<Name>,
     /// Number of leading params that can be passed positionally.
@@ -156,7 +158,7 @@ impl FuncDef {
 
     /// The index of the parameter `name`, which is also that of its slot.
     pub fn parameter(&self, name: &Rc<str>) -> Option<usize> {
-        self.params.iter().position(|param| param.name.id == *name)
+        self.params.iter().position(|param| Rc::ptr_eq(&param.name.id, name) || param.name.id == *name)
     }
 }
 
