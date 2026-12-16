@@ -2,13 +2,16 @@
 
     python3 tools/matrix.py target/release/pr-ython [filter]
 
-Each expression runs natively on its own, so one that is handed off hides no other. An
-approximated error message is handed off too. Prints the expressions with different results.
+The expressions run in batches. One that is handed off ends its batch, which goes on behind it in
+a new process, so it hides no other. An approximated error message is handed off too. Prints the
+expressions with different results. JOBS is the number of batches at a time.
 """
-import concurrent.futures
 import contextlib
+import functools
 import io
+import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -83,40 +86,75 @@ SHOWN = (
 ).split()
 
 
-def reference(cases):
-    scope = {"__name__": "__main__"}
-    exec(SETUP, scope)
-    scope["SHOWN"] = SHOWN
-    out = []
-    for case in cases:
-        with contextlib.redirect_stdout(io.StringIO()) as text:
-            exec(program(*case), dict(scope))
-        out.append(text.getvalue())
-    return out
+# What separates the output of two expressions.
+MARK = "\x1e\n"
+BATCH = 64
+
+
+@functools.cache
+def scope():
+    names = {"__name__": "__main__"}
+    exec(SETUP, names)
+    return {**names, "SHOWN": SHOWN}
+
+
+def reference(case):
+    with contextlib.redirect_stdout(io.StringIO()) as text, contextlib.redirect_stderr(text):
+        exec(program(*case), dict(scope()))
+    return text.getvalue()
+
+
+def native(binary, cases):
+    """What each case prints, or None for those handed off."""
+    setup = SETUP + f"import sys\nSHOWN = {SHOWN}\n"
+    results = []
+    while cases:
+        source = setup + f"print({MARK!r}, end='')\nsys.stdout.flush()\n".join(["", *(program(*case) for case in cases), ""])
+        done = subprocess.run([binary, "--native", "-c", source], capture_output=True, text=True, timeout=120)
+        _, *finished, rest = done.stdout.split(MARK) if MARK in done.stdout else ["", ""]
+        results += finished
+        cases = cases[len(finished) :]
+        if cases:
+            handed_off = "PRY006" in done.stderr or "cannot continue natively" in done.stderr
+            results.append(None if handed_off else f"{rest}{done.stderr}")
+            cases = cases[1:]
+    return results
+
+
+STRINGS = r"""(?:b?'(?:[^'\\]|\\.)*'|b?"(?:[^"\\]|\\.)*")"""
+
+
+def ordered(text):
+    """Sets of strings with their items in order: CPython shows them in a random one."""
+    return re.sub(rf"{{{STRINGS}(?:, {STRINGS})*}}", lambda found: str(sorted(re.findall(STRINGS, found[0]))), text)
+
+
+def compare(binary, cases):
+    with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
+        found = native(binary, cases)
+        pairs = [(case, reference(case), got) for case, got in zip(cases, found) if got is not None]
+    return len(cases), len(pairs), [pair for pair in pairs if pair[1] != pair[2] and ordered(pair[1]) != ordered(pair[2])]
+
+
+def batches(wanted):
+    cases = [case for case in expressions() if wanted in case[0]]
+    return [cases[start : start + BATCH] for start in range(0, len(cases), BATCH)]
 
 
 def main():
     binary = os.path.abspath(sys.argv[1])
     wanted = sys.argv[2] if len(sys.argv) > 2 else ""
-    cases = [c for c in expressions() if wanted in c[0]]
-    expected = reference(cases)
-    setup = SETUP + f"SHOWN = {SHOWN}\n"
-
-    def native(case):
-        done = subprocess.run([binary, "--native", "-c", setup + program(*case)], capture_output=True, text=True, timeout=20, cwd=work)
-        return done.returncode, done.stdout, done.stderr
-
-    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(6) as pool:
-        ran = different = 0
-        for case, want, (code, out, err) in zip(cases, expected, pool.map(native, cases)):
-            if code and "PRY006" in err:
-                continue
-            ran += 1
-            if out != want or code:
-                different += 1
-                print(case, "\n  CPython:", repr(want)[:200], "\n  native: ", repr(out)[:200], err[:200])
-    print(f"{len(cases)} expressions, {ran} native, {different} different")
+    total = ran = different = 0
+    with multiprocessing.get_context("fork").Pool(int(os.environ.get("JOBS", "2"))) as pool:
+        for cases, found, pairs in pool.imap(functools.partial(compare, binary), batches(wanted)):
+            total += cases
+            ran += found
+            different += len(pairs)
+            for case, want, got in pairs:
+                print(case, "\n  CPython:", repr(want)[:200], "\n  native: ", repr(got)[:200])
+    print(f"{total} expressions, {ran} native, {different} different")
     sys.exit(different > 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
