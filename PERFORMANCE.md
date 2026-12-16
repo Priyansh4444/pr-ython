@@ -602,6 +602,43 @@ User-mode cycles, loop included, on one efficiency core, with plain release buil
 
 These still cost more than in CPython.
 
+## Loops over text
+
+A compiled loop can hold a string of at most one ASCII character, or `None`, in a variable,
+as its code point. Comparisons become integer comparisons, `ch in "([{"` and `ch.isdigit()` a range
+check or a bit test, and `for ch in text` a walk over bytes. Strings that grow (`cur += ch`) stay
+with the interpreter, which the loop calls for that statement. User-mode cycles in millions on one
+efficiency core over 220,000 characters, process start included, with plain release builds:
+
+| Loop | CPython | Before | After |
+|---|---:|---:|---:|
+| Match braces with `enumerate`, depth and spans | 54.4 | 32.7 | 4.2 |
+| Count brackets outside of quotes, digits | 64.5 | 71.7 | 5.3 |
+| `sum(1 for c in text if c in "aeiou")` | 44.1 | 23.1 | 3.1 |
+| `"".join(c for c in text if c.isdigit())` | 41.9 | 23.1 | 3.1 |
+| `[c for c in text if c.isalpha()]` | 43.4 | 33.5 | 6.6 |
+| Tokenizer that collects words and quoted strings | 72.8 | 87.7 | 60.0 |
+| Run lengths, appending a tuple per run | 70.2 | 64.9 | 56.3 |
+| `d[ch] = d.get(ch, 0) + 1` | 60.2 | 26.4 | 28.3 |
+
+CPython takes 26 million of its cycles to start, pr-ython 0.4. "Before" is the previous release,
+which is also built with a profile and laid out, so the last columns understate the gain.
+
+## Generator functions
+
+A generator keeps the blocks it is in with the state of the statement around each, and goes on in
+the innermost one. The first version unwound through the enclosing statements at every `yield`.
+Cycles in millions, as above:
+
+| Script | CPython | First version | Now |
+|---|---:|---:|---:|
+| Recursive `yield from` over a tree of 32,767 nodes | 59.3 | 126.6 | 64.0 |
+| Two chained generators over 300,000 numbers | 76.8 | 112.1 | 102.0 |
+| Slices of a list, 133,000 `yield`s | 83.4 | 81.8 | 79.3 |
+
+Without its start, CPython is still about twice as fast here. Scripts with fewer than some ten
+thousand `yield`s come out ahead.
+
 ## Short loops that start often
 
 A loop used to compile only once a single execution reached 200 iterations. Now
