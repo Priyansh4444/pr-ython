@@ -2856,10 +2856,9 @@ impl Interp {
     ) -> R<Slice> {
         let mut part = |expr: Option<&Expr>, seen: usize| match expr.map(|e| self.eval(e, f)).transpose()? {
             None | Some(Value::None) => Ok(None),
-            Some(value) => match int_like(&value) {
-                Some(index) => Ok(Some(index)),
-                None => Err(self.invalid_slice(&value, [hi, step], seen, f, sliced)),
-            },
+            Some(value) => {
+                int_like(&value).map(Some).ok_or_else(|| self.invalid_slice(&value, [hi, step], seen, f, sliced))
+            }
         };
         Ok((part(lo, 0)?, part(hi, 1)?, part(step, 2)?))
     }
