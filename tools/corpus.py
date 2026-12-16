@@ -17,15 +17,23 @@ Agent snippets can allocate without bound, so run long replays in a memory-cappe
 Each snippet runs twice under CPython (to spot nondeterministic programs), once through
 pr-ython as a drop-in, and once with --native. A drop-in run must match CPython exactly; a
 native run must match too unless pr-ython declines it with PRY006.
+
+Most snippets that write files stop early on a read-only root. `replay --writable` lets them write
+to a throwaway layer over /home and to /tmp, and compares what each run leaves there as well. It
+is how to find programs that need CPython only after they have changed something, too late to hand
+them off: "dropin-STUCK".
 """
 import argparse
 import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -36,6 +44,9 @@ MEMORY = 2 << 30
 WORKERS = max(1, (os.cpu_count() or 2) // 2)
 MEASURE = ROOT / "target/measure"
 UNSUPPORTED = b"error[PRY006]: not runnable natively"
+STUCK = b"cannot continue natively after side effects"
+WRITABLE = False
+WRITES = re.compile(r"""open\(.*['"][wax]b?\+?b?['"]|write_(text|bytes)|mkdir|makedirs|unlink|os\.(remove|rename|replace)|shutil|\.save|to_csv""")
 
 
 def reference_python():
@@ -174,12 +185,48 @@ def working_directory(key):
 CWDS = None
 
 
+def written(root):
+    """A digest of the files a run left under `root`."""
+    digest = hashlib.sha256()
+    for directory, names, files in os.walk(root):
+        names[:] = sorted(name for name in names if name != "__pycache__")
+        for name in sorted(files) + names:
+            path = os.path.join(directory, name)
+            mode = os.lstat(path).st_mode
+            digest.update(f"{os.path.relpath(path, root)} {mode}\n".encode(errors="surrogateescape"))
+            if stat.S_ISREG(mode) and os.access(path, os.R_OK):
+                digest.update(Path(path).read_bytes())
+            elif stat.S_ISLNK(mode):
+                digest.update(os.readlink(path).encode(errors="surrogateescape"))
+    return digest.hexdigest()
+
+
 def sandbox(binary, argv, stdin, measure=False, cwd="/tmp"):
+    if not WRITABLE:
+        return sandboxed(["--tmpfs", "/tmp"], binary, argv, stdin, measure, cwd)
+    layer = tempfile.mkdtemp(prefix="pr-ython-replay-")
+    parts = {name: os.path.join(layer, name) for name in ("changed", "work", "tmp")}
+    try:
+        for part in parts.values():
+            os.mkdir(part)
+        mounts = ["--overlay-src", "/home", "--overlay", parts["changed"], parts["work"], "/home", "--bind", parts["tmp"], "/tmp"]
+        result = sandboxed(mounts, binary, argv, stdin, measure, cwd)
+        result["files"] = [written(parts["changed"]), written(parts["tmp"])]
+        return result
+    finally:
+        for directory, names, _ in os.walk(layer):
+            for name in names:
+                if not os.path.islink(os.path.join(directory, name)):
+                    os.chmod(os.path.join(directory, name), 0o700)
+        shutil.rmtree(layer, ignore_errors=True)
+
+
+def sandboxed(mounts, binary, argv, stdin, measure, cwd):
     # The address-space cap turns a runaway allocation into MemoryError instead of exhausting
     # the machine; see the module docstring for capping the whole replay.
     command = ["prlimit", f"--as={MEMORY}", "--",
         "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-        "--tmpfs", "/tmp", "--tmpfs", "/run", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+        *mounts, "--tmpfs", "/run", "--unshare-net", "--unshare-pid", "--unshare-ipc",
         "--die-with-parent", "--chdir", cwd, "--clearenv",
         *(arg for name, value in ENV.items() for arg in ("--setenv", name, value)),
     ]
@@ -284,12 +331,14 @@ def reasons(opts):
 
 
 def same(a, b):
-    return a["code"] == b["code"] and a["out"] == b["out"] and a["err"] == b["err"]
+    return all(a.get(part) == b.get(part) for part in ("code", "out", "err", "files"))
 
 
 def severity(expected, got):
     """How far `got` is from `expected`: stdout or exit status first, then the error text."""
-    if expected["out"] != got["out"] or expected["code"] != got["code"]:
+    if STUCK in got["err"]:
+        return "STUCK"
+    if any(expected.get(part) != got.get(part) for part in ("out", "code", "files")):
         return "WRONG"
     last = lambda r: r["err"].strip().rsplit(b"\n", 1)[-1]
     return "frames" if last(expected) == last(got) else "message"
@@ -315,7 +364,10 @@ def classify(key, mode, cpython, pr):
 
 def replay(opts):
     meta = json.loads((CORPUS / "meta.json").read_text())
-    keys = sorted(meta)[: opts.limit] if opts.limit else sorted(meta)
+    keys = sorted(meta)
+    if WRITABLE:  # The others cannot tell this replay from one on a read-only root.
+        keys = [key for key in keys if WRITES.search((CORPUS / "src" / f"{key}.py").read_text())]
+    keys = keys[: opts.limit] if opts.limit else keys
     cpython = CPYTHON
     pr = str(Path(opts.binary).resolve())
     results = {}
@@ -326,12 +378,13 @@ def replay(opts):
             results[key] = {"dropin": result, "native": strict, "declined": declined}
             if done % 500 == 0:
                 print(f"  {done}/{len(keys)}", file=sys.stderr)
-    (CORPUS / "results.json").write_text(json.dumps(results, indent=1, sort_keys=True))
+    (CORPUS / ("results-writable.json" if WRITABLE else "results.json")).write_text(json.dumps(results, indent=1, sort_keys=True))
     print("drop-in:", dict(Counter(r["dropin"] for r in results.values()).most_common()))
     print("native: ", dict(Counter(r["native"] for r in results.values()).most_common()))
-    wrong = sorted(k for k, r in results.items() if r["dropin"].startswith("dropin-"))
+    order = ["dropin-WRONG", "dropin-STUCK"]
+    wrong = sorted((k for k, r in results.items() if r["dropin"].startswith("dropin-")), key=lambda k: (results[k]["dropin"] not in order, k))
     print(f"{len(wrong)} drop-in differences:", " ".join(wrong[:40]))
-    return 1 if any(results[k]["dropin"] == "dropin-WRONG" for k in wrong) else 0
+    return 1 if any(results[k]["dropin"] in order for k in wrong) else 0
 
 
 def show(opts):
@@ -352,6 +405,8 @@ def main():
     for name in ("replay", "show", "bench", "reasons"):
         sub = commands.add_parser(name)
         sub.add_argument("--binary", default=str(ROOT / "target/release/pr-ython"))
+        if name in ("replay", "show"):
+            sub.add_argument("--writable", action="store_true")
         if name in ("replay", "bench"):
             sub.add_argument("--limit", type=int)
         if name == "bench":
@@ -362,6 +417,8 @@ def main():
         if name == "show":
             sub.add_argument("key")
     opts = parser.parse_args()
+    global WRITABLE
+    WRITABLE = getattr(opts, "writable", False)
     if opts.command == "harvest":
         harvest()
     elif opts.command == "cwds":

@@ -5,10 +5,13 @@ use super::ast::{
     Arg, BinOp, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt,
     StmtKind, UnaryOp, Var,
 };
-use super::attrs::AttrName;
+use super::attrs::{AttrName, Quick};
 use super::classes::Attr;
+use super::deque::{Side, deque};
+use super::generator::Generator;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
+use super::shared::{Shared, Text};
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
     Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
@@ -27,7 +30,7 @@ pub enum Ex {
 }
 
 pub type R<T> = Result<T, Ex>;
-type Keywords = Vec<(Rc<str>, Value)>;
+type Keywords = Vec<(Text, Value)>;
 /// The variables of enclosing functions that a function or comprehension uses. Most use none,
 /// and then there is nothing to count references to.
 #[derive(Clone, Debug, Default)]
@@ -89,6 +92,8 @@ pub enum Flow {
     Break,
     Continue,
     Return(Value),
+    /// Only in a generator function, which goes on later.
+    Yield(Value),
 }
 
 pub struct Frame {
@@ -114,15 +119,17 @@ impl Frame {
 
 pub enum Iter {
     List(Rc<RefCell<Vec<Value>>>, usize),
-    Tuple(Rc<[Value]>, usize),
+    Tuple(Shared<Value>, usize),
     /// Items worked out beforehand, and the name of the type they stand for.
     Values(std::vec::IntoIter<Value>, &'static str),
     Range(i64, i64, i64),
-    Str(Rc<str>, usize),
-    Bytes(Rc<[u8]>, usize),
+    Str(Text, usize),
+    Bytes(Shared<u8>, usize),
     /// The position to go on from, and the dict as it was at the start.
     Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
+    /// A generator function's.
+    Function(Box<super::generator::Generator>),
     Zip(Vec<Value>, Sources),
     Enumerate(Value, i64),
     EnumerateOverflow(Value),
@@ -235,7 +242,7 @@ impl Iter {
             Self::Dict(.., ViewKind::Keys) => "dict_keyiterator",
             Self::Dict(.., ViewKind::Values) => "dict_valueiterator",
             Self::Dict(.., ViewKind::Items) => "dict_itemiterator",
-            Self::Gen(_) | Self::Walk(_) | Self::Running | Self::GenDone => "generator",
+            Self::Gen(_) | Self::Function(_) | Self::Walk(_) | Self::Running | Self::GenDone => "generator",
             Self::Zip(..) => "zip",
             Self::Enumerate(..) | Self::EnumerateOverflow(_) => "enumerate",
             Self::Map(..) | Self::Glob(_) => "map",
@@ -389,15 +396,15 @@ enum Generated {
 
 enum LoopSource {
     Iterable(Value),
-    SplitLines(Rc<str>),
+    SplitLines(Text),
 }
 
 /// An iterator private to an executing frame can keep its cursor on the stack.
-enum Cursor {
+pub(super) enum Cursor {
     Simple(Iter),
     Shared(Value),
     // A private, unobserved str.splitlines() result can be scanned by a reduction.
-    SplitLines(Rc<str>),
+    SplitLines(Text),
 }
 
 impl Cursor {
@@ -417,7 +424,7 @@ impl Cursor {
     }
 
     /// Assign the next item to `target`. Reports whether there was one.
-    fn bind(&mut self, interp: &mut Interp, target: &Expr, frame: &mut Frame) -> R<bool> {
+    pub(super) fn bind(&mut self, interp: &mut Interp, target: &Expr, frame: &mut Frame) -> R<bool> {
         if let Self::Shared(Value::Iter(iter)) = self
             && let Expr::Tuple(targets) | Expr::List(targets) = target
             && !targets.iter().any(|target| matches!(target, Expr::Starred(_)))
@@ -710,21 +717,27 @@ enum Raised {
 pub struct Interp {
     pub strict: bool,
     pub globals: Vec<Value>,
-    pub global_names: Vec<Rc<str>>,
+    pub global_names: Vec<Text>,
     /// The builtin each global name refers to while it is unassigned.
     builtins: Vec<Option<Value>>,
     pub out: Output,
     pub stack: Vec<(&'static str, u32)>,
     /// The empty tuple.
-    no_items: Rc<[Value]>,
+    no_items: Shared<Value>,
     pub handling: Vec<Rc<ExcObj>>,
+    /// What the iterator returned that ended last, for whoever asks right after that.
+    pub returned: Value,
     raised: Raised,
     pub argv: Value,
     /// `os.environ`, copied from the process environment on first use.
     environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
-    pub regex_cache: HashMap<(Rc<str>, i64), Rc<super::objects::Pattern>>,
+    pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>>,
     pub script_dir: Option<std::path::PathBuf>,
+    /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
+    pub file: String,
+    /// The lines that have shown a warning, and which.
+    warned: Vec<(u32, &'static str)>,
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
@@ -754,7 +767,7 @@ impl Drop for Interp {
 }
 
 impl Interp {
-    pub fn new(global_names: Vec<Rc<str>>, argv: Vec<String>) -> Self {
+    pub fn new(global_names: Vec<Text>, argv: Vec<String>) -> Self {
         Self {
             strict: false,
             globals: vec![Value::Undef; global_names.len()],
@@ -762,14 +775,17 @@ impl Interp {
             global_names,
             out: Output::new(),
             stack: Vec::new(),
-            no_items: Rc::from([]),
+            no_items: Shared::from([]),
             handling: Vec::new(),
+            returned: Value::None,
             raised: Raised::Within,
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
             environ: std::cell::OnceCell::new(),
             optimize: false,
             regex_cache: HashMap::new(),
             script_dir: None,
+            file: String::new(),
+            warned: Vec::new(),
             stdin_consumed: false,
             stdin_buffer: None,
             native: None,
@@ -977,7 +993,7 @@ impl Interp {
             ("filename", path),
             ("filename2", path2.unwrap_or(Value::None)),
         ];
-        obj.message = Some(Rc::from(message));
+        obj.message = Some(Text::from(message));
         Ex::Py(Rc::new(obj))
     }
 
@@ -1173,7 +1189,7 @@ impl Interp {
 
     /// Notes that an error leaves `stmt`.
     #[cold]
-    fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
+    pub(super) fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
         if let Ex::Py(exc) = &error {
             self.record(exc);
             if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
@@ -1427,7 +1443,7 @@ impl Interp {
     }
 
     /// Records where a new exception was raised and which one was being handled then.
-    fn record(&self, exc: &Rc<ExcObj>) {
+    pub(super) fn record(&self, exc: &Rc<ExcObj>) {
         if exc.traceback.borrow().is_empty() {
             exc.traceback.borrow_mut().clone_from(&self.stack);
         }
@@ -1440,7 +1456,7 @@ impl Interp {
     }
 
     /// Starts handling an exception in the current frame, where its traceback now begins.
-    fn handle(&mut self, exc: &Rc<ExcObj>) {
+    pub(super) fn handle(&mut self, exc: &Rc<ExcObj>) {
         let mut traceback = exc.traceback.borrow_mut();
         let outer = self.stack.len().saturating_sub(1).min(traceback.len());
         traceback.drain(..outer);
@@ -1457,12 +1473,12 @@ impl Interp {
         }
     }
 
-    fn line(&self) -> u32 {
+    pub(super) fn line(&self) -> u32 {
         self.stack.last().map_or(0, |(_, line)| *line)
     }
 
     /// The line the current frame runs.
-    fn set_line(&mut self, line: u32) {
+    pub(super) fn set_line(&mut self, line: u32) {
         if let Some(top) = self.stack.last_mut() {
             top.1 = line;
         }
@@ -1491,6 +1507,21 @@ impl Interp {
                     return Ok(Flow::Normal);
                 }
                 self.set_line(stmt.line);
+                if let (Expr::Name(name), Expr::Bin(BinOp::Add, left, right)) = (target, value)
+                    && let Expr::Name(added) = &**left
+                    && added.var.get() == name.var.get()
+                    && let Some(text) = self.peek_name(name, f, |held| match held {
+                        Value::Str(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                {
+                    let result = match self.eval(right, f)? {
+                        Value::Str(more) => return self.append_text(name, text, more, f).map(|()| Flow::Normal),
+                        other => self.binop(BinOp::Add, Value::Str(text), other)?,
+                    };
+                    self.store(name, result, f);
+                    return Ok(Flow::Normal);
+                }
                 let value = self.eval(value, f)?;
                 self.assign(target, value, f).map(|()| Flow::Normal)
             }
@@ -1580,6 +1611,7 @@ impl Interp {
                     return Err(py_error(ExcKind::AssertionError, args, true));
                 }
             }
+            StmtKind::Yield { .. } => return unsupported("yield outside a generator"),
             StmtKind::Pass
             | StmtKind::Global(_)
             | StmtKind::Nonlocal(_)
@@ -1808,28 +1840,15 @@ impl Interp {
         let mut result = self.block(body, f);
         if let Err(Ex::Py(exc)) = &result {
             let exc = exc.clone();
-            for handler in handlers {
-                let matched = match &handler.kind {
-                    None => true,
-                    Some(kind) => {
-                        let kind = self.eval(kind, f)?;
-                        Self::exception_matches(&exc, &kind)?
-                    }
-                };
-                if !matched {
-                    continue;
-                }
-                if let Some(name) = &handler.name {
-                    self.store(name, Value::Exc(exc.clone()), f);
-                }
-                self.handle(&exc);
+            if let Some(at) = self.handler(handlers, &exc, f)?
+                && let Some(handler) = handlers.get(at)
+            {
                 let outcome = self.block(&handler.body, f);
                 self.handling.pop();
                 if let Some(name) = &handler.name {
                     self.store(name, Value::Undef, f);
                 }
                 result = outcome;
-                break;
             }
         } else if matches!(result, Ok(Flow::Normal)) {
             result = self.block(orelse, f);
@@ -1857,6 +1876,24 @@ impl Interp {
             }
             other => other,
         }
+    }
+
+    /// Finds the handler for an exception and starts handling it there.
+    pub(super) fn handler(&mut self, handlers: &[ExceptClause], exc: &Rc<ExcObj>, f: &mut Frame) -> R<Option<usize>> {
+        for (at, handler) in handlers.iter().enumerate() {
+            if let Some(kind) = &handler.kind {
+                let kind = self.eval(kind, f)?;
+                if !Self::exception_matches(exc, &kind)? {
+                    continue;
+                }
+            }
+            if let Some(name) = &handler.name {
+                self.store(name, Value::Exc(exc.clone()), f);
+            }
+            self.handle(exc);
+            return Ok(Some(at));
+        }
+        Ok(None)
     }
 
     fn exception_matches(exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
@@ -1908,7 +1945,12 @@ impl Interp {
             let cleaned = dir.cleanup();
             return if result.is_ok() { cleaned.and(result) } else { result };
         }
-        if let Value::Obj(obj) = &manager
+        Self::leave_file(&manager, result)
+    }
+
+    /// Closes a file after a `with` block that ended in `result`.
+    pub(super) fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
+        if let Value::Obj(obj) = manager
             && let Obj::File(file) = &**obj
         {
             let path = file.borrow().path.clone();
@@ -2060,10 +2102,14 @@ impl Interp {
         self.enter(func, frame)
     }
 
-    /// The result of a call with numbers alone, if the function is compiled for them.
+    /// The result of a call with numbers and single characters alone, if the function is compiled for them.
     #[inline]
     fn call_compiled(&mut self, func: &Function, args: &[Value]) -> Option<R<Value>> {
-        let scalar = |arg: &Value| matches!(arg, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+        let scalar = |arg: &Value| match arg {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => true,
+            Value::Str(text) => text.len() <= 1,
+            _ => false,
+        };
         if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
     }
 
@@ -2086,6 +2132,10 @@ impl Interp {
             frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
         Self::fill_slots(&def.scope, &mut frame.slots);
+        if def.generator {
+            let frame = std::mem::replace(frame, Frame::empty());
+            return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));
+        }
         self.stack.push((def.label, 0));
         let result = self.block(&def.body, frame);
         self.stack.pop();
@@ -2096,7 +2146,7 @@ impl Interp {
     }
 
     /// The arguments from `at` on, as the tuple for `*args`.
-    fn take_rest(&self, slots: &mut Slots, at: usize) -> Rc<[Value]> {
+    fn take_rest(&self, slots: &mut Slots, at: usize) -> Shared<Value> {
         let rest = match slots.get_mut(at..) {
             None | Some([]) => return self.no_items.clone(),
             Some(rest) => rest.iter_mut().map(|value| std::mem::replace(value, Value::Undef)).collect(),
@@ -2255,7 +2305,10 @@ impl Interp {
             Expr::Name(name) => {
                 let current = self.load(name, f)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => return self.append_text(name, text, more, f),
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.store(name, result, f);
             }
             Expr::Sub(obj, index) => {
@@ -2283,6 +2336,38 @@ impl Interp {
                 self.write_attr(&obj, name, result)?;
             }
             _ => return unsupported("augmented assignment target"),
+        }
+        Ok(())
+    }
+
+    /// Assigns `text + more` to `name`, which had `text`. If nothing else does, the text grows.
+    fn append_text(&mut self, name: &Name, text: Text, more: Text, f: &mut Frame) -> R<()> {
+        let mut text = Some(text);
+        let mut extend = |held: &mut Value| {
+            let Value::Str(held) = held else { return false };
+            if !text.as_ref().is_some_and(|text| held.ptr_eq(text)) {
+                return false;
+            }
+            text = None;
+            let extended = held.extend(&more);
+            if !extended {
+                text = Some(held.clone());
+            }
+            extended
+        };
+        let slot = match name.var.get() {
+            Var::Local(slot) => f.slots.get_mut(slot_index(slot)),
+            Var::Global(slot) => self.globals.get_mut(slot_index(slot)),
+            Var::Free(_) | Var::Unresolved => None,
+        };
+        let extended = match slot {
+            Some(Value::Cell(cell)) => extend(&mut cell.borrow_mut()),
+            Some(held) => extend(held),
+            None => false,
+        };
+        if let Some(text) = text.filter(|_| !extended) {
+            let result = self.binop(BinOp::Add, Value::Str(text), Value::Str(more))?;
+            self.store(name, result, f);
         }
         Ok(())
     }
@@ -2422,7 +2507,7 @@ impl Interp {
 
     fn truthy_slow(&mut self, value: &Value) -> R<bool> {
         match value {
-            Value::Builtin("NotImplemented") => {
+            Value::Builtin(name) if **name == "NotImplemented" => {
                 Err(Self::type_error("NotImplemented should not be used in a boolean context"))
             }
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
@@ -2472,7 +2557,7 @@ impl Interp {
                 }
                 [first, second, third] if !items.iter().any(|item| matches!(item, Expr::Starred(_))) => {
                     let items = [self.eval(first, f)?, self.eval(second, f)?, self.eval(third, f)?];
-                    Ok(Value::Tuple(Rc::new(items)))
+                    Ok(Value::Tuple(Shared::from(items)))
                 }
                 items => Ok(Value::tuple(self.eval_items(items, f)?)),
             },
@@ -2638,6 +2723,11 @@ impl Interp {
                     Invert => "~",
                     Not => return unsupported("invalid unary operation"),
                 };
+                if op != Invert
+                    && let Some(result) = super::datetime::unary(if op == Neg { '-' } else { '+' }, &other)
+                {
+                    return result;
+                }
                 Err(Self::type_error(format!("bad operand type for unary {symbol}: '{}'", other.type_name())))
             }
         }
@@ -2839,6 +2929,50 @@ impl Interp {
         text.is_ascii().then_some(text.len())
     }
 
+    /// Calls a method that adds an item to a list, deque or set or takes one from its end. `None`
+    /// has changed nothing.
+    fn quick_method(
+        &mut self,
+        (quick, receiver): (Quick, &Value),
+        args: &[Arg],
+        line: u32,
+        f: &mut Frame,
+    ) -> Option<R<Value>> {
+        match args {
+            [] => match (quick, receiver) {
+                (Quick::Pop, Value::List(list)) => list.borrow_mut().pop(),
+                (Quick::Pop, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Right),
+                (Quick::PopLeft, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Left),
+                _ => None,
+            }
+            .map(Ok),
+            [Arg::Pos(arg)] => {
+                let mut push = |add: &dyn Fn(Value)| {
+                    Some(self.eval(arg, f).map(|item| {
+                        add(item);
+                        Value::None
+                    }))
+                };
+                match (quick, receiver) {
+                    (Quick::Append, Value::List(list)) => push(&|item| list.borrow_mut().push(item)),
+                    (Quick::Append | Quick::AppendLeft, Value::Obj(_)) => {
+                        let deque = deque(receiver)?;
+                        let side = if quick == Quick::Append { Side::Right } else { Side::Left };
+                        push(&|item| deque.borrow_mut().push(item, side))
+                    }
+                    (Quick::Add, Value::Set(set)) => Some(self.eval(arg, f).and_then(|item| {
+                        self.invocation(line, |_| {
+                            let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
+                            super::builtins::method_result("add", added.map(|_| Value::None))
+                        })
+                    })),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
@@ -2863,12 +2997,17 @@ impl Interp {
         }
         let receiver = self.eval(obj, f)?;
         feedback!("method {}.{name}", shape!(&receiver));
+        if let Some(quick) = attr.quick
+            && let Some(result) = self.quick_method((quick, &receiver), args, line, f)
+        {
+            return result;
+        }
         if let Value::Str(text) = &receiver {
             let mut pos = SmallVec::<[Value; 2]>::new();
             if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
                 for arg in args {
                     if let Arg::Pos(expr) = arg {
-                        pos.push(self.eval(expr, f)?);
+                        pos.push(if &**name == "join" { self.eval_whole(expr, f)? } else { self.eval(expr, f)? });
                     }
                 }
                 return self.invocation(line, |this| {
@@ -2918,6 +3057,13 @@ impl Interp {
         {
             return self.eval_function(&func, None, args, line, f);
         }
+        if let (Expr::Name(name), [Arg::Pos(arg)]) = (func, args)
+            && &*name.id == "len"
+            && self.peek_name(name, f, |callee| matches!(*callee, Value::Builtin(&"len")).then_some(())).is_some()
+            && let Some(len) = self.peek(arg, f, super::builtins::items_in)
+        {
+            return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
+        }
         if args.is_empty() && self.is_super(func) {
             return super::classes::make_super(self, f.owner.clone(), first_argument(f));
         }
@@ -2930,7 +3076,7 @@ impl Interp {
             _ => {}
         }
         if let [Arg::Pos(arg)] = args {
-            if matches!(callee, Value::Builtin("len"))
+            if matches!(callee, Value::Builtin(&"len"))
                 && let Some(n) = self.borrowed_str_len(arg, f)
             {
                 return self.invocation(line, |_| i64::try_from(n).map(Value::Int).map_err(|_| integer_overflow()));
@@ -2938,7 +3084,7 @@ impl Interp {
             let value = match (&callee, arg) {
                 (Value::Builtin(name), Expr::Comp(comp)) if comp.kind == CompKind::Gen => {
                     let reducer = super::native::Builtin::reducer(name);
-                    match (self.generator(comp, f, reducer)?, reducer) {
+                    match (self.generator(comp, f, reducer, false)?, reducer) {
                         (Generated::Answer(answer), _) => return self.invocation(line, |_| Ok(answer)),
                         (Generated::State(mut items), Some(reducer)) => {
                             return self.invocation(line, |this| super::builtins::reduce(this, reducer, &mut items));
@@ -2946,17 +3092,26 @@ impl Interp {
                         (Generated::State(items), None) => Self::make_iter(Iter::Gen(Box::new(items))),
                     }
                 }
+                (
+                    Value::Type(
+                        TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet | TypeKind::Dict,
+                    ),
+                    Expr::Comp(_),
+                ) => self.eval_whole(arg, f)?,
+                (Value::Builtin(name), Expr::Comp(_)) if **name == "sorted" => self.eval_whole(arg, f)?,
                 _ => self.eval(arg, f)?,
             };
             return self.invocation(line, |this| this.call_one(callee, value));
         }
-        if let (Value::Builtin(name @ ("min" | "max" | "isinstance")), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args) {
+        if let (Value::Builtin(name), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args)
+            && matches!(**name, "min" | "max" | "isinstance")
+        {
             let (a, b) = (self.eval(a, f)?, self.eval(b, f)?);
-            if *name == "isinstance" {
+            if **name == "isinstance" {
                 return self.invocation(line, |this| super::builtins::isinstance(this, &a, &b).map(Value::Bool));
             }
             if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
-                return Ok(Value::Int(if *name == "max" { *a.max(b) } else { *a.min(b) }));
+                return Ok(Value::Int(if **name == "max" { *a.max(b) } else { *a.min(b) }));
             }
             return self.invocation(line, |this| this.call(callee, vec![a, b], Vec::new()));
         }
@@ -2991,38 +3146,21 @@ impl Interp {
             let callee = self.read_attr(&receiver, attr)?;
             return self.eval_callee(callee, args, line, f);
         }
-        if let [Arg::Pos(arg)] = args {
-            match &receiver {
-                Value::List(list) if &**name == "append" => {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        list.borrow_mut().push(item);
-                        Ok(Value::None)
-                    });
-                }
-                Value::Obj(_)
-                    if &**name == "append"
-                        && let Some(deque) = super::deque::deque(&receiver) =>
-                {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        deque.borrow_mut().append(item);
-                        Ok(Value::None)
-                    });
-                }
-                Value::Set(set) if &**name == "add" => {
-                    let item = self.eval(arg, f)?;
-                    return self.invocation(line, |_| {
-                        let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
-                        super::builtins::method_result(name, added.map(|_| Value::None))
-                    });
-                }
-                _ => {}
-            }
-        }
         let mut pos = Vec::with_capacity(args.len());
         let kw = self.eval_args(args, &mut pos, f)?;
         self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
+    }
+
+    /// The value of an argument whose items the callee takes all at once: those of a generator
+    /// expression may come as a list.
+    fn eval_whole(&mut self, arg: &Expr, f: &mut Frame) -> R<Value> {
+        match arg {
+            Expr::Comp(comp) if comp.kind == CompKind::Gen => Ok(match self.generator(comp, f, None, true)? {
+                Generated::State(items) => Self::make_iter(Iter::Gen(Box::new(items))),
+                Generated::Answer(items) => items,
+            }),
+            _ => self.eval(arg, f),
+        }
     }
 
     /// Calls what is most often a user's function or class.
@@ -3302,7 +3440,7 @@ impl Interp {
             Expr::Call(func, args, _) => {
                 let Expr::Name(func) = &**func else { return false };
                 let [Arg::Pos(arg), Arg::Pos(Expr::Name(kind))] = args.as_slice() else { return false };
-                matches!(self.load(func, frame), Ok(Value::Builtin("isinstance")))
+                matches!(self.load(func, frame), Ok(Value::Builtin(&"isinstance")))
                     && matches!(self.load(kind, frame), Ok(Value::Type(_)))
                     && simple(arg)
             }
@@ -3310,9 +3448,15 @@ impl Interp {
         }
     }
 
-    /// The generator a generator expression makes. When the builtin `reduce` consumes it at
-    /// once, native code may answer instead.
-    fn generator(&mut self, comp: &Rc<Comp>, f: &mut Frame, reduce: Option<super::native::Builtin>) -> R<Generated> {
+    /// The generator a generator expression makes. When what consumes it at once is the builtin
+    /// `reduce`, native code may answer instead, or with a list if it takes the `whole`.
+    fn generator(
+        &mut self,
+        comp: &Rc<Comp>,
+        f: &mut Frame,
+        reduce: Option<super::native::Builtin>,
+        whole: bool,
+    ) -> R<Generated> {
         use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let source = self.loop_source(&first.iter, f)?;
@@ -3326,7 +3470,7 @@ impl Interp {
             }
             LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
-        if reduce.is_some()
+        if (reduce.is_some() || whole && comp.fors.len() == 1)
             && let Some(source) = cursor.private()
             && let Some(answer) = super::native::comprehension(self, comp, reduce, source, &frame.closure)
         {
@@ -3338,7 +3482,7 @@ impl Interp {
     #[inline(never)]
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
         if comp.kind == CompKind::Gen {
-            return Ok(match self.generator(comp, f, None)? {
+            return Ok(match self.generator(comp, f, None, false)? {
                 Generated::State(state) => Self::make_iter(Iter::Gen(Box::new(state))),
                 Generated::Answer(value) => value,
             });
@@ -3605,7 +3749,7 @@ impl Interp {
 
     fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.stack.push(("<genexpr>", start));
-        let result = run(self);
+        let result = run(self).map_err(|error| self.escape(error));
         if let Err(Ex::Py(exc)) = &result {
             if exc.traceback.borrow().is_empty() {
                 exc.traceback.borrow_mut().clone_from(&self.stack);
@@ -3659,7 +3803,7 @@ impl Interp {
 
     /// Where a loop over `value` starts. It is the only one to refer to a new iterator, whose
     /// reference the caller gives up.
-    fn cursor(&mut self, value: Value) -> R<Cursor> {
+    pub(super) fn cursor(&mut self, value: Value) -> R<Cursor> {
         if matches!(value, Value::Iter(_)) {
             return Ok(Cursor::Shared(value));
         }
@@ -3758,7 +3902,7 @@ impl Interp {
             state
         } else {
             match state {
-                Iter::Gen(_) => Iter::GenDone,
+                Iter::Gen(_) | Iter::Function(_) => Iter::GenDone,
                 // These ask their sources again after the end or an error.
                 Iter::Zip(..)
                 | Iter::Enumerate(..)
@@ -3776,6 +3920,7 @@ impl Interp {
     fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
             Iter::Gen(g) => self.gen_next(g),
+            Iter::Function(generator) => self.resume(generator),
             Iter::Zip(iters, sources) => {
                 if iters.is_empty() {
                     return Ok(None);
@@ -3855,7 +4000,10 @@ impl Interp {
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
-                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => Ok(None),
+                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => {
+                    self.returned = e.args.borrow().first().cloned().unwrap_or(Value::None);
+                    Ok(None)
+                }
                 Err(e) => Err(e),
             },
             _ => unsupported("iterator state"),
@@ -3900,7 +4048,12 @@ impl Interp {
                 values.extend(range_iter(start, end, step).map(Value::Int));
                 Ok(values)
             }
-            _ if let Some(deque) = super::deque::deque(value) => Ok(deque.borrow().items.iter().cloned().collect()),
+            Value::Obj(object) if let Obj::Deque(deque) = &**object => {
+                Ok(deque.borrow().items.iter().cloned().collect())
+            }
+            Value::Obj(object) if let Obj::DictView(ViewKind::Values, dict) = &**object => {
+                Ok(dict.borrow().map.values().cloned().collect())
+            }
             _ => {
                 let mut it = self.item_stream(value)?;
                 let mut out = Vec::new();
@@ -3934,16 +4087,23 @@ impl Interp {
     }
 
     pub fn key(value: Value) -> R<Key> {
+        if matches!(value, Value::Iter(_)) {
+            return unsupported("hashing an iterator");
+        }
         // CPython words this by context ("cannot use 'list' as a dict key ..."), so the
         // message is not reproduced.
-        Key::new(value).map_err(|t| Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{t}'")))
+        Key::new(value).map_err(Self::unhashable)
+    }
+
+    fn unhashable(kind: &str) -> Ex {
+        Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{kind}'"))
     }
 
     pub(super) fn key_ref(value: &Value) -> R<KeyRef<'_>> {
-        if is_hashable(value) {
-            Ok(KeyRef(value))
-        } else {
-            Err(Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{}'", value.type_name())))
+        match value {
+            Value::Iter(_) => unsupported("hashing an iterator"),
+            _ if is_hashable(value) => Ok(KeyRef(value)),
+            _ => Err(Self::unhashable(value.type_name())),
         }
     }
 
@@ -4024,7 +4184,7 @@ impl Interp {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
             Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
-            Value::Builtin("NotImplemented") => Ok("NotImplemented".into()),
+            Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
@@ -4046,6 +4206,26 @@ impl Interp {
     pub fn write_stdout(&mut self, text: &str) -> R<()> {
         self.out.text(1, text.as_bytes());
         self.check_stdout()
+    }
+
+    /// Shows a `DeprecationWarning` at the line that runs, once, as the program itself sees them.
+    pub fn deprecated(&mut self, message: &'static str) {
+        let line = self.line();
+        if self.warned.contains(&(line, message)) {
+            return;
+        }
+        self.warned.push((line, message));
+        let mut text = format!("{}:{line}: DeprecationWarning: {message}\n", self.file);
+        // CPython reads the line at this point too.
+        if self.file.starts_with('/')
+            && let Ok(source) = std::fs::read_to_string(&self.file)
+            && let Some(source) = super::source_line(&source, line).map(str::trim).filter(|source| !source.is_empty())
+        {
+            text.push_str("  ");
+            text.push_str(source);
+            text.push('\n');
+        }
+        self.write_stderr(&text);
     }
 
     pub fn write_stderr(&mut self, text: &str) {
@@ -4080,7 +4260,7 @@ impl Interp {
             (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
-            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Rc::from([lhs.as_ref(), rhs.as_ref()].concat()))),
+            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Shared::from([lhs.as_ref(), rhs.as_ref()].concat()))),
             (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
                 if !super::classes::is_user(other) && !matches!((op, other), (Mul, Int(_) | Bool(_))) =>
             {
@@ -4143,6 +4323,9 @@ impl Interp {
             }
             _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
                 super::classes::binop(self, op, left, right)
+            }
+            _ if super::datetime::of(&left).is_some() || super::datetime::of(&right).is_some() => {
+                super::datetime::binop(op, &left, &right)
             }
             _ if super::deque::deque(&left).is_some() || super::deque::deque(&right).is_some() => {
                 super::deque::binop(self, op, &left, &right)
@@ -4359,6 +4542,9 @@ impl Interp {
                     CmpOp::Gt => (superset && lhs.len() > rhs.len()).then_some(Ordering::Greater),
                     _ => superset.then_some(Ordering::Greater),
                 })
+            }
+            _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
+                super::datetime::order(a, b, op)
             }
             (Obj(lhs), Obj(rhs)) => match (&**lhs, &**rhs) {
                 (super::objects::Obj::Path(lhs), super::objects::Obj::Path(rhs)) => {
@@ -4627,7 +4813,7 @@ impl Interp {
         match obj {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
             Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
-            Value::Bytes(bytes) => Ok(Value::Bytes(Rc::from(slice_items(bytes, lo, hi, step)))),
+            Value::Bytes(bytes) => Ok(Value::Bytes(Shared::from(slice_items(bytes, lo, hi, step)))),
             Value::Str(text) if step == 1 => {
                 let (ascii, chars) = super::strindex::shape(text);
                 let (start, end, _) = slice_indices(chars, lo, hi, step);
@@ -4994,7 +5180,7 @@ fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
         (Value::Int(a), Value::Int(b)) => ordered(op, a, b),
         (Value::Float(a), Value::Float(b)) => ordered(op, a, b),
         (Value::Str(a), Value::Str(b)) => match op {
-            CmpOp::Eq if Rc::ptr_eq(a, b) => Some(true),
+            CmpOp::Eq if Text::ptr_eq(a, b) => Some(true),
             _ => ordered(op, &**a, &**b),
         },
         (Value::Int(_) | Value::Str(_), Value::Set(_) | Value::Dict(_)) if matches!(op, CmpOp::In | CmpOp::NotIn) => {
@@ -5357,15 +5543,15 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
             unsupported("identity of large integers")
         }
         (Value::Float(x), Value::Float(y)) if !x.is_nan() && !y.is_nan() => unsupported("identity of floats"),
-        (Value::Str(x), Value::Str(y)) if !Rc::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
+        (Value::Str(x), Value::Str(y)) if !Text::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
         (Value::Bytes(x), Value::Bytes(y)) if x == y => {
-            if Rc::ptr_eq(x, y) || x.len() <= 1 {
+            if Shared::ptr_eq(x, y) || x.len() <= 1 {
                 Ok(true)
             } else {
                 unsupported("identity of equal bytes")
             }
         }
-        (Value::Tuple(x), Value::Tuple(y)) if !Rc::ptr_eq(x, y) && !x.is_empty() => {
+        (Value::Tuple(x), Value::Tuple(y)) if !Shared::ptr_eq(x, y) && !x.is_empty() => {
             if py_eq(a, b) {
                 unsupported("identity of equal tuples")
             } else {
@@ -5454,7 +5640,7 @@ fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {
             }
             Ok(Value::string(text.repeat(count)))
         }
-        Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Rc::from(bytes))),
+        Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Shared::from(bytes))),
         Value::List(list) => repeat_items(&list.borrow(), count).map(Value::list),
         Value::Tuple(tuple) => repeat_items(tuple, count).map(Value::tuple),
         _ => unsupported("invalid sequence repetition"),
@@ -5522,7 +5708,7 @@ fn inplace_error(error: Ex, op: BinOp) -> Ex {
     error
 }
 
-const fn binop_symbol(op: BinOp) -> &'static str {
+pub(super) const fn binop_symbol(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",

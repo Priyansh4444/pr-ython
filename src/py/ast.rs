@@ -1,6 +1,7 @@
 //! Syntax tree for the supported Python subset. Names are resolved to slots after parsing.
 
 use super::attrs::AttrName;
+use super::shared::Text;
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,13 +18,13 @@ pub enum Var {
 
 #[derive(Debug)]
 pub struct Name {
-    pub id: Rc<str>,
+    pub id: Text,
     pub var: Cell<Var>,
     pub dict_index: Cell<usize>,
 }
 
 impl Name {
-    pub const fn new(id: Rc<str>) -> Self {
+    pub const fn new(id: Text) -> Self {
         Self { id, var: Cell::new(Var::Unresolved), dict_index: Cell::new(usize::MAX) }
     }
 }
@@ -71,19 +72,19 @@ pub enum UnaryOp {
 pub enum Arg {
     Pos(Expr),
     Star(Expr),
-    Kw(Rc<str>, Expr),
+    Kw(Text, Expr),
     StarStar(Expr),
 }
 
 #[derive(Debug)]
 pub enum FPart {
-    Lit(Rc<str>),
+    Lit(Text),
     Field {
         expr: Expr,
         conversion: Option<char>,
         spec: Option<Vec<Self>>,
         /// Text emitted for the `=` debugging form.
-        debug: Option<Rc<str>>,
+        debug: Option<Text>,
     },
 }
 
@@ -135,7 +136,7 @@ pub struct Param {
 
 #[derive(Debug)]
 pub struct FuncDef {
-    pub name: Rc<str>,
+    pub name: Text,
     /// The name as tracebacks show it.
     pub label: &'static str,
     pub params: Vec<Param>,
@@ -144,6 +145,8 @@ pub struct FuncDef {
     pub positional: usize,
     pub kwarg: Option<Name>,
     pub body: Vec<Stmt>,
+    /// Whether it yields, so that calls only make a generator.
+    pub generator: bool,
     pub scope: ScopeInfo,
     /// The native tier's progress towards compiling it, or `u32::MAX` once that failed: functions
     /// are nearly always called with one signature, so one failure stops the attempts.
@@ -157,8 +160,8 @@ impl FuncDef {
     }
 
     /// The index of the parameter `name`, which is also that of its slot.
-    pub fn parameter(&self, name: &Rc<str>) -> Option<usize> {
-        self.params.iter().position(|param| Rc::ptr_eq(&param.name.id, name) || param.name.id == *name)
+    pub fn parameter(&self, name: &Text) -> Option<usize> {
+        self.params.iter().position(|param| Text::ptr_eq(&param.name.id, name) || param.name.id == *name)
     }
 }
 
@@ -220,15 +223,21 @@ pub enum StmtKind {
         finally: Vec<Stmt>,
     },
     With(Vec<(Expr, Option<Expr>)>, Vec<Stmt>),
+    /// `yield value` or `yield from value`, whose result goes to the targets.
+    Yield {
+        targets: Vec<Expr>,
+        value: Option<Expr>,
+        from: bool,
+    },
     /// Function name, definition and decorators (outermost first).
     Def(Name, Rc<FuncDef>, Vec<Expr>),
     Class(Name, Rc<ClassDef>),
     /// Dotted module, bound name, and whether the binding is the full dotted module (`as`).
-    Import(Vec<(Rc<str>, Name, bool)>),
+    Import(Vec<(Text, Name, bool)>),
     /// Module, then (imported attribute, bound name).
-    ImportFrom(Rc<str>, Vec<(Rc<str>, Name)>),
-    Global(Vec<Rc<str>>),
-    Nonlocal(Vec<Rc<str>>),
+    ImportFrom(Text, Vec<(Text, Name)>),
+    Global(Vec<Text>),
+    Nonlocal(Vec<Text>),
     Del(Vec<Expr>),
     /// The last field is set if the condition starts on the statement's first line.
     Assert(Expr, Option<Expr>, bool),
@@ -236,16 +245,16 @@ pub enum StmtKind {
 
 #[derive(Debug)]
 pub struct ClassDef {
-    pub name: Rc<str>,
+    pub name: Text,
     pub bases: Vec<Expr>,
-    pub keywords: Vec<(Rc<str>, Expr)>,
+    pub keywords: Vec<(Text, Expr)>,
     pub body: Vec<Stmt>,
     pub scope: ScopeInfo,
     pub decorators: Vec<Expr>,
     /// Names bound in the class body, indexed by frame slot (filled by the resolver).
-    pub slot_names: RefCell<Vec<Rc<str>>>,
+    pub slot_names: RefCell<Vec<Text>>,
     /// Annotated class-level names in source order, with the ClassVar/InitVar flag.
-    pub fields: Vec<(Rc<str>, bool)>,
+    pub fields: Vec<(Text, bool)>,
     /// Defined inside a function (its qualified name is not known natively).
     pub nested: Cell<bool>,
 }
@@ -256,6 +265,8 @@ pub struct Stmt {
     /// Its logical line (for a compound statement, its header) spans several lines, so
     /// `CPython` may name another of them in a traceback.
     pub spans: bool,
+    /// Whether the statement or one inside it is a `yield` of the function around it.
+    pub yields: bool,
     /// For a loop, how near it is to being compiled, as `native::run_loop` counts it.
     pub heat: Cell<u32>,
     pub kind: StmtKind,
@@ -263,7 +274,7 @@ pub struct Stmt {
 
 impl Stmt {
     pub const fn new(line: u32, spans: bool, kind: StmtKind) -> Self {
-        Self { line, spans, heat: Cell::new(0), kind }
+        Self { line, spans, yields: false, heat: Cell::new(0), kind }
     }
 }
 

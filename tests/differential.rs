@@ -357,8 +357,6 @@ fn python3_errors_match_cpython() {
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
     let cases = [
-        ("struct", "import struct; print(struct.pack('<I', 7))"),
-        ("datetime", "from datetime import date; print((date(2024, 3, 1) - date(2024, 2, 28)).days)"),
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
         ("gzip", r"import gzip; print(gzip.decompress(gzip.compress(b'line\n')) == b'line\n')"),
@@ -487,6 +485,11 @@ fn fixtures_match_cpython(group: &str) {
         let eager = fixture.command(true, true).env("PR_YTHON_JIT", "eager").args(args).output().unwrap();
         assert_same(&format!("{} compiled eagerly", path.display()), &expected, &eager);
     }
+}
+
+#[test]
+fn library_modules_match_cpython() {
+    fixtures_match_cpython("stdlib");
 }
 
 #[test]
@@ -705,22 +708,42 @@ fn generated_programs_match_cpython() {
     assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
 }
 
-/// Calls of every shape, right and wrong, with classes, operators and short generators.
-#[test]
-fn generated_object_programs_match_cpython() {
+/// Checks what `tool` generates, of which at least `percent` must run natively.
+fn mostly_native(tool: &str, count: usize, percent: usize) {
     let fixture = Fixture::new();
-    let (_, programs) = generated(&fixture, "fuzz_objects.py", 200);
+    let (_, programs) = generated(&fixture, tool, count);
     let count = programs.len();
-    let mut native = 0;
+    let mut native = 0_usize;
     for (path, expected) in &programs {
         let path = path.to_str().unwrap();
         let actual = fixture.capped(BIN, &["--native", path]);
         if !actual.stderr.starts_with(b"error[PRY006]") {
-            native += 1;
+            native = native.saturating_add(1);
             assert_same(path, expected, &actual);
         }
     }
-    assert!(native * 10 >= count * 9, "only {native} of {count} generated programs ran natively");
+    assert!(
+        native.saturating_mul(100) >= count.saturating_mul(percent),
+        "only {native} of {count} generated programs ran natively"
+    );
+}
+
+/// Calls of every shape, right and wrong, with classes, operators and short generators.
+#[test]
+fn generated_object_programs_match_cpython() {
+    mostly_native("fuzz_objects.py", 200, 90);
+}
+
+/// Loops over text that hold single characters, the empty string and `None` in variables.
+#[test]
+fn generated_text_programs_match_cpython() {
+    mostly_native("fuzz_text.py", 200, 70);
+}
+
+/// Generators that yield inside loops, `try` and `with` and leave them in every way.
+#[test]
+fn generated_generators_match_cpython() {
+    mostly_native("fuzz_generators.py", 300, 65);
 }
 
 /// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs

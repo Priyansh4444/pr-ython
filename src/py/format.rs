@@ -126,6 +126,9 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     if spec.is_empty() {
         return interp.str_value(value);
     }
+    if let Some(time) = super::datetime::of(value) {
+        return super::datetime::strftime(time, spec);
+    }
     if !matches!(value, Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::BigInt(_) | Value::Float(_)) {
         return match value {
             Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Builtin(_) | Value::Type(_) => {

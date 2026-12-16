@@ -9,9 +9,12 @@ mod emit;
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
-use analyze::{Body, FIELDS, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
+use analyze::{
+    Body, EMPTY, FIELDS, Guard, Key, Known, NONE, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index,
+};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{self, AbiParam, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -93,6 +96,7 @@ type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type NewNan = extern "C" fn(*mut Ctx, i64) -> i64;
 type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
+type Find = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Emit = extern "C" fn(*mut Ctx) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
@@ -120,6 +124,7 @@ pub struct Ctx {
     pow: Pow,
     keep: Keep,
     emit: Emit,
+    find: Find,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -127,6 +132,8 @@ pub struct Ctx {
     frame: *mut Frame,
     region: *const Region,
     error: Option<Ex>,
+    /// What a loop returns, if the interpreter evaluated it.
+    returned: Option<Value>,
     promoted: bool,
     /// The region's sequences, held so their storage outlives every native access.
     held: SmallVec<[Value; 2]>,
@@ -161,7 +168,8 @@ pub mod field {
     pub const POW: i32 = 128;
     pub const KEEP: i32 = 136;
     pub const EMIT: i32 = 144;
-    pub const FIELDS: i32 = 152;
+    pub const FIND: i32 = 152;
+    pub const FIELDS: i32 = 160;
 }
 
 const _: () = {
@@ -172,7 +180,8 @@ const _: () = {
     assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
     assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
     assert!(offset_of!(Ctx, new_nan) == 120 && offset_of!(Ctx, pow) == 128);
-    assert!(offset_of!(Ctx, keep) == 136 && offset_of!(Ctx, emit) == 144 && offset_of!(Ctx, fields) == 152);
+    assert!(offset_of!(Ctx, keep) == 136 && offset_of!(Ctx, emit) == 144 && offset_of!(Ctx, find) == 152);
+    assert!(offset_of!(Ctx, fields) == 160);
 };
 
 /// The result of a comprehension as it grows.
@@ -191,11 +200,10 @@ impl Made {
         let filtered = comp.fors.iter().any(|clause| !clause.ifs.is_empty());
         let len = if filtered { 0 } else { len.min(1 << 20) };
         match (comp.kind, &comp.elt) {
-            (CompKind::List, Expr::Tuple(parts)) => Self::Tuples(Vec::with_capacity(len), parts.len()),
-            (CompKind::List, _) => Self::Items(Vec::with_capacity(len)),
+            (CompKind::List | CompKind::Gen, Expr::Tuple(parts)) => Self::Tuples(Vec::with_capacity(len), parts.len()),
+            (CompKind::List | CompKind::Gen, _) => Self::Items(Vec::with_capacity(len)),
             (CompKind::Set, _) => Self::Set(KeySet::default()),
             (CompKind::Dict, _) => Self::Dict(Map::with_capacity(len)),
-            (CompKind::Gen, _) => Self::Nothing,
         }
     }
 
@@ -238,12 +246,14 @@ impl Ctx {
             pow: h_pow,
             keep: h_keep,
             emit: h_emit,
+            find: h_find,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
             frame,
             region,
             error: None,
+            returned: None,
             promoted: false,
             held: SmallVec::new(),
             seen: SmallVec::new(),
@@ -261,9 +271,9 @@ impl Ctx {
 
     fn finish(&mut self, result: R<Value>, ty: i64) -> i64 {
         match result {
-            Ok(value) if Ty::of(&value) == untag(ty) => to_bits(&value).0,
+            Ok(value) if untag(ty).is_some_and(|ty| fits(&value, ty)) => to_bits(&value).0,
             Ok(value) => {
-                self.promoted = matches!(value, Value::BigInt(_));
+                self.promoted = matches!(value, Value::BigInt(_) | Value::Str(_));
                 self.set_error(Ex::Unsupported("native result type".into()))
             }
             Err(error) => self.set_error(error),
@@ -295,13 +305,14 @@ impl Ctx {
 pub mod layout {
     use super::super::value::{Key, Map, Value};
 
-    pub const SIZE: i64 = 24;
+    pub const SIZE: i64 = 16;
     pub const PAYLOAD: i32 = 8;
     pub const TAGS: [i64; 3] = [3, 4, 2];
-    /// A tuple's payload is the address of its reference counts, which its items follow, and
-    /// then the number of items.
+    /// A tuple's payload is the address of an allocation, in which these are the number of items
+    /// and the items.
     pub const TUPLE: i64 = 8;
-    pub const COUNTS: i32 = 16;
+    pub const LEN: i32 = 8;
+    pub const ITEMS: i32 = 16;
 
     /// The size of a dict's entries, and where in them the key and the value are.
     pub fn dict() -> Option<[i32; 3]> {
@@ -315,11 +326,14 @@ pub mod layout {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Value>() == 24);
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16);
 
 /// The tag byte of a `Value` holding a `ty`.
 pub const fn value_tag(ty: Ty) -> i64 {
     match ty {
+        // Compiled code never finds these in memory.
+        Ty::Char | Ty::Maybe => -1,
         Ty::Int => layout::TAGS[0],
         Ty::Float => layout::TAGS[1],
         Ty::Bool => layout::TAGS[2],
@@ -337,11 +351,9 @@ pub fn layout_ok() -> bool {
         // SAFETY: as above; bytes 8..16 are the payload of an `Int` or `Float`.
         unsafe { std::ptr::from_ref(v).cast::<u8>().add(8).cast::<[u8; 8]>().read() }
     };
-    let items: Rc<[Value]> = Rc::new([Value::None, Value::Int(1)]);
-    let tuple = Value::Tuple(Rc::clone(&items));
-    // SAFETY: as above; the payload of a `Tuple` is the address and the length of its `Rc`.
-    let words = unsafe { std::ptr::from_ref(&tuple).cast::<u8>().add(8).cast::<[[u8; 8]; 2]>().read() };
-    let [counts, len] = words.map(usize::from_ne_bytes);
+    let items: Shared<Value> = Shared::from([Value::None, Value::Int(1)]);
+    let tuple = Value::Tuple(Shared::clone(&items));
+    let allocation = usize::from_ne_bytes(word(&tuple));
     // SAFETY: as above; byte 8 is the payload of a `Bool`.
     let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(8).read() };
     [tag(&int), tag(&float), tag(&flag)] == layout::TAGS
@@ -349,8 +361,7 @@ pub fn layout_ok() -> bool {
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
         && flag_byte == 1
         && tag(&tuple) == layout::TUPLE
-        && len == items.len()
-        && items.as_ptr().addr().checked_sub(counts) == usize::try_from(layout::COUNTS).ok()
+        && items.as_ptr().addr().checked_sub(allocation) == Some(super::shared::ITEMS)
 }
 
 pub const fn tag(ty: Ty) -> i64 {
@@ -358,19 +369,31 @@ pub const fn tag(ty: Ty) -> i64 {
         Ty::Int => 0,
         Ty::Float => 1,
         Ty::Bool => 2,
+        Ty::Char => 4,
+        Ty::Maybe => 5,
     }
 }
 
 /// The tag of a part of an item that is the address of a value.
 pub const KEPT: i64 = 3;
 
+/// The tag of a returned value that the interpreter evaluated, and the kind of the callout for it.
+pub const RETURNED: i64 = 6;
+
 const fn untag(tag: i64) -> Option<Ty> {
     match tag {
         0 => Some(Ty::Int),
         1 => Some(Ty::Float),
         2 => Some(Ty::Bool),
+        4 => Some(Ty::Char),
+        5 => Some(Ty::Maybe),
         _ => None,
     }
+}
+
+/// Whether a variable of type `ty` can hold `value`.
+fn fits(value: &Value, ty: Ty) -> bool {
+    Ty::held(value).is_some_and(|held| ty.takes(held))
 }
 
 /// The address of `value`, usable later to recover a reference from generated code.
@@ -383,12 +406,17 @@ fn to_bits(value: &Value) -> (i64, i64) {
         Value::Int(i) => (*i, 1),
         Value::Bool(b) => (i64::from(*b), 1),
         Value::Float(x) => (x.to_bits().cast_signed(), 1),
+        Value::Str(text) => (text.bytes().next().map_or(EMPTY, i64::from), 1),
+        Value::None => (NONE, 1),
         _ => (0, 0),
     }
 }
 
-const fn from_bits(bits: i64, ty: Option<Ty>) -> Value {
+fn from_bits(bits: i64, ty: Option<Ty>) -> Value {
     match ty {
+        Some(Ty::Char | Ty::Maybe) if bits == NONE => Value::None,
+        Some(Ty::Char | Ty::Maybe) => u8::try_from(bits)
+            .map_or_else(|_| Value::str(""), |byte| Value::str(char::from(byte).encode_utf8(&mut [0; 4]))),
         Some(Ty::Int) => Value::Int(bits),
         Some(Ty::Bool) => Value::Bool(bits != 0),
         Some(Ty::Float) => Value::Float(f64::from_bits(bits.cast_unsigned())),
@@ -445,9 +473,9 @@ impl Region {
     fn matches(&self, globals: &[Value], frame: &Frame, shape: &Shape) -> bool {
         self.shape.covers(shape)
             && self.seqs.iter().all(|(key, seq)| seq.fits(read(globals, frame, *key)))
-            && self.vars.iter().zip(&self.entry).all(|((key, _), entry)| {
+            && self.vars.iter().zip(&self.entry).all(|((key, ty), entry)| {
                 let value = read(globals, frame, *key);
-                if matches!(value, Value::Undef) { entry.is_none() } else { Ty::of(value) == *entry && entry.is_some() }
+                if matches!(value, Value::Undef) { entry.is_none() } else { entry.is_some() && fits(value, *ty) }
             })
             && self.guards.iter().all(|g| g.holds(globals))
     }
@@ -689,6 +717,7 @@ fn remaining(iter: &Iter) -> usize {
         Iter::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
         Iter::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
         Iter::Tuple(items, at) => items.len().saturating_sub(*at),
+        Iter::Str(text, at) => text.len().saturating_sub(*at),
         Iter::Dict(_, at, seen, _) => seen.len.saturating_sub(*at),
         Iter::Enumerate(iter, _) => inner(iter),
         Iter::Zip(iters, _) => iters.iter().map(inner).min().unwrap_or(0),
@@ -712,7 +741,11 @@ fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Valu
         }
         Iter::Tuple(items, at) => {
             state.push(word(*at));
-            held.push(Value::Tuple(Rc::clone(items)));
+            held.push(Value::Tuple(Shared::clone(items)));
+        }
+        Iter::Str(text, at) => {
+            state.push(word(*at));
+            held.push(Value::Str(Text::clone(text)));
         }
         Iter::Dict(dict, at, seen, _) => {
             state.extend([word(*at), word(seen.len)]);
@@ -733,7 +766,7 @@ fn resume(iter: &mut Iter, state: &mut dyn Iterator<Item = i64>) {
     let index = |word| usize::try_from(word).unwrap_or(usize::MAX);
     match iter {
         Iter::Range(cur, ..) => (*cur, _, _) = (next(), next(), next()),
-        Iter::List(_, at) | Iter::Tuple(_, at) => *at = index(next()),
+        Iter::List(_, at) | Iter::Tuple(_, at) | Iter::Str(_, at) => *at = index(next()),
         Iter::Dict(_, at, ..) => (*at, _) = (index(next()), next()),
         Iter::Enumerate(Value::Iter(iter), count) => {
             *count = next();
@@ -774,7 +807,7 @@ fn enter(
 }
 
 /// Runs a comprehension over `source` natively once it is hot: a list, set or dict comprehension,
-/// or the generator expression that `reduce` consumes. `closure` is what it captures. `None`
+/// the generator expression that `reduce` consumes, or without that one's items as a list. `closure` is what it captures. `None`
 /// means the interpreter should run it. Nothing has happened then: the code has no effects, and
 /// what it cannot finish, errors included, is left to the interpreter.
 pub fn comprehension(
@@ -970,6 +1003,7 @@ pub fn run_loop(
     }
     Some(match status {
         0 => Ok(Flow::Normal),
+        2 if let Some(value) = ctx.returned.take() => Ok(Flow::Return(value)),
         2 => Ok(Flow::Return(from_bits(ctx.ret_bits, untag(ctx.ret_tag)))),
         3 => {
             region.failures.set(region.failures.get().saturating_add(1));
@@ -1015,7 +1049,7 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
     let mut sig = Signature::new();
     let mut bits: SmallVec<[i64; 8]> = SmallVec::new();
     for value in args {
-        sig.push(Ty::of(value)?);
+        sig.push(Ty::held(value)?);
         bits.push(to_bits(value).0);
     }
     for default in missing {
@@ -1066,7 +1100,7 @@ unsafe fn parts<'a>(ctx: *mut Ctx) -> (&'a mut Ctx, &'a mut Interp) {
     }
 }
 
-const fn value(ty: i64, bits: i64) -> Value {
+fn value(ty: i64, bits: i64) -> Value {
     from_bits(bits, untag(ty))
 }
 
@@ -1106,7 +1140,8 @@ extern "C" fn h_call1(ctx: *mut Ctx, callee: i64, ta: i64, a: i64, tr: i64) -> i
     ctx.finish(result, tr)
 }
 
-/// Runs a statement (`kind` 0) or a test expression (`kind` 1) in the interpreter.
+/// Runs a statement (`kind` 0), a test (1) or the expression of a `return` ([`RETURNED`]) in the
+/// interpreter.
 extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
@@ -1131,9 +1166,15 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
         let stmt = unsafe { &*std::ptr::with_exposed_provenance::<Stmt>(node) };
         interp.stmt(stmt, frame).map(|_| 0)
     } else {
-        // SAFETY: as above, for a test expression.
+        // SAFETY: as above, for an expression.
         let expr = unsafe { &*std::ptr::with_exposed_provenance::<Expr>(node) };
-        interp.eval(expr, frame).and_then(|v| interp.truthy(&v)).map(i64::from)
+        interp.eval(expr, frame).and_then(|value| {
+            if kind == RETURNED {
+                ctx.returned = Some(value);
+                return Ok(0);
+            }
+            interp.truthy(&value).map(i64::from)
+        })
     };
     let result = match result {
         Ok(r) => r,
@@ -1146,6 +1187,9 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
     if interp.out.overflowed {
         return fail(ctx, 1, "native output buffer limit exceeded");
     }
+    if ctx.returned.is_some() {
+        return 0;
+    }
     if !region.guards.iter().all(|g| g.holds(&interp.globals)) {
         return fail(ctx, 3, "native global binding changed");
     }
@@ -1154,7 +1198,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
             let value = read(&interp.globals, frame, *key);
             if matches!(value, Value::Undef) {
                 *pair = [0, 0];
-            } else if Ty::of(value) == Some(*ty) {
+            } else if fits(value, *ty) {
                 *pair = [to_bits(value).0, 1];
             } else {
                 return fail(ctx, 3, "native variable changed type");
@@ -1271,6 +1315,15 @@ fn changed() -> Ex {
     Ex::Unsupported("native sequence changed".into())
 }
 
+/// Whether the `len` bytes of an ASCII string at `data` have the character `code`, or it is
+/// empty.
+extern "C" fn h_find(_: *mut Ctx, data: i64, len: i64, code: i64) -> i64 {
+    let (Ok(data), Ok(len)) = (usize::try_from(data), usize::try_from(len)) else { return 0 };
+    // SAFETY: the address and the length are those of a string in `Ctx::held`.
+    let text = unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(data), len) };
+    i64::from(u8::try_from(code).map_or(code == EMPTY, |byte| memchr::memchr(byte, text).is_some()))
+}
+
 extern "C" fn h_list_get(ctx: *mut Ctx, list: i64, at: i64, ty: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
@@ -1315,7 +1368,7 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         let current = read(&interp.globals, frame, *key);
         let same = match (current, &*held) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
-            (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b),
+            (Value::Str(a), Value::Str(b)) => Text::ptr_eq(a, b),
             (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };
@@ -1358,14 +1411,14 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     0
 }
 
-/// Holds the list or dict that sequence `seq` currently refers to in `slot`, for a nested loop over it.
+/// Holds the string, list or dict that sequence `seq` currently refers to in `slot`, for a nested loop over it.
 /// Compiled code refreshes the slots afterwards.
 extern "C" fn h_hold(ctx: *mut Ctx, slot: i64, seq: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
     let (Ok(slot), Ok(seq)) = (usize::try_from(slot), usize::try_from(seq)) else { return ctx.set_error(changed()) };
     let list = match ctx.held.get(seq) {
-        Some(list @ (Value::List(_) | Value::Dict(_))) => list.clone(),
+        Some(list @ (Value::List(_) | Value::Dict(_) | Value::Str(_))) => list.clone(),
         _ => Value::None,
     };
     let Some(held) = ctx.held.get_mut(slot) else { return ctx.set_error(changed()) };

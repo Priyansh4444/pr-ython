@@ -10,6 +10,7 @@ use super::ast::{BinOp, CmpOp};
 use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{HashState, Obj};
+use super::shared::{Shared, Text};
 use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
@@ -24,14 +25,14 @@ macro_rules! stdlib {
         $({ $($($attr:literal)|+ => $value:expr),+ $(,)? })?),+ $(,)?) => {
         pub const MODULES: &[&str] = &[$($module),+];
 
-        pub fn module_static(name: &str) -> Option<&'static str> {
-            match name { $($module => Some($module),)+ _ => None }
+        pub fn module_static(name: &str) -> Option<&'static &'static str> {
+            match name { $($module => Some(&$module),)+ _ => None }
         }
 
-        pub fn function_name(module: &str, name: &str) -> Option<&'static str> {
+        pub fn function_name(module: &str, name: &str) -> Option<&'static &'static str> {
             match module {
                 $($module => match name {
-                    $(stringify!($function) => Some(concat!($module, ".", stringify!($function))),)*
+                    $(stringify!($function) => Some(&concat!($module, ".", stringify!($function))),)*
                     _ => None,
                 },)+
                 _ => None,
@@ -53,7 +54,7 @@ macro_rules! stdlib {
                 $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin("__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
         }
     };
 }
@@ -80,7 +81,7 @@ stdlib! { interp;
         "curdir" | "extsep" => Value::str("."),
         "pardir" => Value::str(".."),
         "devnull" => Value::str("/dev/null"),
-        "path" => Value::Module("os.path"),
+        "path" => Value::Module(&"os.path"),
     },
     "os.path" => [
         join, exists, isfile, isdir, islink, lexists, basename, dirname, split, splitext, abspath, normpath, realpath,
@@ -131,11 +132,18 @@ stdlib! { interp;
         seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
         expovariate, Random,
     ],
-    "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep],
+    "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep, gmtime, localtime, strftime],
+    "datetime" => [] {
+        "datetime" => Value::Type(TypeKind::DateTime),
+        "date" => Value::Type(TypeKind::Date),
+        "timedelta" => Value::Type(TypeKind::TimeDelta),
+        "timezone" => Value::Type(TypeKind::TimeZone),
+        "UTC" => super::datetime::type_attr(TypeKind::TimeZone, "utc").unwrap_or(Value::None),
+    },
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
         lcm, factorial, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, isclose, comb, perm, prod, copysign,
-        degrees, radians, fsum,
+        degrees, radians, fsum, hypot, dist,
     ] {
         "pi" => Value::Float(std::f64::consts::PI),
         "e" => Value::Float(std::f64::consts::E),
@@ -190,13 +198,16 @@ stdlib! { interp;
     "base64" => [
         b64encode, b64decode, urlsafe_b64encode, urlsafe_b64decode, standard_b64encode, standard_b64decode, b16encode,
     ],
-    "hashlib" => [md5, sha1, sha256, sha512, new],
+    "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
-    "__future__" => [] { "annotations" => Value::Builtin("__future__.feature"), },
+    "__future__" => [] { "annotations" => Value::Builtin(&"__future__.feature"), },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff],
+    "struct" => [pack, unpack, unpack_from, iter_unpack, calcsize] {
+        "error" => Value::ExcType(ExcKind::StructError),
+    },
 }
 
 pub fn import(_interp: &Interp, name: &str) -> R<Value> {
@@ -291,11 +302,11 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "bisect" => true,
+        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
-        "hashlib" => func != "new",
+        "hashlib" => !matches!(func, "new" | "file_digest"),
         "os.path" => func == "normpath",
         "csv" => matches!(func, "reader" | "writer"),
         "random" => matches!(func, "random" | "getrandbits"),
@@ -392,6 +403,7 @@ fn module_function(
         "difflib" => super::difflib::function(interp, func, args, kw),
         "heapq" => super::heapq::function(interp, func, &args, kw),
         "bisect" => super::bisect::function(interp, func, &args, kw),
+        "struct" => super::structs::function(interp, func, &args, kw),
         _ => unsupported(name),
     }
 }
@@ -434,7 +446,7 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         })
         .collect::<R<Vec<_>>>()?;
     let sep = match sep {
-        Value::None => Rc::from(" "),
+        Value::None => Text::from(" "),
         Value::Str(sep) => sep,
         _ => return unsupported("capwords sep"),
     };
@@ -470,6 +482,7 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Pattern(p) => Ok(super::re::pattern_attr(p, name)),
         Obj::Completed(c) => Ok(super::process::completed_attr(c, name)),
         Obj::TempDir(dir) => Ok((name == "name").then(|| Value::Str(dir.name.clone()))),
+        Obj::Time(time) => super::datetime::attr(time, name),
         Obj::Deque(deque) if name == "maxlen" => Ok(Some(match deque.borrow().maxlen {
             Some(maxlen) => Value::Int(i64::try_from(maxlen).map_err(|_| overflow())?),
             None => Value::None,
@@ -531,6 +544,7 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::CsvWriter(_)
             | Obj::DictView(..)
             | Obj::Deque(_)
+            | Obj::Time(_)
     ) {
         result
     } else {
@@ -556,6 +570,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
         Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
+        Obj::Time(time) => super::datetime::method(time, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
@@ -643,7 +658,7 @@ fn glob_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     }
 }
 
-fn clock_ns(clock: libc::clockid_t) -> R<i64> {
+pub fn clock_ns(clock: libc::clockid_t) -> R<i64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if unsafe { libc::clock_gettime(clock, &raw mut ts) } != 0 {
         return unsupported("clock_gettime");
@@ -688,6 +703,7 @@ fn time_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
             std::thread::sleep(duration);
             Ok(Value::None)
         }
+        "gmtime" | "localtime" | "strftime" => super::datetime::time_function(name, args),
         _ => unsupported(format!("time.{name}")),
     }
 }
@@ -744,6 +760,11 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
         "gcd" | "lcm" => math_gcd(name == "lcm", args),
         "comb" | "perm" => math_combinatorics(name, args),
         "log" | "log2" | "log10" | "pow" | "atan2" | "copysign" => math_binary(name, args),
+        "hypot" => {
+            let values = args.iter().map(|value| num(value).map(f64::abs)).collect::<R<_>>()?;
+            Ok(Value::new_float(super::norm::length(values)))
+        }
+        "dist" => math_dist(args),
         _ => {
             let [value] = exact_args(args, name)?;
             if name == "fsum" {
@@ -760,6 +781,7 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "floor" | "ceil" | "trunc" => {
             return match value {
                 Value::Int(_) | Value::BigInt(_) => Ok(value.clone()),
+                Value::Instance(_) => unsupported("__floor__ in math"),
                 Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
                 Value::Float(f) => float_to_int(match name {
                     "floor" => f.floor(),
@@ -806,9 +828,6 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "isfinite" => return Ok(Value::Bool(x.is_finite())),
         "exp" => x.exp(),
         "expm1" => x.exp_m1(),
-        "sin" | "cos" | "tan" | "asin" | "acos" if x.is_infinite() => {
-            return Err(Interp::exc_inexact(ExcKind::ValueError, "expected a finite input"));
-        }
         "log1p" if x <= -1.0 => {
             return Err(Interp::exc_inexact(ExcKind::ValueError, "expected argument value > -1"));
         }
@@ -825,6 +844,16 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "fabs" => x.abs(),
         _ => return unsupported(format!("math.{name}")),
     };
+    if result.is_nan() && !x.is_nan() {
+        let expected = match name {
+            "sin" | "cos" | "tan" => "a finite input",
+            "asin" | "acos" => "a number in range from -1 up to 1",
+            _ => return Err(Interp::exc_inexact(ExcKind::ValueError, "math domain error")),
+        };
+        let mut message = format!("expected {expected}, got ");
+        float_repr(x, &mut message);
+        return Err(Interp::exc(ExcKind::ValueError, message));
+    }
     checked(result, x.is_finite())
 }
 
@@ -881,6 +910,23 @@ fn math_binary(name: &str, args: &[Value]) -> R<Value> {
         _ => x.copysign(y),
     };
     checked(result, x.is_finite() && y.is_finite())
+}
+
+fn math_dist(args: &[Value]) -> R<Value> {
+    let [p, q] = args else {
+        return Err(Interp::exc(ExcKind::TypeError, format!("dist expected 2 arguments, got {}", args.len())));
+    };
+    let point = |value: &Value| match value {
+        Value::Tuple(items) => Ok(items.to_vec()),
+        Value::List(items) => Ok(items.borrow().clone()),
+        _ => unsupported("math.dist of this type"),
+    };
+    let (p, q) = (point(p)?, point(q)?);
+    if p.len() != q.len() {
+        return Err(Interp::exc(ExcKind::ValueError, "both points must have the same number of dimensions"));
+    }
+    let differences = p.iter().zip(&q).map(|(x, y)| Ok((num(x)? - num(y)?).abs())).collect::<R<_>>()?;
+    Ok(Value::new_float(super::norm::length(differences)))
 }
 
 fn math_gcd(lcm: bool, args: &[Value]) -> R<Value> {
@@ -1160,7 +1206,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
         _ => return unsupported(format!("itertools.{name}")),
     };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).unwrap_or_default())))
+    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).map_or("", |name| name))))
 }
 
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
@@ -1416,17 +1462,17 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             no_kw(&kw, name)?;
             let maxsize = match config {
                 Some(f @ (Value::Func(_) | Value::Bound(_) | Value::Builtin(_)))
-                    if !matches!(f, Value::Builtin("functools.lru_cache" | "functools.cache")) =>
+                    if !matches!(f, Value::Builtin(&"functools.lru_cache" | &"functools.cache")) =>
                 {
                     return Ok(cached(f, bound.then_some(128)));
                 }
-                Some(Value::None) if bound => return Ok(Value::Builtin("functools.cache")),
+                Some(Value::None) if bound => return Ok(Value::Builtin(&"functools.cache")),
                 Some(Value::Int(n)) if bound => n.max(0),
                 None if bound => 128,
                 _ => return unsupported("lru_cache configuration"),
             };
             Ok(Value::Obj(Rc::new(Obj::Partial(
-                Value::Builtin("functools._lru_bounded"),
+                Value::Builtin(&"functools._lru_bounded"),
                 vec![Value::Int(maxsize)],
                 Vec::new(),
             ))))
@@ -1589,6 +1635,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
+        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, false)?,
         Value::Obj(object) if let Obj::Path(path) = &**object => Value::Obj(Rc::new(Obj::Path(path.clone()))),
         _ if atomic(v) => v.clone(),
         _ => return unsupported("copying this object"),
@@ -1603,8 +1650,8 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::List(l) => Rc::as_ptr(l).cast(),
         Value::Dict(d) => Rc::as_ptr(d).cast(),
         Value::Set(s) => Rc::as_ptr(s).cast(),
-        Value::Tuple(t) => Rc::as_ptr(t).cast(),
-        Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => Rc::as_ptr(o).cast(),
+        Value::Tuple(t) => Shared::as_ptr(t).cast(),
+        Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
         _ if atomic(v) => return Ok(v.clone()),
         _ => return unsupported("deep-copying this object"),
     };
@@ -1657,6 +1704,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
                 .collect::<R<Vec<_>>>()?;
             if changed { Value::tuple(items) } else { v.clone() }
         }
+        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, true)?,
         _ => return Ok(v.clone()),
     };
     memo.insert(id, result.clone());
@@ -1694,7 +1742,7 @@ fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     } else {
         encode_base64(data, alphabet)?
     };
-    Ok(Value::Bytes(Rc::from(bytes)))
+    Ok(Value::Bytes(Shared::from(bytes)))
 }
 
 fn encode_base64(data: &[u8], alphabet: &[u8; 64]) -> R<Vec<u8>> {
@@ -1770,6 +1818,24 @@ fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
 }
 
 fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if name == "file_digest" {
+        let [Value::Obj(file), digest] = args.as_slice() else { return unsupported("file_digest arguments") };
+        no_kw(&kw, name)?;
+        let name = match digest {
+            Value::Str(name) => name,
+            Value::Builtin(name) => {
+                return match name.strip_prefix("hashlib.") {
+                    Some(name) if name != "new" => hashlib_function(name, vec![super::fs::read_bytes(file)?], kw),
+                    _ => unsupported("file_digest arguments"),
+                };
+            }
+            _ => return unsupported("file_digest arguments"),
+        };
+        if !matches!(&**name, "md5" | "sha1" | "sha256" | "sha512") {
+            return unsupported(format!("hash algorithm {name}"));
+        }
+        return hashlib_function(name, vec![super::fs::read_bytes(file)?], kw);
+    }
     take_kw(&mut kw, "usedforsecurity");
     let mut args = args.into_iter();
     let lower;
@@ -1826,7 +1892,11 @@ fn hash_method(h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R
         }
         "digest" | "hexdigest" => {
             let result = |bytes: &[u8]| {
-                if name == "digest" { Value::Bytes(Rc::from(bytes)) } else { Value::string(encode_hex(bytes, false)) }
+                if name == "digest" {
+                    Value::Bytes(Shared::from(bytes))
+                } else {
+                    Value::string(encode_hex(bytes, false))
+                }
             };
             Ok(match h.borrow().clone() {
                 HashState::Md5(h) => result(&h.finalize()),

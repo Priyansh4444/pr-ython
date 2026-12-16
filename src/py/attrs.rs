@@ -5,6 +5,7 @@
 //! attribute here did: such names are compared by pointer alone. Only names built at runtime to
 //! read an attribute are compared as text.
 
+use super::shared::Text;
 use super::value::{ClassObj, Hasher64, Instance, Value};
 use indexmap::IndexSet;
 use std::cell::{Cell, RefCell};
@@ -13,16 +14,16 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 thread_local! {
-    static NAMES: RefCell<HashSet<Rc<str>, Hasher64>> = RefCell::default();
+    static NAMES: RefCell<HashSet<Text, Hasher64>> = RefCell::default();
 }
 
 /// The one copy of `name` that the program and all attributes share.
-pub fn intern(name: &str) -> Rc<str> {
+pub fn intern(name: &str) -> Text {
     NAMES.with_borrow_mut(|names| {
         if let Some(name) = names.get(name) {
             return name.clone();
         }
-        let name: Rc<str> = Rc::from(name);
+        let name: Text = Text::from(name);
         names.insert(name.clone());
         name
     })
@@ -47,9 +48,9 @@ const SCANNED: usize = 16;
 /// Attributes in the order they were first assigned.
 #[derive(Debug, Default)]
 pub struct AttrMap {
-    entries: Vec<(Rc<str>, Value)>,
+    entries: Vec<(Text, Value)>,
     // Only wide objects pay for the index. Its insertion order mirrors entries.
-    index: Option<Box<IndexSet<Rc<str>, Hasher64>>>,
+    index: Option<Box<IndexSet<Text, Hasher64>>>,
 }
 
 impl AttrMap {
@@ -78,7 +79,7 @@ impl AttrMap {
         if let Some(index) = &self.index {
             return index.get_index_of(&name.id);
         }
-        self.keys().position(|key| Rc::ptr_eq(key, &name.id))
+        self.keys().position(|key| Text::ptr_eq(key, &name.id))
     }
 
     pub fn get_named(&self, name: &AttrName) -> Option<&Value> {
@@ -94,16 +95,16 @@ impl AttrMap {
     }
 
     /// Assigns an attribute, whose name must come from `intern`.
-    pub fn insert(&mut self, name: &Rc<str>, value: Value) -> usize {
+    pub fn insert(&mut self, name: &Text, value: Value) -> usize {
         self.put(self.position(name), name, value)
     }
 
     /// Adds an attribute that is known not to be there yet.
-    pub fn append(&mut self, name: &Rc<str>, value: Value) {
+    pub fn append(&mut self, name: &Text, value: Value) {
         self.put(None, name, value);
     }
 
-    fn put(&mut self, position: Option<usize>, name: &Rc<str>, value: Value) -> usize {
+    fn put(&mut self, position: Option<usize>, name: &Text, value: Value) -> usize {
         if let Some(position) = position
             && let Some((_, slot)) = self.entries.get_mut(position)
         {
@@ -136,7 +137,7 @@ impl AttrMap {
         self.index = Some(Box::new(index));
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &Rc<str>> {
+    pub fn keys(&self) -> impl Iterator<Item = &Text> {
         self.entries.iter().map(|(name, _)| name)
     }
 
@@ -147,7 +148,7 @@ impl AttrMap {
     /// Like `get`, trying the place `name` had in the last object this expression read.
     pub fn get_hinted(&self, name: &AttrName) -> Option<&Value> {
         if let Some((key, value)) = self.entries.get(name.place.get())
-            && Rc::ptr_eq(key, &name.id)
+            && Text::ptr_eq(key, &name.id)
         {
             return Some(value);
         }
@@ -159,7 +160,7 @@ impl AttrMap {
     /// Like `insert`, trying the place `name` had in the last object this expression wrote.
     pub fn insert_hinted(&mut self, name: &AttrName, value: Value) {
         if let Some((key, slot)) = self.entries.get_mut(name.place.get())
-            && Rc::ptr_eq(key, &name.id)
+            && Text::ptr_eq(key, &name.id)
         {
             *slot = value;
             return;
@@ -188,12 +189,36 @@ pub struct Found {
     place: Option<(u32, u32)>,
 }
 
+/// The methods of lists, deques and sets that programs call most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quick {
+    Append,
+    AppendLeft,
+    Add,
+    Pop,
+    PopLeft,
+}
+
+impl Quick {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "append" => Self::Append,
+            "appendleft" => Self::AppendLeft,
+            "add" => Self::Add,
+            "pop" => Self::Pop,
+            "popleft" => Self::PopLeft,
+            _ => return None,
+        })
+    }
+}
+
 /// An attribute name in the program, with what the expression last found under it.
 #[derive(Debug)]
 pub struct AttrName {
-    pub id: Rc<str>,
+    pub id: Text,
     /// Whether it looks like `__this__`.
     pub special: bool,
+    pub quick: Option<Quick>,
     found: Cell<Found>,
     place: Cell<usize>,
     /// A module and the full name of the function it has under this name.
@@ -206,9 +231,9 @@ impl Found {
 
 impl AttrName {
     /// The name must come from `intern`.
-    pub fn new(id: Rc<str>) -> Self {
-        let special = is_special(&id);
-        Self { id, special, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
+    pub fn new(id: Text) -> Self {
+        let (special, quick) = (is_special(&id), Quick::of(&id));
+        Self { id, special, quick, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
     }
 
     /// The full name of the function that `module` has under this name.
@@ -333,7 +358,7 @@ impl ClassObj {
         self.find_special(name).is_some()
     }
 
-    pub fn set(&self, name: &Rc<str>, value: Value) {
+    pub fn set(&self, name: &Text, value: Value) {
         if matches!(value, Value::Func(_)) {
             LATE_METHODS.store(true, Ordering::Relaxed);
         }

@@ -25,12 +25,14 @@ mod builtins;
 mod classes;
 mod counter;
 mod csv;
+mod datetime;
 mod deque;
 mod difflib;
 #[cfg(feature = "feedback")]
 mod feedback;
 mod format;
 mod fs;
+mod generator;
 mod heapq;
 mod interp;
 mod json;
@@ -38,15 +40,20 @@ mod lexer;
 mod library;
 mod modules;
 mod native;
+mod norm;
 mod objects;
 mod parser;
 mod process;
 mod random;
 mod re;
 mod resolve;
+mod shared;
 mod strindex;
 mod strings;
+mod structs;
+mod syntax;
 mod tempfile;
+mod timefmt;
 mod traceback;
 mod value;
 
@@ -127,28 +134,34 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
     "__cause__", "__class__", "__context__", "__func__", "__init__", "__module__", "__name__", "__next__",
-    "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft",
-    "args", "as_integer_ratio", "as_posix", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold",
-    "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "conjugate",
-    "copy", "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest",
-    "discard", "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists",
-    "expandtabs", "expanduser", "extend", "extendleft", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall",
-    "finditer", "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
-    "groupdict", "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
-    "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum",
-    "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric",
+    "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor",
+    "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length",
+    "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close",
+    "closed", "cmd", "code", "colno", "conjugate", "copy", "count", "ctime", "cwd", "date", "day", "days", "decode",
+    "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst",
+    "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser",
+    "extend", "extendleft", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall", "finditer",
+    "flags", "flush", "fold", "format", "from_bytes", "fromhex", "fromisoformat", "fromkeys", "fromordinal",
+    "fromtimestamp", "fullmatch", "get", "getter", "glob", "group", "groupdict", "groups", "hardlink_to", "hex",
+    "hexdigest", "home", "hour", "imag", "index", "insert", "intersection", "intersection_update", "is_absolute",
+    "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty",
+    "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday",
     "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath",
-    "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "maxlen", "mkdir", "mode",
-    "most_common", "move_to_end", "msg", "name", "numerator", "open", "output", "parent", "parents", "partition",
-    "parts", "pattern", "pop", "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline",
-    "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve",
-    "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition",
-    "rsplit", "rstrip", "samefile", "search", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_mode",
-    "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "string", "strip",
-    "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference",
-    "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch", "translate", "union", "unlink",
-    "update", "upper", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
-    "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "zfill",
+    "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen",
+    "microsecond", "microseconds", "min", "minute", "mkdir", "mode", "month", "most_common", "move_to_end", "msg",
+    "name", "now", "numerator", "open", "output", "parent", "parents", "partition", "parts", "pattern", "pop",
+    "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real",
+    "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval",
+    "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit",
+    "rstrip", "samefile", "search", "second", "seconds", "setdefault", "setter", "sort", "span", "split",
+    "splitlines", "st_mode", "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem",
+    "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes",
+    "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "timeout", "timestamp", "title",
+    "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes",
+    "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink",
+    "update", "upper", "utc", "utcoffset", "value", "values", "weekday", "with_name", "with_stem", "with_suffix",
+    "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow",
+    "writerows", "year", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {
@@ -288,10 +301,25 @@ fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
     Outcome::Exit(1)
 }
 
+/// Reports the error in a program that does not parse, if `CPython`'s report is certain.
+fn syntax_error(request: &Request) -> Option<Outcome> {
+    if request.check_only || colored_traceback() {
+        return None;
+    }
+    // A program on the command line gets a line break at its end.
+    let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
+    let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
+    let mut interp = Interp::new(Vec::new(), Vec::new());
+    interp.write_stderr(&report);
+    interp.out.finish().then_some(Outcome::Exit(1))
+}
+
 fn run_inner(request: Request) -> Outcome {
     let module = match parser::parse_module(&request.source) {
         Ok(module) => module,
-        Err((line, message)) => return Outcome::Fallback(format!("line {line}: {message}")),
+        Err((line, message)) => {
+            return syntax_error(&request).unwrap_or_else(|| Outcome::Fallback(format!("line {line}: {message}")));
+        }
     };
     let warnings = lexer::take_warnings();
     let resolved = match resolve::resolve(&module) {
@@ -326,6 +354,7 @@ fn run_inner(request: Request) -> Outcome {
         }
         interp.write_stderr(&text);
     }
+    interp.file.clone_from(&file);
 
     interp.set_global("__name__", Value::str("__main__"));
     if let Mode::File(path) = &request.mode {
@@ -433,9 +462,9 @@ struct Program<'a> {
     marker: Option<String>,
 }
 
-/// Standard input has no source lines. A file also needs the failing expression's exact range.
+/// Standard input has no source lines. Other programs need the failing expression's exact range.
 fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut program: Program<'_>) -> bool {
-    if matches!(mode, Mode::File(_)) {
+    if !matches!(mode, Mode::Stdin) {
         program.marker = traceback::file_marker(program.source, exc);
     }
     let reproducible = (matches!(mode, Mode::Stdin) || program.marker.is_some())

@@ -1,5 +1,8 @@
-//! The hash table of a Python dict: entries in insertion order, and an index to find them by.
+//! The hash table of a Python dict: entries in insertion order, and an index to find them by. Most
+//! dicts are records of a few keys, which take no index: comparing the hashes of so few entries is
+//! as fast.
 
+use super::super::shared::wide;
 use super::{Key, KeyState, Value};
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as Slot;
@@ -7,7 +10,9 @@ use indexmap::Equivalent;
 use std::hash::{BuildHasher, Hash};
 
 /// Holes that are never worth closing.
-const FEW: usize = 32;
+const FEW: u32 = 32;
+/// The most entries, with holes, that a dict without an index has.
+const SMALL: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -27,12 +32,12 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Map {
     /// The positions of the live entries.
-    table: HashTable<usize>,
+    table: Option<Box<HashTable<u32>>>,
     /// The last entry is live.
     entries: Vec<Entry>,
     /// Only holes come before this position.
-    start: usize,
-    holes: usize,
+    start: u32,
+    holes: u32,
     removals: u32,
 }
 
@@ -57,21 +62,48 @@ fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
     KeyState::default().hash_one(key)
 }
 
+/// A position as the index has it. Entries of which there are more take 160 GiB.
+fn narrow(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or_else(|_| std::process::abort())
+}
+
+fn hash_at(entries: &[Entry], at: u32) -> u64 {
+    entries.get(wide(at)).map_or(0, |entry| entry.hash)
+}
+
+/// The index of some entries, with room for more.
+fn index(entries: &[Entry], capacity: usize) -> Option<Box<HashTable<u32>>> {
+    if capacity <= SMALL {
+        return None;
+    }
+    let mut table = HashTable::with_capacity(capacity);
+    for (at, entry) in (0..).zip(entries) {
+        if entry.live().is_some() {
+            table.insert_unique(entry.hash, at, |_| 0);
+        }
+    }
+    Some(Box::new(table))
+}
+
 impl Map {
     pub fn with_capacity(capacity: usize) -> Self {
-        let (table, entries) = (HashTable::with_capacity(capacity), Vec::with_capacity(capacity));
-        Self { table, entries, ..Self::default() }
+        Self { table: index(&[], capacity), entries: Vec::with_capacity(capacity), ..Self::default() }
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        let entries = &self.entries;
-        self.table.reserve(additional, |&at| entries.get(at).map_or(0, |entry| entry.hash));
         self.entries.reserve(additional);
+        let entries = &self.entries;
+        match &mut self.table {
+            Some(table) => table.reserve(additional, |&at| hash_at(entries, at)),
+            None => self.table = index(entries, entries.len().saturating_add(additional)),
+        }
     }
 
     pub fn shrink_to_fit(&mut self) {
         let entries = &self.entries;
-        self.table.shrink_to_fit(|&at| entries.get(at).map_or(0, |entry| entry.hash));
+        if let Some(table) = &mut self.table {
+            table.shrink_to_fit(|&at| hash_at(entries, at));
+        }
         self.entries.shrink_to_fit();
     }
 
@@ -80,7 +112,7 @@ impl Map {
     }
 
     pub const fn len(&self) -> usize {
-        self.entries.len().saturating_sub(self.holes)
+        self.entries.len().saturating_sub(wide(self.holes))
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -97,8 +129,9 @@ impl Map {
     }
 
     fn position<Q: Hash + Equivalent<Key> + ?Sized>(&self, hash: u64, key: &Q) -> Option<usize> {
-        let same = |&at: &usize| self.entries.get(at).is_some_and(|e| e.hash == hash && key.equivalent(&e.key));
-        self.table.find(hash, same).copied()
+        let same = |entry: &Entry| entry.hash == hash && entry.live().is_some_and(|(other, _)| key.equivalent(other));
+        let Some(table) = &self.table else { return self.entries.iter().position(same) };
+        table.find(hash, |&at| self.entries.get(wide(at)).is_some_and(same)).map(|&at| wide(at))
     }
 
     /// The position of a key, which counts holes.
@@ -136,7 +169,7 @@ impl Map {
 
     /// The first entry from a position on, and the position after it.
     pub fn next_from(&self, at: usize) -> Option<(usize, &Key, &Value)> {
-        let mut at = at.max(self.start);
+        let mut at = at.max(wide(self.start));
         loop {
             let entry = self.entries.get(at)?;
             at = at.saturating_add(1);
@@ -152,11 +185,22 @@ impl Map {
 
     /// The position of `key`, and whether it is new and its entry still to come.
     fn locate(&mut self, hash: u64, key: &Key) -> (usize, bool) {
+        let next = self.entries.len();
+        if self.table.is_none() {
+            if let Some(at) = self.position(hash, key) {
+                return (at, false);
+            }
+            self.table = index(&self.entries, if next < SMALL { 0 } else { next.saturating_mul(2) });
+        }
+        let Some(table) = &mut self.table else { return (next, true) };
         let entries = &self.entries;
-        let same = |&at: &usize| entries.get(at).is_some_and(|e| e.hash == hash && key.equivalent(&e.key));
-        match self.table.entry(hash, same, |&at| entries.get(at).map_or(0, |entry| entry.hash)) {
-            Slot::Occupied(slot) => (*slot.get(), false),
-            Slot::Vacant(slot) => (*slot.insert(entries.len()).get(), true),
+        let same = |&at: &u32| entries.get(wide(at)).is_some_and(|e| e.hash == hash && key.equivalent(&e.key));
+        match table.entry(hash, same, |&at| hash_at(entries, at)) {
+            Slot::Occupied(slot) => (wide(*slot.get()), false),
+            Slot::Vacant(slot) => {
+                slot.insert(narrow(next));
+                (next, true)
+            }
         }
     }
 
@@ -186,17 +230,25 @@ impl Map {
 
     pub fn remove<Q: Hash + Equivalent<Key> + ?Sized>(&mut self, key: &Q) -> Option<Value> {
         let hash = hash_of(key);
-        let entries = &self.entries;
-        let same = |&at: &usize| entries.get(at).is_some_and(|e| e.hash == hash && key.equivalent(&e.key));
-        let (at, _) = self.table.find_entry(hash, same).ok()?.remove();
+        let at = self.position(hash, key)?;
+        self.forget(hash, at);
         self.vacate(at).map(|(_, value)| value)
     }
 
     pub fn pop(&mut self) -> Option<(Key, Value)> {
         let at = self.entries.len().checked_sub(1)?;
         let hash = self.entries.get(at)?.hash;
-        self.table.find_entry(hash, |&other| other == at).ok()?.remove();
+        self.forget(hash, at);
         self.vacate(at)
+    }
+
+    /// Removes a position from the index.
+    fn forget(&mut self, hash: u64, at: usize) {
+        if let Some(table) = &mut self.table
+            && let Ok(slot) = table.find_entry(hash, |&other| wide(other) == at)
+        {
+            slot.remove();
+        }
     }
 
     /// Takes an entry that the table no longer refers to.
@@ -209,11 +261,11 @@ impl Map {
         while self.entries.pop_if(|entry| entry.live().is_none()).is_some() {
             self.holes = self.holes.saturating_sub(1);
         }
-        while self.entries.get(self.start).is_some_and(|entry| entry.live().is_none()) {
+        while self.entries.get(wide(self.start)).is_some_and(|entry| entry.live().is_none()) {
             self.start = self.start.saturating_add(1);
         }
-        self.start = self.start.min(self.entries.len());
-        if self.holes > FEW && self.holes > self.len() {
+        self.start = self.start.min(narrow(self.entries.len()));
+        if self.holes > FEW && wide(self.holes) > self.len() {
             self.close_holes();
         }
         Some((key, value))
@@ -222,10 +274,7 @@ impl Map {
     fn close_holes(&mut self) {
         self.entries.retain(|entry| entry.live().is_some());
         (self.start, self.holes) = (0, 0);
-        self.table = HashTable::with_capacity(self.entries.len().saturating_mul(2));
-        for (at, entry) in self.entries.iter().enumerate() {
-            self.table.insert_unique(entry.hash, at, |_| 0);
-        }
+        self.table = index(&self.entries, self.entries.len().saturating_mul(2));
     }
 
     /// Keeps the entries whose value passes `keep`.

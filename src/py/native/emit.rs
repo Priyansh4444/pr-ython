@@ -2,13 +2,15 @@
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::objects::ViewKind;
+use super::super::shared;
 use super::super::value::Value;
 use super::analyze::{
-    Binding, Builtin, Callee, Elem, Item, Key, Levels, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr,
-    bin_ty, binding, call_ty, comp_items, dict_view, enumerate_start, fields, index, own_captures, reduce_ty,
-    reducible, seq_key, single_for, targets, unary_ty, view_item, visit,
+    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Scope, Seq, Session,
+    Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view, enumerate_start,
+    fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method, unary_ty, view_item,
+    visit,
 };
-use super::{CMPS, KEPT, OPS, RESUME_AFTER, field, layout, tag, value_tag};
+use super::{CMPS, KEPT, OPS, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -33,6 +35,8 @@ struct Range {
 enum Source {
     Range(Range, Variable),
     Entries(Entries),
+    /// The characters of the ASCII string in a sequence slot, and which is next.
+    Chars(usize, Variable),
     /// The number of the next item, and the items.
     Enumerate(Variable, Box<Self>),
     Zip(Vec<Self>, bool),
@@ -287,6 +291,10 @@ impl Emitter<'_, '_, '_> {
                 let ((start, cur), (end, _), (step, _)) = (word(self, true)?, word(self, false)?, word(self, false)?);
                 let step = const_step.map_or(step, |step| self.int(step));
                 Source::Range(Range { start, end, step, const_step: *const_step }, cur)
+            }
+            Shape::Chars => {
+                let (_, at) = word(self, true)?;
+                Source::Chars(next_slot(slot), at)
             }
             Shape::Items(item) => {
                 let (_, at) = word(self, true)?;
@@ -894,22 +902,87 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.builder.ins().jump(self.err, &[]);
         self.builder.switch_to_block(ok);
         let addr = self.builder.ins().iadd(base, i);
-        Ok(V { v: self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), addr, 0), ty: Ty::Int })
+        Ok(V { v: self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), addr, 0), ty: Ty::Char })
     }
 
-    /// A comparison operand; `true` for a one-character string compared by code point.
-    fn operand(&mut self, e: &Expr) -> Res<(bool, V)> {
+    /// A comparison operand, which may also be a constant character that is not ASCII.
+    fn operand(&mut self, e: &Expr) -> Res<V> {
         match e {
-            Expr::Sub(target, at) if matches!(self.slot_of(target), Ok((Seq::Str, _))) => {
-                Ok((true, self.char_at(target, at)?))
+            Expr::Const(Value::Str(s)) if let Some(c) = s.chars().next() => {
+                Ok(V { v: self.int(i64::from(u32::from(c))), ty: Ty::Char })
             }
-            Expr::Const(Value::Str(s)) => {
-                let mut chars = s.chars();
-                let (Some(c), None) = (chars.next(), chars.next()) else { return Err(Reject) };
-                Ok((true, V { v: self.int(i64::from(u32::from(c))), ty: Ty::Int }))
-            }
-            _ => Ok((false, self.expr(e)?)),
+            _ => self.expr(e),
         }
+    }
+
+    /// A constant that a region can hold.
+    fn constant(&mut self, value: &Value) -> Res<V> {
+        let ty = const_ty(value)?;
+        let v = if let Value::Float(x) = value {
+            self.builder.ins().f64const(*x)
+        } else {
+            self.int(super::to_bits(value).0)
+        };
+        Ok(V { v, ty })
+    }
+
+    /// `x in container` or `x is None`, where `x` is a string of at most one character.
+    fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Cv> {
+        let x = self.expr(x)?;
+        let found = if matches!(op, CmpOp::Is | CmpOp::IsNot) {
+            let (code, none) = if x.ty == Ty::Maybe { (x.v, NONE) } else { (self.int(0), 1) };
+            self.builder.ins().icmp_imm_s(IntCC::Equal, code, none)
+        } else if let Ok((found, _)) = self.sh.world.members(other) {
+            self.among(x.v, &found)
+        } else {
+            let (Seq::Str, slot) = self.slot_of(other)? else { return Err(Reject) };
+            self.present(slot)?;
+            let (data, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+            let found = self.helper(field::FIND, &[data, len, x.v])?;
+            self.builder.ins().icmp_imm_s(IntCC::NotEqual, found, 0)
+        };
+        Ok(if matches!(op, CmpOp::NotIn | CmpOp::IsNot) {
+            self.builder.ins().icmp_imm_s(IntCC::Equal, found, 0)
+        } else {
+            found
+        })
+    }
+
+    /// Whether the character `code` is one of `members`.
+    fn among(&mut self, code: Cv, members: &Members) -> Cv {
+        let chars = members.chars;
+        let (low, high) = (chars.trailing_zeros(), 128_u32.saturating_sub(chars.leading_zeros()));
+        let width = high.saturating_sub(low);
+        let mut found = if chars == 0 {
+            self.builder.ins().iconst(types::I8, 0)
+        } else {
+            let from = self.builder.ins().iadd_imm_s(code, i64::from(low).saturating_neg());
+            // Codes that stand for no character are negative, so they are out of range as well.
+            let inside = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, from, i64::from(width));
+            if chars.count_ones() == width {
+                inside
+            } else {
+                let [lower, upper] = [chars >> low, chars >> low >> 64].map(|bits| {
+                    i64::from_le_bytes(u64::try_from(bits & u128::from(u64::MAX)).unwrap_or(0).to_le_bytes())
+                });
+                let mut bits = self.int(lower);
+                if width > 64 {
+                    let upper = self.int(upper);
+                    let second = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, from, 64);
+                    bits = self.builder.ins().select(second, upper, bits);
+                }
+                // The shift takes the count modulo 64.
+                let bit = self.builder.ins().ushr(bits, from);
+                let bit = self.builder.ins().band_imm_u(bit, 1);
+                let bit = self.builder.ins().ireduce(types::I8, bit);
+                self.builder.ins().band(inside, bit)
+            }
+        };
+        if members.empty {
+            let empty = self.builder.ins().icmp_imm_s(IntCC::Equal, code, EMPTY);
+            found = self.builder.ins().bor(found, empty);
+        }
+        found
     }
 
     const fn key(&self, name: &Name) -> Option<Key> {
@@ -932,12 +1005,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         };
         let Some(key) = self.key_of(var) else {
             let Var::Global(slot) = var else { return Err(Reject) };
-            return match self.sh.world.constant(slot) {
-                Some(Value::Int(i)) => Ok(V { v: self.int(*i), ty: Ty::Int }),
-                Some(Value::Bool(b)) => Ok(V { v: self.int(i64::from(*b)), ty: Ty::Bool }),
-                Some(Value::Float(x)) => Ok(V { v: self.builder.ins().f64const(*x), ty: Ty::Float }),
-                _ => Err(Reject),
-            };
+            let value = self.sh.world.constant(slot).ok_or(Reject)?.clone();
+            return self.constant(&value);
         };
         let slot = self.slots.get(&key).ok_or(Reject)?;
         let (var, flag, ty) = (slot.var, slot.flag, slot.ty);
@@ -952,7 +1021,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn store(&mut self, name: &Name, v: V) -> Res<()> {
         let key = self.key(name).ok_or(Reject)?;
         let slot = self.slots.get(&key).ok_or(Reject)?;
-        if slot.ty != v.ty {
+        if !slot.ty.takes(v.ty) {
             return Err(Reject);
         }
         let (var, flag) = (slot.var, slot.flag);
@@ -990,7 +1059,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn run(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
-            StmtKind::AugAssign(Expr::Name(name), op, value) => {
+            StmtKind::AugAssign(Expr::Name(name), op, value) if !self.scope.callouts.contains(&addr(s)) => {
                 let a = self.load(name)?;
                 let b = self.expr(value)?;
                 let v = self.binop(*op, a, b, value)?;
@@ -1028,11 +1097,39 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(())
             }
             StmtKind::Pass | StmtKind::AnnAssign(_, None, _) | StmtKind::Expr(Expr::Const(_)) => Ok(()),
+            StmtKind::Return(None) if self.scope.is_loop => {
+                let none = self.constant(&Value::None)?;
+                self.ret(none)
+            }
+            StmtKind::Return(Some(value)) if self.scope.callouts.contains(&addr(s)) => {
+                super::expose(value);
+                self.callout(addr(value), RETURNED)?;
+                let tag = self.int(RETURNED);
+                self.builder.ins().store(MemFlagsData::trusted(), tag, self.ctx, field::RET_TAG);
+                self.return_from_loop()
+            }
+            StmtKind::Assert(..) if self.sh.world.interp.optimize => Ok(()),
+            StmtKind::Assert(cond, ..) if !self.scope.callouts.contains(&addr(s)) => {
+                let c = self.cond(cond)?;
+                let (failed, fine) = (self.builder.create_block(), self.builder.create_block());
+                self.builder.set_cold_block(failed);
+                self.builder.ins().brif(c, fine, &[], failed, &[]);
+                self.builder.switch_to_block(failed);
+                // Finds the condition false again and raises the error.
+                let outer = (self.err, self.clean);
+                self.callout_stmt(s)?;
+                (self.err, self.clean) = outer;
+                self.builder.ins().jump(fine, &[]);
+                self.builder.switch_to_block(fine);
+                Ok(())
+            }
             StmtKind::Return(Some(value)) => {
                 let v = self.expr(value)?;
                 self.ret(v)
             }
-            StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout_stmt(s),
+            StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) | StmtKind::Assert(..) => {
+                self.callout_stmt(s)
+            }
             _ => Err(Reject),
         }
     }
@@ -1088,7 +1185,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn ret(&mut self, v: V) -> Res<()> {
         match self.mode {
             Mode::Func { ret, .. } => {
-                if v.ty != ret {
+                if !ret.takes(v.ty) {
                     return Err(Reject);
                 }
                 let depth = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::DEPTH);
@@ -1098,16 +1195,22 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let dead = self.builder.create_block();
                 self.builder.switch_to_block(dead);
             }
-            Mode::Loop { exit, status, .. } => {
+            Mode::Loop { .. } => {
                 let tag = self.int(tag(v.ty));
                 let bits = self.bits(v);
                 self.builder.ins().store(MemFlagsData::trusted(), tag, self.ctx, field::RET_TAG);
                 self.builder.ins().store(MemFlagsData::trusted(), bits, self.ctx, field::RET_BITS);
-                let two = self.int(2);
-                self.builder.def_var(status, two);
-                self.jump_dead(exit);
+                self.return_from_loop()?;
             }
         }
+        Ok(())
+    }
+
+    /// Ends the region with a `return` of the value in the context.
+    fn return_from_loop(&mut self) -> Res<()> {
+        self.leave(2)?;
+        let dead = self.builder.create_block();
+        self.builder.switch_to_block(dead);
         Ok(())
     }
 
@@ -1254,6 +1357,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if v.ty == Ty::Float {
             let zero = self.builder.ins().f64const(0.0);
             self.builder.ins().fcmp(FloatCC::NotEqual, v.v, zero)
+        } else if v.ty.text() {
+            self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v.v, 0)
         } else {
             self.builder.ins().icmp_imm_s(IntCC::NotEqual, v.v, 0)
         }
@@ -1292,12 +1397,15 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Cv> {
-        let (chars, mut left) = self.operand(first)?;
+        if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest {
+            return self.lookup(first, *op, other);
+        }
+        let mut left = self.operand(first)?;
         let result = self.builder.declare_var(types::I8);
         let done = self.builder.create_block();
         for (i, (op, right)) in rest.iter().enumerate() {
-            let (is_char, right_v) = self.operand(right)?;
-            if is_char != chars {
+            let right_v = self.operand(right)?;
+            if !comparable(*op, left.ty, right_v.ty) {
                 return Err(Reject);
             }
             let c = self.cmp(*op, left, right_v)?;
@@ -1316,7 +1424,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn cmp(&mut self, op: CmpOp, left: V, right: V) -> Res<Cv> {
-        if left.ty.int_like() && right.ty.int_like() {
+        if left.ty != Ty::Float && right.ty != Ty::Float {
             let cc = match op {
                 CmpOp::Eq => IntCC::Equal,
                 CmpOp::Ne => IntCC::NotEqual,
@@ -1360,9 +1468,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn expr(&mut self, expr: &Expr) -> Res<V> {
         match expr {
-            Expr::Const(Value::Int(value)) => Ok(V { v: self.int(*value), ty: Ty::Int }),
-            Expr::Const(Value::Bool(flag)) => Ok(V { v: self.int(i64::from(*flag)), ty: Ty::Bool }),
-            Expr::Const(Value::Float(value)) => Ok(V { v: self.builder.ins().f64const(*value), ty: Ty::Float }),
+            Expr::Const(value) => self.constant(value),
             Expr::Name(name) => self.load(name),
             Expr::Bin(op, lhs, rhs) => {
                 let left = self.expr(lhs)?;
@@ -1390,13 +1496,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 }
                 self.builder.switch_to_block(eval_rhs);
                 let right = self.expr(rhs)?;
-                if right.ty != left.ty {
-                    return Err(Reject);
-                }
+                let ty = left.ty.join(right.ty)?;
                 self.builder.def_var(result, right.v);
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);
-                Ok(V { v: self.builder.use_var(result), ty: left.ty })
+                Ok(V { v: self.builder.use_var(result), ty })
             }
             Expr::IfExp(cond, then_expr, else_expr) => {
                 let test = self.cond(cond)?;
@@ -1410,17 +1514,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(other);
                 let else_value = self.expr(else_expr)?;
-                if else_value.ty != then_value.ty {
-                    return Err(Reject);
-                }
+                let ty = then_value.ty.join(else_value.ty)?;
                 self.builder.def_var(result, else_value.v);
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);
-                Ok(V { v: self.builder.use_var(result), ty: then_value.ty })
+                Ok(V { v: self.builder.use_var(result), ty })
             }
             Expr::Call(callee, args, _) => self.call(callee, args),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
+                _ if matches!(self.slot_of(target), Ok((Seq::Str, _))) => self.char_at(target, at),
                 _ => self.list_get(target, at),
             },
             _ => Err(Reject),
@@ -1661,9 +1764,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if let [Arg::Pos(target)] = args
             && self.sh.world.is_len(f)
         {
-            let (_, slot) = self.slot_of(target)?;
-            self.present(slot)?;
-            return Ok(V { v: self.cell(slot, |c| c.len)?, ty: Ty::Int });
+            return self.length(target);
+        }
+        if let Some((text, method)) = text_method(f, args) {
+            let x = self.expr(text)?;
+            return self.text_method(x, method);
         }
         let (callee, _) = self.sh.world.callee(f)?;
         let values = self.call_args(&callee, args)?;
@@ -1707,6 +1812,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 }
                 Ok(V { v: cur, ty })
             }
+            Callee::Builtin(which @ (Builtin::Ord | Builtin::Chr | Builtin::Int))
+                if which != Builtin::Int || tys == [Ty::Char] =>
+            {
+                self.code_point(which, *values.first().ok_or(Reject)?)
+            }
             Callee::Builtin(Builtin::Int) if values.first().is_some_and(|v| v.ty.int_like()) => {
                 let x = values.first().ok_or(Reject)?;
                 Ok(V { v: x.v, ty: Ty::Int })
@@ -1730,9 +1840,83 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 | Builtin::Any
                 | Builtin::All
                 | Builtin::Enumerate
-                | Builtin::Zip,
+                | Builtin::Zip
+                | Builtin::Ord
+                | Builtin::Chr,
             ) => Err(Reject),
         }
+    }
+
+    fn length(&mut self, of: &Expr) -> Res<V> {
+        let v = if let Ok((_, slot)) = self.slot_of(of) {
+            self.present(slot)?;
+            self.cell(slot, |c| c.len)?
+        } else {
+            let x = self.expr(of)?;
+            if x.ty != Ty::Char {
+                return Err(Reject);
+            }
+            let some = self.truth(x);
+            self.builder.ins().uextend(types::I64, some)
+        };
+        Ok(V { v, ty: Ty::Int })
+    }
+
+    /// `ord(x)` or `int(x)` of a character, or `chr(x)`. Errors and other characters go through
+    /// the builtin.
+    fn code_point(&mut self, which: Builtin, x: V) -> Res<V> {
+        let (name, low, count, ty) = match which {
+            Builtin::Ord => ("ord", 0, 128, Ty::Int),
+            Builtin::Chr => ("chr", 0, 128, Ty::Char),
+            _ => ("int", 48, 10, Ty::Int),
+        };
+        let from = self.builder.ins().iadd_imm_s(x.v, 0_i64.saturating_sub(low));
+        let outside = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, from, count);
+        let function = super::super::builtins::builtin_value(name).ok_or(Reject)?;
+        self.either(outside, ty, |_| Ok(from), |this| this.call_value(function, &[x], ty).map(|v| v.v))
+    }
+
+    /// `x.isdigit()` and the like, `x.lower()` or `x.upper()`.
+    fn text_method(&mut self, x: V, method: &str) -> Res<V> {
+        if x.ty != Ty::Char {
+            return Err(Reject);
+        }
+        let cased = match method {
+            "lower" => Some(Members::named("isupper")?),
+            "upper" => Some(Members::named("islower")?),
+            _ => None,
+        };
+        let Some(cased) = cased else {
+            let found = self.among(x.v, &Members::named(method)?);
+            return Ok(V { v: self.builder.ins().uextend(types::I64, found), ty: Ty::Bool });
+        };
+        let (changes, other) = (self.among(x.v, &cased), self.builder.ins().bxor_imm_s(x.v, 32));
+        Ok(V { v: self.builder.ins().select(changes, other, x.v), ty: Ty::Char })
+    }
+
+    /// What `quick` gives, or `slow` if `bad`.
+    fn either(
+        &mut self,
+        bad: Cv,
+        ty: Ty,
+        quick: impl FnOnce(&mut Self) -> Res<Cv>,
+        slow: impl FnOnce(&mut Self) -> Res<Cv>,
+    ) -> Res<V> {
+        let out = self.builder.declare_var(clif(ty));
+        let (other, usual, join) =
+            (self.builder.create_block(), self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(bad, other, &[], usual, &[]);
+        self.builder.switch_to_block(usual);
+        let v = quick(self)?;
+        self.builder.def_var(out, v);
+        self.builder.ins().jump(join, &[]);
+        self.builder.set_cold_block(other);
+        self.builder.switch_to_block(other);
+        let v = slow(self)?;
+        self.builder.def_var(out, v);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        Ok(V { v: self.builder.use_var(out), ty })
     }
 
     /// `math` functions on floats run inline; errors and other cases go through the library.
@@ -1971,7 +2155,7 @@ impl Emitter<'_, '_, '_> {
                 return match seq {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
-                    Seq::Str => Err(Reject),
+                    Seq::Str => Ok(Source::Chars(slot, at)),
                 };
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
@@ -2023,7 +2207,7 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// A constant tuple's item address and count. The tuple stays alive as long as the code.
-    fn tuple_data(&mut self, items: Rc<[Value]>) -> Res<(Cv, i64)> {
+    fn tuple_data(&mut self, items: shared::Shared<Value>) -> Res<(Cv, i64)> {
         let len = i64::try_from(items.len()).map_err(|_| Reject)?;
         let data = i64::try_from(items.as_ptr().expose_provenance()).map_err(|_| Reject)?;
         self.sh.keep.push(Rc::new(Value::Tuple(items)));
@@ -2125,6 +2309,17 @@ impl Emitter<'_, '_, '_> {
                     }
                 }
             }
+            Source::Chars(slot, at) => {
+                let (i, data, len) =
+                    (self.builder.use_var(*at), self.cell(*slot, |c| c.data)?, self.cell(*slot, |c| c.len)?);
+                let active = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
+                self.go_on(active, done);
+                let next = self.builder.ins().iadd_imm_s(i, 1);
+                moves.push((*at, next));
+                let address = self.builder.ins().iadd(data, i);
+                let v = self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), address, 0);
+                Ok(Item::One(Loaded::Num(V { v, ty: Ty::Char })))
+            }
             Source::Enumerate(count, inner) => {
                 let item = self.next(inner, done, bail, moves)?;
                 let (n, one) = (self.builder.use_var(*count), self.int(1));
@@ -2186,11 +2381,11 @@ impl Emitter<'_, '_, '_> {
             Item::One(Elem::Any) => Err(Reject),
             Item::Many(items) => {
                 let data = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload);
-                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload.saturating_add(8));
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), data, layout::LEN);
                 let expected = i64::try_from(items.len()).map_err(|_| Reject)?;
                 let other = self.builder.ins().icmp_imm_s(IntCC::NotEqual, len, expected);
                 self.unless(other, bail, 4)?;
-                let offsets = (layout::COUNTS..).step_by(usize::try_from(layout::SIZE).map_err(|_| Reject)?);
+                let offsets = (layout::ITEMS..).step_by(usize::try_from(layout::SIZE).map_err(|_| Reject)?);
                 let items =
                     items.iter().zip(offsets).map(|(item, offset)| self.loaded(data, offset, item, (checked, bail)));
                 items.collect::<Res<_>>().map(Item::Many)
@@ -2202,7 +2397,9 @@ impl Emitter<'_, '_, '_> {
     fn payload(&mut self, at: Cv, offset: i32, ty: Ty) -> V {
         let v = match ty {
             Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, offset),
-            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, offset),
+            Ty::Int | Ty::Float | Ty::Char | Ty::Maybe => {
+                self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, offset)
+            }
         };
         V { v, ty }
     }

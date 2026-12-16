@@ -61,15 +61,16 @@ before the full runtime initializes. A fresh process printed a string in
 [103 µs median on the test machine](PERFORMANCE.md#scalar-command-startup).
 Files, imports and more complex expressions use the regular launcher.
 
-The language core (functions, closures, comprehensions, generator
-expressions, exceptions, `with`, f-strings), classes (inheritance, `super()`,
+The language core (functions, closures, comprehensions, generator functions
+and expressions, exceptions, `with`, f-strings), classes (inheritance, `super()`,
 properties, static and class methods, operator and container protocols,
 context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
-`copy`, `base64`, `hashlib`, `types`, and `typing`. `yield`, `async`,
-`sqlite3`, NumPy and pandas, among others, run in CPython.
+`copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
+and `typing`. `async`, generators that are sent values or closed, `sqlite3`,
+NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
 promote larger results to integers of up to 14,284 bits, then return to
@@ -99,17 +100,19 @@ time it starts. Types are inferred from the values on entry, so each variable ke
 one machine type for the whole region.
 
 Loops can also work on lists whose elements share one of those types, and on
-ASCII strings: `xs[i]`, `xs[i] = v`, `xs[i] += v`, `len(xs)`, `for x in xs`
-and character comparisons such as `a[i] == b[j]` or `s[i] == "x"` all run in
-machine code. So do loops over `enumerate`, `zip`, tuples and dicts and their
+ASCII strings: `xs[i]`, `xs[i] = v`, `xs[i] += v`, `len(xs)` and `for x in xs`
+all run in machine code. A variable can hold a string of at most one character
+or `None`, which makes scanners compile: `ch == "x"`, `ch in "([{"`,
+`ch.isdigit()`, `ord(ch)` and `quote = None` are operations on an integer. The
+same goes for loops over `enumerate`, `zip`, tuples and dicts and their
 `items()`, `keys()` and `values()`, which bind their targets without making a
 tuple per item, and comprehensions over them. Statements outside that subset,
-such as `d[k] = v`, `print(...)`, `lst.append(x)` or `cur = [0] * n`, stay in
-the loop and run in the interpreter as callouts, so one dict insert does not
-stop a loop from compiling. When a compiled loop meets an item of another type or an int past
-64 bits, the interpreter goes on from that statement. Only in a nested loop
-that has already had effects does the program hand off to CPython, as any
-other unsupported case does.
+such as `d[k] = v`, `print(...)`, `lst.append(x)`, `cur = [0] * n`, `return a,
+b` or `raise`, stay in the loop and run in the interpreter as callouts, so one
+dict insert does not stop a loop from compiling. When a compiled loop meets an
+item of another type or an int past 64 bits, the interpreter goes on from that
+statement. Only in a nested loop that has already had effects does the program
+hand off to CPython, as any other unsupported case does.
 
 The compiled code follows the interpreter exactly. Integer overflow,
 division by zero, `math.sqrt` of a negative number and similar edge cases

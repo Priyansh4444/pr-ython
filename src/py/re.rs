@@ -3,6 +3,7 @@
 use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
+use super::shared::Text;
 use super::value::{ExcKind, Key, Map, Value};
 use regex_automata::Input;
 use regex_automata::meta;
@@ -431,7 +432,7 @@ fn compile_source(source: &str, flags: i64, classes: Classes, anchor: Option<boo
     Matcher::new(&translated, anchor, prefix.as_deref())
 }
 
-fn cached_pattern(interp: &mut Interp, source: &Rc<str>, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
+fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
     if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE) != 0 {
         return unsupported("regex flags");
     }
@@ -531,11 +532,11 @@ impl Matcher {
         build(&format!("{flags}\\G(?:(?:{body}){end}|())")).map(|regex| Self::Anchored(regex, finder))
     }
 
-    fn group_names(&self) -> Vec<Option<Rc<str>>> {
-        let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Rc::from)));
+    fn group_names(&self) -> Vec<Option<Text>> {
+        let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Text::from)));
         match self {
             Self::Regular(regex) => {
-                regex.group_info().pattern_names(PatternID::ZERO).map(|name| name.map(Rc::from)).collect()
+                regex.group_info().pattern_names(PatternID::ZERO).map(|name| name.map(Text::from)).collect()
             }
             Self::Backtracking(regex) => names(regex),
             Self::Anchored(regex, _) => {
@@ -678,7 +679,7 @@ fn at(regex: &fancy_regex::Regex, text: &str, start: usize) -> R<Option<Spans>> 
     Ok(if groups.pop().flatten().is_some() { None } else { Some(groups) })
 }
 
-fn capture_match(pattern: &Rc<Pattern>, matcher: &Matcher, text: &Rc<str>, start: usize) -> R<Option<MatchObj>> {
+fn capture_match(pattern: &Rc<Pattern>, matcher: &Matcher, text: &Text, start: usize) -> R<Option<MatchObj>> {
     let found = matcher.find(text, start)?;
     Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone() }))
 }
@@ -714,14 +715,14 @@ fn empty_retry_safe(pattern: &Pattern) -> bool {
 pub struct Scan {
     pattern: Rc<Pattern>,
     matcher: Rc<Matcher>,
-    text: Rc<str>,
+    text: Text,
     pos: usize,
     must_advance: bool,
     done: bool,
 }
 
 impl Scan {
-    fn new(pattern: Rc<Pattern>, text: Rc<str>) -> R<Self> {
+    fn new(pattern: Rc<Pattern>, text: Text) -> R<Self> {
         let matcher = for_text(&pattern, &text, None)?;
         Ok(Self { pattern, matcher, text, pos: 0, must_advance: false, done: false })
     }
@@ -752,12 +753,7 @@ impl Scan {
     }
 }
 
-fn all_matches<T>(
-    pattern: &Rc<Pattern>,
-    text: &Rc<str>,
-    limit: usize,
-    mut map: impl FnMut(MatchObj) -> T,
-) -> R<Vec<T>> {
+fn all_matches<T>(pattern: &Rc<Pattern>, text: &Text, limit: usize, mut map: impl FnMut(MatchObj) -> T) -> R<Vec<T>> {
     let mut out = Vec::new();
     let mut scan = Scan::new(pattern.clone(), text.clone())?;
     while limit == 0 || out.len() < limit {
@@ -767,7 +763,7 @@ fn all_matches<T>(
     Ok(out)
 }
 
-fn text_arg(v: &Value) -> R<Rc<str>> {
+fn text_arg(v: &Value) -> R<Text> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         Value::Bytes(_) => unsupported("bytes regex subject"),
@@ -819,17 +815,30 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
         }
         _ => {
             // The pattern-taking functions. Positional count, maxsplit and the flags after them
-            // raise DeprecationWarning; the matching functions take flags positionally.
+            // show a DeprecationWarning; the matching functions take flags positionally.
+            let mut args = args;
             let (max_positional, flags_position) = match name {
-                "sub" | "subn" => (3, None),
-                "split" => (2, None),
+                "sub" | "subn" => {
+                    deprecated_positions(
+                        interp,
+                        &mut args,
+                        &mut kw,
+                        3,
+                        ("count", "'count' is passed as positional argument"),
+                    )?;
+                    (3, None)
+                }
+                "split" => {
+                    let option = ("maxsplit", "'maxsplit' is passed as positional argument");
+                    deprecated_positions(interp, &mut args, &mut kw, 2, option)?;
+                    (2, None)
+                }
                 "match" | "search" | "fullmatch" | "findall" | "finditer" => (3, Some(2)),
                 _ => return unsupported(format!("re.{name}")),
             };
             if args.len() > max_positional {
                 return unsupported("re function with positional count or maxsplit");
             }
-            let mut args = args;
             let positional_flags = if flags_position == Some(args.len().saturating_sub(1)) { args.pop() } else { None };
             let keyword_flags = take_kw(&mut kw, "flags");
             if positional_flags.is_some() && keyword_flags.is_some() {
@@ -849,6 +858,30 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             pattern_method(interp, &p, name, args.collect(), kw)
         }
     }
+}
+
+/// Makes the positional arguments from `at` on, an option and the flags, the keyword ones they
+/// should have been.
+fn deprecated_positions(
+    interp: &mut Interp,
+    args: &mut Vec<Value>,
+    kw: &mut Kw,
+    at: usize,
+    (option, warning): (&str, &'static str),
+) -> R<()> {
+    if args.len() <= at {
+        return Ok(());
+    }
+    let names = [option, "flags"];
+    let given = args.drain(at..).collect::<Vec<_>>();
+    if given.len() > names.len()
+        || names.iter().zip(&given).any(|(name, _)| kw.iter().any(|(other, _)| **other == **name))
+    {
+        return unsupported("re function with too many arguments");
+    }
+    interp.deprecated(warning);
+    kw.extend(names.into_iter().zip(given).map(|(name, value)| (Text::from(name), value)));
+    Ok(())
 }
 
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

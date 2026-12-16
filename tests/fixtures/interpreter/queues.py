@@ -216,3 +216,10 @@ old, new = {1: 2, 3: [4]}, {3: [4], 1: 2}
 print(old.items() == new.items(), old.keys() == {1, 3}, {1, 3} == new.keys(), old.keys() == frozenset([1]), old.values() == new.values())
 print({1: 2}.items() == {(1, 2)}, {1: 2}.items() != {1: 3}.items(), old.keys() == [1, 3], set(old) == new.keys())
 print(SimpleNamespace(a=1, b=[2]) == SimpleNamespace(b=[2], a=1), SimpleNamespace(a=1) != SimpleNamespace(a=2), SimpleNamespace() == {})
+
+# Sums and extremes of every container that is read in place.
+for values in ([3, 1, 2], [0.1] * 10, [1, 0.5, True], ["b", "a"], [True, 2], [2**63, -1], [float("nan"), 1.0], [1.0, float("nan")], []):
+    table = dict(enumerate(values))
+    for box in (values, tuple(values), deque(values), table.values(), dict.fromkeys(values), dict.fromkeys(values).keys()):
+        print(attempt(sum, box), attempt(max, box), attempt(min, box), attempt(sum, box, 0.5), end="; ")
+    print(list(table.values()), sorted(table.values(), key=str))

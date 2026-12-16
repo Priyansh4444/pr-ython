@@ -4,6 +4,7 @@ use super::ast::{BinOp, CmpOp};
 use super::interp::{Ex, GenState, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
 use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
+use super::shared::{Shared, Text};
 use super::value::{
     Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
     range_value, same_or_eq,
@@ -14,7 +15,7 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-pub type Kw = Vec<(Rc<str>, Value)>;
+pub type Kw = Vec<(Text, Value)>;
 
 pub fn is_builtin_name(name: &str) -> bool {
     builtin_value(name).is_some()
@@ -92,7 +93,7 @@ fn py_int(value: impl TryInto<i64>) -> R<Value> {
     value.try_into().map(Value::Int).map_err(|_| integer_overflow())
 }
 
-pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Rc<str>> {
+pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Text> {
     match v {
         Value::Str(s) => Ok(s),
         other => Err(Interp::exc_inexact(ExcKind::TypeError, format!("{what} must be str, not {}", other.type_name()))),
@@ -161,9 +162,9 @@ pub fn ascii_of(repr: &str) -> String {
 
 macro_rules! builtin_functions {
     ($interp:ident, $name:ident, $args:ident, $kw:ident; $($($function:literal)|+ => $body:expr),+ $(,)?) => {
-        fn builtin_function_name(name: &str) -> Option<&'static str> {
+        fn builtin_function_name(name: &str) -> Option<&'static &'static str> {
             match name {
-                $($($function => Some($function),)+)+
+                $($($function => Some(&$function),)+)+
                 _ => None,
             }
         }
@@ -305,7 +306,7 @@ fn print(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let flush = take_kw(&mut kw, "flush");
     no_kw(&kw, "print")?;
     let option = |value, default: &str, name| match value {
-        None | Some(Value::None) => Ok(Rc::from(default)),
+        None | Some(Value::None) => Ok(Text::from(default)),
         Some(Value::Str(s)) => Ok(s),
         Some(other) => Err(Interp::type_error(format!("{name} must be None or a string, not {}", other.type_name()))),
     };
@@ -375,7 +376,7 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 
 pub fn callable(value: &Value) -> bool {
     match value {
-        Value::Builtin(name) => *name != "NotImplemented",
+        Value::Builtin(name) => **name != "NotImplemented",
         Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
             true
         }
@@ -433,7 +434,9 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             Value::BigInt(n) => super::bigint::narrow(num_traits::Signed::abs(&**n)),
             Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
             Value::Float(n) => Ok(Value::new_float(n.abs())),
-            other => Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name()))),
+            other => super::datetime::unary('|', other).unwrap_or_else(|| {
+                Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name())))
+            }),
         },
         "ord" => match value {
             Value::Str(s) => {
@@ -633,11 +636,19 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
     if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
         return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
-    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(stop_iteration)
+    advance(interp, source, default)
 }
 
-fn stop_iteration() -> Ex {
-    Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, Vec::new(), true)))
+/// The next item, or else the `StopIteration` with what a generator returned.
+fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Value> {
+    interp.returned = Value::None;
+    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| {
+        let args = match std::mem::replace(&mut interp.returned, Value::None) {
+            Value::None => Vec::new(),
+            value => vec![value],
+        };
+        Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, args, true)))
+    })
 }
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
@@ -654,6 +665,20 @@ fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
         },
         Some(_) => unsupported("print to this file object"),
     }
+}
+
+/// How many items a builtin container has.
+#[inline]
+pub fn items_in(value: &Value) -> Option<usize> {
+    Some(match value {
+        Value::Str(text) => super::strindex::shape(text).1,
+        Value::List(items) => items.borrow().len(),
+        Value::Tuple(items) => items.len(),
+        Value::Dict(dict) => dict.borrow().map.len(),
+        Value::Set(set) => set.borrow().len(),
+        Value::Obj(_) => super::deque::deque(value)?.borrow().items.len(),
+        _ => return None,
+    })
 }
 
 pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
@@ -674,7 +699,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Dict(d) => d.borrow().map.len(),
         Value::Set(s) => s.borrow().len(),
         Value::FrozenSet(s) => s.len(),
-        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::GenDone) => {
+        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::Function(_) | Iter::GenDone) => {
             return Err(Interp::type_error("object of type 'generator' has no len()"));
         }
         Value::Range(r) => usize::try_from(range_len(r.0, r.1, r.2))
@@ -751,6 +776,48 @@ fn round(args: &[Value], mut kw: Kw) -> R<Value> {
     }
 }
 
+/// Runs an expression that gives an `Option` on an iterator over the borrowed values of a
+/// container. It must not run Python code, which could change the container.
+macro_rules! over_values {
+    ($source:expr, $items:ident => $result:expr) => {
+        match $source {
+            Value::List(list) => {
+                let list = list.borrow();
+                let $items = list.iter();
+                $result
+            }
+            Value::Tuple(tuple) => {
+                let $items = tuple.iter();
+                $result
+            }
+            Value::Obj(object) => match &**object {
+                Obj::DictView(ViewKind::Values, dict) => {
+                    let dict = dict.borrow();
+                    let $items = dict.map.values();
+                    $result
+                }
+                Obj::DictView(ViewKind::Keys, dict) => {
+                    let dict = dict.borrow();
+                    let $items = dict.map.keys().map(|key| &key.0);
+                    $result
+                }
+                Obj::Deque(deque) => {
+                    let deque = deque.borrow();
+                    let $items = deque.items.iter();
+                    $result
+                }
+                _ => None,
+            },
+            Value::Dict(dict) => {
+                let dict = dict.borrow();
+                let $items = dict.map.keys().map(|key| &key.0);
+                $result
+            }
+            _ => None,
+        }
+    };
+}
+
 fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let initial = take_kw(&mut kw, "start");
     no_kw(&kw, "sum")?;
@@ -783,12 +850,7 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     if let Some(total) = Interp::with_generator(source, |items| sum_at_once(interp, items, &result)) {
         return total;
     }
-    let numeric = match source {
-        Value::List(items) => sum_slice(&items.borrow(), &result),
-        Value::Tuple(items) => sum_slice(items, &result),
-        _ => None,
-    };
-    if let Some(total) = numeric {
+    if let Some(total) = over_values!(source, items => plain_sum(items, &result)) {
         return Ok(total);
     }
     if matches!(source, Value::Set(_) | Value::FrozenSet(_)) {
@@ -843,10 +905,9 @@ pub fn reduce(interp: &mut Interp, builtin: Reducer, items: &mut GenState) -> R<
     }
 }
 
-/// No Python code can run while the list is borrowed. A guard failure leaves
-/// the original sequence untouched for the normal, possibly mutating iterator.
-fn sum_slice(items: &[Value], start: &Value) -> Option<Value> {
-    let mut items = items.iter();
+/// A guard failure leaves the original sequence untouched for the normal, possibly mutating
+/// iterator.
+fn plain_sum<'a>(mut items: impl Iterator<Item = &'a Value>, start: &Value) -> Option<Value> {
     let first = match *start {
         Value::Int(mut total) => loop {
             match items.next() {
@@ -976,10 +1037,10 @@ fn sum_items(
 
 /// Compare only like scalar types while borrowing the input.
 /// A strict improvement keeps the first tie and never replaces a leading NaN.
-fn slice_extremum(items: &[Value], is_max: bool) -> Option<Value> {
-    let (mut best, rest) = items.split_first()?;
+fn plain_extremum<'a>(mut items: impl Iterator<Item = &'a Value>, is_max: bool) -> Option<Value> {
+    let mut best = items.next()?;
     let better = if is_max { Ordering::Greater } else { Ordering::Less };
-    for item in rest {
+    for item in items {
         let order = match (item, best) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
@@ -1012,15 +1073,11 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
         }
         return Ok(Value::Int(start));
     }
-    if plain {
-        let best = match args.as_slice() {
-            [Value::List(items)] => slice_extremum(&items.borrow(), is_max),
-            [Value::Tuple(items)] => slice_extremum(items, is_max),
-            _ => None,
-        };
-        if let Some(best) = best {
-            return Ok(best);
-        }
+    if let [source] = args.as_slice()
+        && plain
+        && let Some(best) = over_values!(source, items => plain_extremum(items, is_max))
+    {
+        return Ok(best);
     }
     let op = if is_max { CmpOp::Gt } else { CmpOp::Lt };
     let mut best: Option<(Value, Value)> = None;
@@ -1096,7 +1153,7 @@ pub fn sort_values(
         // Equal keys normally expose the set's internal order. Distinct NaNs
         // have address-dependent order and identical repr. Keep every object.
         for ((left, a), (right, b)) in sorted.iter().zip(sorted.iter().skip(1)) {
-            if matches!(key, Some(Value::Builtin("repr")))
+            if matches!(key, Some(Value::Builtin(&"repr")))
                 && matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
             {
                 continue;
@@ -1220,7 +1277,10 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
         Value::Type(TypeKind::Path) => Ok(builtin_type(v) == Some(TypeKind::PosixPath)),
-        Value::Type(kind) => Ok(builtin_type(v) == Some(*kind)),
+        Value::Type(kind) => {
+            let own = builtin_type(v);
+            Ok(own == Some(*kind) || (*kind, own) == (TypeKind::Date, Some(TypeKind::DateTime)))
+        }
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
         Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
         _ => unsupported("isinstance with a non-builtin class"),
@@ -1280,6 +1340,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::Range(_) => TypeKind::Range,
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::PosixPath,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
+        _ if let Some(time) = super::datetime::of(v) => return time.kind(),
         _ => return None,
     })
 }
@@ -1324,6 +1385,9 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
         }
         TypeKind::Path | TypeKind::PosixPath => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Deque => super::deque::construct(interp, args, kw),
+        TypeKind::DateTime | TypeKind::Date | TypeKind::TimeDelta | TypeKind::TimeZone => {
+            super::datetime::construct(kind, args, kw)
+        }
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
 }
@@ -1518,11 +1582,11 @@ fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
 
 fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option<&Value>) -> R<Value> {
     let bytes = match (source, encoding) {
-        (None, _) => Rc::from([]),
+        (None, _) => Shared::from([]),
         (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone()), "bytes"),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
             let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
-            Rc::from(vec![0u8; len])
+            Shared::zeroed(len)
         }
         (Some(Value::Bytes(bytes)), None) => bytes.clone(),
         (Some(value @ (Value::List(_) | Value::Tuple(_) | Value::Range(_) | Value::Iter(_))), None) => {
@@ -1533,7 +1597,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
                 Value::Bool(b) => Ok(u8::from(b)),
                 other => Err(Interp::not_an_integer(&other)),
             });
-            Rc::from(bytes.collect::<R<Vec<_>>>()?)
+            Shared::from(bytes.collect::<R<Vec<_>>>()?)
         }
         _ => return unsupported("bytes() constructor form"),
     };
@@ -1565,10 +1629,9 @@ fn construct_range(args: &[Value]) -> R<Value> {
 
 pub fn parse_int(s: &str, base: i64) -> R<Value> {
     let invalid = || {
-        Interp::exc(
-            ExcKind::ValueError,
-            format!("invalid literal for int() with base {base}: {}", Value::str(s).repr_string()),
-        )
+        // CPython shows at most 200 characters.
+        let shown: String = Value::str(s).repr_string().chars().take(200).collect();
+        Interp::exc(ExcKind::ValueError, format!("invalid literal for int() with base {base}: {shown}"))
     };
     if !(base == 0 || (2..=36).contains(&base)) {
         return Err(Interp::exc(ExcKind::ValueError, "int() base must be >= 2 and <= 36, or 0"));
@@ -1813,6 +1876,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             let full = kind.name();
             return Ok(Value::str(full.rsplit('.').next().unwrap_or(full)));
         }
+        Value::Type(kind) if let Some(value) = super::datetime::type_attr(*kind, name) => return Ok(value),
         Value::ExcType(kind) if name == "__name__" => return Ok(Value::str(kind.short_name())),
         Value::Func(function) => return function_attr(interp, function, name),
         Value::Bound(b) => {
@@ -1823,7 +1887,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 _ => unsupported(format!("bound method attribute {name}")),
             };
         }
-        Value::Builtin(n) if name == "__name__" && !n.contains('.') && *n != "NotImplemented" => {
+        Value::Builtin(n) if name == "__name__" && !n.contains('.') && **n != "NotImplemented" => {
             return Ok(Value::str(n));
         }
         Value::Dict(d) if name == "default_factory" => {
@@ -1876,14 +1940,86 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         }
         _ => {}
     }
-    if name.starts_with("__") || !super::attr_supported(name) {
+    if name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
         return unsupported(format!("attribute {name}"));
     }
     Ok(bound_method(obj, name))
 }
 
+/// Attributes that are no methods, whichever object has them.
+const DATA_ATTRS: &[&str] = &[
+    "anchor",
+    "args",
+    "closed",
+    "cmd",
+    "colno",
+    "day",
+    "days",
+    "default_factory",
+    "doc",
+    "drive",
+    "encoding",
+    "endpos",
+    "errno",
+    "fieldnames",
+    "filename",
+    "filename2",
+    "flags",
+    "fold",
+    "hour",
+    "line_num",
+    "lineno",
+    "max",
+    "maxlen",
+    "microsecond",
+    "microseconds",
+    "min",
+    "minute",
+    "mode",
+    "month",
+    "msg",
+    "name",
+    "output",
+    "parent",
+    "parents",
+    "parts",
+    "pattern",
+    "pos",
+    "re",
+    "restkey",
+    "restval",
+    "returncode",
+    "root",
+    "second",
+    "seconds",
+    "st_mode",
+    "st_mtime",
+    "st_size",
+    "stderr",
+    "stdout",
+    "stem",
+    "strerror",
+    "string",
+    "suffix",
+    "suffixes",
+    "timeout",
+    "tm_hour",
+    "tm_isdst",
+    "tm_mday",
+    "tm_min",
+    "tm_mon",
+    "tm_sec",
+    "tm_wday",
+    "tm_yday",
+    "tm_year",
+    "tzinfo",
+    "utc",
+    "value",
+    "year",
+];
+
 fn bound_method(obj: &Value, name: &str) -> Value {
-    Value::Method(Rc::new((obj.clone(), Rc::from(name))))
+    Value::Method(Rc::new((obj.clone(), Text::from(name))))
 }
 
 fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &str) -> R<Value> {
@@ -1900,6 +2036,9 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "add_note" | "with_traceback" => Ok(bound_method(obj, name)),
         "__cause__" => Ok(error.cause.borrow().clone().map_or(Value::None, Value::Exc)),
         "__context__" => Ok(error.context.borrow().clone().map_or(Value::None, Value::Exc)),
+        "value" if error.kind == ExcKind::StopIteration => {
+            Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
+        }
         _ if error.class.is_some() && !name.starts_with("__") => Err(Interp::exc(
             ExcKind::AttributeError,
             format!("'{}' object has no attribute '{name}'", error.short_name()),
@@ -1933,7 +2072,7 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     }
 }
 
-pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Rc<str>, value: Value) -> R<()> {
+pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> R<()> {
     match obj {
         Value::Instance(inst) => {
             let inst = inst.clone();
@@ -2056,9 +2195,10 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             "bit_length" if !args.is_empty() || !kw.is_empty() => unsupported("bit_length() with arguments"),
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
             "is_integer" => Ok(Value::Bool(true)),
-            "to_bytes" | "from_bytes" => unsupported("int bytes conversion"),
+            "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
             _ => no_method(interp, &receiver, name),
         },
+        Value::BigInt(_) | Value::Bool(_) if name == "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
         Value::Float(n) if name == "is_integer" => {
             Ok(Value::Bool(n.is_finite() && n.fract().partial_cmp(&0.0) == Some(Ordering::Equal)))
         }
@@ -2073,7 +2213,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             }
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
-        Value::Iter(_) if name == "__next__" && args.is_empty() => interp.next(&receiver)?.ok_or_else(stop_iteration),
+        Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
         Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
@@ -2091,8 +2231,12 @@ fn call_type_method(
     kind: TypeKind,
     name: &str,
     args: Vec<Value>,
-    kw: Kw,
+    mut kw: Kw,
 ) -> R<Value> {
+    let mut args = args;
+    if let Some(result) = super::datetime::type_method(interp, kind, name, &mut args, &mut kw) {
+        return result;
+    }
     match (kind, name) {
         (TypeKind::Dict, "fromkeys") => {
             no_kw(&kw, name)?;
@@ -2106,9 +2250,9 @@ fn call_type_method(
         }
         (TypeKind::Path | TypeKind::PosixPath, "home") => super::modules::path_home(interp),
         (TypeKind::Path | TypeKind::PosixPath, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
-            let mut args = args;
             if args.is_empty() || name.starts_with("__") {
                 return unsupported("unbound method without receiver");
             }

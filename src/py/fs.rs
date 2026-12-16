@@ -4,6 +4,7 @@ use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
 use super::objects::{FileObj, LineEnd, Obj, Stat};
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
 use std::borrow::Cow;
@@ -26,7 +27,7 @@ pub fn normalize(path: &str) -> String {
     if result.is_empty() { ".".into() } else { result }
 }
 
-fn path_obj(text: impl Into<Rc<str>>) -> Value {
+fn path_obj(text: impl Into<Text>) -> Value {
     Value::Obj(Rc::new(Obj::Path(text.into())))
 }
 
@@ -292,18 +293,17 @@ pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
 
 /// Read directly into the immutable Python value. Metadata only predicts length:
 /// regular files can change while open and some pseudo-files report zero bytes.
-fn read_path_bytes(interp: &Interp, path: &str) -> R<Rc<[u8]>> {
+fn read_path_bytes(interp: &Interp, path: &str) -> R<Shared<u8>> {
     if interp.strict {
-        return read_file(interp, path).map(Rc::from);
+        return read_file(interp, path).map(Shared::from);
     }
     let (mut file, length) = open_bounded(path)?;
-    // SAFETY: every bit pattern is valid for u8 and all bytes are zeroed.
-    let mut data = unsafe { Rc::<[u8]>::new_zeroed_slice(length).assume_init() };
-    let bytes = Rc::get_mut(&mut data).ok_or_else(|| Ex::Unsupported("shared read buffer".into()))?;
+    let mut data = Shared::zeroed(length);
+    let bytes = data.own_items().ok_or_else(|| Ex::Unsupported("shared read buffer".into()))?;
     let mut n = 0;
     while let Some(rest) = bytes.get_mut(n..).filter(|rest| !rest.is_empty()) {
         match file.read(rest) {
-            Ok(0) => return Ok(Rc::from(bytes.get(..n).unwrap_or_default())),
+            Ok(0) => return Ok(Shared::from(bytes.get(..n).unwrap_or_default())),
             Ok(count) => n = n.saturating_add(count),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(Interp::os_error(&e, path)),
@@ -318,21 +318,18 @@ fn read_path_bytes(interp: &Interp, path: &str) -> R<Rc<[u8]>> {
     if length.saturating_add(extra.len()) > FILE_LIMIT {
         return unsupported("large file requires CPython");
     }
-    Ok(Rc::from([&*data, &extra].concat()))
+    Ok(Shared::from([&*data, &extra].concat()))
 }
 
-fn path_text(data: Rc<[u8]>, errors: Option<&str>, translate: bool) -> R<Value> {
+fn path_text(data: Shared<u8>, errors: Option<&str>, translate: bool) -> R<Value> {
     let Ok(text) = simdutf8::basic::from_utf8(&data) else {
         return decode_text(data.to_vec(), errors, translate).map(Value::string);
     };
     if translate && memchr::memchr(b'\r', text.as_bytes()).is_some() {
         return Ok(Value::string(translate_newlines(text)));
     }
-    // SAFETY: str and [u8] share layout and length metadata. The entire immutable
-    // allocation is valid UTF-8. Transfer its one strong count exactly once.
-    #[allow(clippy::as_conversions)]
-    let text = unsafe { Rc::from_raw(Rc::into_raw(data) as *const str) };
-    Ok(Value::Str(text))
+    // SAFETY: the bytes were just validated.
+    Ok(Value::Str(unsafe { Text::from_utf8_unchecked(data) }))
 }
 
 pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<String> {
@@ -387,7 +384,7 @@ fn check_encoding(encoding: Option<Value>) -> R<()> {
     }
 }
 
-fn errors_arg(errors: Option<Value>) -> R<Option<Rc<str>>> {
+fn errors_arg(errors: Option<Value>) -> R<Option<Text>> {
     match errors {
         None | Some(Value::None) => Ok(None),
         Some(Value::Str(e)) if matches!(&*e, "strict" | "replace" | "ignore") => Ok(Some(e)),
@@ -489,8 +486,8 @@ pub fn open_path(
         Some(_) => return unsupported("newline translation mode"),
     };
     let mut obj = FileObj {
-        path: Rc::from(path),
-        mode: Rc::from(mode),
+        path: Text::from(path),
+        mode: Text::from(mode),
         binary,
         line_end,
         reading: kind == b'r',
@@ -545,18 +542,13 @@ pub struct Unread {
     /// begin a line break.
     raw: Vec<u8>,
     binary: bool,
-    errors: Option<Rc<str>>,
+    errors: Option<Text>,
     translate: bool,
 }
 
 /// The first `PEEK` bytes of `path`, decoded up to a point where decoding the rest separately
 /// gives the same text as decoding the whole file, or `None` to read it all now.
-fn open_lazily(
-    path: &str,
-    binary: bool,
-    errors: Option<Rc<str>>,
-    translate: bool,
-) -> R<Option<(Vec<u8>, Box<Unread>)>> {
+fn open_lazily(path: &str, binary: bool, errors: Option<Text>, translate: bool) -> R<Option<(Vec<u8>, Box<Unread>)>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -679,6 +671,18 @@ fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> usize) -> R<&[u8
     Ok(bytes)
 }
 
+/// The unread rest of a file opened for reading bytes.
+pub fn read_bytes(obj: &Obj) -> R<Value> {
+    let Obj::File(file) = obj else { return unsupported("reading bytes from this object") };
+    let mut file = file.borrow_mut();
+    if file.closed || !file.reading || !file.binary {
+        return unsupported("reading bytes from this file");
+    }
+    let data = Value::Bytes(Shared::from(remaining_file(&mut file)?));
+    file.pos = file.data.len();
+    Ok(data)
+}
+
 pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
     let mut file = readable_file(file)?;
@@ -718,7 +722,7 @@ const fn text_file_slice(data: &[u8]) -> &str {
 }
 
 fn bytes_or_text(binary: bool, data: &[u8]) -> Value {
-    if binary { Value::Bytes(Rc::from(data)) } else { Value::str(text_file_slice(data)) }
+    if binary { Value::Bytes(Shared::from(data)) } else { Value::str(text_file_slice(data)) }
 }
 
 pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -784,7 +788,7 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
     }
 }
 
-pub fn path_attr(_interp: &Interp, p: &Rc<str>, name: &str) -> R<Option<Value>> {
+pub fn path_attr(_interp: &Interp, p: &Text, name: &str) -> R<Option<Value>> {
     Ok(Some(match name {
         "name" => Value::str(name_of(p)),
         "suffix" => Value::str(suffix_of(name_of(p))),
@@ -903,7 +907,7 @@ fn path_arguments(name: &str) -> usize {
     }
 }
 
-pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn path_method(interp: &mut Interp, p: &Text, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if args.len() > path_arguments(name) {
         return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() takes fewer positional arguments")));
     }
@@ -1143,7 +1147,7 @@ fn path_iter(root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     Ok(Interp::make_iter(Iter::Values(items.into_iter(), "generator")))
 }
 
-fn path_with_name(path: &Rc<str>, method: &str, arg: String) -> R<Value> {
+fn path_with_name(path: &Text, method: &str, arg: String) -> R<Value> {
     let name = name_of(path);
     if name.is_empty() && !arg.is_empty() {
         return Err(Interp::exc(
@@ -1354,7 +1358,7 @@ impl GlobWalk {
     pub fn next_value(&mut self) -> R<Option<Value>> {
         loop {
             if let Some(path) = self.queue.pop_front() {
-                return Ok(Some(path_obj(Rc::from(self.output.finish(path)?))));
+                return Ok(Some(path_obj(Text::from(self.output.finish(path)?))));
             }
             let Some(dir) = self.stack.pop() else { return Ok(None) };
             let rest: Vec<&str> = self.rest.iter().map(String::as_str).collect();
@@ -1404,7 +1408,7 @@ fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
     }
     let mut out = Vec::new();
     select(&parts, &start, false, &mut out)?;
-    let items = out.into_iter().map(|path| Ok(path_obj(Rc::from(output.finish(path)?)))).collect::<R<Vec<_>>>()?;
+    let items = out.into_iter().map(|path| Ok(path_obj(Text::from(output.finish(path)?)))).collect::<R<Vec<_>>>()?;
     Ok(Iter::Values(items.into_iter(), "map"))
 }
 
@@ -1932,7 +1936,7 @@ fn shutil_error(kind: ExcKind, arg: Value) -> Ex {
     let mut obj = ExcObj::new(kind, vec![arg], true);
     obj.attrs =
         vec![("errno", Value::None), ("strerror", Value::None), ("filename", Value::None), ("filename2", Value::None)];
-    obj.message = Some(Rc::from(message));
+    obj.message = Some(Text::from(message));
     Ex::Py(Rc::new(obj))
 }
 

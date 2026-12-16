@@ -6,6 +6,7 @@ use super::attrs::{AttrMap, AttrName, Found, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
 use super::objects::{Obj, ViewKind};
+use super::shared::Text;
 use super::value::{
     ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Hasher64,
     Instance, Key, Map, TypeKind, Value, intern_type_name, py_eq, repr_separator,
@@ -27,11 +28,11 @@ const UNMODELED: &[&str] = &[
 ];
 
 pub const fn not_implemented() -> Value {
-    Value::Builtin("NotImplemented")
+    Value::Builtin(&"NotImplemented")
 }
 
 pub fn is_not_implemented(v: &Value) -> bool {
-    matches!(v, Value::Builtin("NotImplemented"))
+    matches!(*v, Value::Builtin(&"NotImplemented"))
 }
 
 // ------------------------------------------------------------------ definition
@@ -418,7 +419,7 @@ pub fn set_instance_attr(
     interp: &mut Interp,
     inst: &Rc<Instance>,
     receiver: &Value,
-    name: &Rc<str>,
+    name: &Text,
     value: Value,
 ) -> R<()> {
     let class_attr = inst.class.lookup(name);
@@ -471,7 +472,7 @@ fn set_unusual_attr(
     unsupported(format!("assigning {name}"))
 }
 
-pub fn set_class_attr(class: &Rc<ClassObj>, name: &Rc<str>, value: Value) -> R<()> {
+pub fn set_class_attr(class: &Rc<ClassObj>, name: &Text, value: Value) -> R<()> {
     if is_special(name) {
         return unsupported(format!("assigning class attribute {name}"));
     }
@@ -480,7 +481,7 @@ pub fn set_class_attr(class: &Rc<ClassObj>, name: &Rc<str>, value: Value) -> R<(
     Ok(())
 }
 
-pub fn set_exception_attr(exc: &Rc<ExcObj>, name: &Rc<str>, value: Value) -> R<()> {
+pub fn set_exception_attr(exc: &Rc<ExcObj>, name: &Text, value: Value) -> R<()> {
     if exc.class.is_none() {
         return unsupported("attributes on builtin exception instances");
     }
@@ -527,10 +528,10 @@ pub fn super_attr(interp: &mut Interp, owner: &Rc<ClassObj>, receiver: &Value, n
     }
     // Falling through to object / the builtin exception base.
     match (name, receiver) {
-        ("__init__", Value::Exc(_)) => Ok(Value::Builtin("BaseException.__init__").bound_to(receiver)),
-        ("__init__", _) => Ok(Value::Builtin("object.__init__").bound_to(receiver)),
+        ("__init__", Value::Exc(_)) => Ok(Value::Builtin(&"BaseException.__init__").bound_to(receiver)),
+        ("__init__", _) => Ok(Value::Builtin(&"object.__init__").bound_to(receiver)),
         ("__str__" | "__repr__", Value::Exc(_)) => {
-            Ok(Value::Builtin(if name == "__str__" { "BaseException.__str__" } else { "BaseException.__repr__" })
+            Ok(Value::Builtin(if name == "__str__" { &"BaseException.__str__" } else { &"BaseException.__repr__" })
                 .bound_to(receiver))
         }
         _ => unsupported(format!("super().{name} on a builtin base")),
@@ -1078,7 +1079,7 @@ pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> 
     Ok(Value::Class(class))
 }
 
-fn annotated_field(class: &ClassObj, name: &Rc<str>) -> R<DataclassField> {
+fn annotated_field(class: &ClassObj, name: &Text) -> R<DataclassField> {
     let value = class.dict.borrow().get(name).cloned();
     if let Some(Value::Obj(obj)) = &value
         && let Obj::FieldSpec(spec) = &**obj
@@ -1203,7 +1204,7 @@ pub fn field(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     }
     no_kw(&kw, "field")?;
     Ok(Value::Obj(Rc::new(Obj::FieldSpec(DataclassField {
-        name: Rc::from(""),
+        name: Text::from(""),
         default,
         factory,
         init,
@@ -1307,7 +1308,7 @@ impl Memo {
 fn memo_key(args: &[Value]) -> R<Key> {
     let key = match args {
         [only @ (Value::Str(_) | Value::Int(_) | Value::BigInt(_))] => only.clone(),
-        _ => Value::Tuple(Rc::from(args)),
+        _ => Value::tuple(args.to_vec()),
     };
     Key::new(key).map_err(|_| Interp::exc_inexact(ExcKind::TypeError, "unhashable argument to a cached function"))
 }

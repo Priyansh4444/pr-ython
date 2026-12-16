@@ -1,0 +1,185 @@
+Programs for `python -c` and for a script file that end in an uncaught exception, one a line, with
+`\\n` for a line break. CPython shows the line that failed with marks under the failing part. The
+programs after a `!` are left to CPython.
+  open('no')
+  x = open('no')
+  x = open('no').read()
+  x = y = open('no')
+  import json; d = json.load(open('no')); print(d)
+  import json;d=json.load(open('no'))
+  with open('no') as f: print(f.read())
+  with open('no') as f:\n  print(f.read())
+  for l in open('no'): print(l)
+  for l in open('no'):\n  print(l)
+  if open('no'):\n  pass
+  while open('no').read(): pass
+  print(len(open('no').read()))
+  print(open('no').read()) # hi
+  open('d')
+  open('no/x','w')
+  open('f/x')
+  x = (open('no'))
+! x = open(open('no').read())
+  x = [open(p) for p in ['no']]
+  x = {p: open(p).read() for p in ['f','no']}
+! o = open; o('no')
+! o = open; print(o('no'), open('f'))
+  import os; os.listdir('no')
+  import os\nx = os.listdir('no')
+  import os\nfor f in os.listdir('no'): print(f)
+  import os; print(sorted(os.listdir('no')))
+  import os; os.remove('no')
+  import os; os.rename('no','y')
+  import os; os.mkdir('d')
+  import os; os.rmdir('d')
+  import os; os.stat('no').st_size
+  import os; os.chdir('no')
+! import os; os.path.getsize('no')
+  from pathlib import Path; print(Path('no').read_text())
+  from pathlib import Path\ns = Path('no').read_text()
+  from pathlib import Path\ns = Path('no').read_text().split()
+  from pathlib import Path\np = Path('no')\ns = p.read_text(encoding='utf-8')
+  import pathlib;p=pathlib.Path('no');s=p.read_text();print(s)
+  from pathlib import Path\nfor p in Path('no').iterdir(): print(p)
+  from pathlib import Path\nfor p in sorted(Path('no').iterdir()):\n print(p)
+  import json, pathlib; print(json.loads(pathlib.Path('no').read_text()))
+  import json; json.loads('{bad')
+  import json; print(json.loads(open('bad').read()))
+  import json; x = json.load(open('bad'))
+  import json; x = json.loads('')
+  import subprocess; subprocess.run(['nonexist'])
+  import subprocess; x = subprocess.run(['false'], check=True)
+  import subprocess; print(subprocess.check_output(['false']))
+  assert 1 == 2
+  assert 1 == 2, 'x'
+  assert len('a') == 2
+  assert len('')
+  assert len(''), "msg"
+  assert not len('a')
+! assert (1 == 2), 'x'
+! assert (1 + 2) > 5
+  assert 'a' in 'b', f"{1}"
+  assert {}.get('x')
+  assert {1: 0}[1]
+  assert 1 - 1
+! assert 2**1 == 3
+  assert 0
+  x = 5\nassert x == 4 and x == 5, (x, 3)
+  raise ValueError('x')
+  raise ValueError
+  raise ValueError(f"{1}")
+! raise ValueError(int('z'))
+! raise ValueError("a %d" % 1)
+! if 1: raise ValueError('x')
+! x = 1; raise KeyError('k')
+  d = {'a': 1}; print(d['b'])
+  d = {'a': 1}; x = d['b']
+  d = {'a': 1}\nx = d['b']
+! d = {'a': {}}; print(d['a']['b'])
+  print([1][5])
+! print(f"{[1][5]}")
+  d={}; print(d['x'], f"{d}")
+! d={}; print(d['x'], f"{d['y']}")
+  import sys; print(sys.argv[1])
+! import sys; open(sys.argv[1])
+  1/0
+  x = 1/0
+  print(1/0)
+  x = 5; x /= 0
+  x = 5; x /= 0; y = 1
+  int('a')
+  x = int('a')
+  x = int('a') + 1
+! y = 'a' + 1
+! print('a' + 1)
+! def f(): open('no')\nf()
+! def f(): return open('no')\nx = f()
+! import glob; print([open(f).read() for f in glob.glob('*')])
+  import csv; list(csv.DictReader(open('no')))
+  import csv\nrows = list(csv.DictReader(open('no')))
+  import re; print(re.findall('a', open('no').read()))
+  x = open('no') if 1 else None
+  x = None or open('no')
+  lines = open('no').read().splitlines()[0:5]
+  print(*open('no'))
+  print([l for l in open('no')])
+  print(sum(1 for l in open('no')))
+  print(any('x' in l for l in open('no')))
+  f = open('no', encoding='utf-8')
+  import os.path; print(os.path.exists('x'), open('no'))
+  x = open('no').read(); y = open('f').read()
+  open('f').read(); open('no').read()
+  from pathlib import Path; Path('no').open()
+  from pathlib import Path; Path('no').unlink()
+  from pathlib import Path; Path('no').stat()
+  from pathlib import Path; Path('d').mkdir()
+  from pathlib import Path; Path('no/x').write_text('hi')
+  from pathlib import Path; Path('no').read_bytes()
+  from pathlib import Path\ntext=(Path('d')/'no').read_text()
+! from pathlib import Path\ntext=(\n Path('d')/'no').read_text()
+  x = (\n open('no')\n)
+  x = foo = [\n  open('no'),\n  1]
+! import json\nprint(json.load(\n  open('no')))
+  import hashlib; hashlib.md5(open('no','rb').read()).hexdigest()
+  x = open('no').read().replace("a","b"); open('y','w').write(x)
+  open('y','w').write(open('no').read())
+  try:\n  open('no')\nexcept FileNotFoundError:\n  raise
+  try:\n  open('no')\nfinally:\n  pass
+! try: open('no')\nfinally: pass
+! open('nö')
+! open("no"); print("é")
+  print('a'); open('no')
+! next(iter([]))
+! x = next(iter([]))
+! None.foo
+! [].pop()
+! {}.pop('x')
+! a, b = [1]
+! import statistics; statistics.median([])
+# Errors of the tokenizer, reported where it stops if all before that is valid.
+  print(\"a\")
+  x = 1\nif x:\n    print('b', \"a\")
+  x = f'{d[\"k\"]} {x}'
+  x = 1\ny = [f"{x:>3}{{}} {d[\'k\']}", 2
+  x = "abc
+  x = 1\ndef f():\n    return 'it's'
+  x = "abc\"\nprint(x)
+  x = rb'abc
+  x = """abc\nprint(x)\n
+! print(1)\necho $HOME
+  x = $HOME
+  $x = 1
+! x = [1, $x]
+! if x $y:\n    pass
+! if x:\n$y
+! print x \"a\"
+! f() = \"a\"
+! x = 'é' + t"abc
+! print(1))
+  (\n\"a\"
+! x = 1\\n
+  import os\nprint(os.sep \n)\nx = 'a
+! # comment\n\"a\"
+! f() = \"a\"
+! x.as = \"a\"
+  next(iter([]))
+  x = next(iter([]))
+  print(next(x for x in [])) # hi
+  a = iter([1]); next(a); print(1)
+! a = iter([1]); next(a); next(a)
+  def g():\n  yield 1\n  return 5\np = g(); print(1)\nprint(next(p)); print(2)\nprint(next(p))
+  for x in next(iter([])): pass
+  x = [next(iter(p)) for p in ['', 'a']]
+! n = next; n(iter([]))
+! raise next(iter([]))
+  [].pop()
+  x = [].pop()
+  a = [1]; a.pop(4); print(a)
+  a = [1]; a.remove(5)
+  if 'abc'.index('z') > 0: print(1)
+  'abc'.rindex('z', 1)
+  len(5)
+  print(len(5), str(6))
+  x = 'a' + str(len(None))
+! raise StopIteration(len('a'))
+  b'abc'.index(b'z', 1)

@@ -9,6 +9,7 @@
 use super::builtins::{Kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
+use super::shared::Text;
 use super::value::{ExcKind, Key, KeySet, Map, Value, set_order_checked};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,7 +31,7 @@ pub struct Dialect {
     escapechar: Option<char>,
     doublequote: bool,
     skipinitialspace: bool,
-    lineterminator: Rc<str>,
+    lineterminator: Text,
     quoting: i64,
     strict: bool,
 }
@@ -101,7 +102,7 @@ fn dialect(dialect: Option<&Value>, kw: &mut Kw, writing: bool) -> R<Dialect> {
         escapechar: None,
         doublequote: true,
         skipinitialspace: false,
-        lineterminator: Rc::from("\r\n"),
+        lineterminator: Text::from("\r\n"),
         quoting: QUOTE_MINIMAL,
         strict: false,
     };
@@ -110,7 +111,7 @@ fn dialect(dialect: Option<&Value>, kw: &mut Kw, writing: bool) -> R<Dialect> {
         Some(Value::Str(name)) => match &**name {
             "excel" => excel,
             "excel-tab" => Dialect { delimiter: '\t', ..excel },
-            "unix" => Dialect { lineterminator: Rc::from("\n"), quoting: QUOTE_ALL, ..excel },
+            "unix" => Dialect { lineterminator: Text::from("\n"), quoting: QUOTE_ALL, ..excel },
             _ => return unsupported("csv dialect name"),
         },
         Some(_) => return unsupported("csv dialect object"),
