@@ -19,6 +19,13 @@ struct Spec {
     argument: Argument,
 }
 
+impl Spec {
+    /// Where a number goes if the specifier does not say it.
+    const fn number_align(&self) -> char {
+        if self.zero { '=' } else { '>' }
+    }
+}
+
 /// Where a value that `%` formats comes from, as error messages put it.
 #[derive(Clone, Copy)]
 enum Argument {
@@ -71,9 +78,9 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
     let mut tail = chars.as_str();
     let (fill, align) = if let Some(align) = take_char(&mut tail, ALIGN) {
         text = tail;
-        (first, Some(align))
+        (Some(first), Some(align))
     } else {
-        (' ', take_char(&mut text, ALIGN))
+        (None, take_char(&mut text, ALIGN))
     };
     let sign = take_char(&mut text, &['+', '-', ' ']).unwrap_or('-');
     if text.starts_with('z') {
@@ -97,7 +104,7 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
         let message = format!("Invalid format specifier '{spec}' for object of type '{name}'");
         return Err(Interp::exc(ExcKind::ValueError, message));
     }
-    let (fill, align) = if zero && align.is_none() { ('0', Some('=')) } else { (fill, align) };
+    let fill = fill.unwrap_or(if zero { '0' } else { ' ' });
     Ok(Spec { fill, align, sign, alt, zero, width, grouping, precision, ty, argument: Argument::Only })
 }
 
@@ -212,18 +219,18 @@ fn integer_digits(n: u64, ty: char, buffer: &mut itoa::Buffer) -> (std::borrow::
 fn pad_int(digits: &str, n: i64, prefix: &str, s: &Spec) -> R<String> {
     let sign = sign_text(n < 0, s.sign);
     if s.alt && !prefix.is_empty() {
-        pad(digits, &format!("{sign}{prefix}"), s, '>')
+        pad(digits, &format!("{sign}{prefix}"), s, s.number_align())
     } else {
-        pad(digits, sign, s, '>')
+        pad(digits, sign, s, s.number_align())
     }
 }
 
-fn format_char(n: i64, s: &Spec, align: char) -> R<String> {
+fn format_char(n: i64, s: &Spec) -> R<String> {
     let ch = u32::try_from(n)
         .ok()
         .and_then(char::from_u32)
-        .ok_or_else(|| Interp::exc(ExcKind::OverflowError, "%c arg not in range(0x110000)"))?;
-    pad(ch.encode_utf8(&mut [0; 4]), "", s, align)
+        .ok_or_else(|| Interp::exc_inexact(ExcKind::OverflowError, "%c arg not in range(0x110000)"))?;
+    pad(ch.encode_utf8(&mut [0; 4]), "", s, s.number_align())
 }
 
 fn format_int(i: i64, s: &Spec) -> R<String> {
@@ -236,7 +243,7 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
     let ty = match s.ty {
         None => 'd',
         Some(t @ ('d' | 'n' | 'b' | 'o' | 'x' | 'X')) => t,
-        Some('c') => return format_char(i, s, '<'),
+        Some('c') => return format_char(i, s),
         Some(t) => return Err(format_code(t, "int")),
     };
     let mut buffer = itoa::Buffer::new();
@@ -341,7 +348,7 @@ fn format_float(x: f64, s: &Spec) -> R<String> {
             body = format!("{}{rest}", group(digits, sep, 3));
         }
     }
-    pad(&body, sign_text(x.is_sign_negative() && !x.is_nan(), s.sign), s, '>')
+    pad(&body, sign_text(x.is_sign_negative() && !x.is_nan(), s.sign), s, s.number_align())
 }
 
 fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec> {
@@ -356,17 +363,23 @@ fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec
             _ => {}
         }
     }
-    let mut size = |text: &mut &str| -> R<usize> {
+    let mut size = |text: &mut &str| -> R<i64> {
         if take_char(text, &['*']).is_some() {
-            Ok(usize::try_from(next_arg()?.max(0)).unwrap_or(usize::MAX))
+            next_arg()
         } else {
-            Ok(take_digits(text)?.unwrap_or(0))
+            Ok(i64::try_from(take_digits(text)?.unwrap_or(0)).unwrap_or(i64::MAX))
         }
     };
     let width = size(text)?;
-    let precision = if take_char(text, &['.']).is_some() { Some(size(text)?) } else { None };
-    let mut chars = text.trim_start_matches(['h', 'l', 'L']).chars();
-    let ty = chars.next().ok_or_else(|| Interp::exc(ExcKind::ValueError, "incomplete format"))?;
+    let left = left || width < 0;
+    let width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
+    let precision = if take_char(text, &['.']).is_some() {
+        Some(usize::try_from(size(text)?.max(0)).unwrap_or(usize::MAX))
+    } else {
+        None
+    };
+    let mut chars = text.strip_prefix(['h', 'l', 'L']).unwrap_or(text).chars();
+    let ty = chars.next().ok_or_else(|| Interp::exc_inexact(ExcKind::ValueError, "incomplete format"))?;
     *text = chars.as_str();
     let zero = zero && !left && !matches!(ty, 's' | 'r' | 'a' | 'c');
     let align = if left {
@@ -431,13 +444,7 @@ fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
     pad(&body, sign, spec, '>')
 }
 
-fn percent_value(
-    interp: &mut Interp,
-    value: &Value,
-    spec: &Spec,
-    ty: char,
-    position: impl FnOnce() -> usize,
-) -> R<String> {
+fn percent_value(interp: &mut Interp, value: &Value, spec: &Spec, ty: char) -> R<String> {
     match ty {
         's' | 'r' | 'a' => {
             let text = match ty {
@@ -449,10 +456,13 @@ fn percent_value(
         }
         'd' | 'i' | 'u' => percent_decimal(value, ty, spec),
         'x' | 'X' | 'o' => {
-            let Value::Int(n) = value else {
+            let (Value::Int(_) | Value::Bool(_)) = value else {
                 return Err(percent_argument(spec, ty, "an integer", value));
             };
-            format_int(*n, &Spec { precision: None, ..*spec })
+            if spec.precision.is_some_and(|digits| digits > 1) {
+                return unsupported(format!("precision of %{ty}"));
+            }
+            format_int(as_int(value), &Spec { precision: None, ..*spec })
         }
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
             if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
@@ -462,16 +472,11 @@ fn percent_value(
         }
         'c' => match value {
             Value::Str(s) if char_len(s) == 1 => pad(s, "", spec, '>'),
-            Value::Int(n) => format_char(*n, spec, '>'),
-            _ => Err(Interp::exc(
-                ExcKind::TypeError,
-                "%c requires an int or a unicode character, not a string of length 2",
-            )),
+            Value::Int(_) | Value::Bool(_) => format_char(as_int(value), spec),
+            Value::Str(_) => Err(Interp::exc_inexact(ExcKind::TypeError, "%c requires a single character")),
+            _ => Err(percent_argument(spec, ty, "an integer or a unicode character", value)),
         },
-        _ => Err(Interp::exc(
-            ExcKind::ValueError,
-            format!("unsupported format character '{ty}' (0x{:x}) at index {}", u32::from(ty), position()),
-        )),
+        _ => Err(Interp::exc_inexact(ExcKind::ValueError, format!("unsupported format %{ty}"))),
     }
 }
 
@@ -487,35 +492,52 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
     };
     // Like CPython, anything subscriptable but a tuple or str counts as a mapping, which
     // turns off the "not all arguments converted" check.
-    let mapping = matches!(args, Value::Dict(_) | Value::List(_) | Value::Bytes(_) | Value::Range(_));
-    let (mut out, mut rest) = (String::new(), fmt);
+    let mapping = match args {
+        Value::Dict(_) | Value::List(_) | Value::Bytes(_) | Value::Range(_) => true,
+        Value::Obj(object) => matches!(**object, super::objects::Obj::Match(_) | super::objects::Obj::Deque(_)),
+        Value::Instance(_) => super::classes::has_special(args, "__getitem__"),
+        _ => false,
+    };
+    let (mut out, mut rest, mut keyed) = (String::new(), fmt, false);
     while let Some((literal, field)) = rest.split_once('%') {
         out.push_str(literal);
         rest = field;
+        if let Some(field) = rest.strip_prefix('%') {
+            out.push('%');
+            rest = field;
+            continue;
+        }
         let key = if let Some(field) = rest.strip_prefix('(') {
-            let (key, tail) =
-                take_balanced(field, '(', ')').ok_or_else(|| Interp::exc(ExcKind::ValueError, "incomplete format"))?;
+            let (key, tail) = take_balanced(field, '(', ')')
+                .ok_or_else(|| Interp::exc_inexact(ExcKind::ValueError, "incomplete format"))?;
             rest = tail;
             Some(key)
         } else {
             None
         };
-        let mut spec = percent_spec(&mut rest, || Ok(as_int(next_percent_arg(&mut items)?)))?;
+        let mut spec = percent_spec(&mut rest, || match next_percent_arg(&mut items)? {
+            value @ (Value::Int(_) | Value::Bool(_)) => Ok(as_int(value)),
+            Value::BigInt(_) => unsupported("a format width beyond 64 bits"),
+            _ => Err(Interp::exc_inexact(ExcKind::TypeError, "* requires int")),
+        })?;
         let Some(ty) = spec.ty else {
             return unsupported("missing percent format type");
         };
         if ty == '%' {
-            out.push('%');
-            continue;
+            return unsupported("a conversion %% with options");
         }
         let value;
         let arg = if let Some(key) = key {
             if !mapping {
-                return Err(Interp::type_error("format requires a mapping"));
+                let name = args.full_type_name();
+                return Err(Interp::type_error(format!("format requires a mapping, not {name}")));
             }
             value = interp.get_item(args, &Value::str(key))?;
             spec.argument = Argument::Key;
+            keyed = true;
             &value
+        } else if keyed {
+            return unsupported("% conversions with and without a key");
         } else {
             let value = next_percent_arg(&mut items)?;
             if let Value::Tuple(all) = args {
@@ -523,11 +545,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
             }
             value
         };
-        let position = || {
-            let end = fmt.len().saturating_sub(rest.len());
-            fmt.get(..end).map_or(0, |head| char_len(head).saturating_sub(1))
-        };
-        out.push_str(&percent_value(interp, arg, &spec, ty, position)?);
+        out.push_str(&percent_value(interp, arg, &spec, ty)?);
     }
     if !mapping && items.len() > 0 {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "not all arguments converted during string formatting"));

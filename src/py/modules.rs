@@ -247,6 +247,45 @@ fn stream(fd: u8) -> Value {
     Value::Obj(Rc::new(Obj::Stream(fd)))
 }
 
+/// The name of the type of the builtin or library function `name`.
+pub fn type_of_builtin(name: &str) -> &'static str {
+    let (module, func) = name.rsplit_once('.').unwrap_or_default();
+    match module {
+        "" if name == "NotImplemented" => "NotImplementedType",
+        "" if matches!(name, "zip" | "map" | "filter" | "enumerate" | "reversed" | "property" | "super") => "type",
+        "" if matches!(name, "staticmethod" | "classmethod") => "type",
+        "" => "builtin_function_or_method",
+        "itertools" | "types" => "type",
+        "csv" | "functools" | "operator" | "random" | "tempfile"
+            if matches!(
+                func,
+                "DictReader" | "DictWriter" | "partial" | "itemgetter" | "attrgetter" | "Random" | "TemporaryDirectory"
+            ) =>
+        {
+            "type"
+        }
+        "random" if !implemented_in_c(module, func) => "method",
+        _ if implemented_in_c(module, func) => "builtin_function_or_method",
+        _ => "function",
+    }
+}
+
+/// The name of the type of the method `name` of `owner`, which is no object of the program's.
+pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
+    let python = match owner {
+        Value::Obj(object) => match &**object {
+            Obj::Path(_) | Obj::Completed(_) | Obj::DictReader(_) | Obj::DictWriter(_) | Obj::TempDir(_) => true,
+            Obj::Random(_) => !implemented_in_c("random", name),
+            _ => false,
+        },
+        _ if super::counter::is_counter(owner) => {
+            matches!(name, "copy" | "elements" | "fromkeys" | "most_common" | "subtract" | "total" | "update")
+        }
+        _ => false,
+    };
+    if python { "method" } else { "builtin_function_or_method" }
+}
+
 /// Whether `CPython` implements `module.func` in C, so that an exception passing through it adds
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
@@ -256,6 +295,7 @@ fn implemented_in_c(module: &str, func: &str) -> bool {
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
         "hashlib" => func != "new",
+        "os.path" => func == "normpath",
         "csv" => matches!(func, "reader" | "writer"),
         "random" => matches!(func, "random" | "getrandbits"),
         _ => false,
@@ -761,7 +801,12 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "isfinite" => return Ok(Value::Bool(x.is_finite())),
         "exp" => x.exp(),
         "expm1" => x.exp_m1(),
-        "log1p" => x.ln_1p(),
+        "sin" | "cos" | "tan" | "asin" | "acos" if x.is_infinite() => {
+            return Err(Interp::exc_inexact(ExcKind::ValueError, "expected a finite input"));
+        }
+        "log1p" if x <= -1.0 => {
+            return Err(Interp::exc_inexact(ExcKind::ValueError, "expected argument value > -1"));
+        }
         "sin" => x.sin(),
         "cos" => x.cos(),
         "tan" => x.tan(),
@@ -770,6 +815,7 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "atan" => x.atan(),
         "sinh" => x.sinh(),
         "cosh" => x.cosh(),
+        "log1p" => x.ln_1p(),
         "tanh" => x.tanh(),
         "fabs" => x.abs(),
         _ => return unsupported(format!("math.{name}")),
@@ -854,12 +900,11 @@ fn math_gcd(lcm: bool, args: &[Value]) -> R<Value> {
 }
 
 fn math_combinatorics(name: &str, args: &[Value]) -> R<Value> {
-    arity(args, 1, 2, name)?;
+    arity(args, if name == "perm" { 1 } else { 2 }, 2, name)?;
     let n = int_arg(arg(args, 0)?)?;
     let k = match args.get(1) {
         Some(v) => int_arg(v)?,
-        None if name == "perm" => n,
-        None => return Err(Interp::exc_inexact(ExcKind::TypeError, "comb expected 2 arguments")),
+        None => n,
     };
     if n < 0 || k < 0 {
         let message = if n < 0 { "n must be a non-negative integer" } else { "k must be a non-negative integer" };
@@ -1239,7 +1284,9 @@ fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -
         }
         return Ok(groups
             .into_iter()
-            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))]))
+            .map(|(key, group)| {
+                Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))])
+            })
             .collect());
     }
     let mut out: Vec<Value> = initial.into_iter().collect();
@@ -1440,7 +1487,7 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
             let Value::Str(text) = value else {
                 return Err(Interp::exc(
                     ExcKind::TypeError,
-                    format!("expected str object, not '{}'", value.type_name()),
+                    format!("expected str object, not '{}'", value.short_type_name()),
                 ));
             };
             let lines = text.split('\n');
@@ -1593,10 +1640,12 @@ fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
             return Err(Interp::exc(ExcKind::ValueError, "string argument should contain only ASCII characters"));
         }
         other => {
-            return Err(Interp::exc(
-                ExcKind::TypeError,
-                format!("a bytes-like object is required, not '{}'", other.type_name()),
-            ));
+            let wanted = if decode {
+                "argument should be a bytes-like object or ASCII string"
+            } else {
+                "a bytes-like object is required"
+            };
+            return Err(Interp::type_error(format!("{wanted}, not '{}'", other.type_name())));
         }
     };
     let bytes = if decode {
@@ -1713,10 +1762,10 @@ fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
         Value::Bytes(b) => &**b,
         Value::Str(_) => return Err(Interp::exc(ExcKind::TypeError, "Strings must be encoded before hashing")),
         other => {
-            return Err(Interp::exc(
-                ExcKind::TypeError,
-                format!("object supporting the buffer API required, not {}", other.type_name()),
-            ));
+            return Err(match other {
+                Value::Instance(_) => Ex::Unsupported("hashing an instance".into()),
+                _ => Interp::type_error("object supporting the buffer API required"),
+            });
         }
     };
     match state {

@@ -376,12 +376,9 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 fn callable(value: &Value) -> bool {
     match value {
         Value::Builtin(name) => *name != "NotImplemented",
-        Value::Func(_)
-        | Value::Method(_)
-        | Value::Type(_)
-        | Value::ExcType(_)
-        | Value::Class(_)
-        | Value::Bound(_) => true,
+        Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
+            true
+        }
         Value::Instance(_) => super::classes::has_special(value, "__call__"),
         Value::Obj(obj) => matches!(
             &**obj,
@@ -1119,7 +1116,7 @@ pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: 
     if reverse {
         pairs.reverse();
     }
-    let mut sorted = merge_sort(interp, pairs)?;
+    let mut sorted = merge_sort(interp, pairs, true)?;
     if reverse {
         sorted.reverse();
     }
@@ -1159,16 +1156,32 @@ fn has_nan(v: &Value) -> bool {
     }
 }
 
-fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Value, Value)>> {
+/// What a comparison raised that `CPython`, going through the items in another order, would do with
+/// another pair of them.
+#[cold]
+fn other_pair(error: Ex) -> Ex {
+    match error {
+        Ex::Py(exc) if exc.kind == ExcKind::TypeError && exc.class.is_none() => {
+            Interp::exc_inexact(ExcKind::TypeError, exc.text())
+        }
+        error => error,
+    }
+}
+
+/// `first` says that these are the first items of the whole.
+fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>, first: bool) -> R<Vec<(Value, Value)>> {
     let len = items.len();
     if len <= 16 {
+        // As long as the items are in order, their neighbours are compared, as by `CPython`.
+        let mut in_order = first;
         for index in 1..len {
             let mut right = index;
             while let (Some(left), Some((right_key, _))) = (right.checked_sub(1), items.get(right)) {
                 let Some((left_key, _)) = items.get(left) else { break };
-                if !interp.less(right_key, left_key)? {
+                if !interp.less(right_key, left_key).map_err(|e| if in_order { e } else { other_pair(e) })? {
                     break;
                 }
+                in_order = false;
                 items.swap(left, right);
                 right = left;
             }
@@ -1176,11 +1189,11 @@ fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Val
         return Ok(items);
     }
     let right = items.split_off(len.wrapping_div(2));
-    let mut left = merge_sort(interp, items)?.into_iter().peekable();
-    let mut right = merge_sort(interp, right)?.into_iter().peekable();
+    let mut left = merge_sort(interp, items, first)?.into_iter().peekable();
+    let mut right = merge_sort(interp, right, false)?.into_iter().peekable();
     let mut sorted = Vec::with_capacity(len);
     while let (Some((left_key, _)), Some((right_key, _))) = (left.peek(), right.peek()) {
-        let next = if interp.less(right_key, left_key)? { right.next() } else { left.next() };
+        let next = if interp.less(right_key, left_key).map_err(other_pair)? { right.next() } else { left.next() };
         sorted.extend(next);
     }
     sorted.extend(left);
@@ -1228,6 +1241,7 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
         (Value::ExcType(_), Value::Class(_)) => Ok(false),
         (Value::Type(_) | Value::ExcType(_) | Value::Class(_), _) => unsupported("issubclass with these types"),
+        (Value::Builtin(_), _) => unsupported("issubclass with these types"),
         _ => Err(Interp::type_error("issubclass() arg 1 must be a class")),
     }
 }
@@ -1344,7 +1358,11 @@ fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
     let base = take_kw(&mut kw, "base");
     no_kw(&kw, "int")?;
     arity(args, 0, 2, "int")?;
-    let Some(value) = args.first() else { return Ok(Value::Int(0)) };
+    let Some(value) = args.first() else {
+        return base.map_or(Ok(Value::Int(0)), |_| {
+            Err(Interp::exc_inexact(ExcKind::TypeError, "int() missing string argument"))
+        });
+    };
     if let Some(base) = args.get(1).or(base.as_ref()) {
         let base = if matches!(base, Value::BigInt(_)) { -1 } else { expect_int(base, "base")? };
         if base != 0 && !(2..=36).contains(&base) {
@@ -1482,8 +1500,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
         (None, _) => Rc::from([]),
         (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone())),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
-            let len = usize::try_from(as_int(value))
-                .map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
+            let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
             Rc::from(vec![0u8; len])
         }
         (Some(Value::Bytes(bytes)), None) => bytes.clone(),

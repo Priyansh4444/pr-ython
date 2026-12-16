@@ -266,10 +266,7 @@ fn strip(s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<Value> {
         None | Some(Value::None) => trim(s, name, py_isspace),
         Some(Value::Str(set)) => trim(s, name, |c| set.chars().any(|member| member == c)),
         Some(_) => {
-            return Err(Interp::exc(
-                ExcKind::TypeError,
-                format!("{name} arg must be None or str"),
-            ));
+            return Err(Interp::exc(ExcKind::TypeError, format!("{name} arg must be None or str")));
         }
     };
     Ok(if out.len() == s.len() { Value::Str(s.clone()) } else { Value::str(out) })
@@ -518,7 +515,9 @@ pub fn iterable_of(interp: &mut Interp, value: &Value, message: &str) -> R<Vec<V
 /// `error`, with `message` if it says that `value` has no iterator.
 pub fn not_iterable_as(error: Ex, value: &Value, message: &str) -> Ex {
     match error {
-        Ex::Py(exc) if exc.is_message(ExcKind::TypeError, &format!("'{}' object is not iterable", value.type_name())) => {
+        Ex::Py(exc)
+            if exc.is_message(ExcKind::TypeError, &format!("'{}' object is not iterable", value.type_name())) =>
+        {
             Interp::type_error(message)
         }
         error => error,
@@ -869,7 +868,9 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
         }
         "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
         "replace" => bytes_segment(b, name, args),
-        "split" if matches!(args, [separator] if !matches!(separator, Value::None)) && kw.is_empty() => bytes_segment(b, name, args),
+        "split" if matches!(args, [separator] if !matches!(separator, Value::None)) && kw.is_empty() => {
+            bytes_segment(b, name, args)
+        }
         "strip" | "lstrip" | "rstrip" if args.is_empty() => {
             let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
             let mut bytes: &[u8] = b;

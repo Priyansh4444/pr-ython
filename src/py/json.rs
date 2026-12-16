@@ -362,7 +362,7 @@ pub fn loads(args: Vec<Value>, mut kw: Kw) -> R<Value> {
         },
         Some(other) => Err(Interp::exc(
             ExcKind::TypeError,
-            format!("the JSON object must be str, bytes or bytearray, not {}", other.type_name()),
+            format!("the JSON object must be str, bytes or bytearray, not {}", other.short_type_name()),
         )),
         None => Err(Interp::exc_inexact(ExcKind::TypeError, "loads() missing 1 required positional argument: 's'")),
     }

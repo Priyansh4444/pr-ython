@@ -361,7 +361,8 @@ pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64, anchor: Option<
             Ok(p.clone())
         }
         Value::Bytes(_) => unsupported("bytes regular expressions"),
-        _ => Err(Interp::exc(ExcKind::TypeError, "first argument must be string or compiled pattern")),
+        // An unhashable one fails earlier, in the cache of compiled patterns.
+        _ => Err(Interp::exc_inexact(ExcKind::TypeError, "first argument must be string or compiled pattern")),
     }
 }
 

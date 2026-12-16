@@ -697,7 +697,7 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
                         ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
                     })
                     .collect();
-                out.push_str(kind.name());
+                out.push_str(kind.name(&dict.borrow()));
                 out.push('(');
                 repr_sequence(interp, &items, out, depth, false)?;
                 out.push(')');
@@ -780,7 +780,9 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
         Value::List(l) => l.borrow().iter().any(|x| contains_user_objects(x, depth)),
         Value::Tuple(t) => t.iter().any(|x| contains_user_objects(x, depth)),
         Value::Dict(d) => {
-            d.borrow().map.iter().any(|(k, x)| contains_user_objects(&k.0, depth) || contains_user_objects(x, depth))
+            let d = d.borrow();
+            matches!(&d.kind, DictKind::Default(factory) if contains_user_objects(factory, depth))
+                || d.map.iter().any(|(k, x)| contains_user_objects(&k.0, depth) || contains_user_objects(x, depth))
         }
         Value::Set(s) => s.borrow().iter().any(|k| contains_user_objects(&k.0, depth)),
         Value::Obj(object) => object.any_content(|value| contains_user_objects(value, depth)),

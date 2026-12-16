@@ -76,7 +76,7 @@ fn not_a_path(value: &Value) -> Ex {
 /// The path argument of a function of `posix`, some of which take a file descriptor too.
 fn system_path(value: &Value, function: &str) -> R<String> {
     fspath(value).map_err(|error| match (error, value) {
-        (Ex::Py(_), Value::Int(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
+        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
             Ex::Unsupported("a file descriptor as a path".into())
         }
         (Ex::Py(_), value) => {
@@ -122,7 +122,8 @@ pub fn path_new(args: Vec<Value>, kw: Kw) -> R<Value> {
 pub fn path_join(a: &Value, b: &Value) -> R<Value> {
     let left = fspath(a)?;
     let right = match b {
-        Value::Str(_) | Value::Obj(_) => fspath(b)?,
+        Value::Str(_) => fspath(b)?,
+        Value::Obj(object) if matches!(**object, Obj::Path(_)) => fspath(b)?,
         other => {
             return Err(Interp::exc(
                 ExcKind::TypeError,
@@ -1637,7 +1638,7 @@ pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         "normpath" => {
             let [arg] = exact_args(args, name)?;
             Ok(Value::string(normpath(&system_path(&arg, "_path_normpath")?)))
-        },
+        }
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),
@@ -1722,7 +1723,10 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let mut args = args.into_iter();
             let environ = interp.environ().clone();
             let Value::Dict(d) = environ else { return unsupported("environ") };
-            let key = Interp::key(args.next().ok_or_else(|| Ex::Unsupported("getenv without key".into()))?)?;
+            let Some(key @ Value::Str(_)) = args.next() else {
+                return Err(Interp::exc_inexact(ExcKind::TypeError, "str expected"));
+            };
+            let key = Interp::key(key)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),
