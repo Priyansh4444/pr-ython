@@ -645,6 +645,18 @@ fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> usize) -> R<&[u8
     Ok(bytes)
 }
 
+/// The unread rest of a file opened for reading bytes.
+pub fn read_bytes(obj: &Obj) -> R<Value> {
+    let Obj::File(file) = obj else { return unsupported("reading bytes from this object") };
+    let mut file = file.borrow_mut();
+    if file.closed || !file.reading || !file.binary {
+        return unsupported("reading bytes from this file");
+    }
+    let data = Value::Bytes(Rc::from(remaining_file(&mut file)?));
+    file.pos = file.data.len();
+    Ok(data)
+}
+
 pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
     let mut file = readable_file(file)?;

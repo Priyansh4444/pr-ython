@@ -38,6 +38,7 @@ mod lexer;
 mod library;
 mod modules;
 mod native;
+mod norm;
 mod objects;
 mod parser;
 mod process;
@@ -46,6 +47,7 @@ mod re;
 mod resolve;
 mod strindex;
 mod strings;
+mod structs;
 mod tempfile;
 mod traceback;
 mod value;
@@ -133,7 +135,7 @@ const ATTRS: &[&str] = &[
     "copy", "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest",
     "discard", "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists",
     "expandtabs", "expanduser", "extend", "extendleft", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall",
-    "finditer", "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
+    "finditer", "flags", "flush", "format", "from_bytes", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
     "groupdict", "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
     "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum",
     "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric",

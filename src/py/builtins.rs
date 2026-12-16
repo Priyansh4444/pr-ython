@@ -1912,9 +1912,10 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         Value::Int(n) => match name {
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
             "is_integer" => Ok(Value::Bool(true)),
-            "to_bytes" | "from_bytes" => unsupported("int bytes conversion"),
+            "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
             _ => no_method(interp, &receiver, name),
         },
+        Value::BigInt(_) | Value::Bool(_) if name == "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
         Value::Float(n) if name == "is_integer" => {
             Ok(Value::Bool(n.is_finite() && n.fract().partial_cmp(&0.0) == Some(Ordering::Equal)))
         }
@@ -1954,6 +1955,7 @@ fn call_type_method(
         }
         (TypeKind::Path, "home") => super::modules::path_home(interp),
         (TypeKind::Path, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             let mut args = args;
