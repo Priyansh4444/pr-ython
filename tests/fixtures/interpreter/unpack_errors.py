@@ -31,3 +31,45 @@ for value in (7, None, 2.5, True, 10**30, len, Plain(), Plain, str, ..., math, V
             print(unpack, a, b)
         except TypeError as error:
             print(unpack, error)
+
+
+# How many items there are is only told of lists, tuples and dicts. Others give one too many.
+class Counted:
+    def __init__(self, n):
+        self.i, self.n = 0, n
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.i == self.n:
+            raise StopIteration
+        self.i += 1
+        print("item", self.i, end=" ")
+        return self.i
+
+
+for value in ([1, 2, 3], (1, 2, 3), {1: 1, 2: 2, 3: 3}, "abc", b"abc", {4, 5, 6}, range(3), {1: 1, 2: 2, 3: 3}.items(), [1], "a", (), {}):
+    for unpack in ("pair", "star"):
+        try:
+            if unpack == "pair":
+                a, b = value
+            else:
+                a, b, *c = value
+            print(unpack, a, b)
+        except ValueError as error:
+            print(unpack, error)
+
+for n in (1, 2, 5):
+    source = Counted(n)
+    try:
+        a, b = source
+        print(a, b)
+    except ValueError as error:
+        print(error, next(source, "end"))
+
+numbers = iter(range(10))
+try:
+    a, b = numbers
+except ValueError as error:
+    print(error, list(numbers))

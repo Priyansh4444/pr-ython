@@ -1864,17 +1864,22 @@ impl Interp {
         if not_iterable(value) {
             return Err(Self::type_error(format!("cannot unpack non-iterable {} object", value.type_name())));
         }
-        let mut items = self.collect_values(value)?;
         let Some(star) = star else {
+            // Others than these are asked for one item too many at most, and not for their length.
+            let sized = matches!(value.type_name(), "list" | "tuple" | "dict");
+            let items = if sized { self.collect_values(value)? } else { self.first(value, targets.len())? };
             if items.len() != targets.len() {
-                let amount = if items.len() > targets.len() { "too many" } else { "not enough" };
+                let many = items.len() > targets.len();
+                let amount = if many { "too many" } else { "not enough" };
+                let got = if many && !sized { String::new() } else { format!(", got {}", items.len()) };
                 return Err(Self::exc(
                     ExcKind::ValueError,
-                    format!("{amount} values to unpack (expected {}, got {})", targets.len(), items.len()),
+                    format!("{amount} values to unpack (expected {}{got})", targets.len()),
                 ));
             }
             return targets.iter().zip(items).try_for_each(|(target, item)| self.assign(target, item, f));
         };
+        let mut items = self.collect_values(value)?;
         let required = targets.len().saturating_sub(1);
         if items.len() < required {
             return Err(Self::exc(
@@ -3286,6 +3291,18 @@ impl Interp {
                 Ok(out)
             }
         }
+    }
+
+    /// The first `count` items of an iterable, and the next if there is one.
+    fn first(&mut self, value: &Value, count: usize) -> R<Vec<Value>> {
+        let mut it = self.item_stream(value)?;
+        let mut items = Vec::with_capacity(count);
+        while items.len() <= count
+            && let Some(item) = it.next(self)?
+        {
+            items.push(item);
+        }
+        Ok(items)
     }
 
     /// Collect an iterable whose order the caller does not observe.
