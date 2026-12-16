@@ -3,14 +3,14 @@
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
-use super::objects::{FileObj, LineEnd, Obj, Stat};
+use super::objects::{FileKind, FileObj, LineEnd, Obj, Stat};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
@@ -438,6 +438,94 @@ fn text_options(mut kw: Kw) -> R<[Option<Value>; 3]> {
     Ok(options)
 }
 
+/// Whether text is read with other line breaks turned into `\n`, and where its lines end.
+fn newline_mode(newline: Option<&Value>) -> R<(bool, LineEnd)> {
+    match newline {
+        None | Some(Value::None) => Ok((true, LineEnd::Newline)),
+        Some(Value::Str(s)) if matches!(&**s, "" | "\n") => {
+            Ok((false, if s.is_empty() { LineEnd::Any } else { LineEnd::Newline }))
+        }
+        Some(_) => unsupported("newline translation mode"),
+    }
+}
+
+/// `data` as a text file, with the `encoding`, `errors` and `newline` of `open()`.
+pub fn text_file(kind: FileKind, path: Text, data: Vec<u8>, options: [Option<Value>; 3]) -> R<Value> {
+    let [encoding, errors, newline] = options;
+    check_encoding(encoding)?;
+    let (translate, line_end) = newline_mode(newline.as_ref())?;
+    // `CPython` reports bytes that are no text when it reads that far.
+    let text = decode_text(data, errors_arg(errors)?.as_deref(), translate)
+        .map_err(|_| Ex::Unsupported("bytes that are not UTF-8 in a text file".into()))?;
+    let file = FileObj::in_memory(kind, path, false, text.into_bytes());
+    if let Some(file) = file_object(&file) {
+        file.borrow_mut().line_end = line_end;
+    }
+    Ok(file)
+}
+
+fn file_object(value: &Value) -> Option<&RefCell<FileObj>> {
+    match value {
+        Value::Obj(object) => match &**object {
+            Obj::File(file) => Some(file),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The functions of `io`.
+pub fn io_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let first = args.first().cloned();
+    match name {
+        "open" => open(interp, args, kw),
+        "BytesIO" => {
+            let data = first.or_else(|| take_kw(&mut kw, "initial_bytes"));
+            reject_kw(kw, name)?;
+            let data = match &data {
+                _ if args.len() > 1 => return unsupported("arguments of BytesIO"),
+                None | Some(Value::None) => Vec::new(),
+                Some(Value::Bytes(data)) => data.to_vec(),
+                Some(_) => return unsupported("initial value of BytesIO"),
+            };
+            Ok(FileObj::in_memory(FileKind::Memory, Text::from(""), true, data))
+        }
+        "StringIO" => {
+            let newline =
+                args.get(1).cloned().or_else(|| take_kw(&mut kw, "newline")).unwrap_or_else(|| Value::str("\n"));
+            let text = first.or_else(|| take_kw(&mut kw, "initial_value"));
+            reject_kw(kw, name)?;
+            let text = match &text {
+                _ if args.len() > 2 || matches!(newline, Value::None) => return unsupported("arguments of StringIO"),
+                None | Some(Value::None) => "",
+                Some(Value::Str(text)) => text,
+                Some(_) => return unsupported("initial value of StringIO"),
+            };
+            text_file(FileKind::Memory, Text::from(""), text.as_bytes().to_vec(), [None, None, Some(newline)])
+        }
+        _ => {
+            let options = ["encoding", "errors", "newline"];
+            let mut options = options.map(|key| take_kw(&mut kw, key));
+            reject_kw(kw, name)?;
+            for (option, given) in options.iter_mut().zip(args.get(1..).unwrap_or_default()) {
+                *option = Some(given.clone());
+            }
+            let Some(file) = first.as_ref().and_then(file_object).filter(|_| args.len() <= 4) else {
+                return unsupported("TextIOWrapper of this object");
+            };
+            let mut file = file.borrow_mut();
+            if file.closed || !file.reading || !file.binary || file.kind == FileKind::Memory || file.fault.is_some() {
+                return unsupported("TextIOWrapper of this file");
+            }
+            let data = remaining_file(&mut file)?.to_vec();
+            // Where the wrapper leaves the file depends on how much it reads at a time.
+            file.pos = usize::MAX;
+            let kind = if file.kind == FileKind::Disk { FileKind::Gzip } else { file.kind };
+            text_file(kind, file.path.clone(), data, options)
+        }
+    }
+}
+
 pub fn open(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let mut args = args.into_iter();
     let file = args.next().or_else(|| take_kw(&mut kw, "file"));
@@ -457,7 +545,7 @@ pub fn open(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         Some(Value::Str(m)) => m,
         Some(_) => return Err(Interp::exc_inexact(ExcKind::TypeError, "open() argument 'mode' must be str")),
     };
-    open_path(interp, &path, mode, encoding, errors, newline)
+    open_path(interp, &path, mode, encoding, errors, newline.as_ref())
 }
 
 pub fn open_path(
@@ -466,7 +554,7 @@ pub fn open_path(
     mode: &str,
     encoding: Option<Value>,
     errors: Option<Value>,
-    newline: Option<Value>,
+    newline: Option<&Value>,
 ) -> R<Value> {
     let binary = mode.contains('b');
     let mut modes = mode.bytes().filter(|b| !matches!(b, b'b' | b't'));
@@ -478,14 +566,9 @@ pub fn open_path(
     }
     check_encoding(encoding)?;
     let errors = errors_arg(errors)?;
-    let (translate, line_end) = match newline {
-        None | Some(Value::None) => (true, LineEnd::Newline),
-        Some(Value::Str(s)) if matches!(&*s, "" | "\n") => {
-            (false, if s.is_empty() { LineEnd::Any } else { LineEnd::Newline })
-        }
-        Some(_) => return unsupported("newline translation mode"),
-    };
+    let (translate, line_end) = newline_mode(newline)?;
     let mut obj = FileObj {
+        kind: FileKind::Disk,
         path: Text::from(path),
         mode: Text::from(mode),
         binary,
@@ -496,6 +579,7 @@ pub fn open_path(
         rest: None,
         writer: None,
         closed: false,
+        fault: None,
     };
     if kind == b'r' {
         // Before any side effect, a large file is read as far as the program asks: a
@@ -519,7 +603,11 @@ pub fn open_path(
             b'a' => options.append(true).create(true),
             _ => options.write(true).create_new(true),
         };
-        let handle = interp.commit_after(|| options.open(path).map_err(|e| Interp::os_error(&e, path)))?;
+        let mut handle = interp.commit_after(|| options.open(path).map_err(|e| Interp::os_error(&e, path)))?;
+        if kind == b'a' {
+            // `tell()` counts from the start of the file. A pipe has no position.
+            let _ = handle.seek(SeekFrom::End(0));
+        }
         obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
     }
     let file = Rc::new(Obj::File(RefCell::new(obj)));
@@ -594,8 +682,24 @@ pub fn close_file(file: &mut FileObj) -> std::io::Result<()> {
     Ok(())
 }
 
-fn closed_error() -> Ex {
-    Interp::exc(ExcKind::ValueError, "I/O operation on closed file.")
+/// The error of `operation` on a closed file. Each type of file words it in its own way.
+fn closed_error(file: &FileObj, operation: &str) -> Ex {
+    let message = match (file.kind, file.binary, operation) {
+        (_, _, "readlines" | "iter") => "I/O operation on closed file.",
+        (FileKind::Disk, true, "read") => "read of closed file",
+        (FileKind::Disk, true, "readline") => "readline of closed file",
+        (FileKind::Disk, true, "seek") => "seek of closed file",
+        (FileKind::Disk, true, "write") => "write to closed file",
+        (FileKind::Disk, true, "tell") | (FileKind::Memory, false, _) => "I/O operation on closed file",
+        _ => "I/O operation on closed file.",
+    };
+    Interp::exc(ExcKind::ValueError, message)
+}
+
+/// Checks that a file can be iterated over.
+pub fn check_open(file: &RefCell<FileObj>) -> R<()> {
+    let file = file.borrow();
+    if file.closed { Err(closed_error(&file, "iter")) } else { Ok(()) }
 }
 
 pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
@@ -603,15 +707,14 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
         return unsupported("write to non-file");
     };
     let mut f = file.borrow_mut();
-    if f.closed {
-        return Err(closed_error());
-    }
     let (bytes, count) = match (data, f.binary) {
         (Value::Str(s), false) => (s.as_bytes(), super::builtins::char_len(s)),
         (Value::Bytes(b), true) => (b.as_ref(), b.len()),
         (other, binary) => {
             let typ = other.type_name();
-            let message = if binary {
+            let message = if f.kind == FileKind::Memory && !binary {
+                format!("string argument expected, got '{typ}'")
+            } else if binary {
                 format!("a bytes-like object is required, not '{typ}'")
             } else {
                 format!("write() argument must be str, not {typ}")
@@ -619,6 +722,22 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
             return Err(Interp::exc(ExcKind::TypeError, message));
         }
     };
+    if f.closed {
+        return Err(closed_error(&f, "write"));
+    }
+    if f.kind == FileKind::Memory {
+        // What is written replaces as many items of what follows.
+        let (start, file) = (f.pos, &mut *f);
+        let after = file.data.get(start..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
+        let replaced = match after {
+            [] => 0,
+            _ if file.binary => bytes.len().min(after.len()),
+            _ => super::builtins::byte_offset(text_file_slice(after), count),
+        };
+        file.data.splice(start..start.saturating_add(replaced), bytes.iter().copied());
+        file.pos = start.saturating_add(bytes.len());
+        return int_size(count);
+    }
     let path = f.path.clone();
     let Some(writer) = f.writer.as_mut() else {
         return unsupported("write to a file opened for reading");
@@ -627,13 +746,64 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
     int_size(count)
 }
 
-fn readable_file(file: &RefCell<FileObj>) -> R<RefMut<'_, FileObj>> {
+fn readable_file<'a>(file: &'a RefCell<FileObj>, operation: &str) -> R<RefMut<'a, FileObj>> {
     let file = file.borrow_mut();
+    if let Some(fault) = &file.fault {
+        return Err(super::library::inside(Interp::exc(ExcKind::BadGzipFile, fault.to_string()), &[]));
+    }
     match (file.closed, file.reading) {
-        (true, _) => Err(closed_error()),
+        (true, _) if matches!(file.kind, FileKind::Member | FileKind::Gzip) => unsupported("reading a closed file"),
+        (true, _) => Err(closed_error(&file, operation)),
         (_, true) => Ok(file),
         _ => unsupported("reading a write-mode file"),
     }
+}
+
+/// `seek(offset, whence)`, or `tell()` as a seek by nothing.
+fn seek(file: &RefCell<FileObj>, operation: &str, offset: i64, whence: i64) -> R<Value> {
+    let mut file = file.borrow_mut();
+    if file.closed {
+        return Err(closed_error(&file, operation));
+    }
+    let FileObj { kind, binary, writer, mode, .. } = &mut *file;
+    let (kind, binary) = (*kind, *binary);
+    if let Some(writer) = writer {
+        let target = match whence {
+            // All writes go to the end, but `CPython` counts from the place sought.
+            _ if mode.contains('a') && (whence == 0 || offset != 0) => return unsupported("seek() while appending"),
+            0 if let Ok(offset) = u64::try_from(offset) => SeekFrom::Start(offset),
+            1 if binary || offset == 0 => SeekFrom::Current(offset),
+            2 if binary || offset == 0 => SeekFrom::End(offset),
+            _ => return unsupported("seek() to this position"),
+        };
+        let position = writer.seek(target).map_err(|e| Interp::os_error_bare(&e))?;
+        return i64::try_from(position).map(Value::Int).map_err(|_| Ex::Unsupported("file position".into()));
+    }
+    if file.fault.is_some() {
+        return unsupported("seek() in a damaged file");
+    }
+    load_rest(&mut file)?;
+    let items = |data: &[u8]| if binary { data.len() } else { super::builtins::char_len(text_file_slice(data)) };
+    if !binary && kind != FileKind::Memory {
+        // Positions in a text file are in bytes of the file, which are not known here.
+        if (offset, whence) != (0, 0) {
+            return unsupported("a position in a text file");
+        }
+    }
+    let before = |pos: usize| file.data.get(..pos).ok_or_else(|| Ex::Unsupported("invalid file position".into()));
+    let base = match whence {
+        0 => 0,
+        1 if binary || offset == 0 => items(before(file.pos)?),
+        2 if matches!(kind, FileKind::Memory | FileKind::Disk) && (binary || offset == 0) => items(&file.data),
+        _ => return unsupported("seek() from here"),
+    };
+    let target = i64::try_from(base).ok().and_then(|base| base.checked_add(offset));
+    let Some(target) = target.and_then(|target| usize::try_from(target).ok()).filter(|&n| n <= items(&file.data))
+    else {
+        return unsupported("seek() outside the file");
+    };
+    file.pos = if binary { target } else { super::builtins::byte_offset(text_file_slice(&file.data), target) };
+    int_size(target)
 }
 
 fn line_len(data: &[u8]) -> usize {
@@ -685,7 +855,7 @@ pub fn read_bytes(obj: &Obj) -> R<Value> {
 
 pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
-    let mut file = readable_file(file)?;
+    let mut file = readable_file(file, "readline")?;
     let binary = file.binary;
     let line_end = file.line_end;
     let line = read_file_slice(&mut file, |rest| file_line_len(line_end, rest))?;
@@ -696,7 +866,7 @@ pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
 /// a string per line. None declines before consuming any bytes.
 pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool) -> Option<R<usize>> {
     let Obj::File(cell) = obj else { return None };
-    let mut file = readable_file(cell).ok()?;
+    let mut file = readable_file(cell, "iter").ok()?;
     if file.binary {
         return None;
     }
@@ -731,8 +901,23 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
     };
     reject_kw(kw, name)?;
     match name {
+        "seek" => match args.as_slice() {
+            [Value::Int(offset)] => seek(file, name, *offset, 0),
+            [Value::Int(offset), Value::Int(whence)] => seek(file, name, *offset, *whence),
+            _ => unsupported("arguments of seek()"),
+        },
+        "tell" if file.borrow().binary || file.borrow().kind == FileKind::Memory || !file.borrow().reading => {
+            let [] = exact_args(args, name)?;
+            seek(file, name, 0, 1)
+        }
+        "getvalue" if file.borrow().kind == FileKind::Memory => {
+            let [] = exact_args(args, name)?;
+            let file = file.borrow();
+            if file.closed { Err(closed_error(&file, name)) } else { Ok(bytes_or_text(file.binary, &file.data)) }
+        }
+        "readline" | "readlines" if !args.is_empty() => unsupported(format!("the size of {name}()")),
         "read" | "readline" | "readlines" => {
-            let mut file = readable_file(file)?;
+            let mut file = readable_file(file, name)?;
             let binary = file.binary;
             let line_end = file.line_end;
             if name == "readlines" {
@@ -782,6 +967,8 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
                 if name == "close" { close_file(&mut file) } else { file.writer.as_mut().map_or(Ok(()), Write::flush) };
             result.map(|()| Value::None).map_err(|e| Interp::os_error(&e, &file.path))
         }
+        "seekable" if !file.borrow().closed => Ok(Value::Bool(true)),
+        "readable" | "writable" if file.borrow().kind == FileKind::Memory => Ok(Value::Bool(true)),
         "readable" | "writable" => Ok(Value::Bool(file.borrow().reading == (name == "readable"))),
         "__enter__" => Ok(Value::Obj(obj.clone())),
         _ => unsupported(format!("file method {name}")),
@@ -1005,7 +1192,7 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
                 Some(Value::Str(m)) => m,
                 Some(_) => return unsupported("open mode type"),
             };
-            raised_in(open_path(interp, path, mode, encoding, errors, newline), path_call(name))
+            raised_in(open_path(interp, path, mode, encoding, errors, newline.as_ref()), path_call(name))
         }
         "write_text" | "write_bytes" => {
             let data = args.next().or_else(|| take_kw(&mut kw, "data"));

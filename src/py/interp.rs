@@ -1918,7 +1918,7 @@ impl Interp {
         };
         let manager = self.eval(context, f)?;
         let entered = match &manager {
-            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => manager.clone(),
+            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_) | Obj::Archive(_)) => manager.clone(),
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Value::Str(dir.name.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(&manager, "__enter__")
@@ -1950,6 +1950,11 @@ impl Interp {
 
     /// Closes a file after a `with` block that ended in `result`.
     pub(super) fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
+        if let Value::Obj(obj) = manager
+            && let Obj::Archive(archive) = &**obj
+        {
+            archive.close();
+        }
         if let Value::Obj(obj) = manager
             && let Obj::File(file) = &**obj
         {
@@ -3832,7 +3837,10 @@ impl Interp {
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
                 Obj::Parents(items) => return self.iter_value(items),
-                Obj::File(_) => Iter::Lines(obj.clone()),
+                Obj::File(file) => {
+                    super::fs::check_open(file)?;
+                    Iter::Lines(obj.clone())
+                }
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
                 Obj::Match(_) | Obj::Completed(_) | Obj::Stat(_) => {
@@ -5028,6 +5036,7 @@ fn address_repr(value: &Value) -> bool {
             matches!(
                 &**obj,
                 Obj::File(_)
+                    | Obj::Archive(_)
                     | Obj::Hash(_)
                     | Obj::Partial(..)
                     | Obj::ItemGetter(_)
@@ -5051,7 +5060,12 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
         Value::Exc(e) => !e.exact,
         Value::Obj(o) => match &**o {
-            Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) => true,
+            Obj::File(_)
+            | Obj::Archive(_)
+            | Obj::Hash(_)
+            | Obj::Partial(..)
+            | Obj::ItemGetter(_)
+            | Obj::AttrGetter(_) => true,
             object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),

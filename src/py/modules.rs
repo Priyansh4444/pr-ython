@@ -9,7 +9,7 @@ pub use super::re::match_group;
 use super::ast::{BinOp, CmpOp};
 use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
-use super::objects::{HashState, Obj};
+use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
 use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
@@ -205,6 +205,20 @@ stdlib! { interp;
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff],
+    "zipfile" => [ZipFile, is_zipfile] {
+        "BadZipFile" | "BadZipfile" | "error" => Value::ExcType(ExcKind::BadZipFile),
+        "ZIP_STORED" => Value::Int(0),
+        "ZIP_DEFLATED" => Value::Int(8),
+    },
+    "gzip" => [open, decompress, GzipFile] {
+        "BadGzipFile" => Value::ExcType(ExcKind::BadGzipFile),
+    },
+    "zlib" => [crc32, decompress],
+    "io" => [StringIO, BytesIO, TextIOWrapper, open] {
+        "SEEK_SET" => Value::Int(0),
+        "SEEK_CUR" => Value::Int(1),
+        "SEEK_END" => Value::Int(2),
+    },
     "struct" => [pack, unpack, unpack_from, iter_unpack, calcsize] {
         "error" => Value::ExcType(ExcKind::StructError),
     },
@@ -268,6 +282,7 @@ pub fn type_of_builtin(name: &str) -> &'static str {
         "" if matches!(name, "staticmethod" | "classmethod") => "type",
         "" => "builtin_function_or_method",
         "itertools" | "types" => "type",
+        "zipfile" | "gzip" | "io" if func.starts_with(|c: char| c.is_ascii_uppercase()) => "type",
         "csv" | "functools" | "operator" | "random" | "tempfile"
             if matches!(
                 func,
@@ -286,7 +301,13 @@ pub fn type_of_builtin(name: &str) -> &'static str {
 pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
     let python = match owner {
         Value::Obj(object) => match &**object {
-            Obj::Path(_) | Obj::Completed(_) | Obj::DictReader(_) | Obj::DictWriter(_) | Obj::TempDir(_) => true,
+            Obj::Archive(_)
+            | Obj::Member(_)
+            | Obj::Path(_)
+            | Obj::Completed(_)
+            | Obj::DictReader(_)
+            | Obj::DictWriter(_)
+            | Obj::TempDir(_) => true,
             Obj::Random(_) => !implemented_in_c("random", name),
             _ => false,
         },
@@ -302,7 +323,7 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" => true,
+        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" | "zlib" | "io" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
@@ -404,6 +425,10 @@ fn module_function(
         "heapq" => super::heapq::function(interp, func, &args, kw),
         "bisect" => super::bisect::function(interp, func, &args, kw),
         "struct" => super::structs::function(interp, func, &args, kw),
+        "zipfile" => super::archive::zipfile_function(func, &args, &kw),
+        "gzip" => super::archive::gzip_function(interp, func, &args, kw),
+        "zlib" => super::archive::zlib_function(func, &args, &kw),
+        "io" => super::fs::io_function(interp, func, args, kw),
         _ => unsupported(name),
     }
 }
@@ -505,7 +530,14 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
                 format!("'types.SimpleNamespace' object has no attribute '{name}'"),
             ))
         }
+        Obj::Archive(archive) => Ok(super::archive::attr(archive, name)),
+        Obj::Member(member) => Ok(member.attr(name)),
         Obj::File(f) => Ok(match name {
+            "name" | "mode"
+                if f.borrow().kind == FileKind::Memory || !f.borrow().binary && f.borrow().kind != FileKind::Disk =>
+            {
+                return unsupported(format!("{name} of this file object"));
+            }
             "name" => Some(Value::Str(f.borrow().path.clone())),
             "mode" => Some(Value::Str(f.borrow().mode.clone())),
             "closed" => Some(Value::Bool(f.borrow().closed)),
@@ -562,6 +594,8 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
             no_kw(&kw, name)?;
             super::process::completed_method(interp, c, name)
         }
+        Obj::Archive(archive) => super::archive::method(archive, name, &args, &kw),
+        Obj::Member(member) => member.method(name, &args, &kw),
         Obj::Stream(fd) => stream_method(interp, *fd, name, &args, &kw),
         Obj::Hash(h) => hash_method(h, name, &args, &kw),
         Obj::CsvReader(_) | Obj::CsvWriter(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {

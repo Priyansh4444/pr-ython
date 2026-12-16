@@ -310,6 +310,8 @@ exc_kinds! {
     SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
     CsvError => "_csv.Error", Some(ExcKind::Exception);
     StructError => "struct.error", Some(ExcKind::Exception);
+    BadZipFile => "zipfile.BadZipFile", Some(ExcKind::Exception);
+    BadGzipFile => "gzip.BadGzipFile", Some(ExcKind::OSError);
 }
 
 impl ExcKind {

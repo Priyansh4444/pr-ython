@@ -15,6 +15,9 @@ use std::rc::Rc;
 pub enum Obj {
     Path(Text),
     File(RefCell<FileObj>),
+    /// `zipfile.ZipFile` and `ZipInfo`.
+    Archive(Box<super::archive::Archive>),
+    Member(Box<super::archive::Member>),
     Pattern(Rc<Pattern>),
     Match(MatchObj),
     Completed(Completed),
@@ -68,8 +71,20 @@ pub enum LineEnd {
     Any,
 }
 
+/// What a file object reads from, or writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Disk,
+    /// An entry of a zip archive.
+    Member,
+    Gzip,
+    /// `BytesIO` and `StringIO`.
+    Memory,
+}
+
 #[derive(Debug)]
 pub struct FileObj {
+    pub kind: FileKind,
     pub path: Text,
     pub mode: Text,
     pub binary: bool,
@@ -82,6 +97,28 @@ pub struct FileObj {
     pub rest: Option<Box<super::fs::Unread>>,
     pub writer: Option<std::io::BufWriter<std::fs::File>>,
     pub closed: bool,
+    /// Why the contents cannot be decompressed, which the first read reports.
+    pub fault: Option<Text>,
+}
+
+impl FileObj {
+    /// A file object for contents that are in memory.
+    pub fn in_memory(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Value {
+        Value::Obj(Rc::new(Obj::File(RefCell::new(Self {
+            kind,
+            path,
+            mode: Text::from(if binary { "rb" } else { "r" }),
+            binary,
+            line_end: LineEnd::Newline,
+            reading: true,
+            data,
+            pos: 0,
+            rest: None,
+            writer: None,
+            closed: false,
+            fault: None,
+        }))))
+    }
 }
 
 pub type Compiled = ((super::re::Classes, Option<bool>), Rc<super::re::Matcher>);
@@ -148,12 +185,18 @@ impl Obj {
         match self {
             Self::Path(_) => "PosixPath",
             Self::File(f) => {
-                if f.borrow().binary {
-                    "_io.BufferedReader"
-                } else {
-                    "_io.TextIOWrapper"
+                let file = f.borrow();
+                match (file.kind, file.binary) {
+                    (FileKind::Memory, true) => "_io.BytesIO",
+                    (FileKind::Memory, false) => "_io.StringIO",
+                    (_, false) => "_io.TextIOWrapper",
+                    (FileKind::Disk, true) => "_io.BufferedReader",
+                    (FileKind::Member, true) => "ZipExtFile",
+                    (FileKind::Gzip, true) => "GzipFile",
                 }
             }
+            Self::Archive(_) => "ZipFile",
+            Self::Member(_) => "ZipInfo",
             Self::Pattern(_) => "re.Pattern",
             Self::Match(_) => "re.Match",
             Self::Completed(_) => "CompletedProcess",
@@ -243,6 +286,7 @@ impl Obj {
                 str_repr(&dir.name, out);
                 out.push('>');
             }
+            Self::Member(member) => member.repr_into(out),
             Self::Path(p) => {
                 out.push_str("PosixPath(");
                 str_repr(p, out);

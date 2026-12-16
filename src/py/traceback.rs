@@ -121,7 +121,7 @@ fn operator_site<'a>(text: &str, line: &'a Line, exc: &ExcObj) -> Option<&'a Sit
 /// `functions`: the only mention of such a function that can be it, next to calls of nothing
 /// unknown.
 fn call_site<'a>(text: &str, line: &'a Line, frames: Frames, functions: &[&str], exc: &ExcObj) -> Option<&'a Site> {
-    let outer = frames.first().map(super::library::Frame::function);
+    let outer = frames.first().map(super::library::Frame::called);
     let wanted = outer.as_ref().map_or(functions, std::slice::from_ref);
     let mentions = line.names.iter().filter(|(name, _)| wanted.contains(&&**name)).count();
     if line.formats.iter().any(|format| wanted.iter().any(|name| format.contains(name))) {
