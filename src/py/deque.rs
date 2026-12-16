@@ -129,6 +129,10 @@ impl Cursor {
         Ok(item.cloned())
     }
 
+    pub const fn type_name(&self) -> &'static str {
+        if self.backwards { "collections._deque_reverse_iterator" } else { "collections._deque_iterator" }
+    }
+
     pub fn remaining(&self) -> usize {
         self.passed.abs_diff(of(&self.deque).map_or(self.passed, |deque| deque.borrow().items.len()))
     }

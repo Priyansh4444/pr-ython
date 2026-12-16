@@ -222,6 +222,12 @@ pub enum DictKind {
     Ordered,
 }
 
+impl DictKind {
+    pub const fn is_ordered(&self) -> bool {
+        matches!(self, Self::Ordered)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Dict {
     pub map: Map,
@@ -487,7 +493,8 @@ impl Value {
             Self::Module(_) => "module",
             Self::Type(_) | Self::ExcType(_) | Self::Class(_) => "type",
             Self::Exc(e) => e.short_name(),
-            Self::Iter(_) => "iterator",
+            // One that cannot be borrowed is running.
+            Self::Iter(iter) => iter.try_borrow().map_or("generator", |iter| iter.type_name()),
             Self::Instance(i) => i.class.type_name,
             Self::Obj(o) => o.type_name(),
             Self::Cell(_) | Self::Undef => "<internal>",

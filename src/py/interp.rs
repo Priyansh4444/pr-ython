@@ -115,7 +115,8 @@ impl Frame {
 pub enum Iter {
     List(Rc<RefCell<Vec<Value>>>, usize),
     Tuple(Rc<[Value]>, usize),
-    Values(std::vec::IntoIter<Value>),
+    /// Items worked out beforehand, and the name of the type they stand for.
+    Values(std::vec::IntoIter<Value>, &'static str),
     Range(i64, i64, i64),
     Str(Rc<str>, usize),
     Bytes(Rc<[u8]>, usize),
@@ -144,7 +145,8 @@ pub enum Iter {
     /// A user object implementing `__next__`.
     User(Value),
     Running,
-    Done,
+    /// What is left of an iterator of the named type.
+    Done(&'static str),
     GenDone,
 }
 
@@ -157,7 +159,7 @@ impl Iter {
                 value
             }
             Self::Tuple(items, index) => indexed_next(items, index).cloned(),
-            Self::Values(items) => items.next(),
+            Self::Values(items, _) => items.next(),
             Self::Range(current, end, step) => {
                 if !range_active(*current, *end, *step) {
                     return Some(Ok(None));
@@ -213,11 +215,41 @@ impl Iter {
                 Some(Value::Int(value))
             }
             Self::Deque(cursor) => return Some(cursor.next()),
-            Self::Done | Self::GenDone => None,
+            Self::Done(_) | Self::GenDone => None,
             Self::Running => return Some(Err(Interp::exc(ExcKind::ValueError, "generator already executing"))),
             _ => return None,
         };
         Some(Ok(value))
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::List(..) => "list_iterator",
+            Self::Tuple(..) => "tuple_iterator",
+            Self::Values(_, name) | Self::Done(name) => name,
+            Self::Range(..) => "range_iterator",
+            Self::Str(text, _) if text.is_ascii() => "str_ascii_iterator",
+            Self::Str(..) => "str_iterator",
+            Self::Bytes(..) => "bytes_iterator",
+            Self::Dict(dict, ..) if dict.borrow().kind.is_ordered() => "odict_iterator",
+            Self::Dict(.., ViewKind::Keys) => "dict_keyiterator",
+            Self::Dict(.., ViewKind::Values) => "dict_valueiterator",
+            Self::Dict(.., ViewKind::Items) => "dict_itemiterator",
+            Self::Gen(_) | Self::Walk(_) | Self::Running | Self::GenDone => "generator",
+            Self::Zip(..) => "zip",
+            Self::Enumerate(..) | Self::EnumerateOverflow(_) => "enumerate",
+            Self::Map(..) | Self::Glob(_) => "map",
+            Self::Filter(..) => "filter",
+            Self::Reversed(..) => "list_reverseiterator",
+            Self::Deque(cursor) => cursor.type_name(),
+            Self::Chain(..) => "itertools.chain",
+            Self::Count(..) => "itertools.count",
+            Self::Islice(..) => "itertools.islice",
+            Self::Lines(object) | Self::Csv(object) => object.type_name(),
+            Self::StdinLines(..) => "_io.TextIOWrapper",
+            Self::Regex(_) => "callable_iterator",
+            Self::User(object) => object.type_name(),
+        }
     }
 
     /// Whether `next_simple` answers, so that asking consumes nothing in vain.
@@ -225,7 +257,7 @@ impl Iter {
         match self {
             Self::List(..)
             | Self::Tuple(..)
-            | Self::Values(_)
+            | Self::Values(..)
             | Self::Range(..)
             | Self::Str(..)
             | Self::Bytes(..)
@@ -378,7 +410,7 @@ impl Cursor {
                 // retain the exact position across next(), sum() and exhaustion.
                 let mut lines = super::strings::splitlines(text, false).into_iter();
                 let first = lines.next();
-                *self = Self::Simple(Iter::Values(lines));
+                *self = Self::Simple(Iter::Values(lines, "list_iterator"));
                 Ok(first)
             }
         }
@@ -3227,7 +3259,7 @@ impl Interp {
             LoopSource::Iterable(iterable)
                 if matches!(reduce, Some(Any | All)) && self.unordered_reduction(comp, &frame, &iterable) =>
             {
-                Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter()))
+                Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter(), "set_iterator"))
             }
             LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
@@ -3671,7 +3703,7 @@ impl Interp {
                 | Iter::Filter(..)
                 | Iter::Chain(..)
                 | Iter::User(_) => state,
-                _ => Iter::Done,
+                _ => Iter::Done(state.type_name()),
             }
         };
         result
@@ -4741,7 +4773,7 @@ const fn scalar_key(value: &Value) -> bool {
 
 fn set_iter(set: &KeySet) -> R<Iter> {
     set_order_checked(set)
-        .map(|items| Iter::Values(items.into_iter()))
+        .map(|items| Iter::Values(items.into_iter(), "set_iterator"))
         .ok_or_else(|| Ex::Unsupported("set iteration order".into()))
 }
 
@@ -5105,7 +5137,7 @@ fn count_strings(cursor: &Cursor, mut matches: impl FnMut(&str) -> bool) -> Opti
         let mut iter = cell.try_borrow_mut().ok()?;
         let Iter::Lines(file) = &*iter else { return None };
         let count = super::fs::count_text_lines(file, matches)?;
-        *iter = Iter::Done;
+        *iter = Iter::Done("_io.TextIOWrapper");
         return Some(count);
     }
     let Cursor::Simple(Iter::List(items, 0)) = cursor else { return None };

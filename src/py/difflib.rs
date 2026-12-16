@@ -294,5 +294,5 @@ pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
             }
         }
     }
-    Ok(Interp::make_iter(Iter::Values(out.into_iter().map(Value::string).collect::<Vec<_>>().into_iter())))
+    Ok(Interp::make_iter(Iter::Values(out.into_iter().map(Value::string).collect::<Vec<_>>().into_iter(), "generator")))
 }

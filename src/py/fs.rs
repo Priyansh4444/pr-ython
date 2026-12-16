@@ -1068,7 +1068,7 @@ fn path_iter(root: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         let pattern = if name == "rglob" { join_raw("**", &pattern) } else { pattern };
         return Ok(Interp::make_iter(path_glob_iter(root, &pattern)?));
     };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter())))
+    Ok(Interp::make_iter(Iter::Values(items.into_iter(), "generator")))
 }
 
 fn path_with_name(path: &Rc<str>, method: &str, arg: String) -> R<Value> {
@@ -1330,7 +1330,7 @@ fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
     let mut out = Vec::new();
     select(&parts, &start, false, &mut out)?;
     let items = out.into_iter().map(|path| Ok(path_obj(Rc::from(output.finish(path)?)))).collect::<R<Vec<_>>>()?;
-    Ok(Iter::Values(items.into_iter()))
+    Ok(Iter::Values(items.into_iter(), "map"))
 }
 
 fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
@@ -1558,7 +1558,7 @@ impl WalkState {
 
 pub fn walk_next(interp: &mut Interp, mut state: Box<WalkState>) -> (R<Option<Value>>, Iter) {
     let item = state.next(interp);
-    let iter = if matches!(item, Ok(Some(_))) { Iter::Walk(state) } else { Iter::Done };
+    let iter = if matches!(item, Ok(Some(_))) { Iter::Walk(state) } else { Iter::GenDone };
     (item, iter)
 }
 

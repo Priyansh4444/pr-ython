@@ -528,12 +528,14 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
                 Value::Dict(dict) => {
                     let keys = Vec::from_iter(dict.borrow().map.keys().rev().map(|key| key.0.clone()));
-                    Iter::Values(keys.into_iter())
+                    let ordered = dict.borrow().kind.is_ordered();
+                    Iter::Values(keys.into_iter(), if ordered { "odict_iterator" } else { "dict_reversekeyiterator" })
                 }
                 Value::Tuple(_) | Value::Str(_) | Value::Range(_) | Value::Bytes(_) => {
                     let mut items = interp.collect_values(source)?;
                     items.reverse();
-                    Iter::Values(items.into_iter())
+                    let range = matches!(source, Value::Range(_));
+                    Iter::Values(items.into_iter(), if range { "range_iterator" } else { "reversed" })
                 }
                 other => super::deque::iter(other, true)
                     .ok_or_else(|| Interp::type_error(format!("'{}' object is not reversible", other.type_name())))?,
@@ -2179,7 +2181,7 @@ fn counter_method(interp: &mut Interp, receiver: &Value, dict: &RefCell<Dict>, n
             for (key, value) in &dict.borrow().map {
                 out.extend((0..as_int(value).max(0)).map(|_| key.0.clone()));
             }
-            Ok(Interp::make_iter(Iter::Values(out.into_iter())))
+            Ok(Interp::make_iter(Iter::Values(out.into_iter(), "itertools.chain")))
         }
         _ => no_method(interp, receiver, name),
     }

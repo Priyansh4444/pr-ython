@@ -570,7 +570,10 @@ fn glob_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         "glob" | "iglob" => {
             let results = super::fs::glob_glob(args, kw)?;
             let values: Vec<Value> = results.into_iter().map(Value::string).collect();
-            Ok(if name == "glob" { Value::list(values) } else { Interp::make_iter(Iter::Values(values.into_iter())) })
+            Ok(match name {
+                "glob" => Value::list(values),
+                _ => Interp::make_iter(Iter::Values(values.into_iter(), "generator")),
+            })
         }
         "escape" | "has_magic" => {
             if name == "escape" {
@@ -1092,7 +1095,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
         _ => return unsupported(format!("itertools.{name}")),
     };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter())))
+    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).unwrap_or_default())))
 }
 
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
@@ -1230,7 +1233,7 @@ fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -
         }
         return Ok(groups
             .into_iter()
-            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter()))]))
+            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))]))
             .collect());
     }
     let mut out: Vec<Value> = initial.into_iter().collect();

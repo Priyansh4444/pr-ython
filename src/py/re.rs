@@ -877,7 +877,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
                     return Ok(Interp::make_iter(super::interp::Iter::Regex(scan)));
                 }
                 let items = all_matches(p, &text, 0, make_match)?;
-                return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter())));
+                return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter(), "callable_iterator")));
             }
             let groups = p.group_names.len().saturating_sub(1);
             let empty = Value::str("");
