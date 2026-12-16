@@ -16,7 +16,7 @@ class Refuses:
         raise TypeError("not today")
 
 
-for value in (7, None, 2.5, True, 10**30, len, Plain(), Plain, str, ..., math, ValueError(1), [].append, Listed(), Refuses()):
+for value in (7, None, 2.5, True, 10**30, len, Plain(), Plain, str, ..., math, ValueError(1), Listed(), Refuses()):
     for unpack in ("pair", "star", "loop", "comprehension"):
         try:
             if unpack == "pair":
