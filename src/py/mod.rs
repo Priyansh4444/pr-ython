@@ -279,6 +279,9 @@ fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, S
             return Err(format!("{module}.{member} is not provided natively"));
         }
     }
+    if let Some((module, attr)) = &resolved.missing {
+        return Err(format!("{module}.{attr} is not provided natively"));
+    }
     if !resolved.has_classes
         && let Some(attr) =
             resolved.attrs.iter().filter(|attr| !attr_supported(attr) && !resolved.user_attrs.contains(*attr)).min()

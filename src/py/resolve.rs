@@ -20,6 +20,8 @@ pub struct Resolved {
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Text>,
+    /// An attribute the program reads of a module that has none natively, with the module.
+    pub missing: Option<(&'static str, Text)>,
 }
 
 pub struct Import {
@@ -48,6 +50,7 @@ struct Bindings {
     names: HashSet<Text>,
     globals: HashSet<Text>,
     nonlocals: HashSet<Text>,
+    without_imports: bool,
 }
 
 struct Resolver<'a> {
@@ -56,6 +59,10 @@ struct Resolver<'a> {
     global_order: Vec<Text>,
     module_bound: HashSet<Text>,
     imports: Vec<Import>,
+    /// The names `import` binds, with their modules.
+    modules: Vec<(Text, &'static str)>,
+    /// Such a name and an attribute that its module does not have natively.
+    missing: Vec<(Text, &'static str, Text)>,
     attrs: HashSet<Text>,
     user_attrs: HashSet<Text>,
     has_classes: bool,
@@ -73,6 +80,8 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         global_order: Vec::new(),
         module_bound,
         imports: Vec::new(),
+        modules: Vec::new(),
+        missing: Vec::new(),
         attrs: HashSet::default(),
         user_attrs: HashSet::default(),
         has_classes: false,
@@ -91,7 +100,16 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         .filter(|name| !resolver.module_bound.contains(*name) && !super::builtins::is_builtin_name(name))
         .cloned()
         .collect();
+    let missing = if resolver.missing.is_empty() {
+        None
+    } else {
+        let mut assigned = Bindings { without_imports: true, ..Bindings::default() };
+        assigned.block(&module.body)?;
+        let certain = resolver.missing.into_iter().find(|(name, ..)| !assigned.names.contains(name));
+        certain.map(|(_, module, attr)| (module, attr))
+    };
     Ok(Resolved {
+        missing,
         globals: resolver.global_order,
         imports: resolver.imports,
         attrs: resolver.attrs,
@@ -168,6 +186,7 @@ impl Bindings {
                 StmtKind::Class(name, _) => {
                     self.names.insert(name.id.clone());
                 }
+                StmtKind::Import(_) | StmtKind::ImportFrom(..) if self.without_imports => {}
                 StmtKind::Import(names) => {
                     for (_, bound, _) in names {
                         self.names.insert(bound.id.clone());
@@ -408,7 +427,7 @@ impl<'a> Resolver<'a> {
         bindings: Bindings,
         kind: ScopeKind,
     ) -> Result<(), String> {
-        let Bindings { names: bound, globals, nonlocals } = bindings;
+        let Bindings { names: bound, globals, nonlocals, .. } = bindings;
         let mut remaining: Vec<_> = bound.into_iter().filter(|name| !names.contains(name)).collect();
         remaining.sort();
         names.extend(remaining);
@@ -566,10 +585,7 @@ impl<'a> Resolver<'a> {
                 self.bind_name(name)?;
             }
             StmtKind::Import(names) => {
-                for (module, bound, _) in names {
-                    self.imports.push(Import { module: module.clone(), member: None });
-                    self.bind_name(bound)?;
-                }
+                return names.iter().try_for_each(|(module, bound, whole)| self.import(module, bound, *whole));
             }
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
@@ -586,6 +602,14 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(())
+    }
+
+    fn import(&mut self, module: &Text, bound: &Name, whole: bool) -> Result<(), String> {
+        if let Some(module) = super::modules::module_static(if whole { module } else { &bound.id }) {
+            self.modules.push((bound.id.clone(), module));
+        }
+        self.imports.push(Import { module: module.clone(), member: None });
+        self.bind_name(bound)
     }
 
     fn in_function(&self) -> bool {
@@ -658,8 +682,19 @@ impl<'a> Resolver<'a> {
     fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
         match expr {
             Expr::Name(name) => return self.load_name(name),
-            Expr::Attr(_, attr) => {
+            Expr::Attr(object, attr) => {
                 self.attrs.insert(attr.id.clone());
+                if let Expr::Name(name) = &**object {
+                    self.load_name(name)?;
+                    if matches!(name.var.get(), Var::Global(_))
+                        && let Some((_, module)) = self.modules.iter().rev().find(|(bound, _)| *bound == name.id)
+                        && !super::modules::has_attr(module, &attr.id)
+                        && !attr.id.starts_with("__")
+                    {
+                        self.missing.push((name.id.clone(), module, attr.id.clone()));
+                    }
+                    return Ok(());
+                }
             }
             Expr::Walrus(name, value) => {
                 self.expr(value)?;
