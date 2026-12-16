@@ -19,7 +19,9 @@ fn raisers(exc: &ExcObj) -> Option<&'static [&'static str]> {
         ExcKind::StopIteration => &["next"],
         ExcKind::IndexError if matches!(&*message, "pop from empty list" | "pop index out of range") => &["pop"],
         ExcKind::ValueError if message == "list.remove(x): x not in list" => &["remove"],
-        ExcKind::ValueError if message == "substring not found" => &["index", "rindex"],
+        ExcKind::ValueError if matches!(&*message, "substring not found" | "subsection not found") => {
+            &["index", "rindex"]
+        }
         ExcKind::TypeError if message.starts_with("object of type ") && message.ends_with(" has no len()") => &["len"],
         _ => return None,
     })
