@@ -13,7 +13,7 @@ use std::mem::{ManuallyDrop, needs_drop};
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-const fn wide(count: u32) -> usize {
+pub const fn wide(count: u32) -> usize {
     let [a, b, c, d] = count.to_le_bytes();
     usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
 }
