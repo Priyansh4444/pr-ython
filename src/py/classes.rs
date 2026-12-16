@@ -140,6 +140,12 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     for d in decorators.into_iter().rev() {
         value = interp.call(d, vec![value], Vec::new())?;
     }
+    if let Value::Class(class) = &value
+        && class.dataclass_info().is_none()
+        && class.mro.iter().any(|base| base.dataclass_info().is_some())
+    {
+        return unsupported("inheriting the methods generated for a dataclass");
+    }
     Ok(value)
 }
 
@@ -312,11 +318,7 @@ pub fn method(receiver: Value, name: &AttrName) -> Result<(Rc<Function>, Option<
 
 /// `method` for `super().name(...)` in a method that `owner` defines.
 pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> Option<Rc<Function>> {
-    let class = match receiver {
-        Value::Instance(inst) => &inst.class,
-        Value::Exc(exc) => exc.class.as_ref()?,
-        _ => return None,
-    };
+    let class = user_class(receiver)?;
     let mut chain = std::iter::once(class).chain(&class.mro).skip_while(|base| !Rc::ptr_eq(base, owner)).skip(1);
     match chain.find_map(|base| base.dict.borrow().get_named(name).cloned())? {
         Value::Func(function) => Some(function),
@@ -549,12 +551,25 @@ pub fn call_base_method(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
 
 // ------------------------------------------------------------------ special methods
 
+fn user_class(value: &Value) -> Option<&Rc<ClassObj>> {
+    match value {
+        Value::Instance(inst) => Some(&inst.class),
+        Value::Exc(exc) => exc.class.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether the class of `value` is a proper subclass of that of `other`, so that the methods of
+/// `value` go first in an operation on both.
+fn refines(value: &Value, other: &Value) -> bool {
+    match (user_class(value), user_class(other)) {
+        (Some(class), Some(base)) => !Rc::ptr_eq(class, base) && class.is_subclass(base),
+        _ => false,
+    }
+}
+
 fn special_method<'a>(receiver: &'a Value, name: &'static str) -> Option<(&'a Rc<ClassObj>, Value)> {
-    let class = match receiver {
-        Value::Instance(inst) => &inst.class,
-        Value::Exc(exc) => exc.class.as_ref()?,
-        _ => return None,
-    };
+    let class = user_class(receiver)?;
     Some((class, class.lookup_special(name)?))
 }
 
@@ -741,16 +756,20 @@ pub fn is_user(v: &Value) -> bool {
 
 pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     let (forward, reflected, symbol) = binop_names(op);
-    if let Some(result) = call_special(interp, &a, forward, [b.clone()])?
-        && !is_not_implemented(&result)
+    let mut attempts = [(forward, &a, &b), (reflected, &b, &a)];
+    if refines(&b, &a)
+        && let Some((_, method)) = special_method(&b, reflected)
+        && special_method(&a, reflected).is_none_or(|(_, other)| !method.is(&other))
     {
-        return Ok(result);
+        attempts.reverse();
     }
-    if !same_class(&a, &b)
-        && let Some(result) = call_special(interp, &b, reflected, [a.clone()])?
-        && !is_not_implemented(&result)
-    {
-        return Ok(result);
+    for (name, receiver, other) in attempts {
+        if (name == forward || !same_class(&a, &b))
+            && let Some(result) = call_special(interp, receiver, name, [other.clone()])?
+            && !is_not_implemented(&result)
+        {
+            return Ok(result);
+        }
     }
     if !is_user(&a) && !is_user(&b) {
         return interp.binop(op, a, b);
@@ -838,15 +857,16 @@ pub fn rich_compare_value(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) 
     if let (Value::Tuple(_) | Value::List(_), Value::Tuple(_) | Value::List(_)) = (a, b) {
         return sequence_compare(interp, op, a, b).map(Value::Bool);
     }
-    if let Some(r) = try_compare(interp, op, a, b)?
-        && !is_not_implemented(&r)
-    {
-        return Ok(r);
+    let mut attempts = [(op, a, b), (comparison(op).0, b, a)];
+    if refines(b, a) {
+        attempts.reverse();
     }
-    if let Some(r) = try_compare(interp, comparison(op).0, b, a)?
-        && !is_not_implemented(&r)
-    {
-        return Ok(r);
+    for (op, left, right) in attempts {
+        if let Some(result) = try_compare(interp, op, left, right)?
+            && !is_not_implemented(&result)
+        {
+            return Ok(result);
+        }
     }
     comparison_fallback(op, a, b, a.is(b)).map(Value::Bool)
 }
@@ -951,8 +971,13 @@ pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> 
         class.hidden_methods.set(true);
     }
     let own = |name: &str| class.dict.borrow().contains_key(name);
-    let info =
-        DataclassInfo::new(fields, (init && !own("__init__"), repr && !own("__repr__"), eq && !own("__eq__"), order));
+    let generated = (init && !own("__init__"), repr && !own("__repr__"), eq && !own("__eq__"), order);
+    let mut names = vec![(generated.0, "__init__"), (generated.1, "__repr__"), (generated.2, "__eq__")];
+    names.extend(["__lt__", "__le__", "__gt__", "__ge__"].map(|name| (order, name)));
+    if names.into_iter().any(|(generates, name)| generates && class.lookup(name).is_some()) {
+        return unsupported("a dataclass method over an inherited one");
+    }
+    let info = DataclassInfo::new(fields, generated);
     *class.dataclass.borrow_mut() = Some(Rc::new(info));
     Ok(Value::Class(class))
 }

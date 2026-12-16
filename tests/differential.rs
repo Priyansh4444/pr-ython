@@ -600,6 +600,10 @@ fn unreproducible_results_fall_back_to_cpython() {
         "x = range(2); x *= (1,)",
         "class P: pass\nx = P(); x *= 'a'",
         "import collections; x = collections.Counter(); x *= b'a'",
+        // A dataclass's methods go before those its class inherits, and are inherited themselves.
+        "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\nclass B(A): pass\nprint(B(1), B(1) == B(1))",
+        "from dataclasses import dataclass\nclass A:\n    def __init__(self): pass\n@dataclass\nclass B(A):\n    x: int\nprint(B(1))",
+        "from dataclasses import dataclass\nclass A:\n    def __eq__(self, o): return 5\n@dataclass\nclass B(A):\n    x: int\nprint(B(1) == B(1))",
         // Patterns the regex crates read differently, or accept although CPython does not.
         "import re; print(re.findall(r'(a*)+', 'aab'))",
         r"import re; print(re.findall(r'\w', '\u0345', re.I))",
