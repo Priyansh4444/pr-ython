@@ -357,7 +357,6 @@ fn python3_errors_match_cpython() {
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
     let cases = [
-        ("struct", "import struct; print(struct.pack('<I', 7))"),
         ("datetime", "from datetime import date; print((date(2024, 3, 1) - date(2024, 2, 28)).days)"),
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
@@ -487,6 +486,11 @@ fn fixtures_match_cpython(group: &str) {
         let eager = fixture.command(true, true).env("PR_YTHON_JIT", "eager").args(args).output().unwrap();
         assert_same(&format!("{} compiled eagerly", path.display()), &expected, &eager);
     }
+}
+
+#[test]
+fn library_modules_match_cpython() {
+    fixtures_match_cpython("stdlib");
 }
 
 #[test]

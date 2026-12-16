@@ -328,6 +328,11 @@ fn closing_parenthesis(text: &str) -> Option<usize> {
 }
 
 impl Frame {
+    /// The name of the function this frame is for.
+    pub const fn function(&self) -> &'static str {
+        self.function
+    }
+
     /// The line where the only copy of this statement in this function starts.
     fn locate(&self, source: &str) -> Option<usize> {
         let lines = Vec::from_iter(source.lines().map(str::trim));

@@ -674,6 +674,18 @@ fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> usize) -> R<&[u8
     Ok(bytes)
 }
 
+/// The unread rest of a file opened for reading bytes.
+pub fn read_bytes(obj: &Obj) -> R<Value> {
+    let Obj::File(file) = obj else { return unsupported("reading bytes from this object") };
+    let mut file = file.borrow_mut();
+    if file.closed || !file.reading || !file.binary {
+        return unsupported("reading bytes from this file");
+    }
+    let data = Value::Bytes(Rc::from(remaining_file(&mut file)?));
+    file.pos = file.data.len();
+    Ok(data)
+}
+
 pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let Obj::File(file) = &**obj else { return unsupported("readline on non-file") };
     let mut file = readable_file(file)?;
@@ -1606,7 +1618,7 @@ pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
                         "join() argument must be str, bytes, or os.PathLike object, not '{}'",
                         arg.short_type_name()
                     )),
-                    error => error,
+                    error @ Ex::Unsupported(_) => error,
                 })?;
                 path = os_join(&path, &arg);
             }
@@ -1637,7 +1649,7 @@ pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         "normpath" => {
             let [arg] = exact_args(args, name)?;
             Ok(Value::string(normpath(&system_path(&arg, "_path_normpath")?)))
-        },
+        }
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),

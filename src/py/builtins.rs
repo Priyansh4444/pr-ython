@@ -376,12 +376,9 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 fn callable(value: &Value) -> bool {
     match value {
         Value::Builtin(name) => *name != "NotImplemented",
-        Value::Func(_)
-        | Value::Method(_)
-        | Value::Type(_)
-        | Value::ExcType(_)
-        | Value::Class(_)
-        | Value::Bound(_) => true,
+        Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
+            true
+        }
         Value::Instance(_) => super::classes::has_special(value, "__call__"),
         Value::Obj(obj) => matches!(
             &**obj,
@@ -636,11 +633,19 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
     if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
         return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
-    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(stop_iteration)
+    advance(interp, source, default)
 }
 
-fn stop_iteration() -> Ex {
-    Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, Vec::new(), true)))
+/// The next item, or else the `StopIteration` with what a generator returned.
+fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Value> {
+    interp.returned = Value::None;
+    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| {
+        let args = match std::mem::replace(&mut interp.returned, Value::None) {
+            Value::None => Vec::new(),
+            value => vec![value],
+        };
+        Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, args, true)))
+    })
 }
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
@@ -677,7 +682,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Dict(d) => d.borrow().map.len(),
         Value::Set(s) => s.borrow().len(),
         Value::FrozenSet(s) => s.len(),
-        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::GenDone) => {
+        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::Function(_) | Iter::GenDone) => {
             return Err(Interp::type_error("object of type 'generator' has no len()"));
         }
         Value::Range(r) => usize::try_from(range_len(r.0, r.1, r.2))
@@ -1514,8 +1519,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
         (None, _) => Rc::from([]),
         (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone())),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
-            let len = usize::try_from(as_int(value))
-                .map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
+            let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
             Rc::from(vec![0u8; len])
         }
         (Some(Value::Bytes(bytes)), None) => bytes.clone(),
@@ -1867,11 +1871,59 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         }
         _ => {}
     }
-    if name.starts_with("__") || !super::attr_supported(name) {
+    if name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
         return unsupported(format!("attribute {name}"));
     }
     Ok(bound_method(obj, name))
 }
+
+/// Attributes that are no methods, whichever object has them.
+const DATA_ATTRS: &[&str] = &[
+    "anchor",
+    "args",
+    "closed",
+    "cmd",
+    "colno",
+    "default_factory",
+    "doc",
+    "drive",
+    "encoding",
+    "endpos",
+    "errno",
+    "fieldnames",
+    "filename",
+    "filename2",
+    "flags",
+    "line_num",
+    "lineno",
+    "maxlen",
+    "mode",
+    "msg",
+    "name",
+    "output",
+    "parent",
+    "parents",
+    "parts",
+    "pattern",
+    "pos",
+    "re",
+    "restkey",
+    "restval",
+    "returncode",
+    "root",
+    "st_mode",
+    "st_mtime",
+    "st_size",
+    "stderr",
+    "stdout",
+    "stem",
+    "strerror",
+    "string",
+    "suffix",
+    "suffixes",
+    "timeout",
+    "value",
+];
 
 fn bound_method(obj: &Value, name: &str) -> Value {
     Value::Method(Rc::new((obj.clone(), Rc::from(name))))
@@ -1891,6 +1943,9 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "add_note" | "with_traceback" => Ok(bound_method(obj, name)),
         "__cause__" => Ok(error.cause.borrow().clone().map_or(Value::None, Value::Exc)),
         "__context__" => Ok(error.context.borrow().clone().map_or(Value::None, Value::Exc)),
+        "value" if error.kind == ExcKind::StopIteration => {
+            Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
+        }
         _ if error.class.is_some() => Err(Interp::exc(
             ExcKind::AttributeError,
             format!("'{}' object has no attribute '{name}'", error.short_name()),
@@ -2047,9 +2102,10 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             "bit_length" if !args.is_empty() || !kw.is_empty() => unsupported("bit_length() with arguments"),
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
             "is_integer" => Ok(Value::Bool(true)),
-            "to_bytes" | "from_bytes" => unsupported("int bytes conversion"),
+            "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
             _ => no_method(interp, &receiver, name),
         },
+        Value::BigInt(_) | Value::Bool(_) if name == "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
         Value::Float(n) if name == "is_integer" => {
             Ok(Value::Bool(n.is_finite() && n.fract().partial_cmp(&0.0) == Some(Ordering::Equal)))
         }
@@ -2057,7 +2113,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         Value::Obj(obj) => super::modules::object_method(interp, obj, name, args, kw),
         Value::Exc(_) if name == "with_traceback" => Ok(receiver),
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
-        Value::Iter(_) if name == "__next__" => interp.next(&receiver)?.ok_or_else(stop_iteration),
+        Value::Iter(_) if name == "__next__" => advance(interp, &receiver, None),
         Value::None => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
@@ -2089,6 +2145,7 @@ fn call_type_method(
         }
         (TypeKind::Path, "home") => super::modules::path_home(interp),
         (TypeKind::Path, "cwd") => super::modules::path_cwd(),
+        (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             let mut args = args;
@@ -2166,7 +2223,7 @@ fn list_method(
         "pop" => {
             arity(&args, 0, 1, name)?;
             let len = i64::try_from(list.borrow().len()).map_err(|_| integer_overflow())?;
-            let index = args.first().map_or(Ok(-1), |value| expect_index(value))?;
+            let index = args.first().map_or(Ok(-1), expect_index)?;
             if len == 0 {
                 return Err(Interp::exc(ExcKind::IndexError, "pop from empty list"));
             }
@@ -2240,21 +2297,18 @@ fn dict_method(
             let ([value], tail) = positional(args, 2, name)?;
             let key = Interp::key(value.clone())?;
             let default = tail.first();
-            match name {
-                "setdefault" => {
-                    let default = default.cloned().unwrap_or(Value::None);
-                    Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
-                }
-                _ => {
-                    let mut dict = dict.borrow_mut();
-                    dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
-                        // OrderedDict raises KeyError(*key) where the key is a tuple.
-                        Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
-                            Ex::Unsupported("KeyError of an OrderedDict".into())
-                        }
-                        _ => missing_key(value),
-                    })
-                }
+            if name == "setdefault" {
+                let default = default.cloned().unwrap_or(Value::None);
+                Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
+            } else {
+                let mut dict = dict.borrow_mut();
+                dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
+                    // OrderedDict raises KeyError(*key) where the key is a tuple.
+                    Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
+                        Ex::Unsupported("KeyError of an OrderedDict".into())
+                    }
+                    _ => missing_key(value),
+                })
             }
         }
         "keys" | "values" | "items" => {

@@ -31,6 +31,7 @@ mod difflib;
 mod feedback;
 mod format;
 mod fs;
+mod generator;
 mod heapq;
 mod interp;
 mod json;
@@ -38,6 +39,7 @@ mod lexer;
 mod library;
 mod modules;
 mod native;
+mod norm;
 mod objects;
 mod parser;
 mod process;
@@ -46,6 +48,8 @@ mod re;
 mod resolve;
 mod strindex;
 mod strings;
+mod structs;
+mod syntax;
 mod tempfile;
 mod traceback;
 mod value;
@@ -133,7 +137,7 @@ const ATTRS: &[&str] = &[
     "copy", "count", "cwd", "decode", "default_factory", "denominator", "difference", "difference_update", "digest",
     "discard", "doc", "drive", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists",
     "expandtabs", "expanduser", "extend", "extendleft", "fget", "fieldnames", "filename", "filename2", "fileno", "find", "findall",
-    "finditer", "flags", "flush", "format", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
+    "finditer", "flags", "flush", "format", "from_bytes", "fromhex", "fromkeys", "fullmatch", "get", "getter", "glob", "group",
     "groupdict", "groups", "hardlink_to", "hex", "hexdigest", "home", "imag", "index", "insert", "intersection",
     "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum",
     "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric",
@@ -147,7 +151,7 @@ const ATTRS: &[&str] = &[
     "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "string", "strip",
     "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference",
     "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch", "translate", "union", "unlink",
-    "update", "upper", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
+    "update", "upper", "value", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
     "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "zfill",
 ];
 
@@ -288,10 +292,25 @@ fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
     Outcome::Exit(1)
 }
 
+/// Reports the error in a program that does not parse, if `CPython`'s report is certain.
+fn syntax_error(request: &Request) -> Option<Outcome> {
+    if request.check_only || colored_traceback() {
+        return None;
+    }
+    // A program on the command line gets a line break at its end.
+    let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
+    let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
+    let mut interp = Interp::new(Vec::new(), Vec::new());
+    interp.write_stderr(&report);
+    interp.out.finish().then_some(Outcome::Exit(1))
+}
+
 fn run_inner(request: Request) -> Outcome {
     let module = match parser::parse_module(&request.source) {
         Ok(module) => module,
-        Err((line, message)) => return Outcome::Fallback(format!("line {line}: {message}")),
+        Err((line, message)) => {
+            return syntax_error(&request).unwrap_or_else(|| Outcome::Fallback(format!("line {line}: {message}")));
+        }
     };
     let warnings = lexer::take_warnings();
     let resolved = match resolve::resolve(&module) {
@@ -433,9 +452,9 @@ struct Program<'a> {
     marker: Option<String>,
 }
 
-/// Standard input has no source lines. A file also needs the failing expression's exact range.
+/// Standard input has no source lines. Other programs need the failing expression's exact range.
 fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut program: Program<'_>) -> bool {
-    if matches!(mode, Mode::File(_)) {
+    if !matches!(mode, Mode::Stdin) {
         program.marker = traceback::file_marker(program.source, exc);
     }
     let reproducible = (matches!(mode, Mode::Stdin) || program.marker.is_some())

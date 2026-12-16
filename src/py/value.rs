@@ -298,6 +298,7 @@ exc_kinds! {
     ShutilError => "shutil.Error", Some(ExcKind::OSError);
     SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
     CsvError => "_csv.Error", Some(ExcKind::Exception);
+    StructError => "struct.error", Some(ExcKind::Exception);
 }
 
 impl ExcKind {
@@ -364,7 +365,11 @@ impl ExcObj {
     /// Whether showing this exception takes more than its own class and plain values.
     pub fn holds_objects(&self) -> bool {
         use Value::{BigInt, Bool, Bytes, Float, Int, None, Str};
-        !self.args.borrow().iter().all(|v| matches!(v, None | Bool(_) | Int(_) | BigInt(_) | Float(_) | Str(_) | Bytes(_)))
+        !self
+            .args
+            .borrow()
+            .iter()
+            .all(|v| matches!(v, None | Bool(_) | Int(_) | BigInt(_) | Float(_) | Str(_) | Bytes(_)))
     }
 
     /// Whether this is the builtin exception `kind` with just this message.

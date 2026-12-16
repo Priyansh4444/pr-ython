@@ -64,8 +64,8 @@ pub(super) fn take_balanced(text: &str, open: char, close: char) -> Option<(&str
 }
 
 fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
-    let spec = text;
     const ALIGN: &[char] = &['<', '>', '=', '^'];
+    let spec = text;
     let mut chars = text.chars();
     let first = chars.next().unwrap_or(' ');
     let mut tail = chars.as_str();

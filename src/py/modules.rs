@@ -134,7 +134,7 @@ stdlib! { interp;
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
         lcm, factorial, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, isclose, comb, perm, prod, copysign,
-        degrees, radians, fsum,
+        degrees, radians, fsum, hypot, dist,
     ] {
         "pi" => Value::Float(std::f64::consts::PI),
         "e" => Value::Float(std::f64::consts::E),
@@ -189,13 +189,16 @@ stdlib! { interp;
     "base64" => [
         b64encode, b64decode, urlsafe_b64encode, urlsafe_b64decode, standard_b64encode, standard_b64decode, b16encode,
     ],
-    "hashlib" => [md5, sha1, sha256, sha512, new],
+    "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
     "__future__" => [] { "annotations" => Value::Builtin("__future__.feature"), },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff],
+    "struct" => [pack, unpack, unpack_from, iter_unpack, calcsize] {
+        "error" => Value::ExcType(ExcKind::StructError),
+    },
 }
 
 pub fn import(_interp: &Interp, name: &str) -> R<Value> {
@@ -251,11 +254,11 @@ fn stream(fd: u8) -> Value {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "bisect" => true,
+        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
-        "hashlib" => func != "new",
+        "hashlib" => !matches!(func, "new" | "file_digest"),
         "csv" => matches!(func, "reader" | "writer"),
         "random" => matches!(func, "random" | "getrandbits"),
         _ => false,
@@ -351,6 +354,7 @@ fn module_function(
         "difflib" => super::difflib::function(interp, func, args, kw),
         "heapq" => super::heapq::function(interp, func, &args, kw),
         "bisect" => super::bisect::function(interp, func, &args, kw),
+        "struct" => super::structs::function(interp, func, &args, kw),
         _ => unsupported(name),
     }
 }
@@ -699,6 +703,11 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
         "gcd" | "lcm" => math_gcd(name == "lcm", args),
         "comb" | "perm" => math_combinatorics(name, args),
         "log" | "log2" | "log10" | "pow" | "atan2" | "copysign" => math_binary(name, args),
+        "hypot" => {
+            let values = args.iter().map(|value| num(value).map(f64::abs)).collect::<R<_>>()?;
+            Ok(Value::new_float(super::norm::length(values)))
+        }
+        "dist" => math_dist(args),
         _ => {
             let [value] = exact_args(args, name)?;
             if name == "fsum" {
@@ -715,6 +724,7 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "floor" | "ceil" | "trunc" => {
             return match value {
                 Value::Int(_) | Value::BigInt(_) => Ok(value.clone()),
+                Value::Instance(_) => unsupported("__floor__ in math"),
                 Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
                 Value::Float(f) => float_to_int(match name {
                     "floor" => f.floor(),
@@ -774,6 +784,16 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "fabs" => x.abs(),
         _ => return unsupported(format!("math.{name}")),
     };
+    if result.is_nan() && !x.is_nan() {
+        let expected = match name {
+            "sin" | "cos" | "tan" => "a finite input",
+            "asin" | "acos" => "a number in range from -1 up to 1",
+            _ => return Err(Interp::exc_inexact(ExcKind::ValueError, "math domain error")),
+        };
+        let mut message = format!("expected {expected}, got ");
+        float_repr(x, &mut message);
+        return Err(Interp::exc(ExcKind::ValueError, message));
+    }
     checked(result, x.is_finite())
 }
 
@@ -825,6 +845,23 @@ fn math_binary(name: &str, args: &[Value]) -> R<Value> {
         _ => x.copysign(y),
     };
     checked(result, x.is_finite() && y.is_finite())
+}
+
+fn math_dist(args: &[Value]) -> R<Value> {
+    let [p, q] = args else {
+        return Err(Interp::exc(ExcKind::TypeError, format!("dist expected 2 arguments, got {}", args.len())));
+    };
+    let point = |value: &Value| match value {
+        Value::Tuple(items) => Ok(items.to_vec()),
+        Value::List(items) => Ok(items.borrow().clone()),
+        _ => unsupported("math.dist of this type"),
+    };
+    let (p, q) = (point(p)?, point(q)?);
+    if p.len() != q.len() {
+        return Err(Interp::exc(ExcKind::ValueError, "both points must have the same number of dimensions"));
+    }
+    let differences = p.iter().zip(&q).map(|(x, y)| Ok((num(x)? - num(y)?).abs())).collect::<R<_>>()?;
+    Ok(Value::new_float(super::norm::length(differences)))
 }
 
 fn math_gcd(lcm: bool, args: &[Value]) -> R<Value> {
@@ -1239,7 +1276,9 @@ fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -
         }
         return Ok(groups
             .into_iter()
-            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))]))
+            .map(|(key, group)| {
+                Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))])
+            })
             .collect());
     }
     let mut out: Vec<Value> = initial.into_iter().collect();
@@ -1682,6 +1721,24 @@ fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
 }
 
 fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if name == "file_digest" {
+        let [Value::Obj(file), digest] = args.as_slice() else { return unsupported("file_digest arguments") };
+        no_kw(&kw, name)?;
+        let name = match digest {
+            Value::Str(name) => name,
+            Value::Builtin(name) => {
+                return match name.strip_prefix("hashlib.") {
+                    Some(name) if name != "new" => hashlib_function(name, vec![super::fs::read_bytes(file)?], kw),
+                    _ => unsupported("file_digest arguments"),
+                };
+            }
+            _ => return unsupported("file_digest arguments"),
+        };
+        if !matches!(&**name, "md5" | "sha1" | "sha256" | "sha512") {
+            return unsupported(format!("hash algorithm {name}"));
+        }
+        return hashlib_function(name, vec![super::fs::read_bytes(file)?], kw);
+    }
     take_kw(&mut kw, "usedforsecurity");
     let mut args = args.into_iter();
     let lower;

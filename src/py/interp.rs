@@ -7,6 +7,7 @@ use super::ast::{
 };
 use super::attrs::AttrName;
 use super::classes::Attr;
+use super::generator::Generator;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::value::{
@@ -89,6 +90,8 @@ pub enum Flow {
     Break,
     Continue,
     Return(Value),
+    /// Only in a generator function, which goes on later.
+    Yield(Value),
 }
 
 pub struct Frame {
@@ -123,6 +126,8 @@ pub enum Iter {
     /// The position to go on from, and the dict as it was at the start.
     Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
+    /// A generator function's.
+    Function(Box<super::generator::Generator>),
     Zip(Vec<Value>, Sources),
     Enumerate(Value, i64),
     EnumerateOverflow(Value),
@@ -235,7 +240,7 @@ impl Iter {
             Self::Dict(.., ViewKind::Keys) => "dict_keyiterator",
             Self::Dict(.., ViewKind::Values) => "dict_valueiterator",
             Self::Dict(.., ViewKind::Items) => "dict_itemiterator",
-            Self::Gen(_) | Self::Walk(_) | Self::Running | Self::GenDone => "generator",
+            Self::Gen(_) | Self::Function(_) | Self::Walk(_) | Self::Running | Self::GenDone => "generator",
             Self::Zip(..) => "zip",
             Self::Enumerate(..) | Self::EnumerateOverflow(_) => "enumerate",
             Self::Map(..) | Self::Glob(_) => "map",
@@ -393,7 +398,7 @@ enum LoopSource {
 }
 
 /// An iterator private to an executing frame can keep its cursor on the stack.
-enum Cursor {
+pub(super) enum Cursor {
     Simple(Iter),
     Shared(Value),
     // A private, unobserved str.splitlines() result can be scanned by a reduction.
@@ -417,7 +422,7 @@ impl Cursor {
     }
 
     /// Assign the next item to `target`. Reports whether there was one.
-    fn bind(&mut self, interp: &mut Interp, target: &Expr, frame: &mut Frame) -> R<bool> {
+    pub(super) fn bind(&mut self, interp: &mut Interp, target: &Expr, frame: &mut Frame) -> R<bool> {
         if let Self::Shared(Value::Iter(iter)) = self
             && let Expr::Tuple(targets) | Expr::List(targets) = target
             && !targets.iter().any(|target| matches!(target, Expr::Starred(_)))
@@ -718,6 +723,8 @@ pub struct Interp {
     /// The empty tuple.
     no_items: Rc<[Value]>,
     pub handling: Vec<Rc<ExcObj>>,
+    /// What the iterator returned that ended last, for whoever asks right after that.
+    pub returned: Value,
     raised: Raised,
     pub argv: Value,
     /// `os.environ`, copied from the process environment on first use.
@@ -764,6 +771,7 @@ impl Interp {
             stack: Vec::new(),
             no_items: Rc::from([]),
             handling: Vec::new(),
+            returned: Value::None,
             raised: Raised::Within,
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
             environ: std::cell::OnceCell::new(),
@@ -1173,7 +1181,7 @@ impl Interp {
 
     /// Notes that an error leaves `stmt`.
     #[cold]
-    fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
+    pub(super) fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
         if let Ex::Py(exc) = &error {
             self.record(exc);
             if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
@@ -1427,7 +1435,7 @@ impl Interp {
     }
 
     /// Records where a new exception was raised and which one was being handled then.
-    fn record(&self, exc: &Rc<ExcObj>) {
+    pub(super) fn record(&self, exc: &Rc<ExcObj>) {
         if exc.traceback.borrow().is_empty() {
             exc.traceback.borrow_mut().clone_from(&self.stack);
         }
@@ -1440,7 +1448,7 @@ impl Interp {
     }
 
     /// Starts handling an exception in the current frame, where its traceback now begins.
-    fn handle(&mut self, exc: &Rc<ExcObj>) {
+    pub(super) fn handle(&mut self, exc: &Rc<ExcObj>) {
         let mut traceback = exc.traceback.borrow_mut();
         let outer = self.stack.len().saturating_sub(1).min(traceback.len());
         traceback.drain(..outer);
@@ -1457,12 +1465,12 @@ impl Interp {
         }
     }
 
-    fn line(&self) -> u32 {
+    pub(super) fn line(&self) -> u32 {
         self.stack.last().map_or(0, |(_, line)| *line)
     }
 
     /// The line the current frame runs.
-    fn set_line(&mut self, line: u32) {
+    pub(super) fn set_line(&mut self, line: u32) {
         if let Some(top) = self.stack.last_mut() {
             top.1 = line;
         }
@@ -1580,6 +1588,7 @@ impl Interp {
                     return Err(py_error(ExcKind::AssertionError, args, true));
                 }
             }
+            StmtKind::Yield { .. } => return unsupported("yield outside a generator"),
             StmtKind::Pass
             | StmtKind::Global(_)
             | StmtKind::Nonlocal(_)
@@ -1806,28 +1815,15 @@ impl Interp {
         let mut result = self.block(body, f);
         if let Err(Ex::Py(exc)) = &result {
             let exc = exc.clone();
-            for handler in handlers {
-                let matched = match &handler.kind {
-                    None => true,
-                    Some(kind) => {
-                        let kind = self.eval(kind, f)?;
-                        Self::exception_matches(&exc, &kind)?
-                    }
-                };
-                if !matched {
-                    continue;
-                }
-                if let Some(name) = &handler.name {
-                    self.store(name, Value::Exc(exc.clone()), f);
-                }
-                self.handle(&exc);
+            if let Some(at) = self.handler(handlers, &exc, f)?
+                && let Some(handler) = handlers.get(at)
+            {
                 let outcome = self.block(&handler.body, f);
                 self.handling.pop();
                 if let Some(name) = &handler.name {
                     self.store(name, Value::Undef, f);
                 }
                 result = outcome;
-                break;
             }
         } else if matches!(result, Ok(Flow::Normal)) {
             result = self.block(orelse, f);
@@ -1855,6 +1851,24 @@ impl Interp {
             }
             other => other,
         }
+    }
+
+    /// Finds the handler for an exception and starts handling it there.
+    pub(super) fn handler(&mut self, handlers: &[ExceptClause], exc: &Rc<ExcObj>, f: &mut Frame) -> R<Option<usize>> {
+        for (at, handler) in handlers.iter().enumerate() {
+            if let Some(kind) = &handler.kind {
+                let kind = self.eval(kind, f)?;
+                if !Self::exception_matches(exc, &kind)? {
+                    continue;
+                }
+            }
+            if let Some(name) = &handler.name {
+                self.store(name, Value::Exc(exc.clone()), f);
+            }
+            self.handle(exc);
+            return Ok(Some(at));
+        }
+        Ok(None)
     }
 
     fn exception_matches(exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
@@ -1906,7 +1920,12 @@ impl Interp {
             let cleaned = dir.cleanup();
             return if result.is_ok() { cleaned.and(result) } else { result };
         }
-        if let Value::Obj(obj) = &manager
+        Self::leave_file(&manager, result)
+    }
+
+    /// Closes a file after a `with` block that ended in `result`.
+    pub(super) fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
+        if let Value::Obj(obj) = manager
             && let Obj::File(file) = &**obj
         {
             let path = file.borrow().path.clone();
@@ -2088,6 +2107,10 @@ impl Interp {
             frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
         Self::fill_slots(&def.scope, &mut frame.slots);
+        if def.generator {
+            let frame = std::mem::replace(frame, Frame::empty());
+            return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));
+        }
         self.stack.push((def.label, 0));
         let result = self.block(&def.body, frame);
         self.stack.pop();
@@ -3613,7 +3636,7 @@ impl Interp {
 
     fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.stack.push(("<genexpr>", start));
-        let result = run(self);
+        let result = run(self).map_err(|error| self.escape(error));
         if let Err(Ex::Py(exc)) = &result {
             if exc.traceback.borrow().is_empty() {
                 exc.traceback.borrow_mut().clone_from(&self.stack);
@@ -3667,7 +3690,7 @@ impl Interp {
 
     /// Where a loop over `value` starts. It is the only one to refer to a new iterator, whose
     /// reference the caller gives up.
-    fn cursor(&mut self, value: Value) -> R<Cursor> {
+    pub(super) fn cursor(&mut self, value: Value) -> R<Cursor> {
         if matches!(value, Value::Iter(_)) {
             return Ok(Cursor::Shared(value));
         }
@@ -3765,7 +3788,7 @@ impl Interp {
             state
         } else {
             match state {
-                Iter::Gen(_) => Iter::GenDone,
+                Iter::Gen(_) | Iter::Function(_) => Iter::GenDone,
                 // These ask their sources again after the end or an error.
                 Iter::Zip(..)
                 | Iter::Enumerate(..)
@@ -3783,6 +3806,7 @@ impl Interp {
     fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
             Iter::Gen(g) => self.gen_next(g),
+            Iter::Function(generator) => self.resume(generator),
             Iter::Zip(iters, sources) => {
                 if iters.is_empty() {
                     return Ok(None);
@@ -3862,7 +3886,10 @@ impl Interp {
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
-                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => Ok(None),
+                Err(Ex::Py(e)) if e.kind == ExcKind::StopIteration => {
+                    self.returned = e.args.borrow().first().cloned().unwrap_or(Value::None);
+                    Ok(None)
+                }
                 Err(e) => Err(e),
             },
             _ => unsupported("iterator state"),
@@ -3946,16 +3973,23 @@ impl Interp {
     }
 
     pub fn key(value: Value) -> R<Key> {
+        if matches!(value, Value::Iter(_)) {
+            return unsupported("hashing an iterator");
+        }
         // CPython words this by context ("cannot use 'list' as a dict key ..."), so the
         // message is not reproduced.
-        Key::new(value).map_err(|t| Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{t}'")))
+        Key::new(value).map_err(Self::unhashable)
+    }
+
+    fn unhashable(kind: &str) -> Ex {
+        Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{kind}'"))
     }
 
     pub(super) fn key_ref(value: &Value) -> R<KeyRef<'_>> {
-        if is_hashable(value) {
-            Ok(KeyRef(value))
-        } else {
-            Err(Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{}'", value.type_name())))
+        match value {
+            Value::Iter(_) => unsupported("hashing an iterator"),
+            _ if is_hashable(value) => Ok(KeyRef(value)),
+            _ => Err(Self::unhashable(value.type_name())),
         }
     }
 
@@ -4000,10 +4034,9 @@ impl Interp {
         match value {
             Value::Str(s) => Ok(s.to_string()),
             Value::Exc(e) if !e.exact => unsupported("message of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() => match super::classes::to_str(self, value)? {
-                Some(text) => Ok(text),
-                None => self.exception_text(e),
-            },
+            Value::Exc(e) if e.class.is_some() => {
+                super::classes::to_str(self, value)?.map_or_else(|| self.exception_text(e), Ok)
+            }
             Value::Exc(e) => self.exception_text(e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
@@ -5316,7 +5349,11 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
         (Value::Float(x), Value::Float(y)) if !x.is_nan() && !y.is_nan() => unsupported("identity of floats"),
         (Value::Str(x), Value::Str(y)) if !Rc::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
         (Value::Bytes(x), Value::Bytes(y)) if x == y => {
-            if Rc::ptr_eq(x, y) || x.len() <= 1 { Ok(true) } else { unsupported("identity of equal bytes") }
+            if Rc::ptr_eq(x, y) || x.len() <= 1 {
+                Ok(true)
+            } else {
+                unsupported("identity of equal bytes")
+            }
         }
         (Value::Tuple(x), Value::Tuple(y)) if !Rc::ptr_eq(x, y) && !x.is_empty() => {
             if py_eq(a, b) {
@@ -5433,9 +5470,8 @@ fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {
 /// The error of `+` or `*` with a builtin sequence that cannot take the other operand.
 pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
     use Value::{Bytes, List, Str, Tuple};
-    let sequence = |value: &Value| {
-        matches!(value, Str(_) | List(_) | Tuple(_) | Bytes(_)) || super::deque::deque(value).is_some()
-    };
+    let sequence =
+        |value: &Value| matches!(value, Str(_) | List(_) | Tuple(_) | Bytes(_)) || super::deque::deque(value).is_some();
     let message = match (op, left, right) {
         (BinOp::Add, Bytes(_), other) => format!("can't concat {} to bytes", other.type_name()),
         (BinOp::Add, Str(_) | List(_) | Tuple(_), other) => {
