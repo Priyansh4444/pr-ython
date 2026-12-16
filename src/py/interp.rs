@@ -52,6 +52,12 @@ fn py_error(kind: ExcKind, args: Vec<Value>, exact: bool) -> Ex {
     Ex::Py(Rc::new(ExcObj::new(kind, args, exact)))
 }
 
+/// The system's description of an error, which differs between systems.
+fn strerror(code: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(code).to_string();
+    text.rsplit_once(" (os error").map(|(head, _)| head.to_string()).unwrap_or(text)
+}
+
 fn integer_overflow() -> Ex {
     Ex::Unsupported("integer overflow".into())
 }
@@ -880,8 +886,7 @@ impl Interp {
             libc::ETIMEDOUT => ExcKind::TimeoutError,
             _ => ExcKind::OSError,
         };
-        let text = std::io::Error::from_raw_os_error(code).to_string();
-        let strerror = text.rsplit_once(" (os error").map(|(head, _)| head.to_string()).unwrap_or(text);
+        let strerror = strerror(code);
         let mut message = format!("[Errno {code}] {strerror}");
         if !matches!(path, Value::None) {
             message.push_str(": ");
@@ -3521,7 +3526,8 @@ impl Interp {
                 }
                 let power = lhs.powf(rhs);
                 if power.is_infinite() && lhs.is_finite() && rhs.is_finite() {
-                    return Err(Self::exc(ExcKind::OverflowError, "(34, 'Numerical result out of range')"));
+                    let args = vec![Value::Int(i64::from(libc::ERANGE)), Value::string(strerror(libc::ERANGE))];
+                    return Err(py_error(ExcKind::OverflowError, args, true));
                 }
                 power
             }

@@ -23,7 +23,7 @@ print(repr(json.dumps({"x": {}, "y": [], "z": {(0,): 0}}, skipkeys=True, indent=
 print(repr(json.dumps({(1,): 2}, skipkeys=True)))
 
 # CalledProcessError: 3.15 formats a non-zero status with repr(cmd), a signal with str(cmd).
-for cmd, shell in ((["/bin/false", "x"], False), ("exit 3", True), (["/bin/sh", "-c", "exit 7"], False)):
+for cmd, shell in ((["/bin/sh", "-c", "exit 1", "x"], False), ("exit 3", True), (["/bin/sh", "-c", "exit 7"], False)):
     try:
         subprocess.run(cmd, shell=shell, check=True)
     except subprocess.CalledProcessError as e:
