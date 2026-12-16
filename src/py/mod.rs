@@ -43,6 +43,7 @@ mod native;
 mod norm;
 mod objects;
 mod parser;
+mod printable;
 mod process;
 mod random;
 mod re;

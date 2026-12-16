@@ -923,24 +923,9 @@ pub(super) fn write_float(f: f64, mut push: impl FnMut(&str)) {
     }
 }
 
-pub fn is_printable(c: char) -> bool {
-    if c.is_ascii() {
-        return (' '..='~').contains(&c);
-    }
-    let code = u32::from(c);
-    !(c.is_control()
-        || (c.is_whitespace())
-        || matches!(code,
-            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
-            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
-            | 0xE000..=0xF8FF | 0xF0000..=0x0010_FFFF | 0xD800..=0xDFFF | 0xFFFE | 0xFFFF
-            | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
-            | 0xE0001 | 0xE0020..=0xE007F))
-}
-
 pub fn str_repr(text: &str, out: &mut String) {
     let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
-    quoted_repr(text.chars(), quote, is_printable, out);
+    quoted_repr(text.chars(), quote, super::printable::is_printable, out);
 }
 
 pub fn bytes_repr(bytes: &[u8], out: &mut String) {
