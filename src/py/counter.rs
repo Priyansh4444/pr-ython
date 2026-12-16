@@ -115,7 +115,7 @@ pub fn inplace(op: BinOp, target: &RefCell<Dict>, source: &RefCell<Dict>) -> R<(
         }
         _ => return unsupported("Counter operator"),
     }
-    dict.map.retain(|_, value| matches!(value, Value::Int(count) if *count > 0) || matches!(value, Value::Bool(true)));
+    dict.map.retain(|value| matches!(value, Value::Int(count) if *count > 0) || matches!(value, Value::Bool(true)));
     Ok(())
 }
 

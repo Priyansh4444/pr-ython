@@ -9,7 +9,7 @@ use super::attrs::AttrName;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::value::{
-    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, StrKey, TypeKind, Value,
+    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TypeKind, Value,
     is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
@@ -96,7 +96,8 @@ pub enum Iter {
     Range(i64, i64, i64),
     Str(Rc<str>, usize),
     Bytes(Rc<[u8]>, usize),
-    Dict(Rc<RefCell<Dict>>, usize, usize, ViewKind),
+    /// The position to go on from, and the dict as it was at the start.
+    Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
     Zip(Vec<Value>, Sources),
     Enumerate(Value, i64),
@@ -164,16 +165,13 @@ impl Iter {
                 let mut items = Items::new();
                 return Some(self.next_items(&mut items)?.map(|more| more.then(|| Value::short_tuple(&mut items))));
             }
-            Self::Dict(dict, index, len, kind) => {
+            Self::Dict(dict, index, seen, kind) => {
                 let dict = dict.borrow();
-                if dict.map.len() != *len {
-                    *len = usize::MAX;
-                    return Some(Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration")));
+                if dict.map.seen() != *seen {
+                    return Some(dict_changed(&dict.map, seen));
                 }
-                let Some((key, value)) = dict.map.get_index(*index) else {
-                    return Some(Ok(None));
-                };
-                *index = index.saturating_add(1);
+                let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(None)) };
+                *index = next;
                 Some(if matches!(kind, ViewKind::Values) { value.clone() } else { key.0.clone() })
             }
             Self::Reversed(list, index) => {
@@ -219,7 +217,7 @@ impl Iter {
         match self {
             Self::List(list, index) => list.borrow().len().saturating_sub(*index),
             Self::Tuple(items, index) => items.len().saturating_sub(*index),
-            Self::Dict(_, index, len, _) => len.saturating_sub(*index),
+            Self::Dict(_, index, seen, _) => seen.len.saturating_sub(*index),
             Self::Range(start, end, step) => {
                 usize::try_from(range_len(*start, *end, *step).min(1_000_000)).unwrap_or_default()
             }
@@ -236,14 +234,13 @@ impl Iter {
             return None;
         }
         match self {
-            Self::Dict(dict, index, len, ViewKind::Items) => {
+            Self::Dict(dict, index, seen, ViewKind::Items) => {
                 let dict = dict.borrow();
-                if dict.map.len() != *len {
-                    *len = usize::MAX;
-                    return Some(Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration")));
+                if dict.map.seen() != *seen {
+                    return Some(dict_changed(&dict.map, seen));
                 }
-                let Some((key, value)) = dict.map.get_index(*index) else { return Some(Ok(false)) };
-                *index = index.saturating_add(1);
+                let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(false)) };
+                *index = next;
                 items.push(key.0.clone());
                 items.push(value.clone());
             }
@@ -2962,7 +2959,7 @@ impl Interp {
             }
             CompKind::Dict => {
                 let capacity = capacity.min(1 << 20);
-                let mut out = Map::with_capacity_and_hasher(capacity, super::value::KeyState::default());
+                let mut out = Map::with_capacity(capacity);
                 let value_expr =
                     comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
                 while let Some(key) = next(self, frame)? {
@@ -4075,7 +4072,7 @@ impl Interp {
             }
             Value::Dict(d) => {
                 let key = Self::key(index.clone())?;
-                if d.borrow_mut().map.shift_remove(&key).is_none() {
+                if d.borrow_mut().map.remove(&key).is_none() {
                     return Err(py_error(ExcKind::KeyError, vec![index.clone()], true));
                 }
                 Ok(())
@@ -4213,7 +4210,17 @@ fn not_iterable(value: &Value) -> bool {
 }
 
 fn dict_iter(dict: &Rc<RefCell<Dict>>, kind: ViewKind) -> Iter {
-    Iter::Dict(dict.clone(), 0, dict.borrow().map.len(), kind)
+    Iter::Dict(dict.clone(), 0, dict.borrow().map.seen(), kind)
+}
+
+/// The answer of an iterator over a dict that is no longer as it was `seen`. With other entries
+/// in place of removed ones, `CPython` goes on where its table happens to have them.
+fn dict_changed<T>(map: &Map, seen: &mut Seen) -> R<T> {
+    if map.len() == seen.len {
+        return unsupported("dictionary keys changed during iteration");
+    }
+    *seen = Seen::NEVER;
+    Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"))
 }
 
 const fn scalar_key(value: &Value) -> bool {

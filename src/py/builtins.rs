@@ -1568,10 +1568,10 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
         other => {
             for item in interp.collect_values(other)? {
                 let key = Interp::key(item)?;
-                let mut dict = d.borrow_mut();
-                let entry = dict.map.entry(key).or_insert(Value::Int(0));
-                let current = as_int(entry);
-                *entry = Value::Int(current.checked_add(sign).ok_or_else(integer_overflow)?);
+                d.borrow_mut().map.update(key, Value::Int(0), |count| {
+                    *count = Value::Int(as_int(count).checked_add(sign).ok_or_else(integer_overflow)?);
+                    Ok(())
+                })?;
             }
         }
     }
@@ -2060,18 +2060,11 @@ fn dict_method(
             let key = Interp::key(value.clone())?;
             let default = tail.first();
             match name {
-                "setdefault" => Ok(dict
-                    .borrow_mut()
-                    .map
-                    .entry(key)
-                    .or_insert_with(|| default.cloned().unwrap_or(Value::None))
-                    .clone()),
-                _ => dict
-                    .borrow_mut()
-                    .map
-                    .shift_remove(&key)
-                    .or_else(|| default.cloned())
-                    .ok_or_else(|| missing_key(value)),
+                "setdefault" => {
+                    let default = default.cloned().unwrap_or(Value::None);
+                    Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()))
+                }
+                _ => dict.borrow_mut().map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| missing_key(value)),
             }
         }
         "keys" | "values" | "items" => {
@@ -2168,7 +2161,7 @@ fn set_method(
             let mut set = set.borrow_mut();
             if name == "add" {
                 set.insert(key);
-            } else if !set.untracked_mut().shift_remove(&key) && name == "remove" {
+            } else if !set.untracked_mut().swap_remove(&key) && name == "remove" {
                 return Err(missing_key(value));
             }
         }

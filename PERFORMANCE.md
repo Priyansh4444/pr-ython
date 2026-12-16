@@ -127,6 +127,20 @@ Loops over the characters of a string and loops that call `len` on their items
 still run in the interpreter and take about twice as long as in CPython. A range
 loop around a nested loop of three iterations got 9% slower.
 
+## Removing from dicts and sets
+
+A removed dict entry now leaves a hole, and the table closes its holes once they
+outnumber the entries, as in CPython. Before, every later entry moved up, so
+emptying a large dict or set took quadratic time. For 60,000 entries, in ms:
+
+| Operation | CPython 3.15.3 | Before | After |
+| --- | ---: | ---: | ---: |
+| `del d[i]` for every other key | 3.1 | 2,619 | 7.1 |
+| `d.pop(key)` for all, oldest first | 17.7 | 10,096 | 54.7 |
+| `s.discard(i)` for all | 6.3 | 4,022 | 22.8 |
+
+The last column is from a development build without link-time optimization.
+
 ## Standard streams
 
 Output now follows CPython's own buffering: 8 KB of text over a buffer of

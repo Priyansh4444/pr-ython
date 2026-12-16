@@ -3,7 +3,7 @@
 use super::ast::FuncDef;
 use super::attrs::{AttrMap, Found};
 use super::library::Trace;
-use indexmap::{Equivalent, IndexMap};
+use indexmap::Equivalent;
 use num_traits::ToPrimitive;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -13,9 +13,10 @@ use std::path::Path;
 use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
-pub type Map = IndexMap<Key, Value, KeyState>;
 mod key_hash;
+mod map;
 pub use key_hash::KeyState;
+pub use map::{Map, Seen};
 mod set_order;
 pub use set_order::KeySet;
 

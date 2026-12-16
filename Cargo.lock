@@ -517,6 +517,7 @@ dependencies = [
  "fancy-regex",
  "fast-float2",
  "foldhash",
+ "hashbrown 0.17.2",
  "indexmap",
  "itoa",
  "libc",

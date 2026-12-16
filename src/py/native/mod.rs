@@ -9,7 +9,7 @@ mod emit;
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
-use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Value, range_len};
+use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{Body, FIELDS, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
 use cranelift_codegen::Context;
@@ -124,6 +124,10 @@ pub struct Ctx {
     promoted: bool,
     /// The region's sequences, held so their storage outlives every native access.
     held: SmallVec<[Value; 2]>,
+    /// The dicts among those that loops go over, as they were when the loops began.
+    seen: SmallVec<[Option<Seen>; 2]>,
+    /// One of them has other entries in place of removed ones.
+    reordered: bool,
     /// Native function frames unwound by an error, innermost first.
     frames: Vec<(Rc<str>, u32)>,
     /// The error is in a statement that spans several lines.
@@ -184,7 +188,7 @@ impl Made {
             (CompKind::List, Expr::Tuple(parts)) => Self::Tuples(Vec::with_capacity(len), parts.len()),
             (CompKind::List, _) => Self::Items(Vec::with_capacity(len)),
             (CompKind::Set, _) => Self::Set(KeySet::default()),
-            (CompKind::Dict, _) => Self::Dict(Map::with_capacity_and_hasher(len, super::value::KeyState::default())),
+            (CompKind::Dict, _) => Self::Dict(Map::with_capacity(len)),
             (CompKind::Gen, _) => Self::Nothing,
         }
     }
@@ -236,6 +240,8 @@ impl Ctx {
             error: None,
             promoted: false,
             held: SmallVec::new(),
+            seen: SmallVec::new(),
+            reordered: false,
             frames: Vec::new(),
             unclear: false,
         }
@@ -281,7 +287,7 @@ impl Ctx {
 /// variants apart, and a `bool`, `int` or `float` payload at offset 8. Compiled code reads and
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
-    use super::super::value::{Key, KeyState, Map, Value};
+    use super::super::value::{Key, Map, Value};
 
     pub const SIZE: i64 = 24;
     pub const PAYLOAD: i32 = 8;
@@ -293,9 +299,9 @@ pub mod layout {
 
     /// The size of a dict's entries, and where in them the key and the value are.
     pub fn dict() -> Option<[i32; 3]> {
-        let mut map = Map::with_capacity_and_hasher(2, KeyState::default());
+        let mut map = Map::with_capacity(2);
         map.extend([Value::Int(0), Value::Int(1)].map(|key| (Key(key), Value::None)));
-        let start = std::ptr::from_ref(map.as_slice()).cast::<u8>().addr();
+        let start = std::ptr::from_ref(map.dense()?).cast::<u8>().addr();
         let ((first, value), (second, _)) = (map.get_index(0)?, map.get_index(1)?);
         let [size, key, value] = [(&second.0, std::ptr::from_ref(&first.0).addr()), (&first.0, start), (value, start)]
             .map(|(to, from)| std::ptr::from_ref(to).addr().checked_sub(from).and_then(|n| i32::try_from(n).ok()));
@@ -678,7 +684,7 @@ fn remaining(iter: &Iter) -> usize {
         Iter::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
         Iter::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
         Iter::Tuple(items, at) => items.len().saturating_sub(*at),
-        Iter::Dict(_, at, len, _) => len.saturating_sub(*at),
+        Iter::Dict(_, at, seen, _) => seen.len.saturating_sub(*at),
         Iter::Enumerate(iter, _) => inner(iter),
         Iter::Zip(iters, _) => iters.iter().map(inner).min().unwrap_or(0),
         _ => 0,
@@ -703,8 +709,8 @@ fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Valu
             state.push(word(*at));
             held.push(Value::Tuple(Rc::clone(items)));
         }
-        Iter::Dict(dict, at, len, _) => {
-            state.extend([word(*at), word(*len)]);
+        Iter::Dict(dict, at, seen, _) => {
+            state.extend([word(*at), word(seen.len)]);
             held.push(Value::Dict(Rc::clone(dict)));
         }
         Iter::Enumerate(iter, count) => {
@@ -1137,7 +1143,7 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
         5 => Interp::exc(ExcKind::ValueError, "min() iterable argument is empty"),
         6 => Interp::exc(ExcKind::ValueError, "max() iterable argument is empty"),
         7 => Interp::exc(ExcKind::IndexError, "tuple index out of range"),
-        8 => Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"),
+        8 if !ctx.reordered => Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"),
         _ => Ex::Unsupported("native sequence changed".into()),
     };
     ctx.set_error(error)
@@ -1285,7 +1291,8 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     // SAFETY: `vars` holds the variable pairs, then three words per slot.
     let out = unsafe { std::slice::from_raw_parts_mut(vars.add(base), region.slots.saturating_mul(3)) };
     let (out, _) = out.as_chunks_mut::<3>();
-    for (held, slot) in ctx.held.iter().zip(out) {
+    ctx.seen.resize(ctx.held.len(), None);
+    for (i, ((held, slot), seen)) in ctx.held.iter().zip(out).zip(&mut ctx.seen).enumerate() {
         let [cell, data, len] = match held {
             Value::List(items) => items
                 .try_borrow_mut()
@@ -1295,8 +1302,13 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
                 [items.as_ptr().expose_provenance(), items.as_ptr().expose_provenance(), items.len()]
             }
             Value::Dict(dict) => dict.try_borrow().map_or([0; 3], |entries| {
-                let data = std::ptr::from_ref(entries.map.as_slice()).cast::<u8>().expose_provenance();
-                [expose(&**dict), data, entries.map.len()]
+                let now = entries.map.seen();
+                let before = *seen.get_or_insert(now);
+                // A named dict is not gone over in its own slot while anything changes.
+                let moved = i >= region.seqs.len() && now.removed_since(before);
+                ctx.reordered |= moved && now.len == before.len;
+                let Some(all) = entries.map.dense().filter(|_| !moved) else { return [0; 3] };
+                [expose(&**dict), std::ptr::from_ref(all).cast::<u8>().expose_provenance(), all.len()]
             }),
             _ => [0; 3],
         };
@@ -1316,6 +1328,9 @@ extern "C" fn h_hold(ctx: *mut Ctx, slot: i64, seq: i64) -> i64 {
         _ => Value::None,
     };
     let Some(held) = ctx.held.get_mut(slot) else { return ctx.set_error(changed()) };
+    if let Some(seen) = ctx.seen.get_mut(slot) {
+        *seen = None;
+    }
     *held = list;
     0
 }

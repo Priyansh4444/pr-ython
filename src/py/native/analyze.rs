@@ -104,7 +104,11 @@ impl Seq {
             }
             Value::Str(s) if s.is_ascii() => Some(Self::Str),
             Value::Dict(dict) => {
-                let ends = |map: &Map| Some([map.first()?, map.last()?].map(|(k, v)| (Elem::of(&k.0), Elem::of(v))));
+                let ends = |map: &Map| {
+                    let entries = map.dense()?;
+                    let [first, last] = [entries.first()?.live()?, entries.last()?.live()?];
+                    Some([first, last].map(|(k, v)| (Elem::of(&k.0), Elem::of(v))))
+                };
                 let [first, last] = ends(&dict.try_borrow().ok()?.map)?;
                 (first == last).then_some(Self::Dict(first.0, first.1))
             }
@@ -149,13 +153,13 @@ impl Shape {
                 item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items)
             }
             Iter::Tuple(items, at) => item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items),
-            Iter::Dict(dict, at, len, kind) => {
+            Iter::Dict(dict, at, seen, kind) => {
                 let dict = dict.try_borrow().ok()?;
                 let (first, last) = (dict.map.get_index(*at)?, dict.map.last()?);
                 let keys = |target| item_of(target, (&first.0.0, &last.0.0));
                 let values = |target| item_of(target, (first.1, last.1));
                 let item = match kind {
-                    _ if dict.map.len() != *len => return None,
+                    _ if dict.map.seen() != *seen || dict.map.dense().is_none() => return None,
                     ViewKind::Keys => keys(target)?,
                     ViewKind::Values => values(target)?,
                     ViewKind::Items => {

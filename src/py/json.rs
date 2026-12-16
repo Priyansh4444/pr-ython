@@ -611,6 +611,10 @@ impl Encoder<'_> {
 
     /// Writes the entries of `map`; returns whether any were written.
     fn object(&mut self, map: &Map, level: usize) -> R<bool> {
+        if map.dense().is_none() {
+            // Positions must count entries only.
+            return self.object(&map.clone(), level);
+        }
         let strings = || {
             map.iter().filter_map(|(key, value)| match &key.0 {
                 Value::Str(text) => Some((Some(text.as_ref()), value)),
