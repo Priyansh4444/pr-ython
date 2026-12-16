@@ -222,6 +222,12 @@ pub enum DictKind {
     Ordered,
 }
 
+impl DictKind {
+    pub const fn is_ordered(&self) -> bool {
+        matches!(self, Self::Ordered)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Dict {
     pub map: Map,
@@ -353,6 +359,19 @@ impl ExcObj {
             || self.kind.display_name().to_string(),
             |class| class.qualname.as_ref().unwrap_or(&class.name).to_string(),
         )
+    }
+
+    /// Whether showing this exception takes more than its own class and plain values.
+    pub fn holds_objects(&self) -> bool {
+        use Value::{BigInt, Bool, Bytes, Float, Int, None, Str};
+        !self.args.borrow().iter().all(|v| matches!(v, None | Bool(_) | Int(_) | BigInt(_) | Float(_) | Str(_) | Bytes(_)))
+    }
+
+    /// Whether this is the builtin exception `kind` with just this message.
+    pub fn is_message(&self, kind: ExcKind, message: &str) -> bool {
+        self.kind == kind
+            && self.class.is_none()
+            && matches!(self.args.borrow().as_slice(), [Value::Str(text)] if **text == *message)
     }
 
     pub fn user_attr(&self, name: &str) -> Option<Value> {
@@ -487,10 +506,32 @@ impl Value {
             Self::Module(_) => "module",
             Self::Type(_) | Self::ExcType(_) | Self::Class(_) => "type",
             Self::Exc(e) => e.short_name(),
-            Self::Iter(_) => "iterator",
+            // One that cannot be borrowed is running.
+            Self::Iter(iter) => iter.try_borrow().map_or("generator", |iter| iter.type_name()),
             Self::Instance(i) => i.class.type_name,
             Self::Obj(o) => o.type_name(),
             Self::Cell(_) | Self::Undef => "<internal>",
+        }
+    }
+
+    /// `type(x).__name__`.
+    pub fn short_type_name(&self) -> &'static str {
+        let name = self.type_name();
+        name.rsplit('.').next().unwrap_or(name)
+    }
+
+    /// The type's name with its module, for the messages that say it of classes written in Python.
+    pub fn full_type_name(&self) -> &'static str {
+        match self.type_name() {
+            "Counter" => "collections.Counter",
+            "PosixPath" => "pathlib.PosixPath",
+            "CompletedProcess" => "subprocess.CompletedProcess",
+            "DictReader" => "csv.DictReader",
+            "DictWriter" => "csv.DictWriter",
+            "Random" => "random.Random",
+            "TemporaryDirectory" => "tempfile.TemporaryDirectory",
+            "Field" => "dataclasses.Field",
+            name => name,
         }
     }
 

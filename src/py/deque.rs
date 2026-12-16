@@ -129,6 +129,10 @@ impl Cursor {
         Ok(item.cloned())
     }
 
+    pub const fn type_name(&self) -> &'static str {
+        if self.backwards { "collections._deque_reverse_iterator" } else { "collections._deque_iterator" }
+    }
+
     pub fn remaining(&self) -> usize {
         self.passed.abs_diff(of(&self.deque).map_or(self.passed, |deque| deque.borrow().items.len()))
     }
@@ -197,7 +201,9 @@ fn extend(interp: &mut Interp, target: &RefCell<Deque>, items: &Value, side: Sid
 /// `a + b` and the operators `CPython` is left to answer.
 pub fn binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
     let (BinOp::Add, Some(first), Some(_)) = (op, deque(left), deque(right)) else {
-        return unsupported("deque operator");
+        let repeats = |value: &Value| matches!(value, Value::Int(_) | Value::Bool(_) | Value::BigInt(_));
+        let error = super::interp::sequence_error(op, left, right).filter(|_| !repeats(left) && !repeats(right));
+        return error.map_or_else(|| unsupported("deque operator"), Err);
     };
     let sum = RefCell::new(first.borrow().clone());
     extend(interp, &sum, right, Side::Right)?;

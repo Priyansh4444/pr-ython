@@ -304,7 +304,7 @@ fn module_function(
             _ => unsupported(name),
         },
         "os" => super::fs::os_function(interp, func, args, kw),
-        "os.path" => super::fs::os_path_function(interp, func, args, kw),
+        "os.path" => super::fs::os_path_function(func, args, kw),
         "json" => match func {
             "loads" => super::json::loads(args, kw),
             "dumps" => super::json::dumps(interp, args, kw),
@@ -570,7 +570,10 @@ fn glob_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         "glob" | "iglob" => {
             let results = super::fs::glob_glob(args, kw)?;
             let values: Vec<Value> = results.into_iter().map(Value::string).collect();
-            Ok(if name == "glob" { Value::list(values) } else { Interp::make_iter(Iter::Values(values.into_iter())) })
+            Ok(match name {
+                "glob" => Value::list(values),
+                _ => Interp::make_iter(Iter::Values(values.into_iter(), "generator")),
+            })
         }
         "escape" | "has_magic" => {
             if name == "escape" {
@@ -651,6 +654,8 @@ fn num(v: &Value) -> R<f64> {
         Value::Int(i) => Ok(i.as_()),
         Value::Bool(b) => Ok(f64::from(u8::from(*b))),
         Value::Float(f) => Ok(*f),
+        Value::BigInt(n) => super::bigint::to_float(n),
+        Value::Instance(_) => unsupported("__float__ on an instance"),
         other => Err(Interp::exc(ExcKind::TypeError, format!("must be real number, not {}", other.type_name()))),
     }
 }
@@ -709,7 +714,7 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
     match name {
         "floor" | "ceil" | "trunc" => {
             return match value {
-                Value::Int(i) => Ok(Value::Int(*i)),
+                Value::Int(_) | Value::BigInt(_) => Ok(value.clone()),
                 Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
                 Value::Float(f) => float_to_int(match name {
                     "floor" => f.floor(),
@@ -787,7 +792,11 @@ fn math_binary(name: &str, args: &[Value]) -> R<Value> {
     arity(args, if log { 1 } else { 2 }, if matches!(name, "log2" | "log10") { 1 } else { 2 }, name)?;
     let value = arg(args, 0)?;
     if log {
-        if matches!(value, Value::Int(i) if i.unsigned_abs() > 1 << 53) {
+        let large = |value: &Value| match value {
+            Value::Int(i) => i.unsigned_abs() > 1 << 53,
+            value => matches!(value, Value::BigInt(_)),
+        };
+        if args.iter().any(large) {
             return unsupported("log of a large integer");
         }
         let positive = |value| {
@@ -1092,7 +1101,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
         _ => return unsupported(format!("itertools.{name}")),
     };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter())))
+    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).unwrap_or_default())))
 }
 
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
@@ -1230,7 +1239,7 @@ fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -
         }
         return Ok(groups
             .into_iter()
-            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter()))]))
+            .map(|(key, group)| Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))]))
             .collect());
     }
     let mut out: Vec<Value> = initial.into_iter().collect();
@@ -1308,7 +1317,10 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             no_kw(&kw, name)?;
             arity(&args, 2, 3, name)?;
             let func = arg(&args, 0)?;
-            let iter = interp.iter_value(arg(&args, 1)?)?;
+            let source = arg(&args, 1)?;
+            let iter = interp.iter_value(source).map_err(|error| {
+                super::strings::not_iterable_as(error, source, "reduce() arg 2 must support iteration")
+            })?;
             let mut acc = if let Some(initial) = args.get(2) {
                 initial.clone()
             } else {
@@ -1473,6 +1485,17 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
     }
 }
 
+/// Whether a copy of this value is the value itself.
+fn atomic(value: &Value) -> bool {
+    match value {
+        Value::Iter(_) | Value::Instance(_) | Value::Exc(_) | Value::Module(_) | Value::Method(_) | Value::Bound(_) => {
+            false
+        }
+        Value::Obj(object) => matches!(&**object, Obj::Path(_) | Obj::Pattern(_)),
+        _ => true,
+    }
+}
+
 fn shallow_copy(v: &Value) -> R<Value> {
     Ok(match v {
         Value::List(l) => Value::list(l.borrow().clone()),
@@ -1482,10 +1505,8 @@ fn shallow_copy(v: &Value) -> R<Value> {
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
-        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
-            return unsupported("copying library objects");
-        }
-        _ => v.clone(),
+        _ if atomic(v) => v.clone(),
+        _ => return unsupported("copying this object"),
     })
 }
 
@@ -1499,10 +1520,8 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::Set(s) => Rc::as_ptr(s).cast(),
         Value::Tuple(t) => Rc::as_ptr(t).cast(),
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => Rc::as_ptr(o).cast(),
-        Value::Obj(o) if !matches!(&**o, Obj::Path(_) | Obj::Pattern(_)) => {
-            return unsupported("deep-copying library objects");
-        }
-        _ => return Ok(v.clone()),
+        _ if atomic(v) => return Ok(v.clone()),
+        _ => return unsupported("deep-copying this object"),
     };
     if let Some(done) = memo.get(&id) {
         return Ok(done.clone());
