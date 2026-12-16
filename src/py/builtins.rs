@@ -22,6 +22,8 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 fn exception_kind(name: &str) -> Option<ExcKind> {
+    // Their old names.
+    let name = if matches!(name, "IOError" | "EnvironmentError") { "OSError" } else { name };
     let kind = ExcKind::from_name(name)?;
     (!kind.name().contains('.')).then_some(kind)
 }

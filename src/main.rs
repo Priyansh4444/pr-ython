@@ -130,7 +130,7 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
     let interpreter = Interpreter { launcher: &launcher, alias };
     match args {
         [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
-        [flag, paths @ ..] if flag == "--check" => return check_files(paths),
+        [flag, paths @ ..] if flag == "--check" => return check_files(&interpreter, paths),
         [flag, rest @ ..] if flag == "--native" => return run_native_strict(&interpreter, rest),
         [flag, rest @ ..] if flag == "--warm" => return warm::command(rest),
         _ => {}
@@ -309,7 +309,8 @@ fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> u8 {
 }
 
 /// Parse and statically check scripts without executing them.
-fn check_files(paths: &[OsString]) -> u8 {
+fn check_files(interpreter: &Interpreter<'_>, paths: &[OsString]) -> u8 {
+    let cpython = reference(interpreter).map(|(path, _)| path);
     let mut native = 0usize;
     for path in paths {
         let path = Path::new(path);
@@ -323,7 +324,7 @@ fn check_files(paths: &[OsString]) -> u8 {
                     optimize: false,
                     check_only: true,
                     strict: false,
-                    cpython: None,
+                    cpython: cpython.clone(),
                 };
                 match py::run(request) {
                     py::Outcome::Exit(_) => {

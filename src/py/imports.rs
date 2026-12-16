@@ -297,6 +297,9 @@ impl Interp {
             library,
         });
         if library {
+            for import in &resolved.imports {
+                self.unshadowed(&import.module)?;
+            }
             // What a library module needs beyond what pr-ython has is found when it is used.
             features.has_classes = true;
         } else {
@@ -494,6 +497,12 @@ impl Interp {
             }
             error @ Ex::Unsupported(_) => error,
         })
+    }
+
+    /// `sys.executable`: the interpreter that would run the program otherwise.
+    pub fn executable(&self) -> R<Value> {
+        let path = self.imports.cpython.as_deref().and_then(Path::to_str).filter(|path| path.starts_with('/'));
+        path.map_or_else(|| unsupported("sys.executable"), |path| Ok(Value::str(path)))
     }
 
     /// `sys.path`, where the program only adds to it or looks for an entry.

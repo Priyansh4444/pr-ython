@@ -69,6 +69,7 @@ stdlib! { interp;
         "stderr" => stream(2),
         "platform" => Value::str(if cfg!(target_os = "macos") { "darwin" } else { "linux" }),
         "byteorder" => Value::str("little"),
+        "executable" => interp.executable()?,
         "maxsize" => Value::Int(i64::MAX),
     },
     "os" => [
@@ -204,7 +205,10 @@ stdlib! { interp;
     ],
     "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
-    "__future__" => [] { "annotations" => Value::Builtin(&"__future__.feature"), },
+    "__future__" => [] {
+        "absolute_import" | "annotations" | "division" | "generator_stop" | "generators" | "nested_scopes"
+            | "print_function" | "unicode_literals" | "with_statement" => Value::Builtin(&"__future__.feature"),
+    },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
