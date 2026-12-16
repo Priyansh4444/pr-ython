@@ -498,10 +498,10 @@ fn format_exception(
         let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library));
         out.push_str(&below.unwrap_or_default());
     }
-    let message = if exc.class.is_some() {
-        interp.str_value(&Value::Exc(exc.clone())).unwrap_or_else(|_| "<exception str() failed>".to_string())
-    } else {
-        exc.text()
+    let message = match interp.str_value(&Value::Exc(exc.clone())) {
+        Ok(message) => message,
+        Err(Ex::Unsupported(_)) if exc.class.is_none() => exc.text(),
+        Err(_) => "<exception str() failed>".to_string(),
     };
     let name = exc.display_name();
     if message.is_empty() {

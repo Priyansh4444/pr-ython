@@ -53,7 +53,8 @@ pub(super) fn take_balanced(text: &str, open: char, close: char) -> Option<(&str
     None
 }
 
-fn parse_spec(mut text: &str) -> R<Spec> {
+fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
+    let spec = text;
     const ALIGN: &[char] = &['<', '>', '=', '^'];
     let mut chars = text.chars();
     let first = chars.next().unwrap_or(' ');
@@ -83,7 +84,8 @@ fn parse_spec(mut text: &str) -> R<Spec> {
     let mut chars = text.chars();
     let ty = chars.next();
     if !chars.as_str().is_empty() {
-        return Err(Interp::exc(ExcKind::ValueError, "Invalid format specifier"));
+        let message = format!("Invalid format specifier '{spec}' for object of type '{name}'");
+        return Err(Interp::exc(ExcKind::ValueError, message));
     }
     let (fill, align) = if zero && align.is_none() { ('0', Some('=')) } else { (fill, align) };
     Ok(Spec { fill, align, sign, alt, zero, width, grouping, precision, ty })
@@ -93,7 +95,19 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     if spec.is_empty() {
         return interp.str_value(value);
     }
-    let s = parse_spec(spec)?;
+    if !matches!(value, Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::BigInt(_) | Value::Float(_)) {
+        return match value {
+            Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Builtin(_) | Value::Type(_) => {
+                unsupported(format!("format spec for {}", value.type_name()))
+            }
+            _ => {
+                let name = value.type_name();
+                let name = name.rsplit('.').next().unwrap_or(name);
+                Err(Interp::type_error(format!("unsupported format string passed to {name}.__format__")))
+            }
+        };
+    }
+    let s = parse_spec(spec, value.type_name())?;
     match value {
         Value::Str(text) => format_str(text, &s),
         Value::Int(_) | Value::Bool(_) => match s.ty {
@@ -102,12 +116,6 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
             _ => format_int(as_int(value), &s),
         },
         Value::Float(f) => format_float(*f, &s),
-        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => {
-            Err(Interp::type_error(format!("unsupported format string passed to {}.__format__", value.type_name())))
-        }
-        Value::Obj(o) if matches!(&**o, super::objects::Obj::Path(_)) => {
-            Err(Interp::type_error("unsupported format string passed to PosixPath.__format__"))
-        }
         _ => unsupported(format!("format spec for {}", value.type_name())),
     }
 }
@@ -297,6 +305,9 @@ fn float_body(x: f64, s: &Spec) -> R<String> {
             Some(t) => return Err(format_code(t, "float")),
         }
     } else {
+        if let Some(code) = s.ty.filter(|code| !"eEfFgGn%".contains(*code)) {
+            return Err(format_code(code, "float"));
+        }
         String::from(match (x.is_nan(), upper) {
             (true, true) => "NAN",
             (true, false) => "nan",
@@ -369,6 +380,14 @@ fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec
     })
 }
 
+/// The error for an argument that does not go with a conversion such as `%d`.
+fn percent_argument(ty: char, wanted: &str, value: &Value) -> Ex {
+    match value {
+        Value::BigInt(_) | Value::Instance(_) => Ex::Unsupported(format!("%{ty} of {}", value.type_name())),
+        _ => Interp::type_error(format!("format argument: %{ty} requires {wanted}, not {}", value.type_name())),
+    }
+}
+
 fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
     let (digits, negative) = match value {
         Value::Int(_) | Value::Bool(_) => {
@@ -376,12 +395,14 @@ fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
             (n.unsigned_abs().to_string(), n < 0)
         }
         Value::Float(f) if f.abs() < 9.2e18 => (fixed(f.abs().trunc(), 0), *f <= -1.0),
-        other => {
-            return Err(Interp::type_error(format!(
-                "%{ty} format: a real number is required, not {}",
-                other.type_name()
-            )));
+        Value::Float(f) if f.is_finite() => return unsupported("%d of a large float"),
+        Value::Float(f) if f.is_nan() => {
+            return Err(Interp::exc(ExcKind::ValueError, "cannot convert float NaN to integer"));
         }
+        Value::Float(_) => {
+            return Err(Interp::exc(ExcKind::OverflowError, "cannot convert float infinity to integer"));
+        }
+        other => return Err(percent_argument(ty, "a real number", other)),
     };
     let precision = spec.precision.unwrap_or(0);
     let sign = sign_text(negative, spec.sign);
@@ -411,16 +432,13 @@ fn percent_value(
         'd' | 'i' | 'u' => percent_decimal(value, ty, spec),
         'x' | 'X' | 'o' => {
             let Value::Int(n) = value else {
-                return Err(Interp::type_error(format!(
-                    "%{ty} format: an integer is required, not {}",
-                    value.type_name()
-                )));
+                return Err(percent_argument(ty, "an integer", value));
             };
             format_int(*n, &Spec { precision: None, ..*spec })
         }
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
             if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
-                return Err(Interp::type_error(format!("must be real number, not {}", value.type_name())));
+                return Err(percent_argument(ty, "a real number", value));
             }
             format_float(as_float(value)?, spec)
         }

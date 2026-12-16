@@ -87,6 +87,17 @@ fn join_paths(mut path: String, args: Vec<Value>) -> R<Value> {
 
 pub fn path_new(args: Vec<Value>, kw: Kw) -> R<Value> {
     reject_kw(kw, "Path")?;
+    let is_path = |value: &Value| matches!(value, Value::Obj(object) if matches!(**object, Obj::Path(_)));
+    if let Some(value) = args.iter().find(|value| !matches!(value, Value::Str(_)) && !is_path(value)) {
+        if let Value::Instance(_) = value {
+            return unsupported("a path from an instance");
+        }
+        let given = value.type_name();
+        return Err(Interp::type_error(format!(
+            "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'",
+            given.rsplit('.').next().unwrap_or(given)
+        )));
+    }
     join_paths(String::new(), args)
 }
 
@@ -309,7 +320,7 @@ pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<St
         match errors {
             Some("replace") => String::from_utf8_lossy(&data).into_owned(),
             Some("ignore") => data.utf8_chunks().map(|chunk| chunk.valid()).collect(),
-            _ => return super::builtins::decode_bytes(&data, None, None).and_then(|_| unsupported("decode")),
+            _ => return super::builtins::decode_bytes(&data, None, None, "decode").and_then(|_| unsupported("decode")),
         }
     };
     if !translate || memchr::memchr(b'\r', text.as_bytes()).is_none() {

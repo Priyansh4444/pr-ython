@@ -201,7 +201,13 @@ fn extend(interp: &mut Interp, target: &RefCell<Deque>, items: &Value, side: Sid
 /// `a + b` and the operators `CPython` is left to answer.
 pub fn binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
     let (BinOp::Add, Some(first), Some(_)) = (op, deque(left), deque(right)) else {
-        return unsupported("deque operator");
+        let other = right.type_name();
+        return match (op, deque(left)) {
+            (BinOp::Add, Some(_)) => {
+                Err(Interp::type_error(format!("can only concatenate deque (not \"{other}\") to deque")))
+            }
+            _ => unsupported("deque operator"),
+        };
     };
     let sum = RefCell::new(first.borrow().clone());
     extend(interp, &sum, right, Side::Right)?;

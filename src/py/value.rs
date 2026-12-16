@@ -361,6 +361,19 @@ impl ExcObj {
         )
     }
 
+    /// Whether showing this exception takes more than its own class and plain values.
+    pub fn holds_objects(&self) -> bool {
+        use Value::{BigInt, Bool, Bytes, Float, Int, None, Str};
+        !self.args.borrow().iter().all(|v| matches!(v, None | Bool(_) | Int(_) | BigInt(_) | Float(_) | Str(_) | Bytes(_)))
+    }
+
+    /// Whether this is the builtin exception `kind` with just this message.
+    pub fn is_message(&self, kind: ExcKind, message: &str) -> bool {
+        self.kind == kind
+            && self.class.is_none()
+            && matches!(self.args.borrow().as_slice(), [Value::Str(text)] if **text == *message)
+    }
+
     pub fn user_attr(&self, name: &str) -> Option<Value> {
         self.dict.borrow().iter().find(|(k, _)| &**k == name).map(|(_, v)| v.clone())
     }

@@ -548,7 +548,7 @@ impl BoundTo for Value {
 }
 
 /// Builtin base-class methods reachable through `super()`.
-pub fn call_base_method(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     no_kw(&kw, name)?;
     drop(kw);
     let mut args = args.into_iter();
@@ -558,7 +558,7 @@ pub fn call_base_method(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
             *e.args.borrow_mut() = args.collect();
             Ok(Value::None)
         }
-        ("BaseException.__str__", Value::Exc(e)) => Ok(Value::string(e.text())),
+        ("BaseException.__str__", Value::Exc(e)) => interp.exception_text(e).map(Value::string),
         ("object.__init__", _) => {
             if args.next().is_some() {
                 return Err(Interp::exc(
@@ -776,7 +776,7 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
     let depth = depth.saturating_add(1);
     match v {
         Value::Instance(_) | Value::Class(_) | Value::Bound(_) => true,
-        Value::Exc(e) => e.class.is_some(),
+        Value::Exc(e) => e.class.is_some() || e.holds_objects(),
         Value::List(l) => l.borrow().iter().any(|x| contains_user_objects(x, depth)),
         Value::Tuple(t) => t.iter().any(|x| contains_user_objects(x, depth)),
         Value::Dict(d) => {

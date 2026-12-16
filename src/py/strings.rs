@@ -445,7 +445,7 @@ pub fn encode(s: &str, encoding: Option<Value>) -> R<Value> {
     let encoding = match encoding {
         None => return Ok(Value::Bytes(Rc::from(s.as_bytes()))),
         Some(Value::Str(e)) => e.to_ascii_lowercase().replace('_', "-"),
-        Some(_) => return Err(Interp::type_error("encode() argument 'encoding' must be str")),
+        Some(other) => return Err(super::builtins::codec_argument("encode", "encoding", &other)),
     };
     match encoding.as_str() {
         "utf-8" | "utf8" => Ok(Value::Bytes(Rc::from(s.as_bytes()))),
@@ -510,6 +510,21 @@ fn translate(s: &str, args: &[Value]) -> R<Value> {
     Ok(Value::string(out))
 }
 
+/// The items of an argument, with the function's own message for one that has none.
+pub fn iterable_of(interp: &mut Interp, value: &Value, message: &str) -> R<Vec<Value>> {
+    interp.collect_values(value).map_err(|error| not_iterable_as(error, value, message))
+}
+
+/// `error`, with `message` if it says that `value` has no iterator.
+pub fn not_iterable_as(error: Ex, value: &Value, message: &str) -> Ex {
+    match error {
+        Ex::Py(exc) if exc.is_message(ExcKind::TypeError, &format!("'{}' object is not iterable", value.type_name())) => {
+            Interp::type_error(message)
+        }
+        error => error,
+    }
+}
+
 pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     match name {
         "replace" => replace(s, args, kw),
@@ -535,7 +550,7 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], 
                 Value::Tuple(items) => join_strings(s, items),
                 // CPython exhausts iterables before reporting a non-string item.
                 iterable => {
-                    let items = interp.collect_values(iterable)?;
+                    let items = iterable_of(interp, iterable, "can only join an iterable")?;
                     join_strings(s, &items)
                 }
             }
@@ -752,8 +767,41 @@ fn bytes_splitlines(b: &[u8]) -> R<Value> {
 }
 
 fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
-    let ([p], _) = positional(args, 1, name)?;
-    let p = bytes_arg(p)?;
+    let ([p], bounds) = positional(args, 3, name)?;
+    if !bounds.is_empty() {
+        return unsupported(format!("bytes.{name} with bounds"));
+    }
+    let affix = matches!(name, "startswith" | "endswith");
+    let byte;
+    let p = match p {
+        Value::Bytes(p) => &**p,
+        Value::Tuple(items) if affix => {
+            for item in items.iter() {
+                if bytes_search(b, name, std::slice::from_ref(item))?.truthy() {
+                    return Ok(Value::Bool(true));
+                }
+            }
+            return Ok(Value::Bool(false));
+        }
+        _ if affix => {
+            return Err(Interp::type_error(format!(
+                "{name} first arg must be bytes or a tuple of bytes, not {}",
+                p.type_name()
+            )));
+        }
+        Value::Int(_) | Value::Bool(_) => {
+            byte = u8::try_from(super::interp::as_int(p))
+                .map_err(|_| Interp::exc(ExcKind::ValueError, "byte must be in range(0, 256)"))?;
+            std::slice::from_ref(&byte)
+        }
+        Value::BigInt(_) | Value::Instance(_) => return unsupported(format!("bytes.{name} argument")),
+        other => {
+            return Err(Interp::type_error(format!(
+                "argument should be integer or bytes-like object, not '{}'",
+                other.type_name()
+            )));
+        }
+    };
     match name {
         "startswith" => Ok(Value::Bool(b.starts_with(p))),
         "endswith" => Ok(Value::Bool(b.ends_with(p))),
@@ -802,7 +850,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
     match name {
         "decode" => {
             let (encoding, errors) = encoding_args(args, kw, name)?;
-            super::builtins::decode_bytes(b, encoding, errors)
+            super::builtins::decode_bytes(b, encoding, errors, name)
         }
         "hex" => {
             no_kw(&kw, name)?;
@@ -818,7 +866,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
         }
         "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
         "replace" => bytes_segment(b, name, args),
-        "split" if !args.is_empty() => bytes_segment(b, name, args),
+        "split" if !matches!(args, [] | [Value::None, ..]) => bytes_segment(b, name, args),
         "strip" | "lstrip" | "rstrip" if args.is_empty() => {
             let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
             let mut bytes: &[u8] = b;
@@ -836,11 +884,17 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
         "join" => {
             let ([arg], _) = positional(args, 1, name)?;
             let mut out = Vec::new();
-            for (i, item) in interp.collect_values(arg)?.iter().enumerate() {
+            for (i, item) in iterable_of(interp, arg, "can only join an iterable")?.iter().enumerate() {
                 if i > 0 {
                     out.extend_from_slice(b);
                 }
-                out.extend_from_slice(bytes_arg(item)?);
+                let Value::Bytes(item) = item else {
+                    return Err(Interp::type_error(format!(
+                        "sequence item {i}: expected a bytes-like object, {} found",
+                        item.type_name()
+                    )));
+                };
+                out.extend_from_slice(item);
             }
             Ok(Value::Bytes(Rc::from(out)))
         }

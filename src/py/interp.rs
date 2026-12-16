@@ -2589,7 +2589,7 @@ impl Interp {
         match index {
             Expr::Const(index) => self.get_item(&obj, index),
             Expr::Slice(lo, hi, step) => {
-                let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f)?;
+                let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, Some(&obj))?;
                 Self::get_slice(&obj, lo, hi, step)
             }
             index => {
@@ -2612,7 +2612,7 @@ impl Interp {
             (Pos, value @ (Int(_) | Value::BigInt(_) | Float(_))) => Ok(value),
             (Pos, Bool(b)) => Ok(Int(i64::from(b))),
             (Invert, Int(n)) => Ok(Int(!n)),
-            (Invert, Bool(b)) => Ok(Int(!i64::from(b))),
+            (Invert, Bool(_)) => unsupported("~ on a bool, which warns"),
             (Neg | Pos, Value::Dict(dict)) if matches!(dict.borrow().kind, DictKind::Counter) => {
                 super::counter::unary(op == Neg, &dict)
             }
@@ -2643,7 +2643,9 @@ impl Interp {
                 map.insert(Self::key(key)?, value);
             } else {
                 let other = self.eval(value, f)?;
-                map.extend(self.mapping_items(&other)?);
+                let given = other.type_name();
+                let message = || format!("'{given}' object is not a mapping");
+                map.extend(Self::unpacked_mapping(&other, message)?);
             }
         }
         Ok(Value::dict(map))
@@ -2713,7 +2715,7 @@ impl Interp {
         for item in items {
             if let Expr::Starred(inner) = item {
                 let v = self.eval(inner, f)?;
-                out.extend(self.collect_values(&v)?);
+                out.extend(self.unpacked_values(&v)?);
             } else {
                 out.push(self.eval(item, f)?);
             }
@@ -2721,24 +2723,56 @@ impl Interp {
         Ok(out)
     }
 
+    /// The values of `*value` in a display or a call.
+    fn unpacked_values(&mut self, value: &Value) -> R<Vec<Value>> {
+        let message = || format!("Value after * must be an iterable, not {}", value.type_name());
+        self.collect_values(value).map_err(|error| super::strings::not_iterable_as(error, value, &message()))
+    }
+
     fn eval_subscript(&mut self, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             Expr::Slice(lo, hi, step) => {
-                self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f).map(Subscript::Slice)
+                self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
             index => self.eval(index, f).map(Subscript::Index),
         }
     }
 
-    fn slice_parts(&mut self, lo: Option<&Expr>, hi: Option<&Expr>, step: Option<&Expr>, f: &mut Frame) -> R<Slice> {
-        let mut part = |expr: Option<&Expr>| match expr.map(|e| self.eval(e, f)).transpose()? {
-            None | Some(Value::None) => Ok(None),
-            Some(Value::BigInt(_)) => unsupported("a slice index beyond 64 bits"),
-            Some(value) => int_like(&value)
-                .map(Some)
-                .ok_or_else(|| Self::type_error("slice indices must be integers or None or have an __index__ method")),
+    /// The bounds of a slice, of `sliced` if it is known at this point.
+    fn slice_parts(
+        &mut self,
+        lo: Option<&Expr>,
+        hi: Option<&Expr>,
+        step: Option<&Expr>,
+        f: &mut Frame,
+        sliced: Option<&Value>,
+    ) -> R<Slice> {
+        let mut invalid = None;
+        let mut part = |expr: Option<&Expr>| -> R<Option<i64>> {
+            let Some(value) = expr.map(|e| self.eval(e, f)).transpose()? else { return Ok(None) };
+            let index = int_like(&value);
+            if index.is_none() && !matches!(value, Value::None) {
+                invalid.get_or_insert(value);
+            }
+            Ok(index)
         };
-        Ok((part(lo)?, part(hi)?, part(step)?))
+        let parts = (part(lo)?, part(hi)?, part(step)?);
+        invalid.map_or(Ok(parts), |value| Err(Self::slice_error(sliced, &value)))
+    }
+
+    #[cold]
+    fn slice_error(sliced: Option<&Value>, index: &Value) -> Ex {
+        if let Some(Err(error)) = sliced.map(|value| Self::get_slice(value, None, None, None)) {
+            return error;
+        }
+        match index {
+            Value::BigInt(_) => Ex::Unsupported("a slice index beyond 64 bits".into()),
+            Value::Instance(_) => Ex::Unsupported("__index__ on an instance".into()),
+            _ if matches!(sliced, Some(Value::Range(_))) => {
+                Self::type_error("slice indices must be integers or None or have an __index__ method")
+            }
+            _ => Self::type_error("slice indices must be integers or have an __index__ method"),
+        }
     }
 
     fn trimmed_str<'a>(&'a self, expr: &Expr, frame: &'a Frame) -> Option<&'a str> {
@@ -3100,13 +3134,15 @@ impl Interp {
                     match &v {
                         Value::Tuple(items) => pos.extend(items.iter().cloned()),
                         Value::List(items) => pos.extend(items.borrow().iter().cloned()),
-                        _ => pos.extend(self.collect_values(&v)?),
+                        _ => pos.extend(self.unpacked_values(&v)?),
                     }
                 }
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
                     let v = self.eval(e, f)?;
-                    for (k, v) in self.mapping_items(&v)? {
+                    let given = v.type_name();
+                    let message = || format!("Value after ** must be a mapping, not {given}");
+                    for (k, v) in Self::unpacked_mapping(&v, message)? {
                         match k.0 {
                             Value::Str(s) if kw.iter().any(|(name, _)| *name == s) => {
                                 let message = format!("got multiple values for keyword argument '{s}'");
@@ -3193,7 +3229,7 @@ impl Interp {
                 args.insert(0, receiver);
                 match func {
                     Value::Builtin(name) if name.starts_with("BaseException.") || name.starts_with("object.") => {
-                        super::classes::call_base_method(name, args, kwargs)
+                        super::classes::call_base_method(self, name, args, kwargs)
                     }
                     other => self.call(other, args, kwargs),
                 }
@@ -3883,6 +3919,17 @@ impl Interp {
         }
     }
 
+    /// The entries of `**value`, which must be a mapping.
+    fn unpacked_mapping(value: &Value, message: impl Fn() -> String) -> R<Vec<(Key, Value)>> {
+        match value {
+            Value::Dict(dict) => {
+                Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+            }
+            Value::Instance(_) => unsupported("** of a user mapping"),
+            _ => Err(Self::type_error(message())),
+        }
+    }
+
     pub fn mapping_items(&mut self, value: &Value) -> R<Vec<(Key, Value)>> {
         if let Value::Dict(dict) = value {
             return Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect());
@@ -3907,8 +3954,11 @@ impl Interp {
         match value {
             Value::Str(s) => Ok(s.to_string()),
             Value::Exc(e) if !e.exact => unsupported("message of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() => Ok(super::classes::to_str(self, value)?.unwrap_or_else(|| e.text())),
-            Value::Exc(e) => Ok(e.text()),
+            Value::Exc(e) if e.class.is_some() => match super::classes::to_str(self, value)? {
+                Some(text) => Ok(text),
+                None => self.exception_text(e),
+            },
+            Value::Exc(e) => self.exception_text(e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
             }
@@ -3920,10 +3970,22 @@ impl Interp {
         }
     }
 
+    /// What `BaseException.__str__` and `KeyError.__str__` answer.
+    pub fn exception_text(&mut self, exc: &ExcObj) -> R<String> {
+        let args = exc.args.borrow().clone();
+        match args.as_slice() {
+            _ if exc.message.is_some() => Ok(exc.text()),
+            [] | [Value::Str(_)] => Ok(exc.text()),
+            [single] if exc.kind == ExcKind::KeyError => self.repr(single),
+            [single] => self.str_value(single),
+            _ => self.repr(&Value::tuple(args)),
+        }
+    }
+
     pub fn repr(&mut self, value: &Value) -> R<String> {
         match value {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() => super::classes::exception_repr(self, value, e),
+            Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
             Value::Builtin("NotImplemented") => Ok("NotImplemented".into()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
@@ -4028,6 +4090,12 @@ impl Interp {
                 // A dict subclass on the right takes over through its __ror__.
                 let kind = if matches!(lhs.kind, DictKind::Plain) { rhs.kind.clone() } else { lhs.kind.clone() };
                 Ok(Value::Dict(Rc::new(RefCell::new(super::value::Dict { map, kind }))))
+            }
+            (BitOr | BitAnd | Sub | BitXor, _, _)
+                if super::objects::is_set_view(&left)
+                    || super::objects::is_set_view(&right) && !super::classes::is_user(&left) =>
+            {
+                super::objects::view_binop(self, op, &left, &right)
             }
             (BitOr, Value::Type(_) | Value::Class(_) | Value::ExcType(_), _)
             | (BitOr, _, Value::Type(_) | Value::Class(_) | Value::ExcType(_)) => unsupported("type union"),
@@ -4213,18 +4281,9 @@ impl Interp {
         }
     }
 
-    /// Total or partial ordering used by `<` and sorting. `None` for NaN comparisons.
-    pub fn order(&mut self, a: &Value, b: &Value, op: CmpOp) -> R<Option<Ordering>> {
+    /// How two builtin values compare as far as `op` asks: `None` when it does not hold.
+    fn order(&mut self, a: &Value, b: &Value, op: CmpOp) -> R<Option<Ordering>> {
         use Value::{Bool, Bytes, Float, FrozenSet, Func, Int, Iter, List, Obj, Set, Str, Tuple};
-        if super::classes::is_user(a) || super::classes::is_user(b) {
-            return Ok(Some(if super::classes::rich_compare(self, CmpOp::Lt, a, b)? {
-                Ordering::Less
-            } else if super::classes::rich_compare(self, CmpOp::Lt, b, a)? {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }));
-        }
         match (a, b) {
             (Int(lhs), Int(rhs)) => Ok(Some(lhs.cmp(rhs))),
             (Value::BigInt(n), Int(_) | Bool(_) | Float(_) | Value::BigInt(_)) => Ok(super::bigint::compare(n, b)),
@@ -4290,6 +4349,11 @@ impl Interp {
             let equal =
                 if take_user_eq() { super::classes::rich_compare(self, CmpOp::Eq, left, right)? } else { equal };
             if !equal {
+                if super::classes::is_user(left) || super::classes::is_user(right) {
+                    let holds = super::classes::rich_compare(self, op, left, right)?;
+                    let order = if matches!(op, CmpOp::Lt | CmpOp::Le) { Ordering::Less } else { Ordering::Greater };
+                    return Ok(holds.then_some(order));
+                }
                 return self.order(left, right, op);
             }
         }
@@ -4389,6 +4453,8 @@ impl Interp {
                     Ok(b.contains(&byte))
                 }
                 Value::Bool(needle) => Ok(b.contains(&u8::from(*needle))),
+                Value::BigInt(_) => Err(Self::exc(ExcKind::ValueError, "byte must be in range(0, 256)")),
+                Value::Instance(_) => unsupported("bytes membership of an object"),
                 other => Err(Self::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
             },
             Value::Obj(o) => match &**o {
@@ -4398,11 +4464,10 @@ impl Interp {
                 }
                 Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| same_or_eq(v, item))),
                 Obj::DictView(ViewKind::Items, d) => {
-                    let Ok([key, value]) = <[Value; 2]>::try_from(self.collect_values(item)?) else {
-                        return Ok(false);
-                    };
-                    let key = Self::key(key)?;
-                    Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, &value)))
+                    let Value::Tuple(pair) = item else { return Ok(false) };
+                    let [key, value] = &**pair else { return Ok(false) };
+                    let key = Self::key_ref(key)?;
+                    Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
                 _ => unsupported("membership test on library object"),
@@ -4465,8 +4530,16 @@ impl Interp {
                 Obj::Deque(deque) => super::deque::get(deque, index),
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
-            Value::Type(_) | Value::Builtin(_) => unsupported("generic alias subscript"),
-            other => Err(Self::type_error(format!("'{}' object is not subscriptable", other.type_name()))),
+            other => Err(Self::not_subscriptable(other)),
+        }
+    }
+
+    #[cold]
+    fn not_subscriptable(value: &Value) -> Ex {
+        match value {
+            Value::Type(_) | Value::Builtin(_) | Value::Class(_) => Ex::Unsupported("generic alias subscript".into()),
+            Value::ExcType(kind) => Self::type_error(format!("type '{}' is not subscriptable", kind.short_name())),
+            other => Self::type_error(format!("'{}' object is not subscriptable", other.type_name())),
         }
     }
 
@@ -4500,6 +4573,9 @@ impl Interp {
     }
 
     pub fn get_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
+        if step == Some(0) && !matches!(obj, Value::List(_) | Value::Tuple(_) | Value::Bytes(_) | Value::Str(_)) {
+            return Self::get_slice(obj, None, None, None).and_then(|_| Self::slice_step(step)).map(Value::Int);
+        }
         let step = Self::slice_step(step)?;
         match obj {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
@@ -4536,7 +4612,10 @@ impl Interp {
                 Ok(Value::Range(Rc::new((first, end, step))))
             }
             Value::Obj(obj) => unsupported(format!("slicing {}", obj.type_name())),
-            other => Err(Self::type_error(format!("'{}' object is not subscriptable", other.type_name()))),
+            // The slice itself is the key.
+            Value::Dict(_) => unsupported("a slice as a key"),
+            Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),
+            other => Err(Self::not_subscriptable(other)),
         }
     }
 
@@ -5190,6 +5269,9 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
         }
         (Value::Float(x), Value::Float(y)) if !x.is_nan() && !y.is_nan() => unsupported("identity of floats"),
         (Value::Str(x), Value::Str(y)) if !Rc::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
+        (Value::Bytes(x), Value::Bytes(y)) if x == y => {
+            if Rc::ptr_eq(x, y) || x.len() <= 1 { Ok(true) } else { unsupported("identity of equal bytes") }
+        }
         (Value::Tuple(x), Value::Tuple(y)) if !Rc::ptr_eq(x, y) && !x.is_empty() => {
             if py_eq(a, b) {
                 unsupported("identity of equal tuples")

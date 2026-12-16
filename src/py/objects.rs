@@ -1,5 +1,7 @@
 //! Library objects: paths, files, regular expressions, subprocess results and similar.
 
+use super::ast::BinOp;
+use super::interp::{Interp, R};
 use super::value::{
     DataclassField, Dict, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
 };
@@ -334,6 +336,33 @@ fn flag_names(flags: i64) -> String {
         .filter_map(|(bit, name)| (flags & bit != 0).then_some(name))
         .collect::<Vec<_>>()
         .join("|re.")
+}
+
+/// Whether this is a view of a dict's keys or items, which takes set operators.
+pub fn is_set_view(value: &Value) -> bool {
+    matches!(value, Value::Obj(object) if matches!(**object, Obj::DictView(ViewKind::Keys | ViewKind::Items, _)))
+}
+
+/// `a | b`, `a & b`, `a - b` or `a ^ b` where one is such a view and the other any iterable.
+pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
+    let mut keys = |value: &Value| interp.collect_unordered(value)?.into_iter().map(Interp::key).collect::<R<KeySet>>();
+    if op == BinOp::BitAnd {
+        // Keys of the operand that is not looked up need not be hashable one by one.
+        let (view, other) = if is_set_view(left) { (left, right) } else { (right, left) };
+        let mut result = KeySet::default();
+        for item in interp.collect_unordered(other)? {
+            if interp.contains(view, &item)? {
+                result.insert(Interp::key(item)?);
+            }
+        }
+        return Ok(Value::set(result));
+    }
+    let (lhs, rhs) = (keys(left)?, keys(right)?);
+    Ok(Value::set(match op {
+        BinOp::BitOr => lhs.union(&rhs).cloned().collect(),
+        BinOp::Sub => lhs.difference(&rhs).cloned().collect(),
+        _ => lhs.symmetric_difference(&rhs).cloned().collect(),
+    }))
 }
 
 /// Whether two values are one object. Compiled patterns are shared by the regex cache.
