@@ -28,7 +28,7 @@ macro_rules! stdlib {
             match name { $($module => Some($module),)+ _ => None }
         }
 
-        fn function_name(module: &str, name: &str) -> Option<&'static str> {
+        pub fn function_name(module: &str, name: &str) -> Option<&'static str> {
             match module {
                 $($module => match name {
                     $(stringify!($function) => Some(concat!($module, ".", stringify!($function))),)*
@@ -268,9 +268,21 @@ pub fn through_library<T>(result: R<T>) -> R<T> {
 }
 
 pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<Value>, kw: Kw) -> R<Value> {
-    let Some((module, func)) = name.rsplit_once('.') else { return unsupported(name) };
+    let Some((module, _)) = name.rsplit_once('.') else { return unsupported(name) };
+    call_function_of(interp, module, name, args, kw)
+}
+
+/// Calls a function of `module` by its full name.
+pub fn call_function_of(
+    interp: &mut Interp,
+    module: &'static str,
+    name: &'static str,
+    args: Vec<Value>,
+    kw: Kw,
+) -> R<Value> {
+    let Some(func) = name.get(module.len().saturating_add(1)..) else { return unsupported(name) };
     let result = module_function(interp, module, func, name, args, kw);
-    if implemented_in_c(module, func) { result } else { through_library(result) }
+    if result.is_ok() || implemented_in_c(module, func) { result } else { through_library(result) }
 }
 
 fn module_function(

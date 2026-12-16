@@ -37,22 +37,28 @@ const HOT_CALLS: u32 = 50;
 /// Items a comprehension goes over in the interpreter before compiling, counting those ahead.
 /// That takes as long as compiling does.
 const HOT_ITEMS: u32 = 10_000;
+/// The interpreter is through with fewer items before compiled code has been entered.
+const SHORTEST: u32 = 3;
 /// Times a loop's code may run into something it was not compiled for.
 const MAX_FAILURES: u32 = 8;
 /// Set in the address of the statement the interpreter goes on at: that statement is done, and
 /// the interpreter has its variables.
 pub const RESUME_AFTER: usize = 1;
-/// `FuncDef::native_calls` or `Comp::native_items` of what the native tier could not compile.
+/// `FuncDef::native_calls`, `Comp::native_items` or `Stmt::heat` of what the native tier could not
+/// compile.
 const REJECTED: u32 = u32::MAX;
-/// `FuncDef::native_calls` of a function that compiles on its next call.
+/// `FuncDef::native_calls` of a function that compiles on its next call, and `Stmt::heat` of a loop
+/// that is compiled or will be when it next starts.
 const READY: u32 = REJECTED - 1;
+/// Iterations of a loop, over all its executions, before finding out what compiling it takes.
+const WARM_LOOP: u32 = 2000;
 
 /// Runs of a body of `size` expressions after which compiling it has paid for itself. Compiling
 /// takes about as long as interpreting 2000 runs, and a fixed part on top that a small body takes
 /// longer to repay; measured in cycles on loops and functions of 5 to 70 expressions.
 const fn break_even(size: u32) -> u32 {
     match 40_000_u32.checked_div(size) {
-        Some(fixed) => fixed.saturating_add(2000),
+        Some(fixed) => fixed.saturating_add(WARM_LOOP),
         None => READY,
     }
 }
@@ -390,10 +396,10 @@ const fn from_bits(bits: i64, ty: Option<Ty>) -> Value {
     }
 }
 
-fn read(globals: &[Value], frame: &Frame, key: Key) -> Value {
+fn read<'a>(globals: &'a [Value], frame: &'a Frame, key: Key) -> &'a Value {
     let slot = index(key.1);
     let value = if key.0 { globals.get(slot) } else { frame.slots.get(slot) };
-    value.cloned().unwrap_or(Value::Undef)
+    value.unwrap_or(&Value::Undef)
 }
 
 fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
@@ -424,6 +430,8 @@ pub struct Region {
     code: Entry,
     /// Whether it may have to give up where the interpreter cannot go on.
     stuck: bool,
+    /// The fewest iterations it pays off for.
+    least: u32,
     /// Times the code could not finish.
     failures: std::cell::Cell<u32>,
 }
@@ -436,14 +444,10 @@ impl Region {
 
     fn matches(&self, globals: &[Value], frame: &Frame, shape: &Shape) -> bool {
         self.shape.covers(shape)
-            && self.seqs.iter().all(|(key, seq)| seq.fits(&read(globals, frame, *key)))
+            && self.seqs.iter().all(|(key, seq)| seq.fits(read(globals, frame, *key)))
             && self.vars.iter().zip(&self.entry).all(|((key, _), entry)| {
                 let value = read(globals, frame, *key);
-                if matches!(value, Value::Undef) {
-                    entry.is_none()
-                } else {
-                    Ty::of(&value) == *entry && entry.is_some()
-                }
+                if matches!(value, Value::Undef) { entry.is_none() } else { Ty::of(value) == *entry && entry.is_some() }
             })
             && self.guards.iter().all(|g| g.holds(globals))
     }
@@ -627,6 +631,7 @@ impl Jit {
             guards,
             code,
             stuck: scope.stuck.get(),
+            least: if scope.callouts.is_empty() { SHORTEST } else { HOT_LOOP },
             failures: std::cell::Cell::new(0),
         }))
     }
@@ -745,31 +750,27 @@ fn resume(iter: &mut Iter, state: &mut dyn Iterator<Item = i64>) {
     }
 }
 
-/// Runs a region's code with `output` in [`Ctx::ret_bits`], from where `iter` stands. Returns its
-/// status, its variables as (value, bound) pairs with the slots and the state after them, and its
-/// context.
+/// Runs a region's code from where `iter` stands and returns its status. `vars` gets the variables
+/// as (value, bound) pairs with the slots and the state after them.
 fn enter(
-    interp: &mut Interp,
-    region: &Rc<Region>,
-    frame: &mut Frame,
+    interp: &Interp,
+    region: &Region,
+    frame: &Frame,
     iter: Option<&Iter>,
-    (output, made): (i64, Made),
-) -> (i64, SmallVec<[i64; 16]>, Ctx) {
-    let mut vars = SmallVec::new();
+    ctx: &mut Ctx,
+    vars: &mut SmallVec<[i64; 16]>,
+) -> i64 {
     for (key, _) in &region.vars {
-        vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
+        vars.extend(<[i64; 2]>::from(to_bits(read(&interp.globals, frame, *key))));
     }
     vars.resize(region.state_at(), 0);
-    let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(region));
-    (ctx.ret_bits, ctx.made) = (output, made);
     ctx.held.resize(region.seqs.len(), Value::None);
     if let Some(iter) = iter {
-        place(iter, &mut vars, &mut ctx.held);
+        place(iter, vars, &mut ctx.held);
     }
     ctx.held.resize(region.slots, Value::None);
     // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
-    let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
-    (status, vars, ctx)
+    unsafe { (region.code)(ctx, vars.as_mut_ptr()) }
 }
 
 /// Runs a comprehension over `source` natively once it is hot: a list, set or dict comprehension,
@@ -792,7 +793,8 @@ pub fn comprehension(
     let heat = heat.saturating_add(items).min(REJECTED.saturating_sub(1));
     comp.native_items.set(heat);
     let jit = interp.native.as_ref()?;
-    if heat < if jit.eager { 1000 } else { HOT_ITEMS } || items == 0 {
+    let (hot, worthwhile) = if jit.eager { (1000, 1) } else { (HOT_ITEMS, SHORTEST) };
+    if heat < hot || items < worthwhile {
         return None;
     }
     let target = &comp.fors.first()?.target;
@@ -833,7 +835,9 @@ pub fn comprehension(
         items.try_reserve_exact(len).ok()?;
     }
     let output = i64::try_from(items.as_mut_ptr().expose_provenance()).ok()?;
-    let (status, _, ctx) = enter(interp, &region, &mut frame, Some(source), (output, made));
+    let mut ctx = Ctx::new(interp, &raw mut frame, Rc::as_ptr(&region));
+    (ctx.ret_bits, ctx.made) = (output, made);
+    let status = enter(interp, &region, &frame, Some(source), &mut ctx, &mut SmallVec::new());
     if status != 2 {
         // Types can differ between the items of a list. Do not keep running into it.
         if region.failures.replace(region.failures.get().saturating_add(1)) >= 2 {
@@ -876,6 +880,26 @@ fn worthwhile(stmt: &Stmt, iter: Option<&Iter>, visit: Visit, eager: bool, visit
     *visits >= 4
 }
 
+/// Whether to run or compile a loop as it starts, with `left` iterations ahead if it is a `for`.
+/// Counts them, for those loops that make few at a time but start often.
+fn recurs(stmt: &Stmt, left: u32, eager: bool) -> bool {
+    let heat = stmt.heat.get();
+    if heat >= READY {
+        return heat == READY && left >= SHORTEST;
+    }
+    let warm = if eager { HOT_LOOP } else { WARM_LOOP };
+    // It may not get far, and is offered again if it does.
+    let StmtKind::For(_, _, body, _) = &stmt.kind else { return false };
+    let mut next = heat.saturating_add(left.min(HOT_LOOP));
+    if heat < warm && next >= warm {
+        // What calls something takes longer, so compiling it pays off sooner.
+        let size = if eager { None } else { analyze::bounded_size(body) };
+        next = READY.saturating_sub(size.map_or(0, |size| break_even(size).saturating_sub(WARM_LOOP)));
+    }
+    stmt.heat.set(next.min(READY));
+    false
+}
+
 /// Runs the rest of a loop natively: a `while`, or a `for` from where `iter` stands. `None` means
 /// the interpreter should continue, which is there with `iter` moved to the next item.
 pub fn run_loop(
@@ -886,8 +910,15 @@ pub fn run_loop(
     visit: Visit,
 ) -> Option<R<Flow>> {
     let key = addr(stmt);
-    if visit == Visit::Start && !interp.native.as_ref()?.loops.contains_key(&key) {
-        return None;
+    let mut left = u32::MAX;
+    if visit == Visit::Start {
+        let eager = interp.native.as_ref()?.eager;
+        if let Some(iter) = iter.as_deref() {
+            left = u32::try_from(remaining(iter)).unwrap_or(u32::MAX);
+        }
+        if !recurs(stmt, left, eager) {
+            return None;
+        }
     }
     let module_level = interp.stack.len() == 1 && frame.slots.is_empty();
     // A loop seen with another step before gets a version that reads the step at run time.
@@ -903,9 +934,12 @@ pub fn run_loop(
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
     let region = match regions.iter().find(|region| region.matches(globals, frame, &known) && !(sure && region.stuck)) {
         Some(region) if region.failures.get() >= MAX_FAILURES => return None,
+        Some(region) if left < region.least => return None,
         Some(region) => region.clone(),
-        None if attempts >= 4 || visit == Visit::Start => return None,
-        None if !worthwhile(stmt, iter.as_deref(), visit, jit.eager, jit.visits.entry(key).or_insert(0)) => {
+        None if attempts >= 4 || visit == Visit::Start && attempts > 0 => return None,
+        None if visit != Visit::Start
+            && !worthwhile(stmt, iter.as_deref(), visit, jit.eager, jit.visits.entry(key).or_insert(0)) =>
+        {
             return None;
         }
         None => {
@@ -915,11 +949,17 @@ pub fn run_loop(
             let entry = jit.loops.entry(key).or_default();
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
+            let useful = entry.0.iter().any(|region| left >= region.least);
+            stmt.heat.set(if useful { READY } else { REJECTED });
             interp.native = Some(jit);
-            compiled.filter(|region| region.matches(&interp.globals, frame, &known) && !(sure && region.stuck))?
+            compiled.filter(|region| {
+                left >= region.least && region.matches(&interp.globals, frame, &known) && !(sure && region.stuck)
+            })?
         }
     };
-    let (status, vars, mut ctx) = enter(interp, &region, frame, iter.as_deref(), (0, Made::Nothing));
+    let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(&region));
+    let mut vars = SmallVec::new();
+    let status = enter(interp, &region, frame, iter.as_deref(), &mut ctx, &mut vars);
     let at = if status == 3 { usize::try_from(ctx.ret_bits).unwrap_or(0) } else { 0 };
     let current = if at & RESUME_AFTER == 0 { region.vars.as_slice() } else { &[] };
     for (i, (key, ty)) in current.iter().enumerate() {
@@ -1114,8 +1154,8 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
             let value = read(&interp.globals, frame, *key);
             if matches!(value, Value::Undef) {
                 *pair = [0, 0];
-            } else if Ty::of(&value) == Some(*ty) {
-                *pair = [to_bits(&value).0, 1];
+            } else if Ty::of(value) == Some(*ty) {
+                *pair = [to_bits(value).0, 1];
             } else {
                 return fail(ctx, 3, "native variable changed type");
             }
@@ -1273,19 +1313,19 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     let (frame, region) = unsafe { (&*ctx.frame, &*ctx.region) };
     for ((key, seq), held) in region.seqs.iter().zip(&mut ctx.held) {
         let current = read(&interp.globals, frame, *key);
-        let same = match (&current, &*held) {
+        let same = match (current, &*held) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
             (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b),
             (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };
         if !same {
-            let fits = match (&current, seq) {
+            let fits = match (current, seq) {
                 (Value::List(_), Seq::List(_)) | (Value::Dict(_), Seq::Dict(..)) => true,
                 (Value::Str(s), Seq::Str) => s.is_ascii(),
                 _ => false,
             };
-            *held = if fits { current } else { Value::None };
+            *held = if fits { current.clone() } else { Value::None };
         }
     }
     let base = region.vars.len().saturating_mul(2);

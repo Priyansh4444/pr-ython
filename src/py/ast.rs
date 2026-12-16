@@ -256,7 +256,15 @@ pub struct Stmt {
     /// Its logical line (for a compound statement, its header) spans several lines, so
     /// `CPython` may name another of them in a traceback.
     pub spans: bool,
+    /// For a loop, how near it is to being compiled, as `native::run_loop` counts it.
+    pub heat: Cell<u32>,
     pub kind: StmtKind,
+}
+
+impl Stmt {
+    pub const fn new(line: u32, spans: bool, kind: StmtKind) -> Self {
+        Self { line, spans, heat: Cell::new(0), kind }
+    }
 }
 
 #[derive(Debug)]

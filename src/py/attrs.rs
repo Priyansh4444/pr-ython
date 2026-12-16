@@ -196,6 +196,8 @@ pub struct AttrName {
     pub special: bool,
     found: Cell<Found>,
     place: Cell<usize>,
+    /// A module and the full name of the function it has under this name.
+    function: Cell<(&'static str, &'static str)>,
 }
 
 impl Found {
@@ -206,7 +208,18 @@ impl AttrName {
     /// The name must come from `intern`.
     pub fn new(id: Rc<str>) -> Self {
         let special = is_special(&id);
-        Self { id, special, found: Cell::default(), place: Cell::new(0) }
+        Self { id, special, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
+    }
+
+    /// The full name of the function that `module` has under this name.
+    pub fn function_of(&self, module: &'static str) -> Option<&'static str> {
+        let (known, function) = self.function.get();
+        if std::ptr::eq(known, module) {
+            return Some(function);
+        }
+        let function = super::modules::function_name(module, &self.id)?;
+        self.function.set((module, function));
+        Some(function)
     }
 }
 

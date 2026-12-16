@@ -2771,6 +2771,13 @@ impl Interp {
         if let Some((method, first)) = super::classes::method(&receiver, attr) {
             return self.eval_function(&method, first, args, line, f);
         }
+        if let Value::Module(module) = receiver
+            && let Some(function) = attr.function_of(module)
+        {
+            let mut pos = Vec::with_capacity(args.len());
+            let kw = self.eval_args(args, &mut pos, f)?;
+            return self.invocation(line, |this| super::modules::call_function_of(this, module, function, pos, kw));
+        }
         // Descriptors can run code and arguments can rebind the method.
         if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_) | Value::None)
             || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
@@ -2896,7 +2903,7 @@ impl Interp {
             slots.push(Value::Undef);
         }
         let capacity = if def.kwarg.is_some() { args.len() } else { 0 };
-        let mut extra = Map::with_capacity_and_hasher(capacity, super::value::KeyState::default());
+        let mut extra = Map::with_capacity(capacity);
         for arg in args {
             let Arg::Kw(name, value) = arg else { continue };
             let value = self.eval(value, f)?;
@@ -4010,9 +4017,12 @@ impl Interp {
     }
 
     pub fn compare(&mut self, op: CmpOp, a: &Value, b: &Value) -> R<bool> {
-        if let (Value::Int(a), Value::Int(b)) = (a, b)
-            && let Some(result) = ordered(op, a, b)
-        {
+        let numbers = match (a, b) {
+            (Value::Int(a), Value::Int(b)) => ordered(op, a, b),
+            (Value::Float(a), Value::Float(b)) => ordered(op, a, b),
+            _ => None,
+        };
+        if let Some(result) = numbers {
             return Ok(result);
         }
         match op {

@@ -584,6 +584,24 @@ taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --roun
 python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
+## Short loops that start often
+
+A loop used to compile only once a single execution reached 200 iterations. Now
+iterations count across executions, so a loop over three or four items compiles too
+when it keeps starting. Entering compiled code copies less, and comprehensions over
+one or two items stay in the interpreter, which is done before compiled code would
+have started. User-mode cycles per call of a function that only runs the loop, on
+one efficiency core, with plain release builds:
+
+| Loop | Items | CPython | Interpreted | Compiled |
+|---|---:|---:|---:|---:|
+| `t += x` | 3 | 382 | 612 | 639 |
+| `t += x` | 10 | 730 | 1,245 | 685 |
+| `c[j] = c[j] + j` over a range | 3 | 625 | 1,068 | 873 |
+| `c[j] = c[j] + j` over a range | 10 | 1,230 | 2,202 | 952 |
+| `c[j] = min(c[j], x); t = max(t, c[j])` | 3 | 1,056 | 1,808 | 1,018 |
+| `c[j] = min(c[j], x); t = max(t, c[j])` | 10 | 2,722 | 4,497 | 1,091 |
+
 ## Calls, attributes and short generators
 
 Arguments are evaluated straight into the frame of the function they are for,

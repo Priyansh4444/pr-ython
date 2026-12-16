@@ -274,7 +274,7 @@ impl Parser {
             }
             _ => return self.simple_statements(out),
         };
-        out.push(Stmt { line, spans, kind });
+        out.push(Stmt::new(line, spans, kind));
         Ok(())
     }
 
@@ -294,7 +294,7 @@ impl Parser {
         } else {
             return self.err("decorators must precede def or class");
         };
-        out.push(Stmt { line, spans: true, kind });
+        out.push(Stmt::new(line, true, kind));
         Ok(())
     }
 
@@ -394,7 +394,7 @@ impl Parser {
         let orelse = if self.at_kw("elif") {
             let (line, spans) = self.logical_line();
             self.advance(1);
-            vec![Stmt { line, spans, kind: self.if_rest()? }]
+            vec![Stmt::new(line, spans, self.if_rest()?)]
         } else {
             self.else_block()?
         };
@@ -462,7 +462,7 @@ impl Parser {
         loop {
             let (line, spans) = self.logical_line();
             let kind = self.small_statement()?;
-            out.push(Stmt { line, spans, kind });
+            out.push(Stmt::new(line, spans, kind));
             if !self.eat_op(";") || self.at(&Tok::Newline) {
                 break;
             }
@@ -779,7 +779,7 @@ impl Parser {
             let mut def = self.params(":", Rc::from("<lambda>"), true)?;
             self.expect_op(":")?;
             let (line, spans) = self.logical_line();
-            def.body = vec![Stmt { line, spans, kind: StmtKind::Return(Some(self.test()?)) }];
+            def.body = vec![Stmt::new(line, spans, StmtKind::Return(Some(self.test()?)))];
             return Ok(Expr::Lambda(Rc::new(def)));
         }
         let expr = self.or_test()?;
