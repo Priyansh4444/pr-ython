@@ -51,6 +51,16 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 
+# For working on pr-ython: `cargo test --profile quick` and `cargo build --profile quick`. Nearly
+# all of a release build is LLVM optimising the whole program at once, on one core, after any
+# change. This profile optimises each piece alone and keeps the unchanged ones, so a rebuild takes
+# seconds. Its binary runs a third more instructions: do not measure or ship it.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
