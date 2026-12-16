@@ -10,8 +10,8 @@ use super::classes::Attr;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::value::{
-    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TypeKind, Value,
-    is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
+    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
+    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
@@ -169,10 +169,11 @@ impl Iter {
                 let Some(suffix) = text.get(*pos..) else {
                     return Some(unsupported("invalid string iterator position"));
                 };
-                let Some(first) = suffix.chars().next() else {
-                    return Some(Ok(None));
+                let width = match suffix.as_bytes() {
+                    [] => return Some(Ok(None)),
+                    [0..0x80, ..] => 1,
+                    _ => suffix.chars().next().map_or(1, char::len_utf8),
                 };
-                let width = first.len_utf8();
                 *pos = pos.saturating_add(width);
                 suffix.get(..width).map(Value::str)
             }
@@ -333,6 +334,14 @@ pub struct GenState {
     comp: Rc<Comp>,
     frame: Frame,
     stack: SmallVec<[Cursor; 1]>,
+}
+
+/// Where a dict has a key.
+enum Lookup {
+    At(usize),
+    Absent,
+    /// It takes evaluating the key or calling an `__eq__` to tell.
+    Unknown,
 }
 
 /// What a generator expression comes to.
@@ -1245,6 +1254,9 @@ impl Interp {
     /// A comparison of plain values that are at hand.
     fn peek_compare(&self, first: &Expr, rest: &[(CmpOp, Expr)], f: &Frame) -> Option<bool> {
         let [(op, second)] = rest else { return None };
+        if let (Expr::Tuple(parts), CmpOp::In | CmpOp::NotIn) = (first, op) {
+            return self.peek_member(parts, second, f).map(|found| found == (*op == CmpOp::In));
+        }
         self.peek(first, f, |a| {
             self.peek(second, f, |b| {
                 let result = plain_compare(*op, a, b)?;
@@ -1258,22 +1270,14 @@ impl Interp {
     fn peek_arithmetic(&self, op: BinOp, a: &Expr, b: &Expr, f: &Frame) -> Option<Value> {
         self.peek(a, f, |a| {
             self.peek(b, f, |b| {
-                let result = match (op, a, b) {
-                    (BinOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_add(*b)?),
-                    (BinOp::Sub, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_sub(*b)?),
-                    (BinOp::Mul, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b)?),
-                    (BinOp::Add, Value::Float(a), Value::Float(b)) => Value::new_float(a + b),
-                    (BinOp::Sub, Value::Float(a), Value::Float(b)) => Value::new_float(a - b),
-                    (BinOp::Mul, Value::Float(a), Value::Float(b)) => Value::new_float(a * b),
-                    _ => return None,
-                };
+                let result = arithmetic(op, a, b)?;
                 feedback!("binop {op:?} {} {}", shape!(a), shape!(b));
                 Some(result)
             })
         })
     }
 
-    /// An integer that is at hand, or the sum, difference or product of two.
+    /// An integer that is at hand, or the result of simple arithmetic on two.
     fn peek_int(&self, expr: &Expr, f: &Frame) -> Option<i64> {
         let int = |value: &Value| if let Value::Int(n) = value { Some(*n) } else { None };
         match expr {
@@ -1282,16 +1286,94 @@ impl Interp {
         }
     }
 
-    /// An item of a list or tuple at hand.
+    /// A number at hand, possibly in a list, tuple or dict, or the result of arithmetic on two.
+    fn peek_number(&self, expr: &Expr, f: &Frame) -> Option<Value> {
+        let number = |value: &Value| matches!(value, Value::Int(_) | Value::Float(_)).then(|| value.clone());
+        match expr {
+            Expr::Bin(op, a, b) => self.peek_arithmetic(*op, a, b, f),
+            Expr::Sub(object, index) => self.peek_item(object, index, f).as_ref().and_then(number),
+            _ => self.peek(expr, f, number),
+        }
+    }
+
+    /// The integers and strings that make up a tuple, all at hand.
+    fn peek_parts(&self, parts: &[Expr], f: &Frame) -> Option<SmallVec<[Value; 3]>> {
+        let text = |value: &Value| matches!(value, Value::Str(_)).then(|| value.clone());
+        parts.iter().map(|part| self.peek_int(part, f).map(Value::Int).or_else(|| self.peek(part, f, text))).collect()
+    }
+
+    /// Finds a key made of integers and strings at hand.
+    fn peek_key(&self, map: &Map, key: &Expr, f: &Frame) -> Lookup {
+        let place = match key {
+            Expr::Tuple(parts) => self.peek_parts(parts, f).map(|parts| map.get_index_of(&TupleKey(&parts))),
+            Expr::Bin(..) => self.peek_int(key, f).map(|key| map.get_index_of(&KeyRef(&Value::Int(key)))),
+            _ => self.peek(key, f, |key| match key {
+                Value::Str(text) => Some(map.get_index_of(&StrKey(text))),
+                Value::Int(_) => Some(map.get_index_of(&KeyRef(key))),
+                _ => None,
+            }),
+        };
+        match place {
+            Some(place) if !take_user_eq() => place.map_or(Lookup::Absent, Lookup::At),
+            _ => Lookup::Unknown,
+        }
+    }
+
+    /// Whether a dict or set at hand has a tuple of integers and strings at hand.
+    fn peek_member(&self, parts: &[Expr], container: &Expr, f: &Frame) -> Option<bool> {
+        self.peek(container, f, |container| {
+            let found = match container {
+                Value::Set(set) => set.borrow().contains(&TupleKey(&self.peek_parts(parts, f)?)),
+                Value::Dict(dict) => dict.borrow().map.contains_key(&TupleKey(&self.peek_parts(parts, f)?)),
+                _ => return None,
+            };
+            if take_user_eq() { None } else { Some(found) }
+        })
+    }
+
+    /// Changes a number in a list or dict at hand by one at hand.
+    fn update_item(&self, (object, index): (&Expr, &Expr), op: BinOp, by: &Expr, f: &Frame) -> Option<()> {
+        self.peek(object, f, |object| {
+            let by = self.peek_number(by, f)?;
+            match object {
+                Value::List(items) => {
+                    let mut items = items.borrow_mut();
+                    let place = item_place(self.peek_int(index, f)?, items.len())?;
+                    let number = items.get_mut(place)?;
+                    *number = arithmetic(op, number, &by)?;
+                }
+                Value::Dict(dict) => {
+                    let Lookup::At(place) = self.peek_key(&dict.borrow().map, index, f) else { return None };
+                    let mut dict = dict.borrow_mut();
+                    let number = dict.map.value_at(place)?;
+                    *number = arithmetic(op, number, &by)?;
+                }
+                _ => return None,
+            }
+            Some(())
+        })
+    }
+
+    /// An item of a list, tuple, dict or ASCII string at hand.
     fn peek_item(&self, object: &Expr, index: &Expr, f: &Frame) -> Option<Value> {
         self.peek(object, f, |object| {
             let item = |items: &[Value]| items.get(item_place(self.peek_int(index, f)?, items.len())?).cloned();
             let item = match object {
                 Value::List(items) => item(&items.borrow())?,
                 Value::Tuple(items) => item(items)?,
+                Value::Dict(dict) => {
+                    let map = &dict.borrow().map;
+                    let Lookup::At(place) = self.peek_key(map, index, f) else { return None };
+                    map.get_index(place)?.1.clone()
+                }
+                Value::Str(text) => {
+                    let place = item_place(self.peek_int(index, f)?, text.len())?;
+                    let (true, _) = super::strindex::shape(text) else { return None };
+                    Value::str(text.get(place..=place)?)
+                }
                 _ => return None,
             };
-            feedback!("subscript {} int", shape!(object));
+            feedback!("subscript {} at hand", shape!(object));
             Some(item)
         })
     }
@@ -2085,6 +2167,13 @@ impl Interp {
                 .zip(items.iter().cloned())
                 .try_for_each(|(target, item)| self.assign(target, item, f));
         }
+        if let Value::List(list) = value
+            && star.is_none()
+            && list.borrow().len() == targets.len()
+        {
+            let items: Items = list.borrow().iter().cloned().collect();
+            return targets.iter().zip(items).try_for_each(|(target, item)| self.assign(target, item, f));
+        }
         if not_iterable(value) {
             return Err(Self::type_error(format!("cannot unpack non-iterable {} object", value.type_name())));
         }
@@ -2132,6 +2221,9 @@ impl Interp {
                 self.store(name, result, f);
             }
             Expr::Sub(obj, index) => {
+                if self.update_item((obj, index), op, value, f).is_some() {
+                    return Ok(());
+                }
                 let obj = self.eval(obj, f)?;
                 if matches!(**index, Expr::Slice(..)) {
                     return unsupported("augmented slice assignment");
@@ -2442,14 +2534,14 @@ impl Interp {
 
     #[inline(never)]
     fn eval_item(&mut self, obj: &Expr, index: &Expr, f: &mut Frame) -> R<Value> {
-        if let Some(item) = self.peek_item(obj, index, f) {
-            return Ok(item);
-        }
         if let (Expr::Name(name), Expr::Const(Value::Str(key))) = (obj, index)
             && let Some(obj) = self.direct_slot(name, f)
             && let Some(value) = dict_item_hint(obj, key, name)
         {
             return Ok(value);
+        }
+        if let Some(item) = self.peek_item(obj, index, f) {
+            return Ok(item);
         }
         if let Some(value) = self.split_item(obj, index, f) {
             return value;
@@ -2689,6 +2781,19 @@ impl Interp {
             && let [Arg::Pos(key), tail @ ..] = args
             && matches!(tail, [] | [Arg::Pos(_)])
         {
+            let place = match tail {
+                [] | [Arg::Pos(Expr::Const(_) | Expr::Name(_))] => self.peek_key(&dict.borrow().map, key, f),
+                _ => Lookup::Unknown,
+            };
+            if !matches!(place, Lookup::Unknown) {
+                let default = match tail {
+                    [Arg::Pos(default)] => self.eval(default, f)?,
+                    _ => Value::None,
+                };
+                let dict = dict.borrow();
+                let found = if let Lookup::At(place) = place { dict.map.get_index(place) } else { None };
+                return Ok(found.map_or(default, |(_, value)| value.clone()));
+            }
             let key = self.eval(key, f)?;
             let default = match tail {
                 [Arg::Pos(default)] => Some(self.eval(default, f)?),
@@ -4681,6 +4786,24 @@ fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// The result of an operation on two numbers of the same type that cannot fail and is as small.
+fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
+    Some(match (op, a, b) {
+        (BinOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_add(*b)?),
+        (BinOp::Sub, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_sub(*b)?),
+        (BinOp::Mul, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b)?),
+        (BinOp::BitAnd, Value::Int(a), Value::Int(b)) => Value::Int(a & b),
+        (BinOp::BitOr, Value::Int(a), Value::Int(b)) => Value::Int(a | b),
+        (BinOp::BitXor, Value::Int(a), Value::Int(b)) => Value::Int(a ^ b),
+        (BinOp::FloorDiv, Value::Int(a), Value::Int(b @ 1..)) => Value::Int(a.checked_div_euclid(*b)?),
+        (BinOp::Mod, Value::Int(a), Value::Int(b @ 1..)) => Value::Int(a.checked_rem_euclid(*b)?),
+        (BinOp::Add, Value::Float(a), Value::Float(b)) => Value::new_float(a + b),
+        (BinOp::Sub, Value::Float(a), Value::Float(b)) => Value::new_float(a - b),
+        (BinOp::Mul, Value::Float(a), Value::Float(b)) => Value::new_float(a * b),
+        _ => return None,
+    })
 }
 
 /// The truth value of what has no method to ask for it.

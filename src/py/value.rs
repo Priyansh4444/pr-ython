@@ -422,11 +422,11 @@ impl Value {
     }
 
     pub fn str(text: &str) -> Self {
-        Self::Str(Rc::from(text))
+        Self::Str(if text.len() == 1 { character(text) } else { Rc::from(text) })
     }
 
     pub fn string(text: String) -> Self {
-        Self::Str(Rc::from(text))
+        if text.len() == 1 { Self::str(&text) } else { Self::Str(Rc::from(text)) }
     }
 
     pub fn list(items: Vec<Self>) -> Self {
@@ -979,6 +979,15 @@ fn int_float_eq(i: i64, f: f64) -> bool {
     f.fract().partial_cmp(&0.0) == Some(Ordering::Equal) && f.to_i64() == Some(i)
 }
 
+/// The one copy of an ASCII character, as in `CPython`.
+fn character(text: &str) -> Rc<str> {
+    thread_local!(static ASCII: RefCell<[Option<Rc<str>>; 128]> = const { RefCell::new([const { None }; 128]) });
+    ASCII.with_borrow_mut(|known| {
+        let place = text.bytes().next().and_then(|byte| known.get_mut(usize::from(byte)));
+        place.map_or_else(|| Rc::from(text), |place| place.get_or_insert_with(|| Rc::from(text)).clone())
+    })
+}
+
 fn seq_eq(x: &[Value], y: &[Value]) -> bool {
     x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_or_eq(a, b))
 }
@@ -1038,6 +1047,21 @@ impl Hash for KeyRef<'_> {
     }
 }
 
+/// The tuple of these items as a key.
+pub(super) struct TupleKey<'a>(pub &'a [Value]);
+
+impl Equivalent<Key> for TupleKey<'_> {
+    fn equivalent(&self, key: &Key) -> bool {
+        matches!(&key.0, Value::Tuple(items) if seq_eq(self.0, items))
+    }
+}
+
+impl Hash for TupleKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_items(self.0, state);
+    }
+}
+
 pub(super) struct StrKey<'a>(pub &'a str);
 
 impl Equivalent<Key> for StrKey<'_> {
@@ -1058,6 +1082,22 @@ fn hash_key<H: Hasher>(value: &Value, state: &mut H) {
         Some(number) => state.write_i64(number),
         None => hash_value(value, state),
     }
+}
+
+/// Numbers next to each other go into one word, as tuples of them are common keys.
+fn hash_items<H: Hasher>(items: &[Value], state: &mut H) {
+    // Not a number that comes up in a key, as `mix` makes nothing of 0.
+    let start = 0x2d35_8dcc_aa6c_78a5 ^ u64::try_from(items.len()).unwrap_or_default();
+    let mut word = start;
+    for item in items {
+        if let Some(number) = key_hash::integer(item) {
+            word = key_hash::mix(word ^ number.cast_unsigned());
+        } else {
+            state.write_u64(std::mem::replace(&mut word, start));
+            hash_value(item, state);
+        }
+    }
+    state.write_u64(word);
 }
 
 /// Hash what may be a part of a key only: numbers as words, which `KeyHasher` mixes.
@@ -1087,13 +1127,7 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
             state.write_u8(2);
             b.hash(state);
         }
-        Value::Tuple(items) => {
-            state.write_u8(3);
-            state.write_usize(items.len());
-            for item in items.iter() {
-                hash_value(item, state);
-            }
-        }
+        Value::Tuple(items) => hash_items(items, state),
         Value::FrozenSet(items) => {
             state.write_u8(4);
             state.write_usize(items.len());

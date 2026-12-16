@@ -584,6 +584,24 @@ taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --roun
 python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
+## Items, keys and characters
+
+Subscripts whose object and index are names, constants or simple arithmetic on
+integers are looked up by reference, and `d[k] += n` changes the number in place. A
+tuple written as a key, as in `grid[r, c + 1]` or `(r, c) in seen`, is hashed and
+compared without being built. One-character strings are shared, as in CPython.
+User-mode cycles, loop included, on one efficiency core, with plain release builds:
+
+| Operation | CPython | Before | After |
+|---|---:|---:|---:|
+| `d[k] += 1` | 110 | 263 | 143 |
+| `k = w[i & 3]; d[k] = d.get(k, 0) + 1` | 138 | 256 | 176 |
+| `s[i & 7]` | 61 | 176 | 106 |
+| `(r, i & 15) in s; (r + 1, 99) in s` | 232 | 552 | 363 |
+| `g.get((r, i & 15)); g[(r + 1, r - 1)]` | 299 | 616 | 446 |
+
+These still cost more than in CPython.
+
 ## Short loops that start often
 
 A loop used to compile only once a single execution reached 200 iterations. Now

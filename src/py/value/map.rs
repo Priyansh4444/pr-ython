@@ -129,6 +129,11 @@ impl Map {
         self.entries.get(at).and_then(Entry::live)
     }
 
+    /// The value at a position.
+    pub fn value_at(&mut self, at: usize) -> Option<&mut Value> {
+        self.entries.get_mut(at).map(|entry| &mut entry.value)
+    }
+
     /// The first entry from a position on, and the position after it.
     pub fn next_from(&self, at: usize) -> Option<(usize, &Key, &Value)> {
         let mut at = at.max(self.start);

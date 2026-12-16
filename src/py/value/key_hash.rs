@@ -51,10 +51,15 @@ impl Hasher for KeyHasher {
     }
 }
 
-fn scatter(number: u64) -> u64 {
-    let product = u128::from(number >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+/// Spreads every bit of a word over the result.
+pub(super) fn mix(word: u64) -> u64 {
+    let product = u128::from(word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let half = |part: u128| u64::try_from(part & u128::from(u64::MAX)).unwrap_or_default();
-    let block = half(product) ^ half(product >> 64);
+    half(product) ^ half(product >> 64)
+}
+
+fn scatter(number: u64) -> u64 {
+    let block = mix(number >> 3);
     // The table takes the place from the low bits and a tag from the top seven, which tells
     // the members of a block apart.
     ((block & !7) | (number & 7)) ^ (number << 61)
