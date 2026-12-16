@@ -2867,7 +2867,7 @@ impl Interp {
             if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
                 for arg in args {
                     if let Arg::Pos(expr) = arg {
-                        pos.push(self.eval(expr, f)?);
+                        pos.push(if &**name == "join" { self.eval_whole(expr, f)? } else { self.eval(expr, f)? });
                     }
                 }
                 return self.invocation(line, |this| {
@@ -3027,13 +3027,7 @@ impl Interp {
             }
         }
         let mut pos = Vec::with_capacity(args.len());
-        let kw = match args {
-            [Arg::Pos(arg)] if matches!(receiver, Value::Str(_)) && &**name == "join" => {
-                pos.push(self.eval_whole(arg, f)?);
-                Vec::new()
-            }
-            _ => self.eval_args(args, &mut pos, f)?,
-        };
+        let kw = self.eval_args(args, &mut pos, f)?;
         self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
     }
 
