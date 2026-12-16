@@ -18,7 +18,9 @@ fn index_value(n: usize) -> R<Value> {
     i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str>)> {
+/// The range that the optional start and end of a search select, in a text of `len()` items.
+/// `None` when the start is past the end, where even an empty needle is not found.
+fn search_range(args: &[Value], len: impl FnOnce() -> usize) -> R<Option<(usize, usize)>> {
     let index = |value: Option<&Value>| match value {
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
@@ -28,18 +30,21 @@ fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str
     };
     let (start, end) = (index(args.first())?, index(args.get(1))?);
     if start.is_none() && end.is_none() {
-        return Ok((0, Some(s)));
+        return Ok(Some((0, usize::MAX)));
     }
-    let len = i64::try_from(super::strindex::shape(s).1).map_err(|_| Ex::Unsupported("integer overflow".into()))?;
+    let len = i64::try_from(len()).map_err(|_| Ex::Unsupported("integer overflow".into()))?;
     let adjust = |v: i64| if v < 0 { v.saturating_add(len).max(0) } else { v };
     let (start, end) = (adjust(start.unwrap_or(0)), adjust(end.unwrap_or(len)).min(len));
-    // An oversized start is out of range even for an empty needle.
-    if start > end {
-        return Ok((0, None));
+    Ok(usize::try_from(start).ok().zip(usize::try_from(end).ok()).filter(|(start, end)| start <= end))
+}
+
+fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str>)> {
+    let Some((start, end)) = search_range(args, || super::strindex::shape(s).1)? else { return Ok((0, None)) };
+    if end == usize::MAX {
+        return Ok((0, Some(s)));
     }
-    let offset = |n| super::strindex::byte_offset(s, usize::try_from(n).unwrap_or(s.len()));
-    let start = offset(start);
-    Ok((start, s.get(start..offset(end))))
+    let start = super::strindex::byte_offset(s, start);
+    Ok((start, s.get(start..super::strindex::byte_offset(s, end))))
 }
 
 fn search(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
@@ -771,28 +776,31 @@ fn bytes_splitlines(b: &[u8]) -> R<Value> {
 
 fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
     let ([p], bounds) = positional(args, 3, name)?;
-    if !bounds.is_empty() {
-        return unsupported(format!("bytes.{name} with bounds"));
+    let range = search_range(bounds, || b.len())?;
+    let start = range.map_or(0, |(start, _)| start);
+    let hay = range.and_then(|(start, end)| b.get(start..end.min(b.len())));
+    if matches!(name, "startswith" | "endswith") {
+        let candidates = match p {
+            Value::Bytes(_) => std::slice::from_ref(p),
+            Value::Tuple(items) => items,
+            _ => {
+                return Err(Interp::type_error(format!(
+                    "{name} first arg must be bytes or a tuple of bytes, not {}",
+                    p.type_name()
+                )));
+            }
+        };
+        for item in candidates {
+            let item = bytes_arg(item)?;
+            if hay.is_some_and(|hay| if name == "startswith" { hay.starts_with(item) } else { hay.ends_with(item) }) {
+                return Ok(Value::Bool(true));
+            }
+        }
+        return Ok(Value::Bool(false));
     }
-    let affix = matches!(name, "startswith" | "endswith");
     let byte;
     let p = match p {
         Value::Bytes(p) => &**p,
-        Value::Tuple(items) if affix => {
-            for item in items.iter() {
-                let item = bytes_arg(item)?;
-                if if name == "startswith" { b.starts_with(item) } else { b.ends_with(item) } {
-                    return Ok(Value::Bool(true));
-                }
-            }
-            return Ok(Value::Bool(false));
-        }
-        _ if affix => {
-            return Err(Interp::type_error(format!(
-                "{name} first arg must be bytes or a tuple of bytes, not {}",
-                p.type_name()
-            )));
-        }
         Value::Int(_) | Value::Bool(_) => {
             byte = u8::try_from(super::interp::as_int(p))
                 .map_err(|_| Interp::exc(ExcKind::ValueError, "byte must be in range(0, 256)"))?;
@@ -806,11 +814,15 @@ fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
             )));
         }
     };
-    match name {
-        "startswith" => Ok(Value::Bool(b.starts_with(p))),
-        "endswith" => Ok(Value::Bool(b.ends_with(p))),
-        "count" => index_value(if p.is_empty() { b.len().saturating_add(1) } else { memmem::find_iter(b, p).count() }),
-        _ => memmem::find(b, p).map_or(Ok(Value::Int(-1)), index_value),
+    if name == "count" {
+        return index_value(hay.map_or(0, |hay| {
+            if p.is_empty() { hay.len().saturating_add(1) } else { memmem::find_iter(hay, p).count() }
+        }));
+    }
+    match hay.and_then(|hay| if name.starts_with('r') { memmem::rfind(hay, p) } else { memmem::find(hay, p) }) {
+        Some(pos) => index_value(start.saturating_add(pos)),
+        None if name.ends_with("index") => Err(Interp::exc(ExcKind::ValueError, "subsection not found")),
+        None => Ok(Value::Int(-1)),
     }
 }
 
@@ -868,7 +880,10 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
             }
             Ok(Value::string(out))
         }
-        "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
+        "startswith" | "endswith" | "count" | "find" | "rfind" | "index" | "rindex" => {
+            no_kw(&kw, name)?;
+            bytes_search(b, name, args)
+        }
         "replace" => bytes_segment(b, name, args),
         "split" if matches!(args, [separator] if !matches!(separator, Value::None)) && kw.is_empty() => {
             bytes_segment(b, name, args)

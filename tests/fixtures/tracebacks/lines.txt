@@ -182,3 +182,4 @@ programs after a `!` are left to CPython.
   print(len(5), str(6))
   x = 'a' + str(len(None))
 ! raise StopIteration(len('a'))
+  b'abc'.index(b'z', 1)
