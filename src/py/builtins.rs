@@ -2389,9 +2389,6 @@ fn dict_method(
     if !matches!(name, "update" | "subtract") {
         no_kw(&kw, name)?;
     }
-    if matches!(name, "keys" | "values" | "items" | "popitem" | "copy" | "clear" | "total" | "elements") {
-        arity(args, 0, 0, name)?;
-    }
     match name {
         "get" => {
             let ([key], tail) = positional(args, 2, name)?;
@@ -2415,12 +2412,16 @@ fn dict_method(
             })
         }
         "keys" | "values" | "items" => {
+            arity(args, 0, 0, name)?;
             let kind = match name {
                 "keys" => ViewKind::Keys,
                 "values" => ViewKind::Values,
                 _ => ViewKind::Items,
             };
             Ok(Value::Obj(Rc::new(Obj::DictView(kind, dict.clone()))))
+        }
+        "popitem" | "copy" | "clear" | "total" | "elements" if !args.is_empty() => {
+            Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() takes no arguments")))
         }
         "popitem" => dict
             .borrow_mut()
