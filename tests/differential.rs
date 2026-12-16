@@ -41,6 +41,10 @@ impl Fixture {
     fn capped(&self, program: &str, args: &[&str]) -> Output {
         let mut command = Command::new("sh");
         self.clean(&mut command);
+        // Generated programs are short. Where pr-ython must run them, compile whatever is hot.
+        if args.first() == Some(&"--native") {
+            command.env("PR_YTHON_JIT", "eager");
+        }
         command.args(["-c", "ulimit -v 2097152 && exec \"$@\"", "sh", program]).args(args).output().unwrap()
     }
 
@@ -479,6 +483,9 @@ fn fixtures_match_cpython(group: &str) {
         assert!(expected.status.success(), "{path:?}: {expected:?}");
         // No CPython on PATH: any fallback would fail with PRY001.
         assert_same(&path.display().to_string(), &expected, &fixture.output(true, true, &args));
+        // Most fixtures are too short for compiling to pay off, so also compile whatever is hot.
+        let eager = fixture.command(true, true).env("PR_YTHON_JIT", "eager").args(args).output().unwrap();
+        assert_same(&format!("{} compiled eagerly", path.display()), &expected, &eager);
     }
 }
 

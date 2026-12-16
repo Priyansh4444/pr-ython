@@ -1050,9 +1050,12 @@ impl Interp {
 
     pub fn run_module(&mut self, module: &Module, has_jit_sites: bool) -> R<()> {
         let mut frame = Frame::empty();
-        if has_jit_sites && std::env::var_os("PR_YTHON_JIT").is_none_or(|v| v != "0") {
-            self.native =
-                super::native::layout_ok().then(|| Box::new(super::native::Jit::new(module, self.globals.len())));
+        if has_jit_sites && super::native::layout_ok() {
+            let mode = std::env::var_os("PR_YTHON_JIT");
+            if mode.as_ref().is_none_or(|v| v != "0") {
+                let eager = mode.is_some_and(|v| v == "eager");
+                self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len(), eager)));
+            }
         }
         self.stack.push((Rc::from("<module>"), 0));
         match self.block(&module.body, &mut frame)? {

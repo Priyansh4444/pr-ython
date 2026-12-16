@@ -91,9 +91,11 @@ Ambiguous tracebacks can still require CPython.
 Loops and functions that work on `int`, `float` and `bool` compile to
 machine code with [Cranelift](https://cranelift.dev) once they are hot: a
 `for`/`while` loop after 200 iterations (when it has at least 1,000 left or
-keeps recurring), a function after 50 calls with numeric arguments. A loop
-that has compiled once runs natively from its first iteration the next time
-it starts. Types are inferred from the values on entry, so each variable keeps
+keeps recurring), a function after 50 calls with numeric arguments. Compiling
+takes as long as interpreting a few thousand runs of a short body, so a body
+without loops or calls waits until it has run, or is sure to run, that often.
+A loop that has compiled once runs natively from its first iteration the next
+time it starts. Types are inferred from the values on entry, so each variable keeps
 one machine type for the whole region.
 
 Loops can also work on lists whose elements share one of those types, and on
@@ -108,7 +110,8 @@ program hands off to CPython, as any other unsupported case does.
 The compiled code follows the interpreter exactly. Integer overflow,
 division by zero, `math.sqrt` of a negative number and similar edge cases
 leave the fast path through the interpreter's own operators, so errors,
-messages and tracebacks match. `PR_YTHON_JIT=0` turns the tier off.
+messages and tracebacks match. `PR_YTHON_JIT=0` turns the tier off, and
+`PR_YTHON_JIT=eager` compiles hot code without waiting for it to pay off.
 
 | Script | CPython 3.15 | Tree-walker | Native tier |
 | --- | ---: | ---: | ---: |
@@ -286,7 +289,8 @@ PR_YTHON_BINARY=./pr-ython sh install.sh
 
 Run `cargo test --locked` for CLI parity, fallback, and the generated
 differential matrix against `python3`. Optional package checks run when
-their Python packages are installed. The static benchmark build on Linux
+their Python packages are installed. While working on the code, add
+`--profile quick`, which rebuilds in seconds instead of minutes. The static benchmark build on Linux
 uses the following commands.
 
 ```sh

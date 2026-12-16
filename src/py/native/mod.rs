@@ -6,13 +6,14 @@
 mod analyze;
 mod emit;
 
-use super::ast::{BinOp, CmpOp, Comp, Expr, FuncDef, Module, Stmt};
+use super::ast::{BinOp, CmpOp, Comp, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
 use super::value::{ExcKind, Function, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{Body, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
-use cranelift_codegen::ir::{AbiParam, types};
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::{self, AbiParam, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -38,6 +39,18 @@ const HOT_CALLS: u32 = 50;
 const HOT_ITEMS: u32 = 10_000;
 /// `FuncDef::native_calls` or `Comp::native_items` of what the native tier could not compile.
 const REJECTED: u32 = u32::MAX;
+/// `FuncDef::native_calls` of a function that compiles on its next call.
+const READY: u32 = REJECTED - 1;
+
+/// Runs of a body of `size` expressions after which compiling it has paid for itself. Compiling
+/// takes about as long as interpreting 2000 runs, and a fixed part on top that a small body takes
+/// longer to repay; measured in cycles on loops and functions of 5 to 70 expressions.
+const fn break_even(size: u32) -> u32 {
+    match 40_000_u32.checked_div(size) {
+        Some(fixed) => fixed.saturating_add(2000),
+        None => READY,
+    }
+}
 
 pub const OPS: [BinOp; 13] = [
     BinOp::Add,
@@ -355,17 +368,23 @@ pub struct Jit {
     entries: HashMap<usize, Vec<Tried>>,
     /// Compiled versions of each loop, and how many compilations were attempted.
     loops: HashMap<usize, (Vec<Rc<Region>>, u32)>,
-    /// Hot executions of short loops, which compile once they recur.
+    /// Hot executions of short loops, which compile once they recur. For a loop whose body takes a
+    /// bounded time, the iterations of those executions.
     visits: HashMap<usize, u32>,
+    /// Compile as soon as code is hot, even if that may not pay off.
+    eager: bool,
     consts: Rc<[bool]>,
     keep: Vec<Rc<Value>>,
     defs: Vec<Rc<FuncDef>>,
     builder: FunctionBuilderContext,
+    /// Cranelift's working memory, kept so that each function does not allocate it again.
+    context: Context,
 }
 
 impl Jit {
-    pub fn new(module: &Module, globals: usize) -> Self {
+    pub fn new(module: &Module, globals: usize, eager: bool) -> Self {
         Self {
+            eager,
             module: None,
             known: analyze::KnownMap::new(),
             entries: HashMap::default(),
@@ -375,6 +394,7 @@ impl Jit {
             keep: Vec::new(),
             defs: Vec::new(),
             builder: FunctionBuilderContext::new(),
+            context: Context::new(),
         }
     }
 
@@ -399,7 +419,7 @@ impl Jit {
     /// Compiles every new function in `session`, plus the root entry.
     fn compile(&mut self, world: &World, session: &Session, root: &Root) -> Res<Entry> {
         self.jit_module()?;
-        let Self { module, keep, builder, known, defs, .. } = self;
+        let Self { module, keep, builder, context, known, defs, .. } = self;
         let module = module.as_mut().ok_or(Reject)?;
         let base = module.make_signature();
         let mut ids = Vec::with_capacity(session.plans.len());
@@ -420,21 +440,21 @@ impl Jit {
             if plan.existing.is_some() {
                 continue;
             }
-            let mut ctx = module.make_context();
-            ctx.func.signature = module.declarations().get_function_decl(*id).signature.clone();
-            let funcs = ids.iter().map(|id| module.declare_func_in_func(*id, &mut ctx.func)).collect();
+            let mut body = ir::Function::new();
+            body.signature = module.declarations().get_function_decl(*id).signature.clone();
+            let funcs = ids.iter().map(|id| module.declare_func_in_func(*id, &mut body)).collect();
             let shared =
                 emit::Shared { world, session, funcs, keep, base: base.clone(), target: module.target_config() };
-            emit::function(FunctionBuilder::new(&mut ctx.func, builder), shared, plan)?;
-            bodies.push((*id, ctx));
+            emit::function(FunctionBuilder::new(&mut body, builder), shared, plan)?;
+            bodies.push((*id, body));
         }
-        let mut ctx = module.make_context();
+        let mut body = ir::Function::new();
         let mut sig = base.clone();
         sig.params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
         sig.returns.push(AbiParam::new(types::I64));
-        ctx.func.signature = sig.clone();
-        let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut ctx.func)).collect();
-        let b = FunctionBuilder::new(&mut ctx.func, builder);
+        body.signature = sig.clone();
+        let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut body)).collect();
+        let b = FunctionBuilder::new(&mut body, builder);
         match root {
             Root::Region { body, scope, order, shape } => {
                 let shared = emit::Shared { world, session, funcs, keep, base, target: module.target_config() };
@@ -451,9 +471,11 @@ impl Jit {
             }
         }
         let root_id = module.declare_anonymous_function(&sig).map_err(|_| Reject)?;
-        bodies.push((root_id, ctx));
-        for (id, mut ctx) in bodies {
-            module.define_function(id, &mut ctx).map_err(|_| Reject)?;
+        bodies.push((root_id, body));
+        for (id, body) in bodies {
+            context.clear();
+            context.func = body;
+            module.define_function(id, context).map_err(|_| Reject)?;
         }
         module.finalize_definitions().map_err(|_| Reject)?;
         let guards: Vec<Guard> = session.guards.iter().cloned().collect();
@@ -658,10 +680,10 @@ pub fn comprehension(
     let items = u32::try_from(len).unwrap_or(u32::MAX);
     let heat = heat.saturating_add(items).min(REJECTED.saturating_sub(1));
     comp.native_items.set(heat);
-    if heat < HOT_ITEMS || items == 0 {
+    let jit = interp.native.as_ref()?;
+    if heat < if jit.eager { 1000 } else { HOT_ITEMS } || items == 0 {
         return None;
     }
-    let jit = interp.native.as_ref()?;
     let captured = closure.iter().map(|cell| cell.borrow().clone()).collect();
     let mut frame = Frame { slots: captured, closure: closure.clone(), owner: None, inlined: None };
     let key = addr(comp);
@@ -715,6 +737,28 @@ pub fn comprehension(
     Some(Value::list(items))
 }
 
+/// Whether to compile a loop at a hot visit, given its count in `Jit::visits`.
+fn worthwhile(stmt: &Stmt, iteration: &Iteration, visit: Visit, eager: bool, visits: &mut u32) -> bool {
+    // Only running a `while` loop tells.
+    let left = match iteration {
+        Iteration::While => None,
+        _ => Some(u32::try_from(iteration.len()).unwrap_or(u32::MAX)),
+    };
+    if let (false, Some(left), StmtKind::For(_, _, body, _)) = (eager, left, &stmt.kind)
+        && let Some(size) = analyze::bounded_size(body)
+    {
+        if visit == Visit::Hot {
+            *visits = visits.saturating_add(HOT_LOOP).saturating_add(left);
+        }
+        return *visits >= break_even(size);
+    }
+    if visit == Visit::Long || left.is_some_and(|left| left >= 1000) {
+        return true;
+    }
+    *visits = visits.saturating_add(1);
+    *visits >= 4
+}
+
 /// Runs the rest of a loop natively. `None` means the interpreter should continue.
 pub fn run_loop(
     interp: &mut Interp,
@@ -727,23 +771,14 @@ pub fn run_loop(
     if visit == Visit::Start && !interp.native.as_ref()?.loops.contains_key(&key) {
         return None;
     }
-    let long = visit == Visit::Long;
     let module_level = interp.stack.len() == 1 && frame.slots.is_empty();
-    let long = long || iteration.len() >= 1000;
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
     let region = match regions.iter().find(|region| region.matches(globals, frame, iteration)) {
         Some(region) => region.clone(),
         None if attempts >= 4 || visit == Visit::Start => return None,
-        None if !long && {
-            let visits = jit.visits.entry(key).or_insert(0);
-            *visits = visits.saturating_add(1);
-            *visits < 4
-        } =>
-        {
-            return None;
-        }
+        None if !worthwhile(stmt, iteration, visit, jit.eager, jit.visits.entry(key).or_insert(0)) => return None,
         None => {
             // A loop seen with another step before gets a version that reads the step at run time.
             let shape = iteration.shape(attempts == 0)?;
@@ -773,8 +808,16 @@ pub fn run_loop(
 /// Calls `func` natively once it is hot. `None` means the interpreter should run it.
 pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Value>> {
     let calls = func.def.native_calls.get();
-    if calls < HOT_CALLS {
-        func.def.native_calls.set(calls.saturating_add(1));
+    if calls < READY {
+        let next = if calls == HOT_CALLS {
+            // A short body needs more calls to repay compiling: start so far below `READY`.
+            let eager = interp.native.as_ref()?.eager;
+            let size = if eager { None } else { analyze::bounded_size(&func.def.body) };
+            READY.saturating_sub(size.map_or(0, break_even))
+        } else {
+            calls.saturating_add(1)
+        };
+        func.def.native_calls.set(next);
         return None;
     }
     if calls == REJECTED {

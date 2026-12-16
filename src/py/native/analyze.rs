@@ -1053,6 +1053,46 @@ pub fn binds_expr(e: &Expr) -> bool {
     found
 }
 
+/// The expressions one run of `body` evaluates at most, or `None` if a loop, a call or another
+/// construct in it can take any amount of time.
+pub fn bounded_size(body: &[Stmt]) -> Option<u32> {
+    let mut size = 0_u32;
+    let mut bounded = true;
+    let mut count = |e: &Expr| {
+        visit(e, &mut |e| {
+            size = size.saturating_add(1);
+            bounded &= matches!(
+                e,
+                Expr::Const(_)
+                    | Expr::Name(_)
+                    | Expr::Sub(..)
+                    | Expr::Bin(..)
+                    | Expr::Unary(..)
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Compare(..)
+                    | Expr::IfExp(..)
+                    | Expr::Tuple(_)
+            );
+        });
+    };
+    let mut rest: Vec<&Stmt> = body.iter().collect();
+    while let Some(stmt) = rest.pop() {
+        match &stmt.kind {
+            StmtKind::Expr(e) | StmtKind::Return(Some(e)) => count(e),
+            StmtKind::Assign(targets, value) => targets.iter().chain([value]).for_each(&mut count),
+            StmtKind::AugAssign(target, _, value) => [target, value].into_iter().for_each(&mut count),
+            StmtKind::If(cond, then, orelse) => {
+                count(cond);
+                rest.extend(then.iter().chain(orelse));
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Pass | StmtKind::Return(None) => {}
+            _ => return None,
+        }
+    }
+    bounded.then_some(size)
+}
+
 /// Calls `visitor` on `expr` and every subexpression evaluated in the same scope or a comprehension.
 fn visit(expr: &Expr, visitor: &mut dyn FnMut(&Expr)) {
     visitor(expr);
