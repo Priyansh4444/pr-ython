@@ -8,7 +8,7 @@ use super::analyze::{
     bin_ty, binding, call_ty, comp_items, dict_view, enumerate_start, fields, index, own_captures, reduce_ty,
     reducible, seq_key, single_for, targets, unary_ty, view_item, visit,
 };
-use super::{CMPS, KEPT, OPS, field, layout, tag, value_tag};
+use super::{CMPS, KEPT, OPS, RESUME_AFTER, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -124,13 +124,35 @@ pub struct Emitter<'a, 'w, 'f> {
     /// Every sequence slot: the named sequences, the root list, then nested list loops.
     cells: Vec<Cells>,
     loops: Vec<(Block, Block)>,
+    /// Where errors go: to the end of the region, or first to one of `retries`.
     err: Block,
+    last: Block,
+    /// Where the interpreter takes over from a loop's root: between two items.
+    bail: Option<Block>,
+    /// Whether the interpreter can start at the statement being compiled. It can in the body of
+    /// the root and in the branches of an `if` there.
+    resumes: bool,
+    /// Whether the statement being compiled has had no effects yet that it would repeat.
+    clean: bool,
+    retries: Vec<Retry>,
+    /// Whether a nested loop goes over something other than a range or a list.
+    unpacks: bool,
     line_var: Variable,
     /// The line being compiled, negative when the statement spans several.
     line: i64,
     sigs: HashMap<usize, SigRef>,
     mode: Mode,
     levels: Levels<Loaded>,
+}
+
+/// An error exit for native code that cannot go on although the interpreter can: the context's
+/// error is `code`. The interpreter goes on at `at`, see [`super::RESUME_AFTER`].
+struct Retry {
+    block: Block,
+    code: i64,
+    at: i64,
+    /// The variables' values there, unless they are still the same.
+    saved: Vec<(Variable, Cv)>,
 }
 
 /// Starts a region's entry: `fn(ctx, vars) -> status`, with variables in `order` as (value,
@@ -171,6 +193,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
             let source = emitter.root_source(vars, &mut cursors)?;
             emitter.finish_region(true, |e| {
                 let (bail, done) = (e.builder.create_block(), e.builder.create_block());
+                (e.bail, e.resumes) = (Some(bail), true);
                 e.for_loop(target, &source, Some(bail), (body, orelse))?;
                 e.builder.ins().jump(done, &[]);
                 e.builder.switch_to_block(bail);
@@ -185,7 +208,16 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
                 Ok(())
             })
         }
-        StmtKind::While(cond, body, orelse) => emitter.finish_region(true, |e| e.while_loop(cond, body, orelse)),
+        StmtKind::While(cond, body, orelse) => emitter.finish_region(true, |e| {
+            let (bail, done) = (e.builder.create_block(), e.builder.create_block());
+            (e.bail, e.resumes) = (Some(bail), true);
+            e.while_loop(cond, body, orelse)?;
+            e.builder.ins().jump(done, &[]);
+            e.builder.switch_to_block(bail);
+            e.leave(3)?;
+            e.builder.switch_to_block(done);
+            Ok(())
+        }),
         _ => Err(Reject),
     }
 }
@@ -315,9 +347,29 @@ impl Emitter<'_, '_, '_> {
     /// the line of the running frame when the region `reports` errors.
     fn finish_region(mut self, reports: bool, root: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
         root(&mut self)?;
+        // Without native code the interpreter finishes such loops, whatever they come across.
+        let plain = matches!(self.scope.shape, Shape::While | Shape::Range(_) | Shape::Items(Item::One(Elem::Num(_))));
+        if reports && self.scope.stuck.get() && (self.unpacks || !plain) {
+            return Err(Reject);
+        }
         self.leave(0)?;
+        for Retry { block, code, at, saved } in std::mem::take(&mut self.retries) {
+            let resume = self.builder.create_block();
+            self.builder.set_cold_block(block);
+            self.builder.switch_to_block(block);
+            let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
+            let able = self.builder.ins().icmp_imm_s(IntCC::Equal, err, code);
+            self.builder.ins().brif(able, resume, &[], self.last, &[]);
+            self.builder.switch_to_block(resume);
+            for (var, value) in saved {
+                self.builder.def_var(var, value);
+            }
+            let at = self.int(at);
+            self.builder.ins().store(MemFlagsData::trusted(), at, self.ctx, field::RET_BITS);
+            self.builder.ins().jump(self.bail.ok_or(Reject)?, &[]);
+        }
         // Error exit: record the line, then leave with status 1.
-        self.builder.switch_to_block(self.err);
+        self.builder.switch_to_block(self.last);
         if reports {
             let line = self.builder.use_var(self.line_var);
             let none = self.int(0);
@@ -331,6 +383,48 @@ impl Emitter<'_, '_, '_> {
         self.builder.ins().return_(&[code]);
         self.finish();
         Ok(())
+    }
+
+    /// Where errors go from here on. If the error is `code`, the interpreter goes on at `at`.
+    fn retry(&mut self, code: i64, at: usize, saved: Vec<(Variable, Cv)>) -> Res<Block> {
+        let block = self.builder.create_block();
+        self.retries.push(Retry { block, code, at: i64::try_from(at).map_err(|_| Reject)?, saved });
+        Ok(block)
+    }
+
+    /// Notes an effect. The statement being compiled must not start again after it.
+    const fn commit(&mut self) {
+        (self.err, self.clean) = (self.last, false);
+    }
+
+    /// The values of all variables, if `stmt` may fail after it has assigned some.
+    fn saved(&mut self, stmt: &Stmt) -> Vec<(Variable, Cv)> {
+        if !matches!(stmt.kind, StmtKind::For(..) | StmtKind::While(..)) || !self.pure(std::slice::from_ref(stmt)) {
+            return Vec::new();
+        }
+        let vars = self.slots.values().flat_map(|slot| [Some(slot.var), slot.flag]).flatten();
+        vars.map(|var| (var, self.builder.use_var(var))).collect()
+    }
+
+    /// Whether running `body` has no effects but on the region's variables.
+    fn pure(&self, body: &[Stmt]) -> bool {
+        body.iter().all(|stmt| match &stmt.kind {
+            _ if self.scope.callouts.contains(&addr(stmt)) => false,
+            StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
+                !self.scope.tests.contains(&addr(cond)) && self.pure(body) && self.pure(orelse)
+            }
+            StmtKind::For(_, _, body, orelse) => self.pure(body) && self.pure(orelse),
+            StmtKind::Assign(targets, value) => match targets.as_slice() {
+                [Expr::Tuple(_)] => matches!(value, Expr::Tuple(_)),
+                targets => targets.iter().all(|target| matches!(target, Expr::Name(_))),
+            },
+            StmtKind::AugAssign(target, ..) => matches!(target, Expr::Name(_)),
+            StmtKind::Expr(value) => matches!(value, Expr::Const(_)),
+            StmtKind::AnnAssign(..) | StmtKind::Break | StmtKind::Continue | StmtKind::Pass | StmtKind::Return(_) => {
+                true
+            }
+            _ => false,
+        })
     }
 
     /// `for target in iter` nested in a region. The loop holds the sequences it started with.
@@ -355,6 +449,9 @@ impl Emitter<'_, '_, '_> {
             self.refresh_seqs()?;
         }
         let source = self.source(iter)?;
+        if !self.pure(blocks.0) || !self.pure(blocks.1) {
+            self.commit();
+        }
         self.for_loop(target, &source, None, blocks)
     }
 
@@ -481,6 +578,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             cells,
             loops: Vec::new(),
             err,
+            last: err,
+            bail: None,
+            resumes: false,
+            clean: false,
+            retries: Vec::new(),
+            unpacks: !scope.kept.is_empty(),
             line_var,
             line: 0,
             sigs: HashMap::new(),
@@ -530,6 +633,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// Branches to the error exit when a helper reported an error.
     fn check(&mut self) {
+        self.give_up();
+        self.catch();
+    }
+
+    /// Notes that native code may not be able to go on here.
+    fn give_up(&self) {
+        self.scope.stuck.set(self.scope.stuck.get() || !self.clean);
+    }
+
+    fn catch(&mut self) {
         let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
         let line = self.builder.ins().iconst(types::I64, self.line);
         self.builder.def_var(self.line_var, line);
@@ -539,6 +652,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn fail_if(&mut self, cond: Cv, code: i64) -> Res<()> {
+        if matches!(code, 0 | 1 | 4) {
+            self.give_up();
+        }
         let bad = self.builder.create_block();
         let ok = self.builder.create_block();
         self.builder.ins().brif(cond, bad, &[], ok, &[]);
@@ -735,6 +851,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.check();
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
+        self.commit();
         Ok(())
     }
 
@@ -765,6 +882,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let (bad, ok) = (self.builder.create_block(), self.builder.create_block());
         self.builder.ins().brif(outside, bad, &[], ok, &[]);
         self.builder.switch_to_block(bad);
+        self.give_up();
         // A variable that no longer holds an ASCII string reads as address 0.
         let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
         let (changed, range) = (self.int(4), self.int(3));
@@ -853,6 +971,22 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
         self.line = line_of(s);
+        if !self.resumes {
+            return self.run(s);
+        }
+        let outer = (self.err, self.clean, self.resumes);
+        let saved = self.saved(s);
+        self.err = self.retry(2, addr(s), saved)?;
+        (self.clean, self.resumes) = (true, !matches!(s.kind, StmtKind::For(..) | StmtKind::While(..)));
+        if matches!(s.kind, StmtKind::While(..)) && !self.pure(std::slice::from_ref(s)) {
+            self.commit();
+        }
+        self.run(s)?;
+        (self.err, self.clean, self.resumes) = outer;
+        Ok(())
+    }
+
+    fn run(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) => {
@@ -919,7 +1053,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
             let v = self.expr(value)?;
             return targets.iter().try_for_each(|target| match target {
-                Expr::Name(n) => self.store(n, v),
+                Expr::Name(n) => {
+                    self.commit();
+                    self.store(n, v)
+                }
                 Expr::Sub(seq, at) => self.list_set(seq, at, v),
                 _ => Err(Reject),
             });
@@ -982,7 +1119,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         );
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(header);
+        let outer = (self.err, self.clean);
+        if self.resumes {
+            (self.err, self.clean) = (self.retry(2, 0, Vec::new())?, true);
+        }
         let c = self.test(cond)?;
+        (self.err, self.clean) = outer;
         self.builder.ins().brif(c, inner, &[], other, &[]);
         self.builder.switch_to_block(inner);
         self.loops.push((header, after));
@@ -1070,14 +1212,20 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         })
     }
 
-    fn callout(&mut self, node: usize, kind: i64) -> Res<Cv> {
+    fn callout(&mut self, at: usize, kind_of: i64) -> Res<Cv> {
         let Mode::Loop { vars, .. } = self.mode else { return Err(Reject) };
         self.spill();
-        let node = i64::try_from(node).map_err(|_| Reject)?;
-        let node = self.int(node);
-        let kind = self.int(kind);
+        let node = i64::try_from(at).map_err(|_| Reject)?;
+        let (node, kind) = (self.int(node), self.int(kind_of));
         let r = self.helper(field::CALLOUT, &[node, kind, vars])?;
-        self.check();
+        self.commit();
+        if kind_of == 0 && self.resumes {
+            self.err = self.retry(3, at | RESUME_AFTER, Vec::new())?;
+        } else if kind_of == 0 && self.scope.module_level {
+            self.give_up();
+        }
+        self.catch();
+        self.err = self.last;
         self.reload(false);
         self.refresh_seqs()?;
         Ok(r)
@@ -1807,6 +1955,7 @@ impl Emitter<'_, '_, '_> {
                 let zero = self.int(0);
                 let at = self.var(zero);
                 if let Some((items, ty)) = self.sh.world.const_tuple(name) {
+                    self.unpacks = true;
                     let items = items.clone();
                     let (data, len) = self.tuple_data(items)?;
                     let base = Base::Fixed(data, self.int(len));
@@ -1834,6 +1983,7 @@ impl Emitter<'_, '_, '_> {
                 Ok(Source::Range(range, self.var(range.start)))
             }
             (Callee::Builtin(Builtin::Enumerate), [Arg::Pos(iter), start @ ..]) => {
+                self.unpacks = true;
                 let inner = self.source(iter)?;
                 let start = match enumerate_start(start)? {
                     Some(start) => self.index(start)?,
@@ -1842,6 +1992,7 @@ impl Emitter<'_, '_, '_> {
                 Ok(Source::Enumerate(self.var(start), Box::new(inner)))
             }
             (Callee::Builtin(Builtin::Zip), args) => {
+                self.unpacks = true;
                 let sources = args.iter().map(|arg| if let Arg::Pos(e) = arg { self.source(e) } else { Err(Reject) });
                 Ok(Source::Zip(sources.collect::<Res<_>>()?, false))
             }
@@ -1859,6 +2010,7 @@ impl Emitter<'_, '_, '_> {
     }
 
     fn view_source(&mut self, slot: usize, at: Variable, view: ViewKind, item: &Item<Elem>) -> Res<Source> {
+        self.unpacks = true;
         let len = self.cell(slot, |c| c.len)?;
         let count = self.var(len);
         Self::entries(slot, (at, count), view, item).map(Source::Entries)

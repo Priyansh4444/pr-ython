@@ -1102,6 +1102,24 @@ impl Interp {
         Ok(Flow::Normal)
     }
 
+    /// Runs `body` from the statement at address `at`, which may be in a branch of an `if`, or from
+    /// behind it if that is marked with [`super::native::RESUME_AFTER`].
+    pub fn block_from(&mut self, body: &[Stmt], at: usize, f: &mut Frame) -> Option<R<Flow>> {
+        let after = at & super::native::RESUME_AFTER;
+        for (i, stmt) in body.iter().enumerate() {
+            let rest = |skip| body.get(i.saturating_add(skip)..).unwrap_or_default();
+            if std::ptr::from_ref(stmt).addr() | after == at {
+                return Some(self.block(rest(after), f));
+            }
+            if let StmtKind::If(_, then, orelse) = &stmt.kind
+                && let Some(flow) = self.block_from(then, at, f).or_else(|| self.block_from(orelse, at, f))
+            {
+                return Some(if matches!(flow, Ok(Flow::Normal)) { self.block(rest(1), f) } else { flow });
+            }
+        }
+        None
+    }
+
     /// Borrow operands directly for updates that cannot call Python or raise.
     /// All guards precede the store. If any fails, normal dispatch still has
     /// the original operands, line information and exception handlers.
@@ -1344,11 +1362,17 @@ impl Interp {
     ) -> R<Flow> {
         let mut count = 0;
         while range_active(cur, end, step) {
-            if let Some(visit) = super::native::Visit::after(count)
-                && let Some(result) =
-                    super::native::run_loop(self, stmt, f, Some(&mut Iter::Range(cur, end, step)), visit)
-            {
-                return result;
+            if let Some(visit) = super::native::Visit::after(count) {
+                let mut iter = Iter::Range(cur, end, step);
+                if let Some(result) = super::native::run_loop(self, stmt, f, Some(&mut iter), visit) {
+                    return result;
+                }
+                if let Iter::Range(next, ..) = iter {
+                    cur = next;
+                }
+                if !range_active(cur, end, step) {
+                    break;
+                }
             }
             count = count.saturating_add(1);
             self.set_line(stmt.line);

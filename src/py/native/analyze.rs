@@ -9,7 +9,7 @@ use super::super::interp::{Interp, Iter, Sources};
 use super::super::objects::ViewKind;
 use super::super::value::{Function, Map, Value};
 use cranelift_module::FuncId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -613,6 +613,8 @@ pub struct Scope {
     pub kept: HashSet<Key>,
     /// Whether the helper that makes a comprehension's result takes its items one at a time.
     pub emits: bool,
+    /// Set while emitting: native code may have to give up where the interpreter cannot go on.
+    pub stuck: Cell<bool>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
 }

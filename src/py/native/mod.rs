@@ -37,6 +37,11 @@ const HOT_CALLS: u32 = 50;
 /// Items a comprehension goes over in the interpreter before compiling, counting those ahead.
 /// That takes as long as compiling does.
 const HOT_ITEMS: u32 = 10_000;
+/// Times a loop's code may run into something it was not compiled for.
+const MAX_FAILURES: u32 = 8;
+/// Set in the address of the statement the interpreter goes on at: that statement is done, and
+/// the interpreter has its variables.
+pub const RESUME_AFTER: usize = 1;
 /// `FuncDef::native_calls` or `Comp::native_items` of what the native tier could not compile.
 const REJECTED: u32 = u32::MAX;
 /// `FuncDef::native_calls` of a function that compiles on its next call.
@@ -88,6 +93,8 @@ type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 /// State shared between native code and its helpers.
 #[repr(C)]
 pub struct Ctx {
+    /// 1 for an error, 2 where native code gives up, 3 where it does after a statement that the
+    /// interpreter ran.
     err: i64,
     depth: i64,
     limit: i64,
@@ -235,7 +242,7 @@ impl Ctx {
     }
 
     fn set_error(&mut self, error: Ex) -> i64 {
-        self.err = 1;
+        self.err = if matches!(error, Ex::Unsupported(_)) { 2 } else { 1 };
         self.error = Some(error);
         0
     }
@@ -409,7 +416,9 @@ pub struct Region {
     module_level: bool,
     guards: Vec<Guard>,
     code: Entry,
-    /// Times a comprehension could not finish.
+    /// Whether it may have to give up where the interpreter cannot go on.
+    stuck: bool,
+    /// Times the code could not finish.
     failures: std::cell::Cell<u32>,
 }
 
@@ -503,7 +512,9 @@ impl Jit {
     /// Compiles every new function in `session`, plus the root entry.
     fn compile(&mut self, world: &World, session: &Session, root: &Root) -> Res<Entry> {
         self.jit_module()?;
-        let Self { module, keep, builder, context, known, defs, .. } = self;
+        // A function given up halfway leaves its builder context unusable.
+        let mut builder = std::mem::take(&mut self.builder);
+        let Self { module, keep, context, known, defs, .. } = self;
         let module = module.as_mut().ok_or(Reject)?;
         let base = module.make_signature();
         let mut ids = Vec::with_capacity(session.plans.len());
@@ -529,7 +540,7 @@ impl Jit {
             let funcs = ids.iter().map(|id| module.declare_func_in_func(*id, &mut body)).collect();
             let shared =
                 emit::Shared { world, session, funcs, keep, base: base.clone(), target: module.target_config() };
-            emit::function(FunctionBuilder::new(&mut body, builder), shared, plan)?;
+            emit::function(FunctionBuilder::new(&mut body, &mut builder), shared, plan)?;
             bodies.push((*id, body));
         }
         let mut body = ir::Function::new();
@@ -538,7 +549,7 @@ impl Jit {
         sig.returns.push(AbiParam::new(types::I64));
         body.signature = sig.clone();
         let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut body)).collect();
-        let b = FunctionBuilder::new(&mut body, builder);
+        let b = FunctionBuilder::new(&mut body, &mut builder);
         match root {
             Root::Region { body, scope, order } => {
                 let shared = emit::Shared { world, session, funcs, keep, base, target: module.target_config() };
@@ -571,6 +582,7 @@ impl Jit {
             }
         }
         let code = module.get_finalized_function(root_id);
+        self.builder = builder;
         // SAFETY: the root was compiled with exactly the `Entry` signature.
         Ok(unsafe { std::mem::transmute::<*const u8, Entry>(code) })
     }
@@ -608,6 +620,7 @@ impl Jit {
             module_level,
             guards,
             code,
+            stuck: scope.stuck.get(),
             failures: std::cell::Cell::new(0),
         }))
     }
@@ -876,10 +889,13 @@ pub fn run_loop(
         _ => Some(Shape::While),
     };
     let known = shape(true)?;
+    // Without native code the interpreter finishes a loop over a tuple, whatever it comes across.
+    let sure = matches!(iter, Some(Iter::Tuple(..)));
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
-    let region = match regions.iter().find(|region| region.matches(globals, frame, &known)) {
+    let region = match regions.iter().find(|region| region.matches(globals, frame, &known) && !(sure && region.stuck)) {
+        Some(region) if region.failures.get() >= MAX_FAILURES => return None,
         Some(region) => region.clone(),
         None if attempts >= 4 || visit == Visit::Start => return None,
         None if !worthwhile(stmt, iter.as_deref(), visit, jit.eager, jit.visits.entry(key).or_insert(0)) => {
@@ -893,11 +909,13 @@ pub fn run_loop(
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
             interp.native = Some(jit);
-            compiled.filter(|region| region.matches(&interp.globals, frame, &known))?
+            compiled.filter(|region| region.matches(&interp.globals, frame, &known) && !(sure && region.stuck))?
         }
     };
     let (status, vars, mut ctx) = enter(interp, &region, frame, iter.as_deref(), (0, Made::Nothing));
-    for (i, (key, ty)) in region.vars.iter().enumerate() {
+    let at = if status == 3 { usize::try_from(ctx.ret_bits).unwrap_or(0) } else { 0 };
+    let current = if at & RESUME_AFTER == 0 { region.vars.as_slice() } else { &[] };
+    for (i, (key, ty)) in current.iter().enumerate() {
         let bits = vars.get(i.saturating_mul(2)).copied().unwrap_or_default();
         if vars.get(i.saturating_mul(2).saturating_add(1)).is_some_and(|bound| *bound != 0) {
             write(interp, frame, *key, from_bits(bits, Some(*ty)));
@@ -907,8 +925,20 @@ pub fn run_loop(
         0 => Ok(Flow::Normal),
         2 => Ok(Flow::Return(from_bits(ctx.ret_bits, untag(ctx.ret_tag)))),
         3 => {
-            resume(iter?, &mut vars.iter().skip(region.state_at()).copied());
-            return None;
+            region.failures.set(region.failures.get().saturating_add(1));
+            if let Some(iter) = iter {
+                resume(iter, &mut vars.iter().skip(region.state_at()).copied());
+            }
+            drop(ctx);
+            let (StmtKind::For(_, _, body, orelse) | StmtKind::While(_, body, orelse)) = &stmt.kind else {
+                return None;
+            };
+            match interp.block_from(body, at, frame) {
+                Some(Ok(Flow::Normal | Flow::Continue)) => return None,
+                Some(Ok(Flow::Break)) => Ok(Flow::Normal),
+                Some(flow) => flow,
+                None => return interp.block_from(orelse, at, frame),
+            }
         }
         _ => Err(ctx.take_error(interp)),
     })
@@ -1030,7 +1060,11 @@ extern "C" fn h_call1(ctx: *mut Ctx, callee: i64, ta: i64, a: i64, tr: i64) -> i
 extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
-    let fail = |ctx: &mut Ctx, message: &str| ctx.set_error(Ex::Unsupported(message.into()));
+    let fail = |ctx: &mut Ctx, code: i64, message: &str| {
+        ctx.set_error(Ex::Unsupported(message.into()));
+        ctx.err = code;
+        0
+    };
     // SAFETY: loop regions always carry their frame and region.
     let (frame, region) = unsafe { (&mut *ctx.frame, &*ctx.region) };
     // SAFETY: `vars` holds a (value, bound) pair per region variable.
@@ -1041,7 +1075,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
             write(interp, frame, *key, from_bits(*bits, Some(*ty)));
         }
     }
-    let Ok(node) = usize::try_from(node) else { return fail(ctx, "native callout") };
+    let Ok(node) = usize::try_from(node) else { return fail(ctx, 1, "native callout") };
     let result = if kind == 0 {
         // SAFETY: `node` was exposed from a statement of the program, which outlives native code.
         let stmt = unsafe { &*std::ptr::with_exposed_provenance::<Stmt>(node) };
@@ -1053,13 +1087,17 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
     };
     let result = match result {
         Ok(r) => r,
-        Err(error) => return ctx.set_error(error),
+        Err(error) => {
+            ctx.set_error(error);
+            ctx.err = 1;
+            return 0;
+        }
     };
     if interp.out.overflowed {
-        return fail(ctx, "native output buffer limit exceeded");
+        return fail(ctx, 1, "native output buffer limit exceeded");
     }
     if !region.guards.iter().all(|g| g.holds(&interp.globals)) {
-        return fail(ctx, "native global binding changed");
+        return fail(ctx, 3, "native global binding changed");
     }
     if region.module_level {
         for ((key, ty), pair) in region.vars.iter().zip(pairs) {
@@ -1069,7 +1107,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
             } else if Ty::of(&value) == Some(*ty) {
                 *pair = [to_bits(&value).0, 1];
             } else {
-                return fail(ctx, "native variable changed type");
+                return fail(ctx, 3, "native variable changed type");
             }
         }
     }
