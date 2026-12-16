@@ -57,6 +57,9 @@ struct Parser {
     pos: usize,
     end: Token,
     locations: Option<Box<Locations>>,
+    /// Whether a `yield` here belongs to a function, and whether there was one in the statement.
+    in_function: bool,
+    yields: bool,
 }
 
 /// Only populated when reparsing a failed line for a traceback.
@@ -103,6 +106,7 @@ pub fn parse_line(text: &str) -> Option<Line> {
     }
     let mut parser = Parser::new(tokens);
     parser.locations = Some(locations);
+    parser.in_function = true;
     let (mut statements, mut first) = (Vec::new(), None);
     if matches!(parser.tok(), Tok::Name(word) if matches!(&**word, "if" | "while" | "for" | "with")) {
         let mut body = Vec::new();
@@ -148,6 +152,17 @@ fn same(left: &str, right: &str) -> bool {
     left.len() == right.len() && left.bytes().zip(right.bytes()).all(|(a, b)| a == b)
 }
 
+/// Whether an `except` clause names an exception other than those that end a generator. A name that
+/// is not capitalized may stand for any.
+fn other_exception(kind: &Expr) -> bool {
+    let name = match kind {
+        Expr::Name(name) => &name.id,
+        Expr::Attr(_, name) => &name.id,
+        _ => return false,
+    };
+    name.starts_with(|c: char| c.is_ascii_uppercase()) && !matches!(&**name, "BaseException" | "GeneratorExit")
+}
+
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
@@ -155,7 +170,14 @@ fn boxed(e: Expr) -> Box<Expr> {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
         let line = tokens.last().map_or(1, |t| t.line);
-        Self { tokens, pos: 0, end: Token { tok: Tok::Eof, line, keyword: false }, locations: None }
+        Self {
+            tokens,
+            pos: 0,
+            end: Token { tok: Tok::Eof, line, keyword: false },
+            locations: None,
+            in_function: false,
+            yields: false,
+        }
     }
 
     fn site(&mut self, start: usize, op: usize) {
@@ -291,6 +313,27 @@ impl Parser {
     // ---------------------------------------------------------------- statements
 
     fn statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
+        let outside = std::mem::take(&mut self.yields);
+        let result = self.any_statement(out);
+        if self.yields
+            && let Some(stmt) = out.last_mut()
+        {
+            stmt.yields = true;
+        }
+        self.yields |= outside;
+        result
+    }
+
+    /// Reads the body of a function or class. Reports whether it yields.
+    fn body(&mut self, function: bool) -> ParseResult<(Vec<Stmt>, bool)> {
+        let outside = (std::mem::replace(&mut self.in_function, function), std::mem::take(&mut self.yields));
+        let body = self.block()?;
+        let yields = self.yields;
+        (self.in_function, self.yields) = outside;
+        Ok((body, yields))
+    }
+
+    fn any_statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
         let (line, spans) = self.logical_line();
         let Tok::Name(word) = self.tok().clone() else {
             if self.at_op("@") {
@@ -363,12 +406,29 @@ impl Parser {
                 && self.eat_op(")")
                 && self.at_op(":")
             {
-                return Ok(StmtKind::With(items, self.block()?));
+                return self.with_body(items);
             }
             self.pos = start;
         }
         let items = self.with_items(false)?;
-        Ok(StmtKind::With(items, self.block()?))
+        self.with_body(items)
+    }
+
+    fn with_body(&mut self, items: Vec<(Expr, Option<Expr>)>) -> ParseResult<StmtKind> {
+        let body = self.block()?;
+        // Others than files may notice that a generator is given up.
+        let opens = |(context, _): &(Expr, Option<Expr>)| match context {
+            Expr::Call(function, ..) => match &**function {
+                Expr::Name(name) => &*name.id == "open",
+                Expr::Attr(_, name) => &*name.id == "open",
+                _ => false,
+            },
+            _ => false,
+        };
+        if self.yields && !items.iter().all(opens) {
+            return self.err("yield in this 'with' statement is unsupported");
+        }
+        Ok(StmtKind::With(items, body))
     }
 
     fn with_items(&mut self, parenthesized: bool) -> ParseResult<Vec<(Expr, Option<Expr>)>> {
@@ -396,7 +456,11 @@ impl Parser {
         if self.eat_op("->") {
             self.test()?;
         }
-        def.body = self.block()?;
+        (def.body, def.generator) = self.body(true)?;
+        if def.generator {
+            // The native tier leaves it alone, as if compiling it had failed.
+            def.native_calls.set(u32::MAX);
+        }
         Ok(StmtKind::Def(Name::new(name), Rc::new(def), decorators))
     }
 
@@ -414,7 +478,7 @@ impl Parser {
                 }
             }
         }
-        let body = self.block()?;
+        let (body, _) = self.body(false)?;
         let fields = body
             .iter()
             .filter_map(|stmt| match &stmt.kind {
@@ -447,7 +511,11 @@ impl Parser {
         let orelse = if self.at_kw("elif") {
             let (line, spans) = self.logical_line();
             self.advance(1);
-            vec![Stmt::new(line, spans, self.if_rest()?)]
+            let outside = std::mem::take(&mut self.yields);
+            let rest = Stmt::new(line, spans, self.if_rest()?);
+            let yields = self.yields;
+            self.yields |= outside;
+            vec![Stmt { yields, ..rest }]
         } else {
             self.else_block()?
         };
@@ -489,6 +557,16 @@ impl Parser {
         if handlers.is_empty() && finally.is_empty() {
             return self.err("expected 'except' or 'finally' block");
         }
+        // Giving up a generator raises `GeneratorExit` at its `yield`, which must go unnoticed.
+        let yields = |block: &[Stmt]| block.iter().any(|stmt| stmt.yields);
+        let notices = |handler: &ExceptClause| match &handler.kind {
+            None => true,
+            Some(Expr::Tuple(kinds)) => !kinds.iter().all(other_exception),
+            Some(kind) => !other_exception(kind),
+        };
+        if !finally.is_empty() && self.yields || yields(&body) && handlers.iter().any(notices) {
+            return self.err("yield in this 'try' statement is unsupported");
+        }
         Ok(StmtKind::Try { body, handlers, orelse, finally })
     }
 
@@ -515,7 +593,9 @@ impl Parser {
         loop {
             let (line, spans) = self.logical_line();
             let kind = self.small_statement()?;
-            out.push(Stmt::new(line, spans, kind));
+            let yields = matches!(kind, StmtKind::Yield { .. });
+            self.yields |= yields;
+            out.push(Stmt { yields, ..Stmt::new(line, spans, kind) });
             if !self.eat_op(";") || self.at(&Tok::Newline) {
                 break;
             }
@@ -529,6 +609,9 @@ impl Parser {
             && let Some(kind) = self.keyword_statement(&word)?
         {
             return Ok(kind);
+        }
+        if self.at_kw("yield") {
+            return self.yielded(Vec::new());
         }
         let first = self.star_expressions()?;
         let op = match self.tok() {
@@ -565,7 +648,11 @@ impl Parser {
                 while self.at_op("=") {
                     self.check(&value, true)?;
                     targets.push(value);
-                    value = self.assigned_value()?;
+                    self.advance(1);
+                    if self.at_kw("yield") {
+                        return self.yielded(targets);
+                    }
+                    value = self.star_expressions()?;
                 }
                 Ok(StmtKind::Assign(targets, value))
             }
@@ -574,9 +661,14 @@ impl Parser {
         }
     }
 
-    fn assigned_value(&mut self) -> ParseResult<Expr> {
-        self.expect_op("=")?;
-        self.star_expressions()
+    fn yielded(&mut self, targets: Vec<Expr>) -> ParseResult<StmtKind> {
+        if !self.in_function {
+            return self.err("'yield' outside function");
+        }
+        self.advance(1);
+        let from = self.eat_kw("from");
+        let value = if from { Some(self.test()?) } else { self.opt(!self.at_simple_end(), Self::star_expressions)? };
+        Ok(StmtKind::Yield { targets, value, from })
     }
 
     fn keyword_statement(&mut self, word: &str) -> ParseResult<Option<StmtKind>> {
@@ -720,6 +812,7 @@ impl Parser {
             positional: 0,
             kwarg: None,
             body: Vec::new(),
+            generator: false,
             scope: ScopeInfo::default(),
             native_calls: std::cell::Cell::new(0),
         };

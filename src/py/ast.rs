@@ -144,6 +144,8 @@ pub struct FuncDef {
     pub positional: usize,
     pub kwarg: Option<Name>,
     pub body: Vec<Stmt>,
+    /// Whether it yields, so that calls only make a generator.
+    pub generator: bool,
     pub scope: ScopeInfo,
     /// The native tier's progress towards compiling it, or `u32::MAX` once that failed: functions
     /// are nearly always called with one signature, so one failure stops the attempts.
@@ -220,6 +222,12 @@ pub enum StmtKind {
         finally: Vec<Stmt>,
     },
     With(Vec<(Expr, Option<Expr>)>, Vec<Stmt>),
+    /// `yield value` or `yield from value`, whose result goes to the targets.
+    Yield {
+        targets: Vec<Expr>,
+        value: Option<Expr>,
+        from: bool,
+    },
     /// Function name, definition and decorators (outermost first).
     Def(Name, Rc<FuncDef>, Vec<Expr>),
     Class(Name, Rc<ClassDef>),
@@ -256,6 +264,8 @@ pub struct Stmt {
     /// Its logical line (for a compound statement, its header) spans several lines, so
     /// `CPython` may name another of them in a traceback.
     pub spans: bool,
+    /// Whether the statement or one inside it is a `yield` of the function around it.
+    pub yields: bool,
     /// For a loop, how near it is to being compiled, as `native::run_loop` counts it.
     pub heat: Cell<u32>,
     pub kind: StmtKind,
@@ -263,7 +273,7 @@ pub struct Stmt {
 
 impl Stmt {
     pub const fn new(line: u32, spans: bool, kind: StmtKind) -> Self {
-        Self { line, spans, heat: Cell::new(0), kind }
+        Self { line, spans, yields: false, heat: Cell::new(0), kind }
     }
 }
 

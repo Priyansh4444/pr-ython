@@ -1554,6 +1554,14 @@ fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
             count_expr(value, f);
         }
         StmtKind::AnnAssign(t, None, _) => targets(t, f),
+        StmtKind::Yield { targets: ts, value, .. } => {
+            for target in ts {
+                targets(target, f);
+            }
+            if let Some(value) = value {
+                count_expr(value, f);
+            }
+        }
         StmtKind::If(c, a, b) | StmtKind::While(c, a, b) => {
             count_expr(c, f);
             count_block(a, f);

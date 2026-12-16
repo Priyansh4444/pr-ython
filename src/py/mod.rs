@@ -31,6 +31,7 @@ mod difflib;
 mod feedback;
 mod format;
 mod fs;
+mod generator;
 mod heapq;
 mod interp;
 mod json;
@@ -150,7 +151,7 @@ const ATTRS: &[&str] = &[
     "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "string", "strip",
     "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference",
     "symmetric_difference_update", "timeout", "title", "to_bytes", "total", "touch", "translate", "union", "unlink",
-    "update", "upper", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
+    "update", "upper", "value", "values", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write",
     "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "zfill",
 ];
 

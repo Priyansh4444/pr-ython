@@ -592,11 +592,19 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
     if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
         return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
-    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(stop_iteration)
+    advance(interp, source, default)
 }
 
-fn stop_iteration() -> Ex {
-    Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, Vec::new(), true)))
+/// The next item, or else the `StopIteration` with what a generator returned.
+fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Value> {
+    interp.returned = Value::None;
+    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| {
+        let args = match std::mem::replace(&mut interp.returned, Value::None) {
+            Value::None => Vec::new(),
+            value => vec![value],
+        };
+        Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, args, true)))
+    })
 }
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
@@ -633,7 +641,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Dict(d) => d.borrow().map.len(),
         Value::Set(s) => s.borrow().len(),
         Value::FrozenSet(s) => s.len(),
-        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::GenDone) => {
+        Value::Iter(state) if matches!(*state.borrow(), Iter::Gen(_) | Iter::Function(_) | Iter::GenDone) => {
             return Err(Interp::type_error("object of type 'generator' has no len()"));
         }
         Value::Range(r) => usize::try_from(range_len(r.0, r.1, r.2))
@@ -1736,11 +1744,59 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         }
         _ => {}
     }
-    if name.starts_with("__") || !super::attr_supported(name) {
+    if name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
         return unsupported(format!("attribute {name}"));
     }
     Ok(bound_method(obj, name))
 }
+
+/// Attributes that are no methods, whichever object has them.
+const DATA_ATTRS: &[&str] = &[
+    "anchor",
+    "args",
+    "closed",
+    "cmd",
+    "colno",
+    "default_factory",
+    "doc",
+    "drive",
+    "encoding",
+    "endpos",
+    "errno",
+    "fieldnames",
+    "filename",
+    "filename2",
+    "flags",
+    "line_num",
+    "lineno",
+    "maxlen",
+    "mode",
+    "msg",
+    "name",
+    "output",
+    "parent",
+    "parents",
+    "parts",
+    "pattern",
+    "pos",
+    "re",
+    "restkey",
+    "restval",
+    "returncode",
+    "root",
+    "st_mode",
+    "st_mtime",
+    "st_size",
+    "stderr",
+    "stdout",
+    "stem",
+    "strerror",
+    "string",
+    "suffix",
+    "suffixes",
+    "timeout",
+    "value",
+];
 
 fn bound_method(obj: &Value, name: &str) -> Value {
     Value::Method(Rc::new((obj.clone(), Rc::from(name))))
@@ -1760,6 +1816,9 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "add_note" | "with_traceback" => Ok(bound_method(obj, name)),
         "__cause__" => Ok(error.cause.borrow().clone().map_or(Value::None, Value::Exc)),
         "__context__" => Ok(error.context.borrow().clone().map_or(Value::None, Value::Exc)),
+        "value" if error.kind == ExcKind::StopIteration => {
+            Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
+        }
         _ if error.class.is_some() => Err(Interp::exc(
             ExcKind::AttributeError,
             format!("'{}' object has no attribute '{name}'", error.short_name()),
@@ -1923,7 +1982,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         Value::Obj(obj) => super::modules::object_method(interp, obj, name, args, kw),
         Value::Exc(_) if name == "with_traceback" => Ok(receiver),
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
-        Value::Iter(_) if name == "__next__" => interp.next(&receiver)?.ok_or_else(stop_iteration),
+        Value::Iter(_) if name == "__next__" => advance(interp, &receiver, None),
         Value::None => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }

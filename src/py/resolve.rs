@@ -185,6 +185,14 @@ impl Bindings {
                         target_bindings(t, &mut self.names);
                     }
                 }
+                StmtKind::Yield { targets, value, .. } => {
+                    for t in targets {
+                        target_bindings(t, &mut self.names);
+                    }
+                    if let Some(value) = value {
+                        walrus_bindings(value, &mut self.names)?;
+                    }
+                }
                 StmtKind::Expr(e)
                 | StmtKind::Return(Some(e))
                 | StmtKind::Raise(Some(e), _)
@@ -521,6 +529,7 @@ impl<'a> Resolver<'a> {
                 return Err(format!("line {line}: 'return' outside function"));
             }
             StmtKind::Return(Some(value)) => self.expr(value)?,
+            StmtKind::Yield { targets, value, .. } => self.yielded(targets, value.as_ref())?,
             StmtKind::Pass
             | StmtKind::Global(_)
             | StmtKind::Nonlocal(_)
@@ -595,6 +604,11 @@ impl<'a> Resolver<'a> {
         self.loop_depth = depth;
         result?;
         self.block(otherwise)
+    }
+
+    fn yielded(&mut self, targets: &'a [Expr], value: Option<&'a Expr>) -> Result<(), String> {
+        value.map_or(Ok(()), |value| self.expr(value))?;
+        targets.iter().try_for_each(|target| self.target(target))
     }
 
     fn try_blocks(
