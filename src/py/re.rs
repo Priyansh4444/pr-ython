@@ -857,13 +857,16 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
         return substitute(interp, p, name, args, kw);
     }
     let string = args.next().or_else(|| take_kw(&mut kw, "string"));
+    if string.is_none() && matches!(name, "match" | "search" | "fullmatch" | "findall" | "finditer" | "split") {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "missing required argument 'string'"));
+    }
+    let string = string.unwrap_or(Value::None);
     match name {
         "match" | "search" | "fullmatch" => {
             if args.len() > 0 || take_kw(&mut kw, "pos").is_some() || take_kw(&mut kw, "endpos").is_some() {
                 return unsupported("pos/endpos");
             }
             no_kw(&kw, name)?;
-            let string = string.ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "missing string"))?;
             let text = text_arg(&string)?;
             let anchor = (name != "search").then_some(name == "fullmatch");
             let matcher = for_text(p, &text, anchor)?;
@@ -875,7 +878,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             if args.len() > 0 {
                 return unsupported(format!("{name} pos"));
             }
-            let text = text_arg(&string.unwrap_or(Value::None))?;
+            let text = text_arg(&string)?;
             if name == "finditer" {
                 // Lazily, as CPython does, when no later match can be unsupported.
                 if empty_retry_safe(p) {
@@ -897,8 +900,8 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
         "split" => {
             let limit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
             no_kw(&kw, name)?;
-            let text = text_arg(&string.unwrap_or(Value::None))?;
             let limit = int_arg(limit, "maxsplit")?;
+            let text = text_arg(&string)?;
             if limit < 0 {
                 return Ok(Value::list(vec![Value::Str(text)]));
             }
@@ -1096,6 +1099,9 @@ pub fn match_method(m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R
     if name == "__getitem__" {
         arity(&args, 1, 1, name)?;
         return match_group(m, args.first().ok_or_else(missing_argument)?);
+    }
+    if args.len() > 1 && name != "group" {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name} expected at most 1 argument")));
     }
     let mut args = args.into_iter();
     let arg = args.next();

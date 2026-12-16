@@ -45,6 +45,8 @@ pub enum Obj {
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
     Deque(RefCell<super::deque::Deque>),
+    /// `Path.parents`, as a tuple.
+    Parents(Value),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ impl Obj {
             Self::Random(_) => "Random",
             Self::TempDir(_) => "TemporaryDirectory",
             Self::Deque(_) => "collections.deque",
+            Self::Parents(_) => "_PathParents",
         }
     }
 
@@ -181,6 +184,7 @@ impl Obj {
         match self {
             Self::DictView(_, d) => !d.borrow().map.is_empty(),
             Self::Deque(deque) => !deque.borrow().items.is_empty(),
+            Self::Parents(items) => items.truthy(),
             _ => true,
         }
     }
@@ -225,6 +229,7 @@ impl Obj {
         let depth = depth.saturating_add(1);
         match self {
             Self::Deque(deque) => deque.borrow().repr_into(out, depth),
+            Self::Parents(_) => out.push_str("<PosixPath.parents>"),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");
                 str_repr(&dir.name, out);

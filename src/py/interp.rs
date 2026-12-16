@@ -3687,6 +3687,7 @@ impl Interp {
             Value::FrozenSet(set) => set_iter(set)?,
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
+                Obj::Parents(items) => return self.iter_value(items),
                 Obj::File(_) => Iter::Lines(obj.clone()),
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
@@ -4505,6 +4506,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),
             },
             Value::Iter(_) => self.iter_contains(container, item, false),
@@ -4563,6 +4565,10 @@ impl Interp {
             Value::Obj(o) => match &**o {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
+                Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
+                    Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
+                    _ => Ex::Unsupported("an index of Path.parents".into()),
+                }),
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
             other => Err(Self::not_subscriptable(other)),
@@ -4646,7 +4652,10 @@ impl Interp {
                 let step = stride.checked_mul(step).ok_or_else(overflow)?;
                 Ok(Value::Range(Rc::new((first, end, step))))
             }
-            Value::Obj(obj) => unsupported(format!("slicing {}", obj.type_name())),
+            Value::Obj(obj) => match &**obj {
+                Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
+                _ => unsupported(format!("slicing {}", obj.type_name())),
+            },
             // The slice itself is the key.
             Value::Dict(_) => unsupported("a slice as a key"),
             Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),

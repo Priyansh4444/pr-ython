@@ -684,6 +684,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Obj(o) => match &**o {
             Obj::DictView(_, d) => d.borrow().map.len(),
             Obj::Deque(deque) => deque.borrow().items.len(),
+            Obj::Parents(items) => length(interp, items)?,
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
         other => {
@@ -1488,20 +1489,25 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
     };
     let mut map = Map::default();
     if let Some(init) = args.next() {
-        // Its C code words these errors in other ways, and asks for an attribute `items`.
-        let items = match interp.mapping_items(&init) {
-            _ if matches!((&kind, &init), (DictKind::Ordered, Value::Instance(_))) => {
-                return unsupported("OrderedDict of an instance");
-            }
-            Err(Ex::Py(error)) if matches!(kind, DictKind::Ordered) && error.class.is_none() => {
-                return Err(Interp::exc_inexact(error.kind, error.text()));
-            }
-            items => items?,
-        };
-        map.extend(items);
+        map.extend(new_items(interp, &kind, &init)?);
     }
     map.extend(keyword_items(kw));
     Ok(dict(map, kind))
+}
+
+/// The items of `source` for a dict of this kind.
+fn new_items(interp: &mut Interp, kind: &DictKind, source: &Value) -> R<Vec<(Key, Value)>> {
+    if !matches!(kind, DictKind::Ordered) {
+        return interp.mapping_items(source);
+    }
+    // The C code of OrderedDict words errors in other ways, and asks for an attribute `items`.
+    if let Value::Instance(_) = source {
+        return unsupported("OrderedDict of an instance");
+    }
+    interp.mapping_items(source).map_err(|error| match error {
+        Ex::Py(error) if error.class.is_none() => Interp::exc_inexact(error.kind, error.text()),
+        error => error,
+    })
 }
 
 fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
@@ -1890,7 +1896,7 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "add_note" | "with_traceback" => Ok(bound_method(obj, name)),
         "__cause__" => Ok(error.cause.borrow().clone().map_or(Value::None, Value::Exc)),
         "__context__" => Ok(error.context.borrow().clone().map_or(Value::None, Value::Exc)),
-        _ if error.class.is_some() => Err(Interp::exc(
+        _ if error.class.is_some() && !name.starts_with("__") => Err(Interp::exc(
             ExcKind::AttributeError,
             format!("'{}' object has no attribute '{name}'", error.short_name()),
         )),
@@ -2054,9 +2060,16 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Type(kind) => call_type_method(interp, &receiver, *kind, name, args, kw),
         Value::Obj(obj) => super::modules::object_method(interp, obj, name, args, kw),
-        Value::Exc(_) if name == "with_traceback" => Ok(receiver),
+        Value::Exc(_) if name == "with_traceback" => {
+            no_kw(&kw, name)?;
+            match args.as_slice() {
+                [Value::None] => Ok(receiver),
+                [_] => unsupported("with_traceback()"),
+                _ => Err(Interp::exc_inexact(ExcKind::TypeError, "with_traceback() takes exactly one argument")),
+            }
+        }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
-        Value::Iter(_) if name == "__next__" => interp.next(&receiver)?.ok_or_else(stop_iteration),
+        Value::Iter(_) if name == "__next__" && args.is_empty() => interp.next(&receiver)?.ok_or_else(stop_iteration),
         Value::None => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
@@ -2224,7 +2237,7 @@ fn dict_method(
     args: &[Value],
     kw: Kw,
 ) -> R<Value> {
-    if name != "update" {
+    if !matches!(name, "update" | "subtract") {
         no_kw(&kw, name)?;
     }
     if matches!(name, "keys" | "values" | "items" | "popitem" | "copy" | "clear" | "total" | "elements") {
@@ -2273,7 +2286,8 @@ fn dict_method(
         "update" if !matches!(dict.borrow().kind, DictKind::Counter) => {
             arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
-                let pairs = interp.mapping_items(source)?;
+                let kind = dict.borrow().kind.clone();
+                let pairs = new_items(interp, &kind, source)?;
                 dict.borrow_mut().map.extend(pairs);
             }
             dict.borrow_mut().map.extend(keyword_items(kw));
@@ -2284,17 +2298,28 @@ fn dict_method(
             dict.borrow_mut().map.clear();
             Ok(Value::None)
         }
-        _ if matches!(dict.borrow().kind, DictKind::Counter) => counter_method(interp, receiver, dict, name, args),
+        _ if matches!(dict.borrow().kind, DictKind::Counter) => counter_method(interp, receiver, dict, name, args, kw),
         _ => no_method(interp, receiver, name),
     }
 }
 
-fn counter_method(interp: &mut Interp, receiver: &Value, dict: &RefCell<Dict>, name: &str, args: &[Value]) -> R<Value> {
+fn counter_method(
+    interp: &mut Interp,
+    receiver: &Value,
+    dict: &RefCell<Dict>,
+    name: &str,
+    args: &[Value],
+    kw: Kw,
+) -> R<Value> {
     match name {
         "update" | "subtract" => {
             arity(args, 0, 1, name)?;
+            let sign = if name == "update" { 1 } else { -1 };
             if let Some(source) = args.first() {
-                counter_update(interp, receiver, source, if name == "update" { 1 } else { -1 })?;
+                counter_update(interp, receiver, source, sign)?;
+            }
+            if !kw.is_empty() {
+                counter_update(interp, receiver, &Value::dict(keyword_items(kw).collect::<Map>()), sign)?;
             }
             Ok(Value::None)
         }

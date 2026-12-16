@@ -160,3 +160,63 @@ attempt(
     lambda: deque([1], -1),
     lambda: deque([1]).remove(2),
 )
+print("methods")
+counts = Counter(a=1)
+counts.update([1], a=2)
+counts.subtract(b=1)
+found = re.match("(?P<name>a)(c)?", "ab")
+parents = Path("/usr/lib/x").parents
+attempt(
+    lambda: (counts, counts.update(None), parents, parents[0], parents[-1], parents[:2], len(parents), [*parents]),
+    lambda: Path("/usr") in parents,
+    lambda: (found.groups("-"), found.groupdict(), found.span("name"), found.start(2)),
+    lambda: re.compile("a").split("bab", 1),
+    lambda: "a".center(5, 1),
+    lambda: "a".center(5, "ab"),
+    lambda: "a".join(1),
+    lambda: "a".join(["a", 1]),
+    lambda: "a".split(1),
+    lambda: "a".split(""),
+    lambda: "a".startswith(1),
+    lambda: "a".index("b"),
+    lambda: b"a".startswith("a"),
+    lambda: [1].index(2),
+    lambda: [1].remove(2),
+    lambda: [].pop(),
+    lambda: [1].pop(5),
+    lambda: [1].extend(None),
+    lambda: {}.pop(1),
+    lambda: {}.popitem(),
+    lambda: {1}.remove(2),
+    lambda: {1}.update(1),
+    lambda: Path("a").joinpath(1),
+    lambda: Path("a").with_name(""),
+    lambda: Path("a").relative_to("b"),
+    lambda: bytes("a", None),
+    lambda: math.perm(5, None),
+    lambda: list(itertools.combinations([1, 2], 2)),
+)
+# What these say is left to CPython, not that they fail.
+for case in (
+    lambda: Path("a").exists(1),
+    lambda: found.groups(1, 2),
+    lambda: ValueError().with_traceback(),
+    lambda: os.getcwd(1),
+    lambda: "a".expandtabs(1, 2),
+    lambda: math.sin(math.inf),
+    lambda: os.getenv(1),
+    lambda: "%*d" % ("a", 1),
+    lambda: "%c" % "ab",
+    lambda: OrderedDict("ab"),
+    lambda: list(itertools.islice(None, -1)),
+    lambda: re.sub("a", None, "b"),
+    lambda: partial(int, base=2)(),
+):
+    try:
+        print(case())
+    except Exception as error:
+        print(type(error).__name__)
+try:
+    raise ValueError from 1
+except TypeError as error:
+    print(error)

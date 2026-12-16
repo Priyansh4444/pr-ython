@@ -397,7 +397,11 @@ fn justify(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
         None => ' ',
         Some(value) => match value {
             Value::Str(f) if let Some(c) = single_char(f) => c,
-            _ => return Err(Interp::type_error("The fill character must be exactly one character long")),
+            Value::Str(_) => return Err(Interp::type_error("The fill character must be exactly one character long")),
+            other => {
+                let message = format!("The fill character must be a unicode character, not {}", other.type_name());
+                return Err(Interp::type_error(message));
+            }
         },
     };
     let total = width.saturating_sub(char_len(s));
@@ -604,11 +608,16 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], 
             encode(s, encoding, name)
         }
         "expandtabs" => {
+            arity(args, 0, 1, name)?;
             let size = args.first().cloned().or_else(|| take_kw(&mut kw, "tabsize"));
+            no_kw(&kw, name)?;
             expandtabs(s, size.as_ref())
         }
         "format" => format_method(interp, s, args, &kw).map(Value::string),
-        "translate" => translate(s, args),
+        "translate" => {
+            no_kw(&kw, name)?;
+            translate(s, args)
+        }
         _ => no_method(interp, &Value::Str(s.clone()), name),
     }
 }
@@ -865,6 +874,9 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
                 out.extend(char::from_digit(u32::from(byte & 0xf), 16));
             }
             Ok(Value::string(out))
+        }
+        "startswith" | "endswith" | "count" | "find" | "replace" | "join" | "lower" | "upper" if !kw.is_empty() => {
+            unsupported(format!("keyword arguments of bytes.{name}"))
         }
         "startswith" | "endswith" | "count" | "find" => bytes_search(b, name, args),
         "replace" => bytes_segment(b, name, args),
