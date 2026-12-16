@@ -45,6 +45,8 @@ pub enum Obj {
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
     Deque(RefCell<super::deque::Deque>),
+    /// The objects of `datetime` and `time`.
+    Time(super::datetime::Time),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ impl Obj {
             Self::Random(_) => "Random",
             Self::TempDir(_) => "TemporaryDirectory",
             Self::Deque(_) => "collections.deque",
+            Self::Time(time) => time.type_name(),
         }
     }
 
@@ -181,12 +184,13 @@ impl Obj {
         match self {
             Self::DictView(_, d) => !d.borrow().map.is_empty(),
             Self::Deque(deque) => !deque.borrow().items.is_empty(),
+            Self::Time(time) => time.truthy(),
             _ => true,
         }
     }
 
     pub const fn hashable(&self) -> bool {
-        matches!(self, Self::Path(_) | Self::Pattern(_))
+        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_))
     }
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
@@ -196,6 +200,7 @@ impl Obj {
                 state.write_u8(11);
                 p.hash(state);
             }
+            Self::Time(time) => time.hash(state),
             other => state.write_usize(std::ptr::from_ref(other).addr()),
         }
     }
@@ -217,6 +222,7 @@ impl Obj {
     pub fn str_string(&self) -> Option<String> {
         match self {
             Self::Path(p) => Some(p.to_string()),
+            Self::Time(time) => Some(time.text()),
             _ => None,
         }
     }
@@ -225,6 +231,7 @@ impl Obj {
         let depth = depth.saturating_add(1);
         match self {
             Self::Deque(deque) => deque.borrow().repr_into(out, depth),
+            Self::Time(time) => out.push_str(&time.repr()),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");
                 str_repr(&dir.name, out);
@@ -367,7 +374,13 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
 
 /// Whether two values are one object. Compiled patterns are shared by the regex cache.
 pub fn same(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
-    Rc::ptr_eq(a, b) || matches!((&**a, &**b), (Obj::Pattern(a), Obj::Pattern(b)) if Rc::ptr_eq(a, b))
+    use super::datetime::{Time, same_zone};
+    Rc::ptr_eq(a, b)
+        || match (&**a, &**b) {
+            (Obj::Pattern(a), Obj::Pattern(b)) => Rc::ptr_eq(a, b),
+            (Obj::Time(Time::Zone(a)), Obj::Time(Time::Zone(b))) => same_zone(a, b),
+            _ => false,
+        }
 }
 
 /// Whether a set holds the same items as a view of a dict's keys or items.
@@ -398,6 +411,7 @@ pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
     }
     match (&**a, &**b) {
         (Obj::Path(x), Obj::Path(y)) => x == y,
+        (Obj::Time(x), Obj::Time(y)) => x == y,
         (Obj::Deque(x), Obj::Deque(y)) => {
             let (x, y) = (&x.borrow().items, &y.borrow().items);
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_or_eq(x, y))
