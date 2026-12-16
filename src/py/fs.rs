@@ -1661,7 +1661,10 @@ fn relpath(args: Vec<Value>) -> R<Value> {
     if path.is_empty() {
         return Err(Interp::exc(ExcKind::ValueError, "no path specified"));
     }
-    let start = args.next().map_or_else(|| Ok(".".to_string()), |v| fspath(&v))?;
+    let start = args
+        .next()
+        .filter(|start| !matches!(start, Value::None))
+        .map_or_else(|| Ok(".".to_string()), |v| fspath(&v))?;
     let base = cwd()?;
     let abs = |p: &str| if p.starts_with('/') { normpath(p) } else { normpath(&os_join(&base, p)) };
     let (start, path) = (abs(&start), abs(&path));

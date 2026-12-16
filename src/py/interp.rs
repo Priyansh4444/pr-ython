@@ -1765,7 +1765,9 @@ impl Interp {
             let cause = self.eval(cause, f)?;
             let cause = match cause {
                 Value::None => None,
-                other => Some(self.normalize_exception(other)?),
+                Value::Exc(_) | Value::ExcType(_) => Some(self.normalize_exception(cause)?),
+                Value::Class(ref class) if class.exc_base.is_some() => Some(self.normalize_exception(cause)?),
+                _ => return Err(Self::type_error("exception causes must derive from BaseException")),
             };
             *obj.cause.borrow_mut() = cause;
             obj.suppress_context.set(true);

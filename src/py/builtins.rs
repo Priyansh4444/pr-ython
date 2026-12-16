@@ -1511,7 +1511,7 @@ fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
 fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option<&Value>) -> R<Value> {
     let bytes = match (source, encoding) {
         (None, _) => Rc::from([]),
-        (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone())),
+        (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone()), "bytes"),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
             let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
             Rc::from(vec![0u8; len])

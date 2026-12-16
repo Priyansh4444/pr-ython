@@ -82,7 +82,11 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
     } else {
         (None, take_char(&mut text, ALIGN))
     };
-    let sign = take_char(&mut text, &['+', '-', ' ']).unwrap_or('-');
+    let sign = take_char(&mut text, &['+', '-', ' ']);
+    if sign == Some('-') && name == "str" {
+        return unsupported("a sign in the format of a string");
+    }
+    let sign = sign.unwrap_or('-');
     if text.starts_with('z') {
         return unsupported("z format option");
     }
@@ -103,6 +107,17 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
     if !chars.as_str().is_empty() {
         let message = format!("Invalid format specifier '{spec}' for object of type '{name}'");
         return Err(Interp::exc(ExcKind::ValueError, message));
+    }
+    match (grouping, ty) {
+        // It can be a digit, as of a width.
+        (_, Some(ty)) if !ty.is_ascii() => return unsupported("a format type outside ASCII"),
+        (Some(_), Some(',' | '_')) => return unsupported("two kinds of grouping"),
+        (Some(separator), Some(ty))
+            if !"defgEFG%".contains(ty) && !(separator == '_' && matches!(ty, 'b' | 'o' | 'x' | 'X')) =>
+        {
+            return Err(Interp::exc(ExcKind::ValueError, format!("Cannot specify '{separator}' with '{ty}'.")));
+        }
+        _ => {}
     }
     let fill = fill.unwrap_or(if zero { '0' } else { ' ' });
     Ok(Spec { fill, align, sign, alt, zero, width, grouping, precision, ty, argument: Argument::Only })
@@ -128,7 +143,7 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
         Value::Str(text) => format_str(text, &s),
         Value::Int(_) | Value::Bool(_) => match s.ty {
             Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(as_float(value)?, &s),
-            Some('s') => Err(format_code('s', value.type_name())),
+            Some(code) if !"bcdnoxX".contains(code) => Err(format_code(code, value.type_name())),
             _ => format_int(as_int(value), &s),
         },
         Value::Float(f) => format_float(*f, &s),
@@ -180,6 +195,7 @@ fn format_str(text: &str, s: &Spec) -> R<String> {
         _ if s.sign != '-' => "Sign not allowed in string format specifier",
         _ if s.alt => "Alternate form (#) not allowed in string format specifier",
         _ if s.align == Some('=') => "'=' alignment not allowed in string format specifier",
+        _ if s.grouping == Some('_') => "Cannot specify '_' with 's'.",
         _ if s.grouping.is_some() => "Cannot specify ',' with 's'.",
         _ => return pad(truncate(text, s.precision), "", s, '<'),
     };
@@ -252,7 +268,7 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
         let every = match (sep, ty) {
             (_, 'd') => 3,
             ('_', _) => 4,
-            _ => return Err(Interp::exc(ExcKind::ValueError, "Cannot specify ',' with this format code.")),
+            _ => return unsupported("grouping of these digits"),
         };
         digits = group(&digits, sep, every).into();
     }

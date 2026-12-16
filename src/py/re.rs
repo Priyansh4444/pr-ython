@@ -935,6 +935,9 @@ fn substitute(
     let (Some(repl), Some(string)) = (repl, string) else {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
+    if !matches!(repl, Value::Str(_) | Value::Bytes(_)) && !super::builtins::callable(&repl) {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "decoding to str: need a bytes-like object"));
+    }
     // A count of 0 replaces every match; a negative count replaces none.
     let limit = usize::try_from(int_arg(count, "count")?).ok();
     let text = text_arg(&string)?;

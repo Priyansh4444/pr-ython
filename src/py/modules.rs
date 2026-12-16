@@ -420,7 +420,9 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let sep = positional_or_keyword(args, 1, &mut kw, "sep").unwrap_or(Value::None);
     no_kw(&kw, "capwords")?;
     arity(args, 1, 2, "capwords")?;
-    let Value::Str(text) = arg(args, 0)? else { return unsupported("capwords argument") };
+    let (Value::Str(text), Value::None | Value::Str(_)) = (arg(args, 0)?, &sep) else {
+        return unsupported("capwords argument");
+    };
     let words = str_method(interp, text, "split", std::slice::from_ref(&sep), Vec::new())?;
     let out = interp
         .collect_values(&words)?
@@ -441,14 +443,16 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
 fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
     let [subject, pattern] = exact_args(args, name)?;
-    let pattern = super::fs::fspath(pattern)?;
     if name != "filter" {
-        return Ok(Value::Bool(super::fs::fnmatch(&super::fs::fspath(subject)?, &pattern)?));
+        let subject = super::fs::fspath(subject)?;
+        return Ok(Value::Bool(super::fs::fnmatch(&subject, &super::fs::fspath(pattern)?)?));
     }
+    let pattern = super::fs::fspath(pattern)?;
     let re = super::re::engine(&super::fs::fnmatch_regex(&pattern))
         .map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
     let mut out = Vec::new();
     for name in interp.collect_values(subject)? {
+        let (Value::Str(_) | Value::Obj(_)) = name else { return unsupported("fnmatch.filter of no strings") };
         if re.is_match(&super::fs::fspath(&name)?) {
             out.push(name);
         }
@@ -908,6 +912,7 @@ fn math_combinatorics(name: &str, args: &[Value]) -> R<Value> {
     arity(args, if name == "perm" { 1 } else { 2 }, 2, name)?;
     let n = int_arg(arg(args, 0)?)?;
     let k = match args.get(1) {
+        Some(Value::None) if name == "perm" => return math_combinatorics(name, &[Value::Int(n)]),
         Some(v) => int_arg(v)?,
         None => n,
     };
@@ -1160,7 +1165,6 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, "islice")?;
     arity(args, 2, 4, "islice")?;
-    let iter = interp.iter_value(arg(args, 0)?)?;
     let index = |index, default| {
         let Some(value) = args.get(index).filter(|v| non_none(v)) else { return Ok(default) };
         let i = expect_int(value, "islice index")?;
@@ -1177,6 +1181,7 @@ fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
     if stride == 0 {
         return Err(Interp::exc_inexact(ExcKind::ValueError, "Step for islice() must be a positive integer or None."));
     }
+    let iter = interp.iter_value(arg(args, 0)?)?;
     Ok(Interp::make_iter(Iter::Islice(iter, 0, start, stop, stride)))
 }
 
@@ -1214,20 +1219,25 @@ fn product(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
 fn combinations(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
     let width = positional_or_keyword(args, 1, &mut kw, "r").filter(non_none);
     no_kw(&kw, name)?;
-    let pool = interp.collect_values(arg(args, 0)?)?;
     let (permutations, replacement) = (name == "permutations", name == "combinations_with_replacement");
-    let n = pool.len();
-    let r = match width {
-        None if permutations => n,
-        None => return Err(Interp::exc_inexact(ExcKind::TypeError, "missing r")),
-        Some(value) => {
-            let r = expect_int(&value, "r")?;
-            if r < 0 {
-                return Err(Interp::exc(ExcKind::ValueError, "r must be non-negative"));
-            }
-            usize::try_from(r).map_err(|_| overflow())?
-        }
+    let length = |value: &Value| {
+        let r = expect_int(value, "r")?;
+        usize::try_from(r).map_err(|_| Interp::exc_inexact(ExcKind::ValueError, "r must be non-negative"))
     };
+    // Only for permutations do the items come before `r`.
+    let (pool, r) = if permutations {
+        let pool = interp.collect_values(arg(args, 0)?)?;
+        let r = match &width {
+            None => pool.len(),
+            Some(value @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_))) => length(value)?,
+            Some(_) => return Err(Interp::exc_inexact(ExcKind::TypeError, "Expected int as r")),
+        };
+        (pool, r)
+    } else {
+        let r = length(width.as_ref().unwrap_or(&Value::None))?;
+        (interp.collect_values(arg(args, 0)?)?, r)
+    };
+    let n = pool.len();
     if !replacement && r > n || n == 0 && r > 0 {
         return Ok(Vec::new());
     }
@@ -1319,7 +1329,7 @@ fn itertools_binary(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw)
             if n < 1 {
                 return Err(Interp::exc(ExcKind::ValueError, "n must be at least one"));
             }
-            let n = usize::try_from(n).map_err(|_| overflow())?;
+            let n = u32::try_from(n).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(overflow)?;
             let items = interp.collect_values(first)?;
             if strict && !items.len().is_multiple_of(n) {
                 return unsupported("batched strict error");
@@ -1459,7 +1469,16 @@ fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw)
             arity(&args, 2, 2, name)?;
             let Ok([a, b]) = <[Value; 2]>::try_from(args) else { return unsupported("operator arguments") };
             let op = match name {
-                "add" | "concat" => BinOp::Add,
+                "concat" => match &a {
+                    _ if matches!(b, Value::Instance(_)) => return unsupported("concat of this object"),
+                    Value::Str(_) | Value::Bytes(_) | Value::List(_) | Value::Tuple(_) => BinOp::Add,
+                    Value::Instance(_) | Value::Obj(_) => return unsupported("concat of this object"),
+                    _ => {
+                        let message = format!("'{}' object can't be concatenated", a.type_name());
+                        return Err(Interp::type_error(message));
+                    }
+                },
+                "add" => BinOp::Add,
                 "sub" => BinOp::Sub,
                 "mul" => BinOp::Mul,
                 "truediv" => BinOp::Div,

@@ -438,11 +438,11 @@ fn encoding_args(args: &[Value], mut kw: Kw, name: &str) -> R<(Option<Value>, Op
     Ok((encoding, errors))
 }
 
-pub fn encode(s: &str, encoding: Option<Value>) -> R<Value> {
+pub fn encode(s: &str, encoding: Option<Value>, function: &str) -> R<Value> {
     let encoding = match encoding {
         None => return Ok(Value::Bytes(Rc::from(s.as_bytes()))),
         Some(Value::Str(e)) => e.to_ascii_lowercase().replace('_', "-"),
-        Some(other) => return Err(super::builtins::codec_argument("encode", "encoding", &other)),
+        Some(other) => return Err(super::builtins::codec_argument(function, "encoding", &other)),
     };
     match encoding.as_str() {
         "utf-8" | "utf8" => Ok(Value::Bytes(Rc::from(s.as_bytes()))),
@@ -601,7 +601,7 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], 
         }
         "encode" => {
             let (encoding, _) = encoding_args(args, kw, name)?;
-            encode(s, encoding)
+            encode(s, encoding, name)
         }
         "expandtabs" => {
             let size = args.first().cloned().or_else(|| take_kw(&mut kw, "tabsize"));
