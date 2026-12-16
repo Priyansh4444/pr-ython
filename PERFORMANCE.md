@@ -135,11 +135,12 @@ emptying a large dict or set took quadratic time. For 60,000 entries, in ms:
 
 | Operation | CPython 3.15.3 | Before | After |
 | --- | ---: | ---: | ---: |
-| `del d[i]` for every other key | 3.1 | 2,619 | 7.1 |
-| `d.pop(key)` for all, oldest first | 17.7 | 10,096 | 54.7 |
-| `s.discard(i)` for all | 6.3 | 4,022 | 22.8 |
+| `del d[i]` for every other key | 1.3 | 3,014 | 1.0 |
+| `d.pop(key)` for all, oldest first | 6.7 | 6,314 | 5.7 |
+| `s.discard(i)` for all | 2.5 | 10,872 | 2.7 |
 
-The last column is from a development build without link-time optimization.
+Fastest of seven runs on one efficiency core, except for a single run in the slow
+column.
 
 ## Standard streams
 
