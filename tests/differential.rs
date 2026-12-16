@@ -357,7 +357,6 @@ fn python3_errors_match_cpython() {
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
     let cases = [
-        ("datetime", "from datetime import date; print((date(2024, 3, 1) - date(2024, 2, 28)).days)"),
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
         ("gzip", r"import gzip; print(gzip.decompress(gzip.compress(b'line\n')) == b'line\n')"),

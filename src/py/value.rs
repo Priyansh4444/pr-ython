@@ -82,6 +82,10 @@ pub enum TypeKind {
     Counter,
     OrderedDict,
     Deque,
+    DateTime,
+    Date,
+    TimeDelta,
+    TimeZone,
 }
 
 impl TypeKind {
@@ -105,6 +109,10 @@ impl TypeKind {
             Self::Counter => "collections.Counter",
             Self::OrderedDict => "collections.OrderedDict",
             Self::Deque => "collections.deque",
+            Self::DateTime => "datetime.datetime",
+            Self::Date => "datetime.date",
+            Self::TimeDelta => "datetime.timedelta",
+            Self::TimeZone => "datetime.timezone",
         }
     }
 }

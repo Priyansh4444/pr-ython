@@ -557,6 +557,9 @@ impl Encoder<'_> {
             // CPython attaches notes to nested serialization errors.
             return unsupported("unserializable nested JSON value");
         }
+        if matches!(super::datetime::of(value), Some(super::datetime::Time::Struct(_))) {
+            return unsupported("serializing a struct_time");
+        }
         let type_name = if matches!(value, Value::Obj(obj) if matches!(&**obj, Obj::Path(_))) {
             "PosixPath"
         } else {

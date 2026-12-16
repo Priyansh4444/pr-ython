@@ -12,6 +12,19 @@ const FILE_CALLS: &[&str] = &[
     "stat", "unlink",
 ];
 
+/// The functions in C that alone raise an error with this message.
+fn raisers(exc: &ExcObj) -> Option<&'static [&'static str]> {
+    let message = exc.text();
+    Some(match exc.kind {
+        ExcKind::StopIteration => &["next"],
+        ExcKind::IndexError if matches!(&*message, "pop from empty list" | "pop index out of range") => &["pop"],
+        ExcKind::ValueError if message == "list.remove(x): x not in list" => &["remove"],
+        ExcKind::ValueError if message == "substring not found" => &["index", "rindex"],
+        ExcKind::TypeError if message.starts_with("object of type ") && message.ends_with(" has no len()") => &["len"],
+        _ => return None,
+    })
+}
+
 /// `None` means an exact traceback needs `CPython`. An empty string means `CPython`
 /// prints the source line without a marker.
 pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
@@ -33,7 +46,13 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
     let line = parse_line(text)?;
     let frames = exc.library.get().frames()?;
     if !frames.is_empty() || exc.attr("filename").is_some_and(|name| !matches!(name, Value::None)) {
-        return render(text, &line, call_site(text, &line, frames, exc)?);
+        return render(text, &line, call_site(text, &line, frames, FILE_CALLS, exc)?);
+    }
+    if let Some(functions) = raisers(exc) {
+        return match line.statements.as_slice() {
+            [StmtKind::Raise(..)] => None,
+            _ => render(text, &line, call_site(text, &line, frames, functions, exc)?),
+        };
     }
     match line.statements.as_slice() {
         [StmtKind::Assert(..)] if exc.kind == ExcKind::AssertionError => return assertion(text, &line),
@@ -96,12 +115,12 @@ fn operator_site<'a>(text: &str, line: &'a Line, exc: &ExcObj) -> Option<&'a Sit
     target
 }
 
-/// The call that failed inside `frames` of the library or, without any, in a C function given
-/// a file name: the only mention of such a function that can be it, next to calls of nothing
+/// The call that failed inside `frames` of the library or, without any, in one of the C
+/// `functions`: the only mention of such a function that can be it, next to calls of nothing
 /// unknown.
-fn call_site<'a>(text: &str, line: &'a Line, frames: Frames, exc: &ExcObj) -> Option<&'a Site> {
+fn call_site<'a>(text: &str, line: &'a Line, frames: Frames, functions: &[&str], exc: &ExcObj) -> Option<&'a Site> {
     let outer = frames.first().map(super::library::Frame::function);
-    let wanted = outer.as_ref().map_or(FILE_CALLS, std::slice::from_ref);
+    let wanted = outer.as_ref().map_or(functions, std::slice::from_ref);
     let mentions = line.names.iter().filter(|(name, _)| wanted.contains(&&**name)).count();
     if line.formats.iter().any(|format| wanted.iter().any(|name| format.contains(name))) {
         return None;

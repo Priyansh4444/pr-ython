@@ -433,7 +433,9 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             Value::BigInt(n) => super::bigint::narrow(num_traits::Signed::abs(&**n)),
             Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
             Value::Float(n) => Ok(Value::new_float(n.abs())),
-            other => Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name()))),
+            other => super::datetime::unary('|', other).unwrap_or_else(|| {
+                Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name())))
+            }),
         },
         "ord" => match value {
             Value::Str(s) => {
@@ -1256,7 +1258,10 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         Value::Type(TypeKind::Object) => Ok(true),
         Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
-        Value::Type(kind) => Ok(builtin_type(v) == Some(*kind)),
+        Value::Type(kind) => {
+            let own = builtin_type(v);
+            Ok(own == Some(*kind) || (*kind, own) == (TypeKind::Date, Some(TypeKind::DateTime)))
+        }
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
         Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
         _ => unsupported("isinstance with a non-builtin class"),
@@ -1314,6 +1319,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::Range(_) => TypeKind::Range,
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::Path,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
+        _ if let Some(time) = super::datetime::of(v) => return time.kind(),
         _ => return None,
     })
 }
@@ -1358,6 +1364,9 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: 
         }
         TypeKind::Path => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Deque => super::deque::construct(interp, args, kw),
+        TypeKind::DateTime | TypeKind::Date | TypeKind::TimeDelta | TypeKind::TimeZone => {
+            super::datetime::construct(kind, args, kw)
+        }
         TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
     }
 }
@@ -1824,6 +1833,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             let full = kind.name();
             return Ok(Value::str(full.rsplit('.').next().unwrap_or(full)));
         }
+        Value::Type(kind) if let Some(value) = super::datetime::type_attr(*kind, name) => return Ok(value),
         Value::ExcType(kind) if name == "__name__" => return Ok(Value::str(kind.short_name())),
         Value::Func(function) => return function_attr(interp, function, name),
         Value::Bound(b) => {
@@ -1898,6 +1908,8 @@ const DATA_ATTRS: &[&str] = &[
     "closed",
     "cmd",
     "colno",
+    "day",
+    "days",
     "default_factory",
     "doc",
     "drive",
@@ -1908,10 +1920,18 @@ const DATA_ATTRS: &[&str] = &[
     "filename",
     "filename2",
     "flags",
+    "fold",
+    "hour",
     "line_num",
     "lineno",
+    "max",
     "maxlen",
+    "microsecond",
+    "microseconds",
+    "min",
+    "minute",
     "mode",
+    "month",
     "msg",
     "name",
     "output",
@@ -1925,6 +1945,8 @@ const DATA_ATTRS: &[&str] = &[
     "restval",
     "returncode",
     "root",
+    "second",
+    "seconds",
     "st_mode",
     "st_mtime",
     "st_size",
@@ -1936,7 +1958,19 @@ const DATA_ATTRS: &[&str] = &[
     "suffix",
     "suffixes",
     "timeout",
+    "tm_hour",
+    "tm_isdst",
+    "tm_mday",
+    "tm_min",
+    "tm_mon",
+    "tm_sec",
+    "tm_wday",
+    "tm_yday",
+    "tm_year",
+    "tzinfo",
+    "utc",
     "value",
+    "year",
 ];
 
 fn bound_method(obj: &Value, name: &str) -> Value {
@@ -2145,8 +2179,12 @@ fn call_type_method(
     kind: TypeKind,
     name: &str,
     args: Vec<Value>,
-    kw: Kw,
+    mut kw: Kw,
 ) -> R<Value> {
+    let mut args = args;
+    if let Some(result) = super::datetime::type_method(interp, kind, name, &mut args, &mut kw) {
+        return result;
+    }
     match (kind, name) {
         (TypeKind::Dict, "fromkeys") => {
             let mut map = Map::default();
@@ -2162,7 +2200,6 @@ fn call_type_method(
         (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
-            let mut args = args;
             if args.is_empty() {
                 return unsupported("unbound method without receiver");
             }

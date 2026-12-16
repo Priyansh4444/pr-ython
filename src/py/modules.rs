@@ -130,7 +130,14 @@ stdlib! { interp;
         seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
         expovariate, Random,
     ],
-    "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep],
+    "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep, gmtime, localtime, strftime],
+    "datetime" => [] {
+        "datetime" => Value::Type(TypeKind::DateTime),
+        "date" => Value::Type(TypeKind::Date),
+        "timedelta" => Value::Type(TypeKind::TimeDelta),
+        "timezone" => Value::Type(TypeKind::TimeZone),
+        "UTC" => super::datetime::type_attr(TypeKind::TimeZone, "utc").unwrap_or(Value::None),
+    },
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
         lcm, factorial, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, isclose, comb, perm, prod, copysign,
@@ -429,6 +436,7 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Pattern(p) => Ok(super::re::pattern_attr(p, name)),
         Obj::Completed(c) => Ok(super::process::completed_attr(c, name)),
         Obj::TempDir(dir) => Ok((name == "name").then(|| Value::Str(dir.name.clone()))),
+        Obj::Time(time) => super::datetime::attr(time, name),
         Obj::Deque(deque) if name == "maxlen" => Ok(Some(match deque.borrow().maxlen {
             Some(maxlen) => Value::Int(i64::try_from(maxlen).map_err(|_| overflow())?),
             None => Value::None,
@@ -490,6 +498,7 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::CsvWriter(_)
             | Obj::DictView(..)
             | Obj::Deque(_)
+            | Obj::Time(_)
     ) {
         result
     } else {
@@ -515,6 +524,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
         Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
+        Obj::Time(time) => super::datetime::method(time, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
@@ -602,7 +612,7 @@ fn glob_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     }
 }
 
-fn clock_ns(clock: libc::clockid_t) -> R<i64> {
+pub fn clock_ns(clock: libc::clockid_t) -> R<i64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if unsafe { libc::clock_gettime(clock, &raw mut ts) } != 0 {
         return unsupported("clock_gettime");
@@ -647,6 +657,7 @@ fn time_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
             std::thread::sleep(duration);
             Ok(Value::None)
         }
+        "gmtime" | "localtime" | "strftime" => super::datetime::time_function(name, args),
         _ => unsupported(format!("time.{name}")),
     }
 }
@@ -1544,6 +1555,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
+        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, false)?,
         _ if atomic(v) => v.clone(),
         _ => return unsupported("copying this object"),
     })
@@ -1558,7 +1570,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::Dict(d) => Rc::as_ptr(d).cast(),
         Value::Set(s) => Rc::as_ptr(s).cast(),
         Value::Tuple(t) => Rc::as_ptr(t).cast(),
-        Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => Rc::as_ptr(o).cast(),
+        Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
         _ if atomic(v) => return Ok(v.clone()),
         _ => return unsupported("deep-copying this object"),
     };
@@ -1611,6 +1623,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
                 .collect::<R<Vec<_>>>()?;
             if changed { Value::tuple(items) } else { v.clone() }
         }
+        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, true)?,
         _ => return Ok(v.clone()),
     };
     memo.insert(id, result.clone());

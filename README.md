@@ -68,8 +68,9 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
-`copy`, `base64`, `hashlib`, `struct`, `heapq`, `bisect`, `types`, and `typing`.
-`async`, `sqlite3`, NumPy and pandas, among others, run in CPython.
+`copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
+and `typing`. `async`, generators that are sent values or closed, `sqlite3`,
+NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
 promote larger results to integers of up to 14,284 bits, then return to

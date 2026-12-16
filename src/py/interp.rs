@@ -2651,6 +2651,11 @@ impl Interp {
                     Invert => "~",
                     Not => return unsupported("invalid unary operation"),
                 };
+                if op != Invert
+                    && let Some(result) = super::datetime::unary(if op == Neg { '-' } else { '+' }, &other)
+                {
+                    return result;
+                }
                 Err(Self::type_error(format!("bad operand type for unary {symbol}: '{}'", other.type_name())))
             }
         }
@@ -4203,6 +4208,9 @@ impl Interp {
             _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
                 super::classes::binop(self, op, left, right)
             }
+            _ if super::datetime::of(&left).is_some() || super::datetime::of(&right).is_some() => {
+                super::datetime::binop(op, &left, &right)
+            }
             _ if super::deque::deque(&left).is_some() || super::deque::deque(&right).is_some() => {
                 super::deque::binop(self, op, &left, &right)
             }
@@ -4418,6 +4426,9 @@ impl Interp {
                     CmpOp::Gt => (superset && lhs.len() > rhs.len()).then_some(Ordering::Greater),
                     _ => superset.then_some(Ordering::Greater),
                 })
+            }
+            _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
+                super::datetime::order(a, b, op)
             }
             (Obj(lhs), Obj(rhs)) => match (&**lhs, &**rhs) {
                 (super::objects::Obj::Path(lhs), super::objects::Obj::Path(rhs)) => {
@@ -5534,7 +5545,7 @@ fn inplace_error(error: Ex, op: BinOp) -> Ex {
     error
 }
 
-const fn binop_symbol(op: BinOp) -> &'static str {
+pub(super) const fn binop_symbol(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
