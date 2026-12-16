@@ -212,7 +212,8 @@ class Gen:
             return self.pick("P", "tuple(P)"), f"{name}a, {name}b"
         if kind < 0.75:
             step = self.pick(1, 1, -1, 3, -2, 7)
-            return f"range({self.pick(0, 5, -9)}, {size * step}, {step})", name
+            start = self.pick(0, 5, -9, -(2**21), -(2**32))
+            return f"range({start}, {start + size * step}, {step})", name
         if kind < 0.8:
             return self.pick("it", "reversed(X)", "iter(X)", "SS", "W"), name
         return self.pick("X", "X", "Y", "T", f"X[:{size}]", f"Y[{self.r.randint(0, 9)}:]", f"list(range({size}))"), name
@@ -290,9 +291,12 @@ class Gen:
         for _ in range(r.randint(1, 5)):
             kind = r.random()
             if kind < 0.4:
-                self.guarded(f"t {self.pick('+=', '-=', '+=')} {self.pick(v(), v() + ' * 2', v() + ' * ' + v(), 'n')}", r.random() < 0.3)
+                self.guarded(f"t {self.pick('+=', '-=', '+=')} {self.pick(v(), v() + ' * 2', v() + ' * ' + v(), '{0} * {0} * {0} % 1000003'.format(v()), 'n')}", r.random() < 0.3)
             elif kind < 0.5:
                 self.emit("n += 1")
+            elif kind < 0.53:
+                # Past 64 bits in some iterations, which compiled code leaves to the interpreter.
+                self.guarded(f"t = (t * {self.pick(1000003, 2**40)} + {v()}) % {self.pick(1000000007, 2**61 - 1)}", r.random() < 0.3)
             elif kind < 0.6:
                 self.emit(f"if {v()} == {self.pick(v(), '3', '250', '1.5', 'None')}: {self.pick('n += 2', 'continue', f'seen.append({v()})', 'break')}")
             elif kind < 0.66:
@@ -310,7 +314,7 @@ class Gen:
                 self.emit(f"if n == {at} and len(X) + len(Y) < 9000: {change}")
                 self.emit("n += 1")
             elif kind < 0.94:
-                self.guarded(f"X[n % 9 - 4] = {self.pick(v(), 't', '2')}", True)
+                self.guarded(f"X[n % 9 - 4] = {self.pick(v(), 't % 977', '2')}", True)
             else:
                 self.emit(f"n = n + 1 if {v()} else n - 1")
         self.depth -= 1
