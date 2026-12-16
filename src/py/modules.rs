@@ -71,7 +71,7 @@ stdlib! { interp;
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
-        stat, lstat, fspath, system, chdir, kill,
+        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link,
     ] {
         "environ" => interp.environ().clone(),
         "sep" => Value::str("/"),
@@ -85,7 +85,7 @@ stdlib! { interp;
     },
     "os.path" => [
         join, exists, isfile, isdir, islink, lexists, basename, dirname, split, splitext, abspath, normpath, realpath,
-        expanduser, isabs, getsize, getmtime, relpath, commonprefix,
+        expanduser, isabs, getsize, getmtime, relpath, samefile, commonpath,
     ] {
         "sep" => Value::str("/"),
     },
@@ -356,7 +356,7 @@ fn module_function(
             _ => unsupported(name),
         },
         "os" => super::fs::os_function(interp, func, args, kw),
-        "os.path" => super::fs::os_path_function(func, args, kw),
+        "os.path" => super::fs::os_path_function(interp, func, args, kw),
         "json" => match func {
             "loads" => super::json::loads(args, kw),
             "dumps" => super::json::dumps(interp, args, kw),

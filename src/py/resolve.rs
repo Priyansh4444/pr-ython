@@ -20,6 +20,8 @@ pub struct Resolved {
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Text>,
+    /// An attribute of a module the program reads and that is not provided natively.
+    pub missing: Option<String>,
 }
 
 pub struct Import {
@@ -62,6 +64,45 @@ struct Resolver<'a> {
     has_jit_sites: bool,
     loads: Vec<Text>,
     loop_depth: usize,
+    modules: Modules<'a>,
+}
+
+/// Which names can only be modules, and the attributes read from names.
+#[derive(Default)]
+struct Modules<'a> {
+    /// The one module each name is imported as.
+    imported: HashMap<&'a str, Text>,
+    /// Names bound to anything else, anywhere in the program.
+    rebound: HashSet<Text>,
+    reads: Vec<(&'a Expr, &'a str)>,
+}
+
+impl<'a> Modules<'a> {
+    fn import(&mut self, name: &'a Name, module: &str) {
+        if self.imported.get(&*name.id).is_some_and(|known| &**known != module) {
+            self.rebound.insert(name.id.clone());
+        }
+        self.imported.insert(&name.id, module.into());
+    }
+
+    /// The module an expression always evaluates to.
+    fn module(&self, expr: &Expr) -> Option<Text> {
+        match expr {
+            Expr::Name(name) if !self.rebound.contains(&name.id) => self.imported.get(&*name.id).cloned(),
+            Expr::Attr(parent, attr) => {
+                let module = self.module(parent)?;
+                (&*module == "os" && &*attr.id == "path").then(|| "os.path".into())
+            }
+            _ => None,
+        }
+    }
+
+    fn missing(&self) -> Option<String> {
+        self.reads.iter().find_map(|(expr, attr)| {
+            let module = self.module(expr)?;
+            (!super::modules::has_attr(&module, attr)).then(|| format!("{module}.{attr}"))
+        })
+    }
 }
 
 pub fn resolve(module: &Module) -> Result<Resolved, String> {
@@ -79,6 +120,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         has_jit_sites: false,
         loads: Vec::new(),
         loop_depth: 0,
+        modules: Modules::default(),
     };
     for name in module_names.map(Text::from) {
         resolver.global(&name)?;
@@ -92,6 +134,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         .cloned()
         .collect();
     Ok(Resolved {
+        missing: resolver.modules.missing(),
         globals: resolver.global_order,
         imports: resolver.imports,
         attrs: resolver.attrs,
@@ -389,12 +432,19 @@ impl<'a> Resolver<'a> {
     }
 
     fn bind_name(&mut self, name: &Name) -> Result<(), String> {
+        if !self.modules.rebound.contains(&name.id) {
+            self.modules.rebound.insert(name.id.clone());
+        }
+        self.resolve_name(name)
+    }
+
+    fn resolve_name(&mut self, name: &Name) -> Result<(), String> {
         name.var.set(self.lookup(&name.id)?);
         Ok(())
     }
 
     fn load_name(&mut self, name: &Name) -> Result<(), String> {
-        self.bind_name(name)?;
+        self.resolve_name(name)?;
         if matches!(name.var.get(), Var::Global(_)) {
             self.loads.push(name.id.clone());
         }
@@ -409,6 +459,7 @@ impl<'a> Resolver<'a> {
         kind: ScopeKind,
     ) -> Result<(), String> {
         let Bindings { names: bound, globals, nonlocals } = bindings;
+        self.modules.rebound.extend(names.iter().cloned());
         let mut remaining: Vec<_> = bound.into_iter().filter(|name| !names.contains(name)).collect();
         remaining.sort();
         names.extend(remaining);
@@ -566,15 +617,15 @@ impl<'a> Resolver<'a> {
                 self.bind_name(name)?;
             }
             StmtKind::Import(names) => {
-                for (module, bound, _) in names {
-                    self.imports.push(Import { module: module.clone(), member: None });
-                    self.bind_name(bound)?;
+                for (module, bound, full) in names {
+                    let top = module.split_once('.').map_or(&**module, |(top, _)| top);
+                    self.import(module, None, bound, Some(if *full { module } else { top }))?;
                 }
             }
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
-                    self.imports.push(Import { module: module.clone(), member: Some(attr.clone()) });
-                    self.bind_name(bound)?;
+                    let path = (&**module == "os" && &**attr == "path").then_some("os.path");
+                    self.import(module, Some(attr.clone()), bound, path)?;
                 }
             }
             StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),
@@ -586,6 +637,20 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Binds `bound` to a `module`, or to a member of one that may be the module `bound_to`.
+    fn import(
+        &mut self,
+        module: &Text,
+        member: Option<Text>,
+        bound: &'a Name,
+        bound_to: Option<&str>,
+    ) -> Result<(), String> {
+        self.imports.push(Import { module: module.clone(), member });
+        let Some(target) = bound_to else { return self.bind_name(bound) };
+        self.modules.import(bound, target);
+        self.resolve_name(bound)
     }
 
     fn in_function(&self) -> bool {
@@ -658,8 +723,11 @@ impl<'a> Resolver<'a> {
     fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
         match expr {
             Expr::Name(name) => return self.load_name(name),
-            Expr::Attr(_, attr) => {
+            Expr::Attr(object, attr) => {
                 self.attrs.insert(attr.id.clone());
+                if matches!(&**object, Expr::Name(_) | Expr::Attr(..)) {
+                    self.modules.reads.push((&**object, &*attr.id));
+                }
             }
             Expr::Walrus(name, value) => {
                 self.expr(value)?;
