@@ -5,6 +5,7 @@ use super::builtins::{Kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::random::Mt;
+use super::shared::Text;
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
@@ -19,7 +20,7 @@ const ATTEMPTS: usize = 10_000;
 /// last reference goes, or when the program ends.
 #[derive(Debug)]
 pub struct TempDir {
-    pub name: Rc<str>,
+    pub name: Text,
     /// Whether the finalizer is still armed: `cleanup()` and the `with` exit disarm it.
     armed: Cell<bool>,
     ignore_errors: bool,
@@ -56,7 +57,7 @@ impl Drop for TempDir {
 
 thread_local! {
     static NAMES: RefCell<Option<Box<Mt>>> = const { RefCell::new(None) };
-    static TEMPDIR: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+    static TEMPDIR: RefCell<Option<Text>> = const { RefCell::new(None) };
 }
 
 fn random_name() -> String {
@@ -81,7 +82,7 @@ fn text_arg(value: Option<Value>, default: &str) -> R<String> {
 
 /// `tempfile.gettempdir()`: the first of `$TMPDIR`, `$TEMP`, `$TMP`, /tmp, /var/tmp, /usr/tmp and
 /// the working directory where a file can be created.
-pub fn gettempdir(interp: &Interp) -> R<Rc<str>> {
+pub fn gettempdir(interp: &Interp) -> R<Text> {
     if let Some(dir) = TEMPDIR.with_borrow(Clone::clone) {
         return Ok(dir);
     }
@@ -106,7 +107,7 @@ pub fn gettempdir(interp: &Interp) -> R<Rc<str>> {
                     drop(file);
                     let _ = std::fs::remove_file(&probe);
                     if written.is_ok() {
-                        let dir: Rc<str> = dir.into();
+                        let dir: Text = dir.into();
                         TEMPDIR.with_borrow_mut(|cached| *cached = Some(dir.clone()));
                         return Ok(dir);
                     }

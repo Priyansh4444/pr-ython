@@ -3,9 +3,9 @@
 
 use super::builtins::{Kw, expect_int, take_kw};
 use super::interp::{Interp, Iter, R, unsupported};
+use super::shared::Text;
 use super::value::Value;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
@@ -221,7 +221,7 @@ fn unified_range(start: usize, stop: usize) -> String {
     }
 }
 
-fn text_arg(value: Option<Value>) -> R<Rc<str>> {
+fn text_arg(value: Option<Value>) -> R<Text> {
     match value {
         None => Ok("".into()),
         Some(Value::Str(text)) => Ok(text),
@@ -229,7 +229,7 @@ fn text_arg(value: Option<Value>) -> R<Rc<str>> {
     }
 }
 
-fn lines(interp: &mut Interp, value: &Value) -> R<Vec<Rc<str>>> {
+fn lines(interp: &mut Interp, value: &Value) -> R<Vec<Text>> {
     if let Value::Str(_) = value {
         return unsupported("difflib input that is a str");
     }
@@ -263,8 +263,8 @@ pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
     }
     let n = usize::try_from(n).map_err(|_| super::interp::Ex::Unsupported("negative context".into()))?;
     let (a, b) = (lines(interp, &a)?, lines(interp, &b)?);
-    let mut ids: HashMap<Rc<str>, usize> = HashMap::new();
-    let mut id = |line: &Rc<str>| {
+    let mut ids: HashMap<Text, usize> = HashMap::new();
+    let mut id = |line: &Text| {
         let next = ids.len();
         *ids.entry(line.clone()).or_insert(next)
     };

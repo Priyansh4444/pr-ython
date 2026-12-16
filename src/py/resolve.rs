@@ -2,37 +2,37 @@
 //! Python's scoping rules. Also gathers imports and attribute names for static checks.
 
 use super::ast::{Arg, ClassDef, Comp, Expr, FPart, FuncDef, Module, Name, ScopeInfo, Stmt, StmtKind, Var};
+use super::shared::Text;
 use super::value::Hasher64;
-use std::rc::Rc;
 
 type HashMap<K, V> = std::collections::HashMap<K, V, Hasher64>;
 type HashSet<T> = std::collections::HashSet<T, Hasher64>;
 
 pub struct Resolved {
-    pub globals: Vec<Rc<str>>,
+    pub globals: Vec<Text>,
     pub imports: Vec<Import>,
-    pub attrs: HashSet<Rc<str>>,
+    pub attrs: HashSet<Text>,
     /// Attribute names the program itself defines (assigned attributes, class members).
-    pub user_attrs: HashSet<Rc<str>>,
+    pub user_attrs: HashSet<Text>,
     /// Whether the program defines classes (attribute access is then checked at runtime).
     pub has_classes: bool,
     /// Only functions (including lambdas) and explicit loops can enter the JIT.
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
-    pub unbound: Vec<Rc<str>>,
+    pub unbound: Vec<Text>,
 }
 
 pub struct Import {
-    pub module: Rc<str>,
-    pub member: Option<Rc<str>>,
+    pub module: Text,
+    pub member: Option<Text>,
 }
 
 struct Scope<'a> {
-    names: HashMap<Rc<str>, u32>,
+    names: HashMap<Text, u32>,
     info: &'a ScopeInfo,
-    free: HashMap<Rc<str>, u32>,
-    globals: HashSet<Rc<str>>,
-    nonlocals: HashSet<Rc<str>>,
+    free: HashMap<Text, u32>,
+    globals: HashSet<Text>,
+    nonlocals: HashSet<Text>,
     kind: ScopeKind,
 }
 
@@ -45,22 +45,22 @@ enum ScopeKind {
 
 #[derive(Default)]
 struct Bindings {
-    names: HashSet<Rc<str>>,
-    globals: HashSet<Rc<str>>,
-    nonlocals: HashSet<Rc<str>>,
+    names: HashSet<Text>,
+    globals: HashSet<Text>,
+    nonlocals: HashSet<Text>,
 }
 
 struct Resolver<'a> {
     scopes: Vec<Scope<'a>>,
-    globals: HashMap<Rc<str>, u32>,
-    global_order: Vec<Rc<str>>,
-    module_bound: HashSet<Rc<str>>,
+    globals: HashMap<Text, u32>,
+    global_order: Vec<Text>,
+    module_bound: HashSet<Text>,
     imports: Vec<Import>,
-    attrs: HashSet<Rc<str>>,
-    user_attrs: HashSet<Rc<str>>,
+    attrs: HashSet<Text>,
+    user_attrs: HashSet<Text>,
     has_classes: bool,
     has_jit_sites: bool,
-    loads: Vec<Rc<str>>,
+    loads: Vec<Text>,
     loop_depth: usize,
 }
 
@@ -80,7 +80,7 @@ pub fn resolve(module: &Module) -> Result<Resolved, String> {
         loads: Vec::new(),
         loop_depth: 0,
     };
-    for name in module_names.map(Rc::from) {
+    for name in module_names.map(Text::from) {
         resolver.global(&name)?;
         resolver.module_bound.insert(name);
     }
@@ -206,7 +206,7 @@ impl Bindings {
     }
 }
 
-fn target_bindings(target: &Expr, out: &mut HashSet<Rc<str>>) {
+fn target_bindings(target: &Expr, out: &mut HashSet<Text>) {
     match target {
         Expr::Name(n) => {
             out.insert(n.id.clone());
@@ -222,7 +222,7 @@ fn target_bindings(target: &Expr, out: &mut HashSet<Rc<str>>) {
 }
 
 /// Walrus targets bind in the enclosing function scope.
-fn walrus_bindings(expr: &Expr, out: &mut HashSet<Rc<str>>) -> Result<(), String> {
+fn walrus_bindings(expr: &Expr, out: &mut HashSet<Text>) -> Result<(), String> {
     match expr {
         Expr::Walrus(name, _) => {
             out.insert(name.id.clone());
@@ -325,7 +325,7 @@ fn slot_index(len: usize) -> Result<u32, String> {
 }
 
 impl<'a> Resolver<'a> {
-    fn global(&mut self, name: &Rc<str>) -> Result<Var, String> {
+    fn global(&mut self, name: &Text) -> Result<Var, String> {
         if let Some(slot) = self.globals.get(name) {
             return Ok(Var::Global(*slot));
         }
@@ -335,7 +335,7 @@ impl<'a> Resolver<'a> {
         Ok(Var::Global(slot))
     }
 
-    fn lookup(&mut self, name: &Rc<str>) -> Result<Var, String> {
+    fn lookup(&mut self, name: &Text) -> Result<Var, String> {
         let Some((scope, enclosing)) = self.scopes.split_last() else {
             return self.global(name);
         };
@@ -404,7 +404,7 @@ impl<'a> Resolver<'a> {
     fn push_scope(
         &mut self,
         info: &'a ScopeInfo,
-        mut names: Vec<Rc<str>>,
+        mut names: Vec<Text>,
         bindings: Bindings,
         kind: ScopeKind,
     ) -> Result<(), String> {
@@ -456,7 +456,7 @@ impl<'a> Resolver<'a> {
         self.user_attrs.extend(bindings.names.iter().cloned());
         self.push_scope(&def.scope, Vec::new(), bindings, ScopeKind::Class)?;
         let scope = self.scoped_block(&def.body)?;
-        let mut slot_names = vec![Rc::<str>::from(""); scope.names.len()];
+        let mut slot_names = vec![Text::from(""); scope.names.len()];
         for (name, slot) in scope.names {
             let index = usize::try_from(slot).map_err(|_| "invalid class slot")?;
             *slot_names.get_mut(index).ok_or("invalid class slot")? = super::attrs::intern(&name);

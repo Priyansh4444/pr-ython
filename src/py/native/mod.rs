@@ -9,6 +9,7 @@ mod emit;
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{
@@ -304,13 +305,14 @@ impl Ctx {
 pub mod layout {
     use super::super::value::{Key, Map, Value};
 
-    pub const SIZE: i64 = 24;
+    pub const SIZE: i64 = 16;
     pub const PAYLOAD: i32 = 8;
     pub const TAGS: [i64; 3] = [3, 4, 2];
-    /// A tuple's payload is the address of its reference counts, which its items follow, and
-    /// then the number of items.
+    /// A tuple's payload is the address of an allocation, in which these are the number of items
+    /// and the items.
     pub const TUPLE: i64 = 8;
-    pub const COUNTS: i32 = 16;
+    pub const LEN: i32 = 8;
+    pub const ITEMS: i32 = 16;
 
     /// The size of a dict's entries, and where in them the key and the value are.
     pub fn dict() -> Option<[i32; 3]> {
@@ -324,7 +326,8 @@ pub mod layout {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Value>() == 24);
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16);
 
 /// The tag byte of a `Value` holding a `ty`.
 pub const fn value_tag(ty: Ty) -> i64 {
@@ -348,11 +351,9 @@ pub fn layout_ok() -> bool {
         // SAFETY: as above; bytes 8..16 are the payload of an `Int` or `Float`.
         unsafe { std::ptr::from_ref(v).cast::<u8>().add(8).cast::<[u8; 8]>().read() }
     };
-    let items: Rc<[Value]> = Rc::new([Value::None, Value::Int(1)]);
-    let tuple = Value::Tuple(Rc::clone(&items));
-    // SAFETY: as above; the payload of a `Tuple` is the address and the length of its `Rc`.
-    let words = unsafe { std::ptr::from_ref(&tuple).cast::<u8>().add(8).cast::<[[u8; 8]; 2]>().read() };
-    let [counts, len] = words.map(usize::from_ne_bytes);
+    let items: Shared<Value> = Shared::from([Value::None, Value::Int(1)]);
+    let tuple = Value::Tuple(Shared::clone(&items));
+    let allocation = usize::from_ne_bytes(word(&tuple));
     // SAFETY: as above; byte 8 is the payload of a `Bool`.
     let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(8).read() };
     [tag(&int), tag(&float), tag(&flag)] == layout::TAGS
@@ -360,8 +361,7 @@ pub fn layout_ok() -> bool {
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
         && flag_byte == 1
         && tag(&tuple) == layout::TUPLE
-        && len == items.len()
-        && items.as_ptr().addr().checked_sub(counts) == usize::try_from(layout::COUNTS).ok()
+        && items.as_ptr().addr().checked_sub(allocation) == Some(super::shared::ITEMS)
 }
 
 pub const fn tag(ty: Ty) -> i64 {
@@ -741,11 +741,11 @@ fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Valu
         }
         Iter::Tuple(items, at) => {
             state.push(word(*at));
-            held.push(Value::Tuple(Rc::clone(items)));
+            held.push(Value::Tuple(Shared::clone(items)));
         }
         Iter::Str(text, at) => {
             state.push(word(*at));
-            held.push(Value::Str(Rc::clone(text)));
+            held.push(Value::Str(Text::clone(text)));
         }
         Iter::Dict(dict, at, seen, _) => {
             state.extend([word(*at), word(seen.len)]);
@@ -1368,7 +1368,7 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         let current = read(&interp.globals, frame, *key);
         let same = match (current, &*held) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
-            (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b),
+            (Value::Str(a), Value::Str(b)) => Text::ptr_eq(a, b),
             (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };

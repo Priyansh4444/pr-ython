@@ -4,6 +4,7 @@ use super::builtins::{Kw, no_kw, take_kw};
 use super::fs::{decode_text, fspath};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{Completed, Obj};
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Value, float_repr};
 use num_traits::AsPrimitive;
 use std::io::{PipeReader, Read, Write};
@@ -81,7 +82,7 @@ pub fn called_process_error(_interp: &Interp, returncode: i64, cmd: Value, stdou
     };
     let mut obj = ExcObj::new(ExcKind::CalledProcessError, vec![Value::Int(returncode), cmd.clone()], true);
     obj.attrs = vec![("returncode", Value::Int(returncode)), ("cmd", cmd), ("stdout", stdout), ("stderr", stderr)];
-    obj.message = Some(Rc::from(message));
+    obj.message = Some(Text::from(message));
     Ok(Ex::Py(Rc::new(obj)))
 }
 
@@ -337,7 +338,7 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
 fn output_value(data: Option<Vec<u8>>, text: bool) -> R<Value> {
     match data {
         Some(data) if text => decode_text(data, None, true).map(Value::string),
-        Some(data) => Ok(Value::Bytes(Rc::from(data))),
+        Some(data) => Ok(Value::Bytes(Shared::from(data))),
         None => Ok(Value::None),
     }
 }
@@ -359,7 +360,7 @@ fn timeout_error(args: &Value, seconds: f64) -> Ex {
         ("stdout", Value::None),
         ("stderr", Value::None),
     ];
-    obj.message = Some(Rc::from(message));
+    obj.message = Some(Text::from(message));
     Ex::Py(Rc::new(obj))
 }
 

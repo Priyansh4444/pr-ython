@@ -2,6 +2,7 @@
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::objects::ViewKind;
+use super::super::shared;
 use super::super::value::Value;
 use super::analyze::{
     Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Scope, Seq, Session,
@@ -2206,7 +2207,7 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// A constant tuple's item address and count. The tuple stays alive as long as the code.
-    fn tuple_data(&mut self, items: Rc<[Value]>) -> Res<(Cv, i64)> {
+    fn tuple_data(&mut self, items: shared::Shared<Value>) -> Res<(Cv, i64)> {
         let len = i64::try_from(items.len()).map_err(|_| Reject)?;
         let data = i64::try_from(items.as_ptr().expose_provenance()).map_err(|_| Reject)?;
         self.sh.keep.push(Rc::new(Value::Tuple(items)));
@@ -2380,11 +2381,11 @@ impl Emitter<'_, '_, '_> {
             Item::One(Elem::Any) => Err(Reject),
             Item::Many(items) => {
                 let data = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload);
-                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload.saturating_add(8));
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), data, layout::LEN);
                 let expected = i64::try_from(items.len()).map_err(|_| Reject)?;
                 let other = self.builder.ins().icmp_imm_s(IntCC::NotEqual, len, expected);
                 self.unless(other, bail, 4)?;
-                let offsets = (layout::COUNTS..).step_by(usize::try_from(layout::SIZE).map_err(|_| Reject)?);
+                let offsets = (layout::ITEMS..).step_by(usize::try_from(layout::SIZE).map_err(|_| Reject)?);
                 let items =
                     items.iter().zip(offsets).map(|(item, offset)| self.loaded(data, offset, item, (checked, bail)));
                 items.collect::<Res<_>>().map(Item::Many)

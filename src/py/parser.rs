@@ -7,6 +7,7 @@ use super::ast::{
 };
 use super::attrs::AttrName;
 use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, unescape};
+use super::shared::{Shared, Text};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -84,7 +85,7 @@ pub struct Line {
     /// The condition of its `assert`.
     pub test: Option<Range<usize>>,
     /// Every identifier, with where it stands.
-    pub names: Vec<(Rc<str>, Range<usize>)>,
+    pub names: Vec<(Text, Range<usize>)>,
     /// The texts of its f-strings, whose expressions have no sites.
     pub formats: Vec<String>,
 }
@@ -266,7 +267,7 @@ impl Parser {
         if self.eat_kw(kw) { Ok(()) } else { self.err(format!("expected '{kw}'")) }
     }
 
-    fn ident(&mut self) -> ParseResult<Rc<str>> {
+    fn ident(&mut self) -> ParseResult<Text> {
         match self.tok() {
             Tok::Name(n) if !self.token_at(0).keyword => {
                 let n = n.clone();
@@ -278,7 +279,7 @@ impl Parser {
     }
 
     /// A name followed by `op`, as in `x := ...` or `key=value`.
-    fn name_before(&self, op: &str) -> Option<Rc<str>> {
+    fn name_before(&self, op: &str) -> Option<Text> {
         match (self.tok(), &self.token_at(1).tok) {
             (Tok::Name(n), Tok::Op(o)) if same(o, op) && !self.token_at(0).keyword => Some(n.clone()),
             _ => None,
@@ -748,7 +749,7 @@ impl Parser {
             if self.eat_kw("as") {
                 names.push((module, Name::new(self.ident()?), true));
             } else {
-                let top: Rc<str> = Rc::from(module.split('.').next().unwrap_or_default());
+                let top: Text = Text::from(module.split('.').next().unwrap_or_default());
                 names.push((module, Name::new(top), false));
             }
             if !self.eat_op(",") {
@@ -786,13 +787,13 @@ impl Parser {
         matches!(self.tok(), Tok::Newline | Tok::Eof | Tok::Op(";"))
     }
 
-    fn dotted(&mut self) -> ParseResult<Rc<str>> {
+    fn dotted(&mut self) -> ParseResult<Text> {
         let mut name = self.ident()?.to_string();
         while self.eat_op(".") {
             name.push('.');
             name.push_str(&self.ident()?);
         }
-        Ok(Rc::from(name))
+        Ok(Text::from(name))
     }
 
     fn annotation(&mut self, lambda: bool) -> ParseResult<()> {
@@ -803,7 +804,7 @@ impl Parser {
     }
 
     /// Parameters for `def` (closed by ')') or `lambda` (closed by ':').
-    fn params(&mut self, close: &str, name: Rc<str>, lambda: bool) -> ParseResult<FuncDef> {
+    fn params(&mut self, close: &str, name: Text, lambda: bool) -> ParseResult<FuncDef> {
         let mut def = FuncDef {
             label: super::attrs::label(&name),
             name,
@@ -926,7 +927,7 @@ impl Parser {
 
     fn test(&mut self) -> ParseResult<Expr> {
         if self.eat_kw("lambda") {
-            let mut def = self.params(":", Rc::from("<lambda>"), true)?;
+            let mut def = self.params(":", Text::from("<lambda>"), true)?;
             self.expect_op(":")?;
             let (line, spans) = self.logical_line();
             def.body = vec![Stmt::new(line, spans, StmtKind::Return(Some(self.test()?)))];
@@ -1313,7 +1314,7 @@ impl Parser {
                 StrTok::Format { body, raw, line } => {
                     any_format = true;
                     if !text.is_empty() {
-                        parts.push(FPart::Lit(Rc::from(std::mem::take(&mut text))));
+                        parts.push(FPart::Lit(Text::from(std::mem::take(&mut text))));
                     }
                     parts.extend(parse_fstring(&body, raw, line).map_err(|m| (line, m))?);
                 }
@@ -1323,14 +1324,14 @@ impl Parser {
             return if any_text || any_format {
                 self.err("cannot mix bytes and nonbytes literals")
             } else {
-                Ok(Expr::Const(Value::Bytes(Rc::from(bytes))))
+                Ok(Expr::Const(Value::Bytes(Shared::from(bytes))))
             };
         }
         if !any_format {
             return Ok(Expr::Const(Value::str(&text)));
         }
         if !text.is_empty() {
-            parts.push(FPart::Lit(Rc::from(text)));
+            parts.push(FPart::Lit(Text::from(text)));
         }
         Ok(Expr::FStr(parts))
     }
@@ -1426,7 +1427,7 @@ impl Cursor {
 fn flush_literal(literal: &mut String, parts: &mut Vec<FPart>, raw: bool, line: u32) -> Result<(), String> {
     let text = if raw { std::mem::take(literal) } else { unescape(&std::mem::take(literal), false, line)? };
     if !text.is_empty() {
-        parts.push(FPart::Lit(Rc::from(text)));
+        parts.push(FPart::Lit(Text::from(text)));
     }
     Ok(())
 }
@@ -1515,7 +1516,7 @@ fn parse_field(cur: &mut Cursor, raw: bool) -> Result<FPart, String> {
     let debug = if cur.peek(0) == Some('=') {
         cur.bump(1);
         cur.skip_whitespace();
-        Some(Rc::from(cur.text(start, cur.pos)))
+        Some(Text::from(cur.text(start, cur.pos)))
     } else {
         None
     };

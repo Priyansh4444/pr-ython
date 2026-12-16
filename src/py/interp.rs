@@ -11,6 +11,7 @@ use super::deque::{Side, deque};
 use super::generator::Generator;
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
+use super::shared::{Shared, Text};
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
     Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
@@ -29,7 +30,7 @@ pub enum Ex {
 }
 
 pub type R<T> = Result<T, Ex>;
-type Keywords = Vec<(Rc<str>, Value)>;
+type Keywords = Vec<(Text, Value)>;
 /// The variables of enclosing functions that a function or comprehension uses. Most use none,
 /// and then there is nothing to count references to.
 #[derive(Clone, Debug, Default)]
@@ -118,12 +119,12 @@ impl Frame {
 
 pub enum Iter {
     List(Rc<RefCell<Vec<Value>>>, usize),
-    Tuple(Rc<[Value]>, usize),
+    Tuple(Shared<Value>, usize),
     /// Items worked out beforehand, and the name of the type they stand for.
     Values(std::vec::IntoIter<Value>, &'static str),
     Range(i64, i64, i64),
-    Str(Rc<str>, usize),
-    Bytes(Rc<[u8]>, usize),
+    Str(Text, usize),
+    Bytes(Shared<u8>, usize),
     /// The position to go on from, and the dict as it was at the start.
     Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
@@ -395,7 +396,7 @@ enum Generated {
 
 enum LoopSource {
     Iterable(Value),
-    SplitLines(Rc<str>),
+    SplitLines(Text),
 }
 
 /// An iterator private to an executing frame can keep its cursor on the stack.
@@ -403,7 +404,7 @@ pub(super) enum Cursor {
     Simple(Iter),
     Shared(Value),
     // A private, unobserved str.splitlines() result can be scanned by a reduction.
-    SplitLines(Rc<str>),
+    SplitLines(Text),
 }
 
 impl Cursor {
@@ -716,13 +717,13 @@ enum Raised {
 pub struct Interp {
     pub strict: bool,
     pub globals: Vec<Value>,
-    pub global_names: Vec<Rc<str>>,
+    pub global_names: Vec<Text>,
     /// The builtin each global name refers to while it is unassigned.
     builtins: Vec<Option<Value>>,
     pub out: Output,
     pub stack: Vec<(&'static str, u32)>,
     /// The empty tuple.
-    no_items: Rc<[Value]>,
+    no_items: Shared<Value>,
     pub handling: Vec<Rc<ExcObj>>,
     /// What the iterator returned that ended last, for whoever asks right after that.
     pub returned: Value,
@@ -731,7 +732,7 @@ pub struct Interp {
     /// `os.environ`, copied from the process environment on first use.
     environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
-    pub regex_cache: HashMap<(Rc<str>, i64), Rc<super::objects::Pattern>>,
+    pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>>,
     pub script_dir: Option<std::path::PathBuf>,
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
@@ -762,7 +763,7 @@ impl Drop for Interp {
 }
 
 impl Interp {
-    pub fn new(global_names: Vec<Rc<str>>, argv: Vec<String>) -> Self {
+    pub fn new(global_names: Vec<Text>, argv: Vec<String>) -> Self {
         Self {
             strict: false,
             globals: vec![Value::Undef; global_names.len()],
@@ -770,7 +771,7 @@ impl Interp {
             global_names,
             out: Output::new(),
             stack: Vec::new(),
-            no_items: Rc::from([]),
+            no_items: Shared::from([]),
             handling: Vec::new(),
             returned: Value::None,
             raised: Raised::Within,
@@ -986,7 +987,7 @@ impl Interp {
             ("filename", path),
             ("filename2", path2.unwrap_or(Value::None)),
         ];
-        obj.message = Some(Rc::from(message));
+        obj.message = Some(Text::from(message));
         Ex::Py(Rc::new(obj))
     }
 
@@ -1500,6 +1501,21 @@ impl Interp {
                     return Ok(Flow::Normal);
                 }
                 self.set_line(stmt.line);
+                if let (Expr::Name(name), Expr::Bin(BinOp::Add, left, right)) = (target, value)
+                    && let Expr::Name(added) = &**left
+                    && added.var.get() == name.var.get()
+                    && let Some(text) = self.peek_name(name, f, |held| match held {
+                        Value::Str(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                {
+                    let result = match self.eval(right, f)? {
+                        Value::Str(more) => return self.append_text(name, text, more, f).map(|()| Flow::Normal),
+                        other => self.binop(BinOp::Add, Value::Str(text), other)?,
+                    };
+                    self.store(name, result, f);
+                    return Ok(Flow::Normal);
+                }
                 let value = self.eval(value, f)?;
                 self.assign(target, value, f).map(|()| Flow::Normal)
             }
@@ -2124,7 +2140,7 @@ impl Interp {
     }
 
     /// The arguments from `at` on, as the tuple for `*args`.
-    fn take_rest(&self, slots: &mut Slots, at: usize) -> Rc<[Value]> {
+    fn take_rest(&self, slots: &mut Slots, at: usize) -> Shared<Value> {
         let rest = match slots.get_mut(at..) {
             None | Some([]) => return self.no_items.clone(),
             Some(rest) => rest.iter_mut().map(|value| std::mem::replace(value, Value::Undef)).collect(),
@@ -2283,7 +2299,10 @@ impl Interp {
             Expr::Name(name) => {
                 let current = self.load(name, f)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => return self.append_text(name, text, more, f),
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.store(name, result, f);
             }
             Expr::Sub(obj, index) => {
@@ -2311,6 +2330,38 @@ impl Interp {
                 self.write_attr(&obj, name, result)?;
             }
             _ => return unsupported("augmented assignment target"),
+        }
+        Ok(())
+    }
+
+    /// Assigns `text + more` to `name`, which had `text`. If nothing else does, the text grows.
+    fn append_text(&mut self, name: &Name, text: Text, more: Text, f: &mut Frame) -> R<()> {
+        let mut text = Some(text);
+        let mut extend = |held: &mut Value| {
+            let Value::Str(held) = held else { return false };
+            if !text.as_ref().is_some_and(|text| held.ptr_eq(text)) {
+                return false;
+            }
+            text = None;
+            let extended = held.extend(&more);
+            if !extended {
+                text = Some(held.clone());
+            }
+            extended
+        };
+        let slot = match name.var.get() {
+            Var::Local(slot) => f.slots.get_mut(slot_index(slot)),
+            Var::Global(slot) => self.globals.get_mut(slot_index(slot)),
+            Var::Free(_) | Var::Unresolved => None,
+        };
+        let extended = match slot {
+            Some(Value::Cell(cell)) => extend(&mut cell.borrow_mut()),
+            Some(held) => extend(held),
+            None => false,
+        };
+        if let Some(text) = text.filter(|_| !extended) {
+            let result = self.binop(BinOp::Add, Value::Str(text), Value::Str(more))?;
+            self.store(name, result, f);
         }
         Ok(())
     }
@@ -2450,7 +2501,7 @@ impl Interp {
 
     fn truthy_slow(&mut self, value: &Value) -> R<bool> {
         match value {
-            Value::Builtin("NotImplemented") => {
+            Value::Builtin(name) if **name == "NotImplemented" => {
                 Err(Self::type_error("NotImplemented should not be used in a boolean context"))
             }
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
@@ -2500,7 +2551,7 @@ impl Interp {
                 }
                 [first, second, third] if !items.iter().any(|item| matches!(item, Expr::Starred(_))) => {
                     let items = [self.eval(first, f)?, self.eval(second, f)?, self.eval(third, f)?];
-                    Ok(Value::Tuple(Rc::new(items)))
+                    Ok(Value::Tuple(Shared::from(items)))
                 }
                 items => Ok(Value::tuple(self.eval_items(items, f)?)),
             },
@@ -2994,7 +3045,7 @@ impl Interp {
         }
         if let (Expr::Name(name), [Arg::Pos(arg)]) = (func, args)
             && &*name.id == "len"
-            && self.peek_name(name, f, |callee| matches!(callee, Value::Builtin("len")).then_some(())).is_some()
+            && self.peek_name(name, f, |callee| matches!(*callee, Value::Builtin(&"len")).then_some(())).is_some()
             && let Some(len) = self.peek(arg, f, super::builtins::items_in)
         {
             return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
@@ -3011,7 +3062,7 @@ impl Interp {
             _ => {}
         }
         if let [Arg::Pos(arg)] = args {
-            if matches!(callee, Value::Builtin("len"))
+            if matches!(callee, Value::Builtin(&"len"))
                 && let Some(n) = self.borrowed_str_len(arg, f)
             {
                 return self.invocation(line, |_| i64::try_from(n).map(Value::Int).map_err(|_| integer_overflow()));
@@ -3030,21 +3081,23 @@ impl Interp {
                 (
                     Value::Type(
                         TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet | TypeKind::Dict,
-                    )
-                    | Value::Builtin("sorted"),
+                    ),
                     Expr::Comp(_),
                 ) => self.eval_whole(arg, f)?,
+                (Value::Builtin(name), Expr::Comp(_)) if **name == "sorted" => self.eval_whole(arg, f)?,
                 _ => self.eval(arg, f)?,
             };
             return self.invocation(line, |this| this.call_one(callee, value));
         }
-        if let (Value::Builtin(name @ ("min" | "max" | "isinstance")), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args) {
+        if let (Value::Builtin(name), [Arg::Pos(a), Arg::Pos(b)]) = (&callee, args)
+            && matches!(**name, "min" | "max" | "isinstance")
+        {
             let (a, b) = (self.eval(a, f)?, self.eval(b, f)?);
-            if *name == "isinstance" {
+            if **name == "isinstance" {
                 return self.invocation(line, |this| super::builtins::isinstance(this, &a, &b).map(Value::Bool));
             }
             if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
-                return Ok(Value::Int(if *name == "max" { *a.max(b) } else { *a.min(b) }));
+                return Ok(Value::Int(if **name == "max" { *a.max(b) } else { *a.min(b) }));
             }
             return self.invocation(line, |this| this.call(callee, vec![a, b], Vec::new()));
         }
@@ -3374,7 +3427,7 @@ impl Interp {
             Expr::Call(func, args, _) => {
                 let Expr::Name(func) = &**func else { return false };
                 let [Arg::Pos(arg), Arg::Pos(Expr::Name(kind))] = args.as_slice() else { return false };
-                matches!(self.load(func, frame), Ok(Value::Builtin("isinstance")))
+                matches!(self.load(func, frame), Ok(Value::Builtin(&"isinstance")))
                     && matches!(self.load(kind, frame), Ok(Value::Type(_)))
                     && simple(arg)
             }
@@ -4118,7 +4171,7 @@ impl Interp {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
             Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
-            Value::Builtin("NotImplemented") => Ok("NotImplemented".into()),
+            Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
@@ -4174,7 +4227,7 @@ impl Interp {
             (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
-            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Rc::from([lhs.as_ref(), rhs.as_ref()].concat()))),
+            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Shared::from([lhs.as_ref(), rhs.as_ref()].concat()))),
             (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
                 if !super::classes::is_user(other) && !matches!((op, other), (Mul, Int(_) | Bool(_))) =>
             {
@@ -4727,7 +4780,7 @@ impl Interp {
         match obj {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
             Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
-            Value::Bytes(bytes) => Ok(Value::Bytes(Rc::from(slice_items(bytes, lo, hi, step)))),
+            Value::Bytes(bytes) => Ok(Value::Bytes(Shared::from(slice_items(bytes, lo, hi, step)))),
             Value::Str(text) if step == 1 => {
                 let (ascii, chars) = super::strindex::shape(text);
                 let (start, end, _) = slice_indices(chars, lo, hi, step);
@@ -5097,7 +5150,7 @@ fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
         (Value::Int(a), Value::Int(b)) => ordered(op, a, b),
         (Value::Float(a), Value::Float(b)) => ordered(op, a, b),
         (Value::Str(a), Value::Str(b)) => match op {
-            CmpOp::Eq if Rc::ptr_eq(a, b) => Some(true),
+            CmpOp::Eq if Text::ptr_eq(a, b) => Some(true),
             _ => ordered(op, &**a, &**b),
         },
         (Value::Int(_) | Value::Str(_), Value::Set(_) | Value::Dict(_)) if matches!(op, CmpOp::In | CmpOp::NotIn) => {
@@ -5460,15 +5513,15 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
             unsupported("identity of large integers")
         }
         (Value::Float(x), Value::Float(y)) if !x.is_nan() && !y.is_nan() => unsupported("identity of floats"),
-        (Value::Str(x), Value::Str(y)) if !Rc::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
+        (Value::Str(x), Value::Str(y)) if !Text::ptr_eq(x, y) && x == y => unsupported("identity of equal strings"),
         (Value::Bytes(x), Value::Bytes(y)) if x == y => {
-            if Rc::ptr_eq(x, y) || x.len() <= 1 {
+            if Shared::ptr_eq(x, y) || x.len() <= 1 {
                 Ok(true)
             } else {
                 unsupported("identity of equal bytes")
             }
         }
-        (Value::Tuple(x), Value::Tuple(y)) if !Rc::ptr_eq(x, y) && !x.is_empty() => {
+        (Value::Tuple(x), Value::Tuple(y)) if !Shared::ptr_eq(x, y) && !x.is_empty() => {
             if py_eq(a, b) {
                 unsupported("identity of equal tuples")
             } else {
@@ -5557,7 +5610,7 @@ fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {
             }
             Ok(Value::string(text.repeat(count)))
         }
-        Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Rc::from(bytes))),
+        Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Shared::from(bytes))),
         Value::List(list) => repeat_items(&list.borrow(), count).map(Value::list),
         Value::Tuple(tuple) => repeat_items(tuple, count).map(Value::tuple),
         _ => unsupported("invalid sequence repetition"),

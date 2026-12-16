@@ -2,10 +2,10 @@
 
 use super::builtins::{Kw, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
+use super::shared::Shared;
 use super::value::{ExcKind, Value};
 use num_bigint::{BigInt, Sign};
 use num_traits::AsPrimitive;
-use std::rc::Rc;
 
 fn error(message: impl Into<String>) -> Ex {
     Interp::exc(ExcKind::StructError, message)
@@ -225,10 +225,10 @@ impl Format {
             rest = tail;
             match item.code {
                 b'x' => {}
-                b's' => values.push(Value::Bytes(Rc::from(field))),
+                b's' => values.push(Value::Bytes(Shared::from(field))),
                 b'p' => {
                     let (length, text) = field.split_first().map_or((0, field), |(n, text)| (usize::from(*n), text));
-                    values.push(Value::Bytes(Rc::from(text.get(..length).unwrap_or(text))));
+                    values.push(Value::Bytes(Shared::from(text.get(..length).unwrap_or(text))));
                 }
                 _ if item.count == 0 => {}
                 code => {
@@ -243,7 +243,7 @@ impl Format {
 
     fn unpack_value(&self, code: u8, bytes: &[u8]) -> R<Value> {
         if code == b'c' {
-            return Ok(Value::Bytes(Rc::from(bytes)));
+            return Ok(Value::Bytes(Shared::from(bytes)));
         }
         let mut word = [0_u8; 8];
         for (index, slot) in word.iter_mut().take(bytes.len()).enumerate() {
@@ -344,7 +344,7 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
     no_kw(&kw, name)?;
     let format = Format::parse(format)?;
     if name == "pack" {
-        return Ok(Value::Bytes(Rc::from(format.pack(interp, rest)?)));
+        return Ok(Value::Bytes(Shared::from(format.pack(interp, rest)?)));
     }
     match (name, rest) {
         ("calcsize", []) => i64::try_from(format.size).map(Value::Int).map_err(|_| error("total struct size too long")),
@@ -479,5 +479,5 @@ pub fn int_to_bytes(number: &Value, args: &[Value], mut kw: Kw) -> R<Value> {
     if big {
         bytes.reverse();
     }
-    Ok(Value::Bytes(Rc::from(bytes)))
+    Ok(Value::Bytes(Shared::from(bytes)))
 }

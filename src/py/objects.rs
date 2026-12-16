@@ -2,6 +2,7 @@
 
 use super::ast::BinOp;
 use super::interp::{Interp, R};
+use super::shared::Text;
 use super::value::{
     DataclassField, Dict, DictKind, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
 };
@@ -12,7 +13,7 @@ use std::rc::Rc;
 
 #[derive(Debug)]
 pub enum Obj {
-    Path(Rc<str>),
+    Path(Text),
     File(RefCell<FileObj>),
     Pattern(Rc<Pattern>),
     Match(MatchObj),
@@ -21,10 +22,10 @@ pub enum Obj {
     DictView(ViewKind, Rc<RefCell<Dict>>),
     Stream(u8),
     Hash(RefCell<HashState>),
-    Partial(Value, Vec<Value>, Vec<(Rc<str>, Value)>),
+    Partial(Value, Vec<Value>, Vec<(Text, Value)>),
     ItemGetter(Vec<Value>),
-    AttrGetter(Rc<str>),
-    Namespace(RefCell<Vec<(Rc<str>, Value)>>),
+    AttrGetter(Text),
+    Namespace(RefCell<Vec<(Text, Value)>>),
     StaticMethod(Value),
     ClassMethod(Value),
     /// getter, setter
@@ -69,8 +70,8 @@ pub enum LineEnd {
 
 #[derive(Debug)]
 pub struct FileObj {
-    pub path: Rc<str>,
-    pub mode: Rc<str>,
+    pub path: Text,
+    pub mode: Text,
     pub binary: bool,
     pub line_end: LineEnd,
     pub reading: bool,
@@ -93,12 +94,12 @@ pub struct Pattern {
     pub classes: bool,
     /// The pattern compiled for each kind of text and way of matching it was used with.
     pub matchers: RefCell<Vec<Compiled>>,
-    pub group_names: Vec<Option<Rc<str>>>,
+    pub group_names: Vec<Option<Text>>,
 }
 
 #[derive(Debug)]
 pub struct MatchObj {
-    pub text: Rc<str>,
+    pub text: Text,
     /// Byte spans for each group.
     pub groups: Vec<Option<(usize, usize)>>,
     pub pattern: Rc<Pattern>,

@@ -3,6 +3,7 @@
 use super::builtins::{Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw};
 use super::format::{format_value, pad_sections, take_balanced};
 use super::interp::{Ex, Interp, R, unsupported};
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Map, Value};
 use memchr::memmem;
 use std::iter::repeat_n;
@@ -18,7 +19,7 @@ fn index_value(n: usize) -> R<Value> {
     i64::try_from(n).map(Value::Int).map_err(|_| Ex::Unsupported("integer overflow".into()))
 }
 
-fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str>)> {
+fn search_bounds<'a>(s: &'a Text, args: &[Value]) -> R<(usize, Option<&'a str>)> {
     let index = |value: Option<&Value>| match value {
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
@@ -42,7 +43,7 @@ fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str
     Ok((start, s.get(start..offset(end))))
 }
 
-fn search(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
+fn search(s: &Text, name: &str, args: &[Value]) -> R<Value> {
     let ([needle], bounds) = positional(args, 3, name)?;
     if matches!(name, "startswith" | "endswith") {
         let (_, hay) = search_bounds(s, bounds)?;
@@ -243,7 +244,7 @@ fn split(s: &str, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     Ok(Value::list(parts))
 }
 
-fn replace(s: &Rc<str>, args: &[Value], mut kw: Kw) -> R<Value> {
+fn replace(s: &Text, args: &[Value], mut kw: Kw) -> R<Value> {
     let count = take_kw(&mut kw, "count");
     no_kw(&kw, "replace")?;
     let ([old, new], rest) = positional(args, 3, "replace")?;
@@ -261,7 +262,7 @@ pub(super) fn trim<'a>(s: &'a str, name: &str, matches: impl FnMut(char) -> bool
     if name == "lstrip" { left } else { left.trim_end_matches(matches) }
 }
 
-fn strip(s: &Rc<str>, chars: Option<&Value>, name: &str) -> R<Value> {
+fn strip(s: &Text, chars: Option<&Value>, name: &str) -> R<Value> {
     let out = match chars {
         None | Some(Value::None) => trim(s, name, py_isspace),
         Some(Value::Str(set)) => trim(s, name, |c| set.chars().any(|member| member == c)),
@@ -387,7 +388,7 @@ fn single_char(s: &str) -> Option<char> {
     chars.as_str().is_empty().then_some(first)
 }
 
-fn justify(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
+fn justify(s: &Text, name: &str, args: &[Value]) -> R<Value> {
     let zfill = name == "zfill";
     let ([width], rest) = positional(args, if zfill { 1 } else { 2 }, name)?;
     let width = usize::try_from(expect_int(width, "width")?.max(0)).unwrap_or(usize::MAX);
@@ -418,7 +419,7 @@ fn justify(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
     pad_sections(body, head, fill, padding).map(Value::string)
 }
 
-fn partition(s: &Rc<str>, name: &str, args: &[Value]) -> R<Value> {
+fn partition(s: &Text, name: &str, args: &[Value]) -> R<Value> {
     let ([sep], _) = positional(args, 1, name)?;
     let sep = expect_str(sep, "must be str")?;
     if sep.is_empty() {
@@ -443,18 +444,18 @@ fn encoding_args(args: &[Value], mut kw: Kw, name: &str) -> R<(Option<Value>, Op
 
 pub fn encode(s: &str, encoding: Option<Value>, function: &str) -> R<Value> {
     let encoding = match encoding {
-        None => return Ok(Value::Bytes(Rc::from(s.as_bytes()))),
+        None => return Ok(Value::Bytes(Shared::from(s.as_bytes()))),
         Some(Value::Str(e)) => e.to_ascii_lowercase().replace('_', "-"),
         Some(other) => return Err(super::builtins::codec_argument(function, "encoding", &other)),
     };
     match encoding.as_str() {
-        "utf-8" | "utf8" => Ok(Value::Bytes(Rc::from(s.as_bytes()))),
-        "ascii" | "us-ascii" if s.is_ascii() => Ok(Value::Bytes(Rc::from(s.as_bytes()))),
+        "utf-8" | "utf8" => Ok(Value::Bytes(Shared::from(s.as_bytes()))),
+        "ascii" | "us-ascii" if s.is_ascii() => Ok(Value::Bytes(Shared::from(s.as_bytes()))),
         "latin-1" | "latin1" | "iso-8859-1" => s
             .chars()
             .map(|c| u8::try_from(u32::from(c)))
             .collect::<Result<Vec<_>, _>>()
-            .map(|bytes| Value::Bytes(Rc::from(bytes)))
+            .map(|bytes| Value::Bytes(Shared::from(bytes)))
             .map_err(|_| Ex::Unsupported(format!("encoding {encoding}"))),
         _ => unsupported(format!("encoding {encoding}")),
     }
@@ -527,7 +528,7 @@ pub fn not_iterable_as(error: Ex, value: &Value, message: &str) -> Ex {
     }
 }
 
-pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
+pub fn str_method(interp: &mut Interp, s: &Text, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     match name {
         "replace" => replace(s, args, kw),
         "split" | "rsplit" => split(s, name, args, kw),
@@ -766,14 +767,14 @@ fn bytes_splitlines(b: &[u8]) -> R<Value> {
     let (mut out, mut rest) = (Vec::new(), b);
     while let Some(pos) = memchr::memchr2(b'\r', b'\n', rest) {
         let Some((line, sep)) = rest.split_at_checked(pos) else { return unsupported("invalid byte boundary") };
-        out.push(Value::Bytes(Rc::from(line)));
+        out.push(Value::Bytes(Shared::from(line)));
         rest = match sep {
             [b'\r', b'\n', rest @ ..] | [_, rest @ ..] => rest,
             [] => return unsupported("missing newline"),
         };
     }
     if !rest.is_empty() {
-        out.push(Value::Bytes(Rc::from(rest)));
+        out.push(Value::Bytes(Shared::from(rest)));
     }
     Ok(Value::list(out))
 }
@@ -835,7 +836,7 @@ fn bytes_segment(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
         if sep.is_empty() {
             return Err(Interp::exc(ExcKind::ValueError, "empty separator"));
         }
-        return Ok(Value::list(byte_segments(b, sep).map(|part| Value::Bytes(Rc::from(part))).collect()));
+        return Ok(Value::list(byte_segments(b, sep).map(|part| Value::Bytes(Shared::from(part))).collect()));
     };
     if sep.is_empty() {
         return unsupported("bytes.replace with empty pattern");
@@ -847,7 +848,7 @@ fn bytes_segment(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
         out.extend_from_slice(replacement);
         out.extend_from_slice(part);
     }
-    Ok(Value::Bytes(Rc::from(out)))
+    Ok(Value::Bytes(Shared::from(out)))
 }
 
 fn byte_segments<'a>(b: &'a [u8], sep: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
@@ -859,7 +860,7 @@ fn byte_segments<'a>(b: &'a [u8], sep: &'a [u8]) -> impl Iterator<Item = &'a [u8
     })
 }
 
-pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value], kw: Kw) -> R<Value> {
+pub fn bytes_method(interp: &mut Interp, b: &Shared<u8>, name: &str, args: &[Value], kw: Kw) -> R<Value> {
     match name {
         "decode" => {
             let (encoding, errors) = encoding_args(args, kw, name)?;
@@ -896,7 +897,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
                 let end = bytes.iter().rposition(|&c| !ws(c)).map_or(0, |i| i.saturating_add(1));
                 bytes = bytes.get(..end).unwrap_or_default();
             }
-            Ok(Value::Bytes(Rc::from(bytes)))
+            Ok(Value::Bytes(Shared::from(bytes)))
         }
         "splitlines" if args.is_empty() && kw.is_empty() => bytes_splitlines(b),
         "join" => {
@@ -914,12 +915,12 @@ pub fn bytes_method(interp: &mut Interp, b: &Rc<[u8]>, name: &str, args: &[Value
                 };
                 out.extend_from_slice(item);
             }
-            Ok(Value::Bytes(Rc::from(out)))
+            Ok(Value::Bytes(Shared::from(out)))
         }
         "lower" | "upper" => {
             arity(args, 0, 0, name)?;
             let bytes = if name == "lower" { b.to_ascii_lowercase() } else { b.to_ascii_uppercase() };
-            Ok(Value::Bytes(Rc::from(bytes)))
+            Ok(Value::Bytes(Shared::from(bytes)))
         }
         _ => no_method(interp, &Value::Bytes(b.clone()), name),
     }

@@ -3,6 +3,7 @@
 use super::ast::FuncDef;
 use super::attrs::{AttrMap, Found};
 use super::library::Trace;
+use super::shared::{Shared, Text};
 use indexmap::Equivalent;
 use num_traits::ToPrimitive;
 use std::cell::{Cell, RefCell};
@@ -30,19 +31,19 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(Rc<str>),
-    Bytes(Rc<[u8]>),
+    Str(Text),
+    Bytes(Shared<u8>),
     List(Rc<RefCell<Vec<Self>>>),
-    Tuple(Rc<[Self]>),
+    Tuple(Shared<Self>),
     Dict(Rc<RefCell<Dict>>),
     Set(Rc<RefCell<KeySet>>),
     FrozenSet(Rc<KeySet>),
     Range(Rc<(i64, i64, i64)>),
     Func(Rc<Function>),
-    Builtin(&'static str),
+    Builtin(&'static &'static str),
     /// A bound method: receiver and method name.
-    Method(Rc<(Self, Rc<str>)>),
-    Module(&'static str),
+    Method(Rc<(Self, Text)>),
+    Module(&'static &'static str),
     Type(TypeKind),
     ExcType(ExcKind),
     Exc(Rc<ExcObj>),
@@ -133,11 +134,11 @@ pub struct Function {
 pub struct ClassObj {
     /// A number no other class has had.
     pub id: u64,
-    pub name: Rc<str>,
+    pub name: Text,
     /// Interned name for error messages.
     pub type_name: &'static str,
     /// Qualified name, unknown for classes defined inside functions.
-    pub qualname: Option<Rc<str>>,
+    pub qualname: Option<Text>,
     /// Method resolution order without the class itself.
     pub mro: Vec<Rc<Self>>,
     /// Changed through `set` and `remove`, which keep cached lookups right.
@@ -150,7 +151,7 @@ pub struct ClassObj {
     pub(super) hidden_methods: Cell<bool>,
     /// How many attributes the last instance ended up with once made.
     pub(super) instance_size: Cell<usize>,
-    pub(super) annotations: Vec<(Rc<str>, bool)>,
+    pub(super) annotations: Vec<(Text, bool)>,
     /// Nearest builtin exception base, for exception subclasses.
     pub exc_base: Option<ExcKind>,
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
@@ -198,7 +199,7 @@ impl DataclassInfo {
 
 #[derive(Debug, Clone)]
 pub struct DataclassField {
-    pub name: Rc<str>,
+    pub name: Text,
     pub default: Option<Value>,
     pub factory: Option<Value>,
     pub init: bool,
@@ -213,10 +214,10 @@ pub struct Instance {
 }
 
 thread_local! {
-    static TYPE_NAMES: RefCell<std::collections::HashMap<Rc<str>, &'static str>> = RefCell::new(std::collections::HashMap::new());
+    static TYPE_NAMES: RefCell<std::collections::HashMap<Text, &'static str>> = RefCell::new(std::collections::HashMap::new());
 }
 
-pub fn intern_type_name(name: &Rc<str>) -> &'static str {
+pub fn intern_type_name(name: &Text) -> &'static str {
     TYPE_NAMES.with(|names| {
         *names.borrow_mut().entry(name.clone()).or_insert_with(|| Box::leak(name.to_string().into_boxed_str()))
     })
@@ -340,7 +341,7 @@ pub struct ExcObj {
     /// User-defined exception class, if any.
     pub class: Option<Rc<ClassObj>>,
     /// Attributes assigned by user code (e.g. in `__init__`).
-    pub dict: RefCell<Vec<(Rc<str>, Value)>>,
+    pub dict: RefCell<Vec<(Text, Value)>>,
     /// Whether the message text is known to match `CPython` byte-for-byte.
     pub exact: bool,
     /// Extra attributes, such as `returncode`, `errno` or `filename`.
@@ -350,7 +351,7 @@ pub struct ExcObj {
     pub cause: RefCell<Option<Rc<Self>>>,
     pub suppress_context: std::cell::Cell<bool>,
     /// Overrides the `str()` text when it differs from args formatting.
-    pub message: Option<Rc<str>>,
+    pub message: Option<Text>,
     /// The frames `CPython`'s traceback would show below the program's own. They are unknown
     /// too after a generator expression spanning several lines, whose line is not recorded.
     pub library: std::cell::Cell<Trace>,
@@ -442,7 +443,7 @@ impl ExcObj {
             [] => String::new(),
             [single] if self.kind == ExcKind::KeyError => single.repr_string(),
             [single] => single.str_string(),
-            many => Value::Tuple(Rc::from(many.to_vec())).repr_string(),
+            many => Value::Tuple(Shared::from(many.to_vec())).repr_string(),
         }
     }
 }
@@ -456,11 +457,11 @@ impl Value {
     }
 
     pub fn str(text: &str) -> Self {
-        Self::Str(if text.len() == 1 { character(text) } else { Rc::from(text) })
+        Self::Str(if text.len() == 1 { character(text) } else { Text::from(text) })
     }
 
     pub fn string(text: String) -> Self {
-        if text.len() == 1 { Self::str(&text) } else { Self::Str(Rc::from(text)) }
+        if text.len() == 1 { Self::str(&text) } else { Self::Str(Text::from(text)) }
     }
 
     pub fn list(items: Vec<Self>) -> Self {
@@ -468,7 +469,7 @@ impl Value {
     }
 
     pub fn tuple(items: Vec<Self>) -> Self {
-        Self::Tuple(Rc::from(items))
+        Self::Tuple(Shared::from(items))
     }
 
     /// The tuple of these items, in one allocation when it is a pair.
@@ -481,7 +482,7 @@ impl Value {
 
     /// A pair, in one allocation.
     pub fn pair(first: Self, second: Self) -> Self {
-        Self::Tuple(Rc::new([first, second]))
+        Self::Tuple(Shared::from([first, second]))
     }
 
     pub fn dict(map: Map) -> Self {
@@ -575,11 +576,11 @@ impl Value {
             (Self::Int(a), Self::Int(b)) => a == b && (-5..=256).contains(a),
             (Self::BigInt(a), Self::BigInt(b)) => Rc::ptr_eq(a, b),
             (Self::Float(a), Self::Float(b)) => a.is_nan() && a.to_bits() == b.to_bits(),
-            (Self::Str(a), Self::Str(b)) => Rc::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
+            (Self::Str(a), Self::Str(b)) => Text::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
             (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
             (Self::Dict(a), Self::Dict(b)) => Rc::ptr_eq(a, b),
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
-            (Self::Tuple(a), Self::Tuple(b)) => Rc::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
+            (Self::Tuple(a), Self::Tuple(b)) => Shared::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
             (Self::Func(a), Self::Func(b)) => Rc::ptr_eq(a, b),
             (Self::FrozenSet(a), Self::FrozenSet(b)) => Rc::ptr_eq(a, b),
             (Self::Range(a), Self::Range(b)) => Rc::ptr_eq(a, b),
@@ -1047,11 +1048,11 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 }
 
 /// The one copy of an ASCII character, as in `CPython`.
-fn character(text: &str) -> Rc<str> {
-    thread_local!(static ASCII: RefCell<[Option<Rc<str>>; 128]> = const { RefCell::new([const { None }; 128]) });
+fn character(text: &str) -> Text {
+    thread_local!(static ASCII: RefCell<[Option<Text>; 128]> = const { RefCell::new([const { None }; 128]) });
     ASCII.with_borrow_mut(|known| {
         let place = text.bytes().next().and_then(|byte| known.get_mut(usize::from(byte)));
-        place.map_or_else(|| Rc::from(text), |place| place.get_or_insert_with(|| Rc::from(text)).clone())
+        place.map_or_else(|| Text::from(text), |place| place.get_or_insert_with(|| Text::from(text)).clone())
     })
 }
 

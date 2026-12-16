@@ -7,6 +7,7 @@ use super::super::ast::{
 };
 use super::super::interp::{Interp, Iter, Sources};
 use super::super::objects::ViewKind;
+use super::super::shared::Shared;
 use super::super::value::{Function, Map, Value};
 use cranelift_module::FuncId;
 use std::cell::{Cell, RefCell};
@@ -333,7 +334,9 @@ impl Guard {
                 (*slot, |v, g| matches!((v, g), (Value::Func(f), Self::Func(_, a)) if addr(&*f.def) == *a))
             }
             Self::Undef(slot) => (*slot, |v, _| matches!(v, Value::Undef)),
-            Self::Module(slot, _) => (*slot, |v, g| matches!((v, g), (Value::Module(m), Self::Module(_, n)) if m == n)),
+            Self::Module(slot, _) => {
+                (*slot, |v, g| matches!((v, g), (Value::Module(m), Self::Module(_, n)) if *m == n))
+            }
         };
         globals.get(index(slot)).is_some_and(|value| ok(value, self))
     }
@@ -469,7 +472,7 @@ impl World<'_> {
 
     /// A read-only global with a numeric value, embedded as a constant.
     /// A global tuple bound once whose items all have one numeric type: never empty.
-    pub fn const_tuple(&self, name: &Name) -> Option<(&Rc<[Value]>, Ty)> {
+    pub fn const_tuple(&self, name: &Name) -> Option<(&Shared<Value>, Ty)> {
         let Var::Global(slot) = name.var.get() else { return None };
         self.consts.get(index(slot)).filter(|c| **c)?;
         let Some(Value::Tuple(items)) = self.global(slot) else { return None };
@@ -505,7 +508,7 @@ impl World<'_> {
             Expr::Attr(module, attr) => {
                 let Expr::Name(name) = &**module else { return Err(Reject) };
                 let Var::Global(slot) = name.var.get() else { return Err(Reject) };
-                if !matches!(self.global(slot), Some(Value::Module("string"))) {
+                if !matches!(self.global(slot), Some(Value::Module(m)) if **m == "string") {
                     return Err(Reject);
                 }
                 found.all(&super::super::modules::module_attr(self.interp, "string", &attr.id).map_err(|_| Reject)?)?;
@@ -534,7 +537,7 @@ impl World<'_> {
             Expr::Attr(module, attr) => {
                 let Expr::Name(name) = &**module else { return Err(Reject) };
                 let Var::Global(slot) = name.var.get() else { return Err(Reject) };
-                if !matches!(self.global(slot), Some(Value::Module("math"))) {
+                if !matches!(self.global(slot), Some(Value::Module(m)) if **m == "math") {
                     return Err(Reject);
                 }
                 let (name, ret) = match &*attr.id {

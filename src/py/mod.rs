@@ -47,6 +47,7 @@ mod process;
 mod random;
 mod re;
 mod resolve;
+mod shared;
 mod strindex;
 mod strings;
 mod structs;

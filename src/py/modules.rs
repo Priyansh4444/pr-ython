@@ -10,6 +10,7 @@ use super::ast::{BinOp, CmpOp};
 use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{HashState, Obj};
+use super::shared::{Shared, Text};
 use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
@@ -24,14 +25,14 @@ macro_rules! stdlib {
         $({ $($($attr:literal)|+ => $value:expr),+ $(,)? })?),+ $(,)?) => {
         pub const MODULES: &[&str] = &[$($module),+];
 
-        pub fn module_static(name: &str) -> Option<&'static str> {
-            match name { $($module => Some($module),)+ _ => None }
+        pub fn module_static(name: &str) -> Option<&'static &'static str> {
+            match name { $($module => Some(&$module),)+ _ => None }
         }
 
-        pub fn function_name(module: &str, name: &str) -> Option<&'static str> {
+        pub fn function_name(module: &str, name: &str) -> Option<&'static &'static str> {
             match module {
                 $($module => match name {
-                    $(stringify!($function) => Some(concat!($module, ".", stringify!($function))),)*
+                    $(stringify!($function) => Some(&concat!($module, ".", stringify!($function))),)*
                     _ => None,
                 },)+
                 _ => None,
@@ -53,7 +54,7 @@ macro_rules! stdlib {
                 $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin("__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
         }
     };
 }
@@ -80,7 +81,7 @@ stdlib! { interp;
         "curdir" | "extsep" => Value::str("."),
         "pardir" => Value::str(".."),
         "devnull" => Value::str("/dev/null"),
-        "path" => Value::Module("os.path"),
+        "path" => Value::Module(&"os.path"),
     },
     "os.path" => [
         join, exists, isfile, isdir, islink, lexists, basename, dirname, split, splitext, abspath, normpath, realpath,
@@ -198,7 +199,7 @@ stdlib! { interp;
     ],
     "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
-    "__future__" => [] { "annotations" => Value::Builtin("__future__.feature"), },
+    "__future__" => [] { "annotations" => Value::Builtin(&"__future__.feature"), },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
@@ -444,7 +445,7 @@ fn capwords(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         })
         .collect::<R<Vec<_>>>()?;
     let sep = match sep {
-        Value::None => Rc::from(" "),
+        Value::None => Text::from(" "),
         Value::Str(sep) => sep,
         _ => return unsupported("capwords sep"),
     };
@@ -826,9 +827,6 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "isfinite" => return Ok(Value::Bool(x.is_finite())),
         "exp" => x.exp(),
         "expm1" => x.exp_m1(),
-        "sin" | "cos" | "tan" | "asin" | "acos" if x.is_infinite() => {
-            return Err(Interp::exc_inexact(ExcKind::ValueError, "expected a finite input"));
-        }
         "log1p" if x <= -1.0 => {
             return Err(Interp::exc_inexact(ExcKind::ValueError, "expected argument value > -1"));
         }
@@ -1207,7 +1205,7 @@ fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
         _ => return unsupported(format!("itertools.{name}")),
     };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).unwrap_or_default())))
+    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).map_or("", |name| name))))
 }
 
 fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
@@ -1463,17 +1461,17 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             no_kw(&kw, name)?;
             let maxsize = match config {
                 Some(f @ (Value::Func(_) | Value::Bound(_) | Value::Builtin(_)))
-                    if !matches!(f, Value::Builtin("functools.lru_cache" | "functools.cache")) =>
+                    if !matches!(f, Value::Builtin(&"functools.lru_cache" | &"functools.cache")) =>
                 {
                     return Ok(cached(f, bound.then_some(128)));
                 }
-                Some(Value::None) if bound => return Ok(Value::Builtin("functools.cache")),
+                Some(Value::None) if bound => return Ok(Value::Builtin(&"functools.cache")),
                 Some(Value::Int(n)) if bound => n.max(0),
                 None if bound => 128,
                 _ => return unsupported("lru_cache configuration"),
             };
             Ok(Value::Obj(Rc::new(Obj::Partial(
-                Value::Builtin("functools._lru_bounded"),
+                Value::Builtin(&"functools._lru_bounded"),
                 vec![Value::Int(maxsize)],
                 Vec::new(),
             ))))
@@ -1651,7 +1649,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::List(l) => Rc::as_ptr(l).cast(),
         Value::Dict(d) => Rc::as_ptr(d).cast(),
         Value::Set(s) => Rc::as_ptr(s).cast(),
-        Value::Tuple(t) => Rc::as_ptr(t).cast(),
+        Value::Tuple(t) => Shared::as_ptr(t).cast(),
         Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
         _ if atomic(v) => return Ok(v.clone()),
         _ => return unsupported("deep-copying this object"),
@@ -1743,7 +1741,7 @@ fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     } else {
         encode_base64(data, alphabet)?
     };
-    Ok(Value::Bytes(Rc::from(bytes)))
+    Ok(Value::Bytes(Shared::from(bytes)))
 }
 
 fn encode_base64(data: &[u8], alphabet: &[u8; 64]) -> R<Vec<u8>> {
@@ -1893,7 +1891,11 @@ fn hash_method(h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R
         }
         "digest" | "hexdigest" => {
             let result = |bytes: &[u8]| {
-                if name == "digest" { Value::Bytes(Rc::from(bytes)) } else { Value::string(encode_hex(bytes, false)) }
+                if name == "digest" {
+                    Value::Bytes(Shared::from(bytes))
+                } else {
+                    Value::string(encode_hex(bytes, false))
+                }
             };
             Ok(match h.borrow().clone() {
                 HashState::Md5(h) => result(&h.finalize()),

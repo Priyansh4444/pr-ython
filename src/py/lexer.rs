@@ -1,12 +1,13 @@
 //! Tokenize Python source, including indentation, implicit line joining and string prefixes.
 
 use super::attrs::intern;
+use super::shared::Text;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
-    Name(Rc<str>),
+    Name(Text),
     Int(i64),
     BigInt(Rc<num_bigint::BigInt>),
     Float(f64),

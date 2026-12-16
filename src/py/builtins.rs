@@ -4,6 +4,7 @@ use super::ast::{BinOp, CmpOp};
 use super::interp::{Ex, GenState, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
 use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
+use super::shared::{Shared, Text};
 use super::value::{
     Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
     range_value, same_or_eq,
@@ -14,7 +15,7 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-pub type Kw = Vec<(Rc<str>, Value)>;
+pub type Kw = Vec<(Text, Value)>;
 
 pub fn is_builtin_name(name: &str) -> bool {
     builtin_value(name).is_some()
@@ -92,7 +93,7 @@ fn py_int(value: impl TryInto<i64>) -> R<Value> {
     value.try_into().map(Value::Int).map_err(|_| integer_overflow())
 }
 
-pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Rc<str>> {
+pub fn expect_str<'a>(v: &'a Value, what: &str) -> R<&'a Text> {
     match v {
         Value::Str(s) => Ok(s),
         other => Err(Interp::exc_inexact(ExcKind::TypeError, format!("{what} must be str, not {}", other.type_name()))),
@@ -161,9 +162,9 @@ pub fn ascii_of(repr: &str) -> String {
 
 macro_rules! builtin_functions {
     ($interp:ident, $name:ident, $args:ident, $kw:ident; $($($function:literal)|+ => $body:expr),+ $(,)?) => {
-        fn builtin_function_name(name: &str) -> Option<&'static str> {
+        fn builtin_function_name(name: &str) -> Option<&'static &'static str> {
             match name {
-                $($($function => Some($function),)+)+
+                $($($function => Some(&$function),)+)+
                 _ => None,
             }
         }
@@ -305,7 +306,7 @@ fn print(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let flush = take_kw(&mut kw, "flush");
     no_kw(&kw, "print")?;
     let option = |value, default: &str, name| match value {
-        None | Some(Value::None) => Ok(Rc::from(default)),
+        None | Some(Value::None) => Ok(Text::from(default)),
         Some(Value::Str(s)) => Ok(s),
         Some(other) => Err(Interp::type_error(format!("{name} must be None or a string, not {}", other.type_name()))),
     };
@@ -375,7 +376,7 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
 
 pub fn callable(value: &Value) -> bool {
     match value {
-        Value::Builtin(name) => *name != "NotImplemented",
+        Value::Builtin(name) => **name != "NotImplemented",
         Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
             true
         }
@@ -1152,7 +1153,7 @@ pub fn sort_values(
         // Equal keys normally expose the set's internal order. Distinct NaNs
         // have address-dependent order and identical repr. Keep every object.
         for ((left, a), (right, b)) in sorted.iter().zip(sorted.iter().skip(1)) {
-            if matches!(key, Some(Value::Builtin("repr")))
+            if matches!(key, Some(Value::Builtin(&"repr")))
                 && matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
             {
                 continue;
@@ -1580,11 +1581,11 @@ fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
 
 fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option<&Value>) -> R<Value> {
     let bytes = match (source, encoding) {
-        (None, _) => Rc::from([]),
+        (None, _) => Shared::from([]),
         (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone()), "bytes"),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
             let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
-            Rc::from(vec![0u8; len])
+            Shared::zeroed(len)
         }
         (Some(Value::Bytes(bytes)), None) => bytes.clone(),
         (Some(value @ (Value::List(_) | Value::Tuple(_) | Value::Range(_) | Value::Iter(_))), None) => {
@@ -1595,7 +1596,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
                 Value::Bool(b) => Ok(u8::from(b)),
                 other => Err(Interp::not_an_integer(&other)),
             });
-            Rc::from(bytes.collect::<R<Vec<_>>>()?)
+            Shared::from(bytes.collect::<R<Vec<_>>>()?)
         }
         _ => return unsupported("bytes() constructor form"),
     };
@@ -2015,7 +2016,7 @@ const DATA_ATTRS: &[&str] = &[
 ];
 
 fn bound_method(obj: &Value, name: &str) -> Value {
-    Value::Method(Rc::new((obj.clone(), Rc::from(name))))
+    Value::Method(Rc::new((obj.clone(), Text::from(name))))
 }
 
 fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &str) -> R<Value> {
@@ -2068,7 +2069,7 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     }
 }
 
-pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Rc<str>, value: Value) -> R<()> {
+pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> R<()> {
     match obj {
         Value::Instance(inst) => {
             let inst = inst.clone();

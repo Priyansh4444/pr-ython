@@ -3,9 +3,9 @@
 use super::datetime::is_leap;
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
+use super::shared::Text;
 use super::value::{ExcKind, Value, str_repr};
 use std::fmt::Write;
-use std::rc::Rc;
 
 const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const MONTHS: [&str; 12] = [
@@ -39,7 +39,7 @@ pub struct Stamp {
     pub dst: i64,
     /// The offset of the time zone in microseconds, and its name.
     pub offset: Option<i64>,
-    pub zone: Option<Rc<str>>,
+    pub zone: Option<Text>,
 }
 
 impl Stamp {

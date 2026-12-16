@@ -3,6 +3,7 @@
 use super::builtins::{Kw, call_method, no_kw, sort_values, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
+use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -12,7 +13,7 @@ use std::rc::Rc;
 
 // Each array owns its own bounded hint. Keep the original validated bytes
 // through the colon, plus the already interned key. Values are always parsed.
-type RowHint<'a> = Vec<(&'a [u8], Rc<str>)>;
+type RowHint<'a> = Vec<(&'a [u8], Text)>;
 
 struct Decoder<'a> {
     doc: &'a str,
@@ -23,12 +24,12 @@ struct Decoder<'a> {
 // One memo per document, shared by nested objects. Short records need no
 // separate hash table. Move the same string handles into a set on overflow.
 enum KeyMemo {
-    Inline(SmallVec<[Rc<str>; 6]>),
-    Hashed(HashSet<Rc<str>, foldhash::fast::RandomState>),
+    Inline(SmallVec<[Text; 6]>),
+    Hashed(HashSet<Text, foldhash::fast::RandomState>),
 }
 
 impl KeyMemo {
-    fn intern(&mut self, text: &str) -> Rc<str> {
+    fn intern(&mut self, text: &str) -> Text {
         let existing = match self {
             Self::Inline(keys) => keys.iter().find(|&key| key.as_ref() == text),
             Self::Hashed(keys) => keys.get(text),
@@ -36,7 +37,7 @@ impl KeyMemo {
         if let Some(key) = existing {
             return key.clone();
         }
-        let key = Rc::<str>::from(text);
+        let key = Text::from(text);
         match self {
             Self::Inline(keys) if keys.len() < keys.inline_size() => keys.push(key.clone()),
             Self::Inline(keys) => *self = Self::Hashed(keys.drain(..).chain([key.clone()]).collect()),
@@ -268,7 +269,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn row_property(&mut self, row: &mut RowHint<'a>, map: &mut Map) -> R<Rc<str>> {
+    fn row_property(&mut self, row: &mut RowHint<'a>, map: &mut Map) -> R<Text> {
         // A duplicate key can change the predicted column. The exact byte
         // check makes this only a miss, and map.insert keeps normal semantics.
         let column = map.len();
@@ -296,7 +297,7 @@ impl<'a> Decoder<'a> {
         Ok(key)
     }
 
-    fn property(&mut self) -> R<Rc<str>> {
+    fn property(&mut self) -> R<Text> {
         if !self.tail.starts_with(b"\"") {
             return Err(self.error("Expecting property name enclosed in double quotes"));
         }
@@ -375,8 +376,8 @@ enum InvalidKeys {
 
 pub struct Options {
     indent: Option<String>,
-    item_sep: Rc<str>,
-    key_sep: Rc<str>,
+    item_sep: Text,
+    key_sep: Text,
     sort_keys: bool,
     ensure_ascii: bool,
     allow_nan: bool,
@@ -397,7 +398,7 @@ pub fn options(interp: &mut Interp, kw: &mut Kw) -> R<Options> {
         let [Value::Str(item), Value::Str(key)] = values.as_slice() else { return unsupported("json separators") };
         (item.clone(), key.clone())
     } else {
-        (Rc::from(if indent.is_some() { "," } else { ", " }), Rc::from(": "))
+        (Text::from(if indent.is_some() { "," } else { ", " }), Text::from(": "))
     };
     let flag = |kw: &mut Kw, name: &str, default: bool| take_kw(kw, name).map_or(default, |v| v.truthy());
     let sort_keys = flag(kw, "sort_keys", false);
@@ -514,7 +515,7 @@ impl Encoder<'_> {
     fn value(&mut self, value: &Value, level: usize) -> R<()> {
         match value {
             Value::Str(value) => encode_string(value, self.opts.ensure_ascii, &mut self.out),
-            Value::Tuple(values) => self.collection(Rc::as_ptr(values).cast(), Entries::Array(values), level)?,
+            Value::Tuple(values) => self.collection(Shared::as_ptr(values).cast(), Entries::Array(values), level)?,
             Value::List(values) => {
                 let id = Rc::as_ptr(values).cast();
                 // A default callback can mutate a container while it is being encoded.

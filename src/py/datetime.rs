@@ -5,6 +5,7 @@ use super::ast::{BinOp, CmpOp};
 use super::builtins::Kw;
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
+use super::shared::Text;
 use super::timefmt::{self, Stamp};
 use super::value::{ExcKind, TypeKind, Value, str_repr};
 use num_bigint::BigInt;
@@ -49,7 +50,7 @@ pub struct Moment {
 #[derive(Debug)]
 pub struct Zone {
     offset: i64,
-    name: Option<Rc<str>>,
+    name: Option<Text>,
 }
 
 pub fn of(value: &Value) -> Option<&Time> {
@@ -212,7 +213,7 @@ pub fn broken_down(timestamp: i64, local: bool) -> R<Stamp> {
         yearday: i64::from(fields.tm_yday).saturating_add(1),
         dst: fields.tm_isdst.into(),
         offset: Some(fields.tm_gmtoff.saturating_mul(SECOND)),
-        zone: Some(Rc::from(zone)),
+        zone: Some(Text::from(zone)),
     })
 }
 
@@ -443,7 +444,7 @@ fn new_zone(args: Vec<Value>, kw: Kw) -> R<Value> {
     zone(*offset, name).map(|zone| wrap(Time::Zone(zone)))
 }
 
-fn zone(offset: i128, name: Option<Rc<str>>) -> R<Rc<Zone>> {
+fn zone(offset: i128, name: Option<Text>) -> R<Rc<Zone>> {
     match i64::try_from(offset) {
         Ok(offset) if offset.abs() < DAY => Ok(Rc::new(Zone { offset, name })),
         _ => Err(value_error(format!(
@@ -1030,11 +1031,11 @@ impl Moment {
 
 impl Zone {
     /// What `tzname` gives.
-    fn label(&self) -> Rc<str> {
+    fn label(&self) -> Text {
         match &self.name {
             Some(name) => name.clone(),
-            None if self.offset == 0 => Rc::from("UTC"),
-            None => Rc::from(format!("UTC{}", timefmt::offset(self.offset, ":"))),
+            None if self.offset == 0 => Text::from("UTC"),
+            None => Text::from(format!("UTC{}", timefmt::offset(self.offset, ":"))),
         }
     }
 }
