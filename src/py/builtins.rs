@@ -373,7 +373,7 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
     }
 }
 
-fn callable(value: &Value) -> bool {
+pub fn callable(value: &Value) -> bool {
     match value {
         Value::Builtin(name) => *name != "NotImplemented",
         Value::Func(_) | Value::Method(_) | Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Bound(_) => {
@@ -708,6 +708,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Obj(o) => match &**o {
             Obj::DictView(_, d) => d.borrow().map.len(),
             Obj::Deque(deque) => deque.borrow().items.len(),
+            Obj::Parents(items) => length(interp, items)?,
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
         other => {
@@ -1172,7 +1173,7 @@ pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: 
     if reverse {
         pairs.reverse();
     }
-    let mut sorted = merge_sort(interp, pairs)?;
+    let mut sorted = merge_sort(interp, pairs, true)?;
     if reverse {
         sorted.reverse();
     }
@@ -1212,16 +1213,32 @@ fn has_nan(v: &Value) -> bool {
     }
 }
 
-fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Value, Value)>> {
+/// What a comparison raised that `CPython`, going through the items in another order, would do with
+/// another pair of them.
+#[cold]
+fn other_pair(error: Ex) -> Ex {
+    match error {
+        Ex::Py(exc) if exc.kind == ExcKind::TypeError && exc.class.is_none() => {
+            Interp::exc_inexact(ExcKind::TypeError, exc.text())
+        }
+        error => error,
+    }
+}
+
+/// `first` says that these are the first items of the whole.
+fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>, first: bool) -> R<Vec<(Value, Value)>> {
     let len = items.len();
     if len <= 16 {
+        // As long as the items are in order, their neighbours are compared, as by `CPython`.
+        let mut in_order = first;
         for index in 1..len {
             let mut right = index;
             while let (Some(left), Some((right_key, _))) = (right.checked_sub(1), items.get(right)) {
                 let Some((left_key, _)) = items.get(left) else { break };
-                if !interp.less(right_key, left_key)? {
+                if !interp.less(right_key, left_key).map_err(|e| if in_order { e } else { other_pair(e) })? {
                     break;
                 }
+                in_order = false;
                 items.swap(left, right);
                 right = left;
             }
@@ -1229,11 +1246,11 @@ fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>) -> R<Vec<(Val
         return Ok(items);
     }
     let right = items.split_off(len.wrapping_div(2));
-    let mut left = merge_sort(interp, items)?.into_iter().peekable();
-    let mut right = merge_sort(interp, right)?.into_iter().peekable();
+    let mut left = merge_sort(interp, items, first)?.into_iter().peekable();
+    let mut right = merge_sort(interp, right, false)?.into_iter().peekable();
     let mut sorted = Vec::with_capacity(len);
     while let (Some((left_key, _)), Some((right_key, _))) = (left.peek(), right.peek()) {
-        let next = if interp.less(right_key, left_key)? { right.next() } else { left.next() };
+        let next = if interp.less(right_key, left_key).map_err(other_pair)? { right.next() } else { left.next() };
         sorted.extend(next);
     }
     sorted.extend(left);
@@ -1283,7 +1300,9 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         (Value::Class(x), Value::ExcType(k)) => Ok(x.exc_base.is_some_and(|b| b.is_subclass(*k))),
         (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
         (Value::ExcType(_), Value::Class(_)) => Ok(false),
-        (Value::Type(_) | Value::ExcType(_) | Value::Class(_), _) => unsupported("issubclass with these types"),
+        (Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Builtin(_), _) => {
+            unsupported("issubclass with these types")
+        }
         _ => Err(Interp::type_error("issubclass() arg 1 must be a class")),
     }
 }
@@ -1404,7 +1423,14 @@ fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
     let base = take_kw(&mut kw, "base");
     no_kw(&kw, "int")?;
     arity(args, 0, 2, "int")?;
-    let Some(value) = args.first() else { return Ok(Value::Int(0)) };
+    let Some(value) = args.first() else {
+        return base.map_or(Ok(Value::Int(0)), |_| {
+            Err(Interp::exc_inexact(ExcKind::TypeError, "int() missing string argument"))
+        });
+    };
+    if base.is_some() && args.len() > 1 {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, "int() takes at most 2 arguments"));
+    }
     if let Some(base) = args.get(1).or(base.as_ref()) {
         let base = if matches!(base, Value::BigInt(_)) { -1 } else { expect_int(base, "base")? };
         if base != 0 && !(2..=36).contains(&base) {
@@ -1527,10 +1553,25 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
     };
     let mut map = Map::default();
     if let Some(init) = args.next() {
-        map.extend(interp.mapping_items(&init)?);
+        map.extend(new_items(interp, &kind, &init)?);
     }
     map.extend(keyword_items(kw));
     Ok(dict(map, kind))
+}
+
+/// The items of `source` for a dict of this kind.
+fn new_items(interp: &mut Interp, kind: &DictKind, source: &Value) -> R<Vec<(Key, Value)>> {
+    if !matches!(kind, DictKind::Ordered) {
+        return interp.mapping_items(source);
+    }
+    // The C code of OrderedDict words errors in other ways, and asks for an attribute `items`.
+    if let Value::Instance(_) = source {
+        return unsupported("OrderedDict of an instance");
+    }
+    interp.mapping_items(source).map_err(|error| match error {
+        Ex::Py(error) if error.class.is_none() => Interp::exc_inexact(error.kind, error.text()),
+        error => error,
+    })
 }
 
 fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
@@ -1540,7 +1581,7 @@ fn keyword_items(kw: Kw) -> impl Iterator<Item = (Key, Value)> {
 fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option<&Value>) -> R<Value> {
     let bytes = match (source, encoding) {
         (None, _) => Rc::from([]),
-        (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone())),
+        (Some(Value::Str(s)), Some(encoding)) => return super::strings::encode(s, Some(encoding.clone()), "bytes"),
         (Some(value @ (Value::Int(_) | Value::Bool(_))), None) => {
             let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
             Rc::from(vec![0u8; len])
@@ -1994,7 +2035,7 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "value" if error.kind == ExcKind::StopIteration => {
             Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
         }
-        _ if error.class.is_some() => Err(Interp::exc(
+        _ if error.class.is_some() && !name.starts_with("__") => Err(Interp::exc(
             ExcKind::AttributeError,
             format!("'{}' object has no attribute '{name}'", error.short_name()),
         )),
@@ -2159,9 +2200,16 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Type(kind) => call_type_method(interp, &receiver, *kind, name, args, kw),
         Value::Obj(obj) => super::modules::object_method(interp, obj, name, args, kw),
-        Value::Exc(_) if name == "with_traceback" => Ok(receiver),
+        Value::Exc(_) if name == "with_traceback" => {
+            no_kw(&kw, name)?;
+            match args.as_slice() {
+                [Value::None] => Ok(receiver),
+                [_] => unsupported("with_traceback()"),
+                _ => Err(Interp::exc_inexact(ExcKind::TypeError, "with_traceback() takes exactly one argument")),
+            }
+        }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
-        Value::Iter(_) if name == "__next__" => advance(interp, &receiver, None),
+        Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
         Value::None => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
@@ -2333,7 +2381,7 @@ fn dict_method(
     args: &[Value],
     kw: Kw,
 ) -> R<Value> {
-    if name != "update" {
+    if !matches!(name, "update" | "subtract") {
         no_kw(&kw, name)?;
     }
     if matches!(name, "keys" | "values" | "items" | "popitem" | "copy" | "clear" | "total" | "elements") {
@@ -2379,7 +2427,8 @@ fn dict_method(
         "update" if !matches!(dict.borrow().kind, DictKind::Counter) => {
             arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
-                let pairs = interp.mapping_items(source)?;
+                let kind = dict.borrow().kind.clone();
+                let pairs = new_items(interp, &kind, source)?;
                 dict.borrow_mut().map.extend(pairs);
             }
             dict.borrow_mut().map.extend(keyword_items(kw));
@@ -2390,17 +2439,28 @@ fn dict_method(
             dict.borrow_mut().map.clear();
             Ok(Value::None)
         }
-        _ if matches!(dict.borrow().kind, DictKind::Counter) => counter_method(interp, receiver, dict, name, args),
+        _ if matches!(dict.borrow().kind, DictKind::Counter) => counter_method(interp, receiver, dict, name, args, kw),
         _ => no_method(interp, receiver, name),
     }
 }
 
-fn counter_method(interp: &mut Interp, receiver: &Value, dict: &RefCell<Dict>, name: &str, args: &[Value]) -> R<Value> {
+fn counter_method(
+    interp: &mut Interp,
+    receiver: &Value,
+    dict: &RefCell<Dict>,
+    name: &str,
+    args: &[Value],
+    kw: Kw,
+) -> R<Value> {
     match name {
         "update" | "subtract" => {
             arity(args, 0, 1, name)?;
+            let sign = if name == "update" { 1 } else { -1 };
             if let Some(source) = args.first() {
-                counter_update(interp, receiver, source, if name == "update" { 1 } else { -1 })?;
+                counter_update(interp, receiver, source, sign)?;
+            }
+            if !kw.is_empty() {
+                counter_update(interp, receiver, &Value::dict(keyword_items(kw).collect::<Map>()), sign)?;
             }
             Ok(Value::None)
         }

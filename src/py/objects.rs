@@ -3,7 +3,7 @@
 use super::ast::BinOp;
 use super::interp::{Interp, R};
 use super::value::{
-    DataclassField, Dict, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
+    DataclassField, Dict, DictKind, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
 };
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -47,6 +47,8 @@ pub enum Obj {
     Deque(RefCell<super::deque::Deque>),
     /// The objects of `datetime` and `time`.
     Time(super::datetime::Time),
+    /// `Path.parents`, as a tuple.
+    Parents(Value),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +157,7 @@ impl Obj {
             Self::Match(_) => "re.Match",
             Self::Completed(_) => "CompletedProcess",
             Self::Stat(_) => "os.stat_result",
-            Self::DictView(kind, _) => kind.name(),
+            Self::DictView(kind, dict) => kind.name(&dict.borrow()),
             Self::Stream(_) => "_io.TextIOWrapper",
             Self::Hash(_) => "_hashlib.HASH",
             Self::Partial(..) | Self::Wraps(_) => "functools.partial",
@@ -177,6 +179,7 @@ impl Obj {
             Self::TempDir(_) => "TemporaryDirectory",
             Self::Deque(_) => "collections.deque",
             Self::Time(time) => time.type_name(),
+            Self::Parents(_) => "_PathParents",
         }
     }
 
@@ -185,6 +188,7 @@ impl Obj {
             Self::DictView(_, d) => !d.borrow().map.is_empty(),
             Self::Deque(deque) => !deque.borrow().items.is_empty(),
             Self::Time(time) => time.truthy(),
+            Self::Parents(items) => items.truthy(),
             _ => true,
         }
     }
@@ -232,6 +236,7 @@ impl Obj {
         match self {
             Self::Deque(deque) => deque.borrow().repr_into(out, depth),
             Self::Time(time) => out.push_str(&time.repr()),
+            Self::Parents(_) => out.push_str("<PosixPath.parents>"),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");
                 str_repr(&dir.name, out);
@@ -277,7 +282,7 @@ impl Obj {
                 out.push(')');
             }
             Self::DictView(kind, d) => {
-                out.push_str(kind.name());
+                out.push_str(kind.name(&d.borrow()));
                 out.push_str("([");
                 for (i, (k, v)) in d.borrow().map.iter().enumerate() {
                     repr_separator(i, out);
@@ -328,11 +333,15 @@ impl Obj {
 }
 
 impl ViewKind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Keys => "dict_keys",
-            Self::Values => "dict_values",
-            Self::Items => "dict_items",
+    /// The name of the type of such a view of `dict`.
+    pub const fn name(self, dict: &Dict) -> &'static str {
+        match (self, matches!(dict.kind, DictKind::Ordered)) {
+            (Self::Keys, false) => "dict_keys",
+            (Self::Values, false) => "dict_values",
+            (Self::Items, false) => "dict_items",
+            (Self::Keys, true) => "odict_keys",
+            (Self::Values, true) => "odict_values",
+            (Self::Items, true) => "odict_items",
         }
     }
 }
@@ -352,10 +361,18 @@ pub fn is_set_view(value: &Value) -> bool {
 
 /// `a | b`, `a & b`, `a - b` or `a ^ b` where one is such a view and the other any iterable.
 pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
-    let mut keys = |value: &Value| interp.collect_unordered(value)?.into_iter().map(Interp::key).collect::<R<KeySet>>();
+    let keys = |interp: &mut Interp, value: &Value| {
+        interp.collect_unordered(value)?.into_iter().map(Interp::key).collect::<R<KeySet>>()
+    };
     if op == BinOp::BitAnd {
         // Keys of the operand that is not looked up need not be hashable one by one.
         let (view, other) = if is_set_view(left) { (left, right) } else { (right, left) };
+        if let Value::Set(set) = other
+            && interp.collect_unordered(view)?.len() <= set.borrow().len()
+        {
+            // Here `set.intersection` looks up the items of the view.
+            keys(interp, view)?;
+        }
         let mut result = KeySet::default();
         for item in interp.collect_unordered(other)? {
             if interp.contains(view, &item)? {
@@ -364,7 +381,7 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
         }
         return Ok(Value::set(result));
     }
-    let (lhs, rhs) = (keys(left)?, keys(right)?);
+    let (lhs, rhs) = (keys(interp, left)?, keys(interp, right)?);
     Ok(Value::set(match op {
         BinOp::BitOr => lhs.union(&rhs).cloned().collect(),
         BinOp::Sub => lhs.difference(&rhs).cloned().collect(),

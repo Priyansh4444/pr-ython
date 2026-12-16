@@ -97,7 +97,7 @@ UNARY = entries("""\
 -a  +a  ~a  not a  bool(a)  len(a)  str(a)  repr(a)  ascii(a)  int(a)  float(a)  list(a)  tuple(a)  set(a)  frozenset(a)  dict(a)  sorted(a)  sorted(a, reverse=True)  reversed(a)  list(reversed(a))
 sum(a)  min(a)  max(a)  any(a)  all(a)  abs(a)  round(a)  hash(a) == hash(a)  type(a)  type(a).__name__  callable(a)  chr(a)  ord(a)  hex(a)  oct(a)  bin(a)  bytes(a)  range(a)  next(a)  iter(a)
 list(iter(a))  list(enumerate(a))  list(zip(a, a))  [x for x in a]  {x for x in a}  {x: 1 for x in a}  [*a]  a()  a(1)  a(1, 2)  a[0]  a[-1]  a[1:]  a[::-1]  a[None]  a["a"]
-x, y = a; (x, y)  x, *y = a; (x, y)  [x, y] = a; x  for x in a: pass; x  a[0] = 1; a  del a[0]; a  a.x = 1; a.x  a.k  a.name  a.args  a.__class__.__name__  vars(a)  dir(a) == 1  id(a) == id(a)
+x, y = a; (x, y)  x, *y = a; (x, y)  [x, y] = a; x  x = None; for x in a: pass; x  a[0] = 1; a  del a[0]; a  a.x = 1; a.x  a.k  a.name  a.args  a.__class__.__name__  vars(a)  dir(a) == 1  id(a) == id(a)
 f"{a:>8}"  f"{a:.2f}"  f"{a:d}"  f"{a:,}"  f"{a:08}"  f"{a:x}"  f"{a:e}"  f"{a:g}"  f"{a:%}"  f"{a:s}"  f"{a:^9.3}"  f"{a!r:>12}"  f"{a!s}"  f"{a=}"
 "%d" % a  "%5.1f" % a  "%s" % a  "%r|%s" % a  "%x" % a  "%c" % a  "%(a)s" % a  "%-5s|" % a  "%05d" % a  "%.2e" % a  "%*d" % (a, 5)  "{}".format(a)  "{0[0]}".format(a)  "{0.x}".format(a)  "{a}".format(a=a)
 "{:>5}{}".format(a, 1)  "é".join(a)  "ab".center(a)  "ab".ljust(a)  "ab" * a  a * 2  a + 1  a + "x"  1 + a  a == a  a != a  a is a  a is None  a in [a]  a in {1: 1}  a < 1  a > "a"  a and 1
@@ -131,8 +131,8 @@ SKIPPED = set("""chmod hardlink_to mkdir open rename rmdir symlink_to touch unli
 
 
 # Numbers no program asks for that many of, and what would try to count to them.
-HUGE = {"10**15", "2**63 - 1", "2**63", "10**30", "2**70"}
-COUNTS = re.compile(r"[*]|<<|pow|factorial|comb|perm|repeat|center|just|zfill|tabs|to_bytes|bytes|product|indent")
+HUGE = {"10**15", "2**63 - 1", "2**63", "10**30", "2**70", "-2**63", "-2**70"}
+COUNTS = re.compile(r"[*]|<<|pow|factorial|comb|perm|repeat|center|just|zfill|tabs|to_bytes|bytes|product|indent|round")
 # These outlive the expression that changes them.
 SHARED = {"Plain", "Point", "json", "json.dumps", "double"}
 

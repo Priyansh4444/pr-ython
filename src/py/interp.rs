@@ -1775,7 +1775,9 @@ impl Interp {
             let cause = self.eval(cause, f)?;
             let cause = match cause {
                 Value::None => None,
-                other => Some(self.normalize_exception(other)?),
+                Value::Exc(_) | Value::ExcType(_) => Some(self.normalize_exception(cause)?),
+                Value::Class(ref class) if class.exc_base.is_some() => Some(self.normalize_exception(cause)?),
+                _ => return Err(Self::type_error("exception causes must derive from BaseException")),
             };
             *obj.cause.borrow_mut() = cause;
             obj.suppress_context.set(true);
@@ -1903,10 +1905,10 @@ impl Interp {
                 return self.user_with(&manager, target.as_ref(), rest, body, f);
             }
             Value::Instance(_) => {
-                return Err(Self::type_error(format!(
-                    "'{}' object does not support the context manager protocol",
-                    manager.type_name()
-                )));
+                return Err(Self::exc_inexact(
+                    ExcKind::TypeError,
+                    format!("'{}' object does not support the context manager protocol", manager.type_name()),
+                ));
             }
             _ => return unsupported(format!("context manager of type {}", manager.type_name())),
         };
@@ -2201,7 +2203,7 @@ impl Interp {
                 self.replace_item(obj, index, &mut value, f);
                 let Some(value) = value else { return Ok(()) };
                 let obj = self.eval(obj, f)?;
-                match self.eval_subscript(index, f)? {
+                match self.eval_subscript(&obj, index, f)? {
                     Subscript::Index(index) => self.set_item(&obj, index, value),
                     Subscript::Slice((lo, hi, step)) => self.set_slice(&obj, lo, hi, step, &value),
                 }
@@ -2392,7 +2394,7 @@ impl Interp {
             }
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
-                match self.eval_subscript(index, f)? {
+                match self.eval_subscript(&obj, index, f)? {
                     Subscript::Index(index) => Self::del_item(&obj, &index),
                     Subscript::Slice((lo, hi, step)) => Self::del_slice(&obj, lo, hi, step),
                 }
@@ -2448,6 +2450,9 @@ impl Interp {
 
     fn truthy_slow(&mut self, value: &Value) -> R<bool> {
         match value {
+            Value::Builtin("NotImplemented") => {
+                Err(Self::type_error("NotImplemented should not be used in a boolean context"))
+            }
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
             Value::Instance(_) => {
                 if let Some(v) = super::classes::call_special(self, value, "__bool__", Vec::new())? {
@@ -2501,10 +2506,20 @@ impl Interp {
             },
             Expr::List(items) => Ok(Value::list(self.eval_items(items, f)?)),
             Expr::Set(items) => {
-                let values = self.eval_items(items, f)?;
                 let mut set = KeySet::default();
-                for v in values {
-                    set.insert(Self::key(v)?);
+                if items.iter().any(|item| matches!(item, Expr::Starred(_))) {
+                    for item in items {
+                        let starred = if let Expr::Starred(inner) = item { Some(inner) } else { None };
+                        let value = self.eval(starred.map_or(item, |inner| inner), f)?;
+                        let values = if starred.is_some() { self.collect_values(&value)? } else { vec![value] };
+                        for value in values {
+                            set.insert(Self::key(value)?);
+                        }
+                    }
+                    return Ok(Value::set(set));
+                }
+                for value in self.eval_items(items, f)? {
+                    set.insert(Self::key(value)?);
                 }
                 Ok(Value::set(set))
             }
@@ -2762,8 +2777,13 @@ impl Interp {
         self.collect_values(value).map_err(|error| super::strings::not_iterable_as(error, value, &message()))
     }
 
-    fn eval_subscript(&mut self, index: &Expr, f: &mut Frame) -> R<Subscript> {
+    /// The subscript of `obj` that a statement changes or deletes.
+    fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
+            // To others the slice itself is a key, if they take any.
+            Expr::Slice(..) if !matches!(obj, Value::List(_)) => {
+                unsupported(format!("changing a slice of {}", obj.type_name()))
+            }
             Expr::Slice(lo, hi, step) => {
                 self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
@@ -2974,7 +2994,7 @@ impl Interp {
         }
         if let (Expr::Name(name), [Arg::Pos(arg)]) = (func, args)
             && &*name.id == "len"
-            && let Some(true) = self.peek_name(name, f, |callee| Some(matches!(callee, Value::Builtin("len"))))
+            && self.peek_name(name, f, |callee| matches!(callee, Value::Builtin("len")).then_some(())).is_some()
             && let Some(len) = self.peek(arg, f, super::builtins::items_in)
         {
             return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
@@ -3752,6 +3772,7 @@ impl Interp {
             Value::FrozenSet(set) => set_iter(set)?,
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
+                Obj::Parents(items) => return self.iter_value(items),
                 Obj::File(_) => Iter::Lines(obj.clone()),
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
@@ -4027,6 +4048,7 @@ impl Interp {
                 Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
             }
             Value::Instance(_) => unsupported("** of a user mapping"),
+            _ if is_mapping_class(value) => unsupported("** of a class with a method keys"),
             _ => Err(Self::type_error(message())),
         }
     }
@@ -4037,6 +4059,9 @@ impl Interp {
         }
         if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
             return unsupported("a user mapping");
+        }
+        if is_mapping_class(value) {
+            return unsupported("a class with a method keys as a mapping");
         }
         self.collect_values(value)?
             .into_iter()
@@ -4205,6 +4230,11 @@ impl Interp {
             }
             (BitOr, Value::Type(_) | Value::Class(_) | Value::ExcType(_), _)
             | (BitOr, _, Value::Type(_) | Value::Class(_) | Value::ExcType(_)) => unsupported("type union"),
+            (BitOr, Value::Builtin(name), _) | (BitOr, _, Value::Builtin(name))
+                if super::modules::type_of_builtin(name) == "type" =>
+            {
+                unsupported("type union")
+            }
             _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
                 super::classes::binop(self, op, left, right)
             }
@@ -4290,7 +4320,7 @@ impl Interp {
                 if op == FloorDiv { quotient } else { remainder }
             }
             Pow => {
-                if float_zero(lhs) && rhs < 0.0 {
+                if float_zero(lhs) && rhs < 0.0 && rhs.is_finite() {
                     return Err(Self::exc(ExcKind::ZeroDivisionError, "zero to a negative power"));
                 }
                 if lhs < 0.0 && !float_zero(rhs.fract()) {
@@ -4582,6 +4612,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),
             },
             Value::Iter(_) => self.iter_contains(container, item, false),
@@ -4640,6 +4671,10 @@ impl Interp {
             Value::Obj(o) => match &**o {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
+                Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
+                    Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
+                    _ => Ex::Unsupported("an index of Path.parents".into()),
+                }),
                 _ => unsupported(format!("subscripting {}", o.type_name())),
             },
             other => Err(Self::not_subscriptable(other)),
@@ -4723,7 +4758,10 @@ impl Interp {
                 let step = stride.checked_mul(step).ok_or_else(overflow)?;
                 Ok(Value::Range(Rc::new((first, end, step))))
             }
-            Value::Obj(obj) => unsupported(format!("slicing {}", obj.type_name())),
+            Value::Obj(obj) => match &**obj {
+                Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
+                _ => unsupported(format!("slicing {}", obj.type_name())),
+            },
             // The slice itself is the key.
             Value::Dict(_) => unsupported("a slice as a key"),
             Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),
@@ -4749,8 +4787,10 @@ impl Interp {
 
     pub fn set_item(&mut self, obj: &Value, index: Value, value: Value) -> R<()> {
         if let Value::Instance(_) = obj {
+            let large = matches!(index, Value::BigInt(_));
             return match super::classes::call_special(self, obj, "__setitem__", [index, value])? {
                 Some(_) => Ok(()),
+                None if large => unsupported("an index beyond 64 bits"),
                 None => Err(Self::type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
             };
         }
@@ -4771,24 +4811,21 @@ impl Interp {
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
             Value::Obj(_) => unsupported("item assignment on library object"),
+            _ if matches!(index, Value::BigInt(_)) => unsupported("an index beyond 64 bits"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
         }
     }
 
     fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
         let Value::List(l) = obj else {
-            return match obj {
-                Value::Obj(_) => unsupported("slice assignment on library object"),
-                other => {
-                    Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name())))
-                }
-            };
+            return unsupported("slice assignment");
         };
-        let items = self.collect_values(value)?;
-        let step = step.unwrap_or(1);
-        if step != 1 {
+        if step.is_some_and(|step| step != 1) {
             return unsupported("extended slice assignment");
         }
+        let items = self
+            .collect_values(value)
+            .map_err(|error| super::strings::not_iterable_as(error, value, "must assign iterable to extended slice"))?;
         let mut list = l.borrow_mut();
         let (start, end, _) = slice_indices(list.len(), lo, hi, 1);
         list.splice(contiguous_slice(start, end)?, items);
@@ -4805,15 +4842,38 @@ impl Interp {
             }
             Value::Dict(d) => {
                 let key = Self::key(index.clone())?;
-                if d.borrow_mut().map.remove(&key).is_none() {
+                let mut dict = d.borrow_mut();
+                if dict.map.remove(&key).is_none() && !matches!(dict.kind, DictKind::Counter) {
                     return Err(py_error(ExcKind::KeyError, vec![index.clone()], true));
                 }
                 Ok(())
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::delete(deque, index),
             Value::Obj(_) => unsupported("item deletion on library object"),
-            other => Err(Self::type_error(format!("'{}' object doesn't support item deletion", other.type_name()))),
+            other => Err(Self::no_deletion(other, index)),
         }
+    }
+
+    /// The error for `del obj[index]` where it has no items to delete.
+    #[cold]
+    fn no_deletion(obj: &Value, index: &Value) -> Ex {
+        if matches!(index, Value::BigInt(_)) {
+            return Ex::Unsupported("an index beyond 64 bits".into());
+        }
+        // A class of the program has the slots of a sequence too, which an index gets to.
+        let sequence = matches!(
+            obj,
+            Value::Str(_)
+                | Value::Bytes(_)
+                | Value::Tuple(_)
+                | Value::Set(_)
+                | Value::FrozenSet(_)
+                | Value::Range(_)
+                | Value::Instance(_)
+        ) || matches!(obj, Value::Exc(exc) if exc.class.is_some())
+            || matches!(obj, Value::Iter(_)) && obj.type_name().contains('.');
+        let not = if sequence && int_like(index).is_some() { "doesn't" } else { "does not" };
+        Self::type_error(format!("'{}' object {not} support item deletion", obj.type_name()))
     }
 
     fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
@@ -4877,9 +4937,19 @@ pub fn take_user_eq() -> bool {
     USER_EQ.with(|f| f.replace(false))
 }
 
+const fn is_mapping_class(value: &Value) -> bool {
+    matches!(value, Value::Type(TypeKind::Dict | TypeKind::DefaultDict | TypeKind::Counter | TypeKind::OrderedDict))
+}
+
+/// Whether the `repr` of a value shows an address, or a path or name that is not known here.
 fn address_repr(value: &Value) -> bool {
     match value {
-        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
+        Value::Func(_)
+        | Value::Iter(_)
+        | Value::Method(_)
+        | Value::Builtin(_)
+        | Value::Module(_)
+        | Value::Type(TypeKind::Path) => true,
         Value::Obj(obj) => {
             matches!(
                 &**obj,
@@ -4904,7 +4974,12 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         return true;
     }
     match value {
-        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) => true,
+        Value::Func(_)
+        | Value::Iter(_)
+        | Value::Method(_)
+        | Value::Builtin(_)
+        | Value::Module(_)
+        | Value::Type(TypeKind::Path) => true,
         Value::Exc(e) => !e.exact,
         Value::Obj(o) => match &**o {
             Obj::File(_) | Obj::Hash(_) | Obj::Partial(..) | Obj::ItemGetter(_) | Obj::AttrGetter(_) => true,
@@ -4912,9 +4987,13 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
         Value::Tuple(t) => t.iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
-        Value::Dict(d) => d.borrow().map.iter().any(|(k, v)| {
-            contains_opaque(&k.0, depth.saturating_add(1)) || contains_opaque(v, depth.saturating_add(1))
-        }),
+        Value::Dict(d) => {
+            let d = d.borrow();
+            matches!(&d.kind, DictKind::Default(factory) if contains_opaque(factory, depth.saturating_add(1)))
+                || d.map.iter().any(|(k, v)| {
+                    contains_opaque(&k.0, depth.saturating_add(1)) || contains_opaque(v, depth.saturating_add(1))
+                })
+        }
         Value::Set(s) => set_order_checked(&s.borrow()).is_none(),
         Value::FrozenSet(s) => set_order_checked(s).is_none(),
         _ => false,
@@ -4939,6 +5018,7 @@ fn not_iterable(value: &Value) -> bool {
         | Value::ExcType(_)
         | Value::Exc(_)
         | Value::Class(_) => true,
+        Value::Obj(object) => matches!(**object, Obj::Match(_)),
         Value::Instance(_) => !["__iter__", "__getitem__"].iter().any(|name| super::classes::has_special(value, name)),
         _ => false,
     }
@@ -5059,7 +5139,7 @@ fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
 /// The truth value of what has no method to ask for it.
 fn plain_truth(value: &Value) -> Option<bool> {
     match value {
-        Value::Instance(_) | Value::Class(_) | Value::Obj(_) => None,
+        Value::Instance(_) | Value::Class(_) | Value::Obj(_) | Value::Builtin(_) => None,
         value => Some(value.truthy()),
     }
 }

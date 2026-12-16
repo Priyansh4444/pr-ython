@@ -76,7 +76,7 @@ fn not_a_path(value: &Value) -> Ex {
 /// The path argument of a function of `posix`, some of which take a file descriptor too.
 fn system_path(value: &Value, function: &str) -> R<String> {
     fspath(value).map_err(|error| match (error, value) {
-        (Ex::Py(_), Value::Int(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
+        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
             Ex::Unsupported("a file descriptor as a path".into())
         }
         (Ex::Py(_), value) => {
@@ -105,24 +105,29 @@ fn join_paths(mut path: String, args: Vec<Value>) -> R<Value> {
 
 pub fn path_new(args: Vec<Value>, kw: Kw) -> R<Value> {
     reject_kw(kw, "Path")?;
+    path_with(String::new(), args)
+}
+
+/// `Path(path, *args)`.
+fn path_with(path: String, args: Vec<Value>) -> R<Value> {
     let is_path = |value: &Value| matches!(value, Value::Obj(object) if matches!(**object, Obj::Path(_)));
     if let Some(value) = args.iter().find(|value| !matches!(value, Value::Str(_)) && !is_path(value)) {
         if let Value::Instance(_) = value {
             return unsupported("a path from an instance");
         }
-        let given = value.type_name();
         return Err(Interp::type_error(format!(
             "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'",
-            given.rsplit('.').next().unwrap_or(given)
+            value.short_type_name()
         )));
     }
-    join_paths(String::new(), args)
+    join_paths(path, args)
 }
 
 pub fn path_join(a: &Value, b: &Value) -> R<Value> {
     let left = fspath(a)?;
     let right = match b {
-        Value::Str(_) | Value::Obj(_) => fspath(b)?,
+        Value::Str(_) => fspath(b)?,
+        Value::Obj(object) if matches!(**object, Obj::Path(_)) => fspath(b)?,
         other => {
             return Err(Interp::exc(
                 ExcKind::TypeError,
@@ -806,7 +811,7 @@ pub fn path_attr(_interp: &Interp, p: &Rc<str>, name: &str) -> R<Option<Value>> 
         }
         "stem" => Value::str(stem_of(name_of(p))),
         "parent" => path_value(parent_of(p)),
-        "parents" => Value::tuple(
+        "parents" => Value::Obj(Rc::new(Obj::Parents(Value::tuple(
             std::iter::successors(Some(p.as_ref()), |&child| {
                 let parent = parent_of(child);
                 (parent != child).then_some(parent)
@@ -814,7 +819,7 @@ pub fn path_attr(_interp: &Interp, p: &Rc<str>, name: &str) -> R<Option<Value>> 
             .skip(1)
             .map(path_value)
             .collect(),
-        ),
+        )))),
         "parts" => Value::tuple(path_parts(p).into_iter().map(Value::string).collect()),
         "anchor" | "root" => Value::str(anchor(p)),
         "drive" => Value::str(""),
@@ -895,7 +900,25 @@ fn rename(interp: &mut Interp, from: &str, to: &str) -> R<()> {
     interp.commit_after(|| fs::rename(from, to).map_err(|e| Interp::os_error2(&e, from, Some(to))))
 }
 
+/// How many positional arguments a method of `Path` takes at most.
+fn path_arguments(name: &str) -> usize {
+    match name {
+        "joinpath" => usize::MAX,
+        "open" => 5,
+        "write_text" => 4,
+        "read_text" | "mkdir" => 3,
+        "touch" | "symlink_to" => 2,
+        "write_bytes" | "unlink" | "rename" | "replace" | "hardlink_to" | "chmod" | "glob" | "rglob" | "resolve"
+        | "with_name" | "with_stem" | "with_suffix" | "relative_to" | "is_relative_to" | "samefile" | "match"
+        | "full_match" | "walk" => 1,
+        _ => 0,
+    }
+}
+
 pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if args.len() > path_arguments(name) {
+        return Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() takes fewer positional arguments")));
+    }
     match name {
         "read_text" | "read_bytes" | "write_text" | "write_bytes" | "open" => path_io(interp, p, name, args, kw),
         "mkdir" | "touch" | "unlink" | "rmdir" | "rename" | "replace" | "symlink_to" | "hardlink_to" | "chmod" => {
@@ -911,7 +934,15 @@ pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value
             let strict = args.into_iter().next().or_else(|| take_kw(&mut kw, "strict")).is_some_and(|v| v.truthy());
             reject_kw(kw, name)?;
             if strict {
-                let real = fs::canonicalize(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
+                let real = fs::canonicalize(p.as_ref()).or_else(|error| {
+                    // The error names the first part that cannot be followed.
+                    let full = absolute(p)?;
+                    let mut parts = std::path::Path::new(&full).ancestors().collect::<Vec<_>>().into_iter().rev();
+                    let Some(missing) = parts.find(|part| part.symlink_metadata().is_err()) else {
+                        return unsupported("Path.resolve() that fails");
+                    };
+                    Err(Interp::os_error(&error, &missing.to_string_lossy()))
+                })?;
                 Ok(path_value(real.to_str().unwrap_or(p)))
             } else {
                 Ok(path_value(&realpath(p)?))
@@ -925,16 +956,20 @@ pub fn path_method(interp: &mut Interp, p: &Rc<str>, name: &str, args: Vec<Value
             Err(Interp::exc(ExcKind::ValueError, "relative paths can't be expressed as file URIs"))
         }
         "as_uri" => unsupported("as_uri quoting"),
-        "joinpath" => join_paths(p.to_string(), args),
-        "with_name" | "with_stem" | "with_suffix" => path_with_name(p, name, one_path(args, name)?),
+        "joinpath" => path_with(p.to_string(), args),
+        "with_name" | "with_stem" | "with_suffix" => {
+            let [part] = exact_args(args, name)?;
+            let Value::Str(part) = part else { return unsupported(format!("Path.{name} without a string")) };
+            path_with_name(p, name, part.to_string())
+        }
         "relative_to" | "is_relative_to" => path_relative_to(p, name, args, kw),
         "stat" | "lstat" => {
             reject_kw(kw, name)?;
             raised_in(stat_at(p, name == "stat"), path_call(name))
         }
         "samefile" => {
-            let other = one_path(args, name)?;
             let a = fs::metadata(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
+            let other = one_path(args, name)?;
             let b = fs::metadata(&other).map_err(|e| Interp::os_error(&e, &other))?;
             Ok(Value::Bool(a.dev() == b.dev() && a.ino() == b.ino()))
         }
@@ -968,6 +1003,9 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
         }
         "open" => {
             let mode = args.next().or_else(|| take_kw(&mut kw, "mode"));
+            if args.len() > 0 {
+                return unsupported("Path.open() with positional options");
+            }
             let [encoding, errors, newline] = text_options(kw)?;
             let mode = match &mode {
                 None => "r",
@@ -1055,7 +1093,11 @@ fn path_change(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mu
         }
         "rename" | "replace" => {
             reject_kw(kw, name)?;
-            let target = one_path(args, name)?;
+            let [target] = exact_args(args, name)?;
+            let target = fspath(&target).map_err(|error| match error {
+                Ex::Py(exc) => Interp::exc_inexact(exc.kind, exc.text()),
+                error @ Ex::Unsupported(_) => error,
+            })?;
             raised_in(rename(interp, path, &target), path_call(name))?;
             Ok(path_value(&target))
         }
@@ -1125,6 +1167,7 @@ fn path_with_name(path: &Rc<str>, method: &str, arg: String) -> R<Value> {
             return Err(Interp::exc(ExcKind::ValueError, format!("Invalid name {}", Value::str(&arg).repr_string())));
         }
         "with_name" => arg,
+        "with_stem" if arg.is_empty() || arg.contains('/') => return unsupported("an invalid stem"),
         "with_stem" => format!("{arg}{}", suffix_of(name)),
         _ if !arg.is_empty() && (!arg.starts_with('.') || arg == "." || arg.contains('/')) => {
             return Err(Interp::exc(ExcKind::ValueError, format!("Invalid suffix {}", Value::str(&arg).repr_string())));
@@ -1141,6 +1184,7 @@ fn path_relative_to(path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<V
     if walk_up {
         return unsupported("relative_to options");
     }
+    let (Value::Str(_) | Value::Obj(_)) = arg else { return unsupported(format!("Path.{name} of no path")) };
     let other = normalize(&fspath(&arg)?);
     let mine = path_parts(path);
     let theirs = path_parts(&other);
@@ -1672,7 +1716,10 @@ fn relpath(args: Vec<Value>) -> R<Value> {
     if path.is_empty() {
         return Err(Interp::exc(ExcKind::ValueError, "no path specified"));
     }
-    let start = args.next().map_or_else(|| Ok(".".to_string()), |v| fspath(&v))?;
+    let start = args
+        .next()
+        .filter(|start| !matches!(start, Value::None))
+        .map_or_else(|| Ok(".".to_string()), |v| fspath(&v))?;
     let base = cwd()?;
     let abs = |p: &str| if p.starts_with('/') { normpath(p) } else { normpath(&os_join(&base, p)) };
     let (start, path) = (abs(&start), abs(&path));
@@ -1689,7 +1736,10 @@ fn components(path: &str) -> Vec<&str> {
 
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
-        "getcwd" => Ok(Value::string(cwd()?)),
+        "getcwd" => {
+            arity(&args, 0, 0, name)?;
+            Ok(Value::string(cwd()?))
+        }
         "listdir" => {
             reject_kw(kw, name)?;
             arity(&args, 0, 1, name)?;
@@ -1734,7 +1784,10 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let mut args = args.into_iter();
             let environ = interp.environ().clone();
             let Value::Dict(d) = environ else { return unsupported("environ") };
-            let key = Interp::key(args.next().ok_or_else(|| Ex::Unsupported("getenv without key".into()))?)?;
+            let Some(key @ Value::Str(_)) = args.next() else {
+                return Err(Interp::exc_inexact(ExcKind::TypeError, "str expected"));
+            };
+            let key = Interp::key(key)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),

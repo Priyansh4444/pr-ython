@@ -513,9 +513,9 @@ impl Value {
             Self::FrozenSet(_) => "frozenset",
             Self::Range(_) => "range",
             Self::Func(_) => "function",
-            Self::Builtin("NotImplemented") => "NotImplementedType",
-            Self::Builtin(_) => "builtin_function_or_method",
-            Self::Method(_) | Self::Bound(_) => "method",
+            Self::Builtin(name) => super::modules::type_of_builtin(name),
+            Self::Method(method) => super::modules::type_of_method(&method.0, &method.1),
+            Self::Bound(_) => "method",
             Self::Module(_) => "module",
             Self::Type(_) | Self::ExcType(_) | Self::Class(_) => "type",
             Self::Exc(e) => e.short_name(),
@@ -581,6 +581,10 @@ impl Value {
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
             (Self::Tuple(a), Self::Tuple(b)) => Rc::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
             (Self::Func(a), Self::Func(b)) => Rc::ptr_eq(a, b),
+            (Self::FrozenSet(a), Self::FrozenSet(b)) => Rc::ptr_eq(a, b),
+            (Self::Range(a), Self::Range(b)) => Rc::ptr_eq(a, b),
+            (Self::Method(a), Self::Method(b)) => Rc::ptr_eq(a, b),
+            (Self::Bound(a), Self::Bound(b)) => Rc::ptr_eq(a, b),
             (Self::Type(a), Self::Type(b)) => a == b,
             (Self::ExcType(a), Self::ExcType(b)) => a == b,
             (Self::Module(a), Self::Module(b)) | (Self::Builtin(a), Self::Builtin(b)) => a == b,
@@ -1011,6 +1015,9 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         (Value::Obj(x), Value::FrozenSet(y)) | (Value::FrozenSet(y), Value::Obj(x)) => {
             super::objects::view_eq_set(x, y)
         }
+        // Functions of one object, which `CPython` compares by identity.
+        (Value::Method(x), Value::Method(y)) => x.1 == y.1 && x.0.is(&y.0),
+        (Value::Bound(x), Value::Bound(y)) => x.0.is(&y.0) && x.1.is(&y.1),
         (Value::Instance(_), _) | (_, Value::Instance(_)) => {
             let alike = matches!((a, b), (Value::Instance(a), Value::Instance(b)) if Rc::ptr_eq(&a.class, &b.class));
             if defines_eq(a) || !alike && defines_eq(b) {
