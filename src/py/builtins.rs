@@ -789,7 +789,7 @@ pub fn reduce(interp: &mut Interp, builtin: Reducer, items: &mut GenState) -> R<
         }
         _ => {
             let want = matches!(builtin, Reducer::Any);
-            while let Some(value) = interp.gen_next(items)? {
+            while let Some(value) = interp.gen_until(items, want)? {
                 if interp.truthy(&value)? == want {
                     return Ok(Value::Bool(want));
                 }

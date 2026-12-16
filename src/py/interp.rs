@@ -1893,10 +1893,10 @@ impl Interp {
     }
 
     /// Adds the variables without a value yet, and moves those that inner scopes capture to cells.
+    #[inline]
     fn fill_slots(scope: &ScopeInfo, slots: &mut Slots) {
-        let size = slot_index(scope.slots.get());
-        if slots.len() < size {
-            slots.resize(size, Value::Undef);
+        for _ in slots.len()..slot_index(scope.slots.get()) {
+            slots.push(Value::Undef);
         }
         for &cell in scope.cells.borrow().iter() {
             if let Some(slot) = slots.get_mut(slot_index(cell)) {
@@ -1941,6 +1941,7 @@ impl Interp {
     }
 
     /// The result of a call with numbers alone, if the function is compiled for them.
+    #[inline]
     fn call_compiled(&mut self, func: &Function, args: &[Value]) -> Option<R<Value>> {
         let scalar = |arg: &Value| matches!(arg, Value::Int(_) | Value::Float(_) | Value::Bool(_));
         if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
@@ -1955,6 +1956,7 @@ impl Interp {
     }
 
     /// Runs a function, its arguments at the start of the slots.
+    #[inline]
     fn enter(&mut self, func: &Function, frame: &mut Frame) -> R<Value> {
         let def = &*func.def;
         if self.stack.len() >= MAX_DEPTH {
@@ -2828,6 +2830,7 @@ impl Interp {
         self.invocation(line, |this| this.call(callee, pos, kw))
     }
 
+    #[inline]
     fn eval_function(
         &mut self,
         func: &Function,
@@ -2889,7 +2892,9 @@ impl Interp {
         let def = &func.def;
         let rest = def.vararg.is_some().then(|| self.take_rest(slots, def.positional));
         let provided = slots.len();
-        slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
+        for _ in provided..slot_index(def.scope.slots.get()) {
+            slots.push(Value::Undef);
+        }
         let capacity = if def.kwarg.is_some() { args.len() } else { 0 };
         let mut extra = Map::with_capacity_and_hasher(capacity, super::value::KeyState::default());
         for arg in args {
@@ -3343,15 +3348,31 @@ impl Interp {
 
     /// The next item of a generator expression, which runs in a frame of its own as in `CPython`.
     pub(super) fn gen_next(&mut self, g: &mut GenState) -> R<Option<Value>> {
+        self.in_generator(g.comp.lines, |this| this.gen_item(g))
+    }
+
+    /// The next item that is as true as `truth`, or whose class has to be asked, which happens
+    /// outside the generator's frame.
+    pub(super) fn gen_until(&mut self, g: &mut GenState, truth: bool) -> R<Option<Value>> {
         self.in_generator(g.comp.lines, |this| {
-            if let [clause] = g.comp.fors.as_slice()
-                && let Some(cursor) = g.stack.first_mut()
-            {
-                this.comp_item(clause, &g.comp.elt, cursor, &mut g.frame)
-            } else {
-                this.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+            loop {
+                let item = this.gen_item(g)?;
+                if item.as_ref().and_then(plain_truth) != Some(!truth) {
+                    return Ok(item);
+                }
+                this.set_line(g.comp.lines.0);
             }
         })
+    }
+
+    fn gen_item(&mut self, g: &mut GenState) -> R<Option<Value>> {
+        if let [clause] = g.comp.fors.as_slice()
+            && let Some(cursor) = g.stack.first_mut()
+        {
+            self.comp_item(clause, &g.comp.elt, cursor, &mut g.frame)
+        } else {
+            self.nested_comp_item(&g.comp, &mut g.frame, &mut g.stack)
+        }
     }
 
     fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
@@ -4673,16 +4694,24 @@ fn put_slot(frame: &mut Frame, index: usize, value: Value) {
 
 /// Whether these arguments, after `bound` others, can be evaluated straight into the frame of a
 /// call: positional ones, then keywords, that together are just what the function takes.
+#[inline]
 fn fits(func: &Function, args: &[Arg], bound: usize) -> bool {
+    let def = &func.def;
+    let positional = args.len().saturating_add(bound);
+    positional == def.positional && positional == def.params.len() && args.iter().all(|arg| matches!(arg, Arg::Pos(_)))
+        || fits_otherwise(func, args, bound)
+}
+
+#[inline(never)]
+fn fits_otherwise(func: &Function, args: &[Arg], bound: usize) -> bool {
     let def = &func.def;
     let given = args.iter().take_while(|arg| matches!(arg, Arg::Pos(_))).count();
     let positional = given.saturating_add(bound);
-    if given == args.len() && positional == def.positional && positional == def.params.len() {
-        return true;
-    }
     if positional > def.positional && def.vararg.is_none() || def.params.len() > 64 {
         return false;
     }
+    // The others go to `*args`.
+    let positional = positional.min(def.positional);
     let mut named = 0u64;
     for arg in args.iter().skip(given) {
         let Arg::Kw(name, _) = arg else { return false };
