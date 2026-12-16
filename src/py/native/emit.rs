@@ -656,6 +656,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             self.give_up();
         }
         let bad = self.builder.create_block();
+        self.builder.set_cold_block(bad);
         let ok = self.builder.create_block();
         self.builder.ins().brif(cond, bad, &[], ok, &[]);
         self.builder.switch_to_block(bad);
@@ -1125,7 +1126,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         let c = self.test(cond)?;
         (self.err, self.clean) = outer;
-        self.builder.ins().brif(c, inner, &[], other, &[]);
+        let over = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
+        self.builder.ins().brif(over, other, &[], inner, &[]);
         self.builder.switch_to_block(inner);
         self.loops.push((header, after));
         self.block(body)?;
@@ -1467,11 +1469,13 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// Calls the interpreter's `binop` for cases the fast paths do not cover.
     fn slow_binop(&mut self, op: BinOp, left: V, right: V, ty: Ty) -> Res<Cv> {
-        let code = OPS.iter().position(|candidate| *candidate == op).ok_or(Reject)?;
-        let code = self.int(i64::try_from(code).map_err(|_| Reject)?);
-        let (left_tag, right_tag, result_tag) = (self.int(tag(left.ty)), self.int(tag(right.ty)), self.int(tag(ty)));
+        let op = OPS.iter().position(|candidate| *candidate == op).ok_or(Reject)?;
+        let code = [i64::try_from(op).map_err(|_| Reject)?, tag(left.ty), tag(right.ty), tag(ty)];
+        let code = code.map(|part| u8::try_from(part).unwrap_or(u8::MAX));
+        // A constant that nothing on the fast path shares, or it would take up a register there.
+        let code = self.int(i64::from(u32::from_le_bytes(code)) | 1 << 32);
         let (left_bits, right_bits) = (self.bits(left), self.bits(right));
-        let result = self.helper(field::BINOP, &[code, left_tag, left_bits, right_tag, right_bits, result_tag])?;
+        let result = self.helper(field::BINOP, &[code, left_bits, right_bits])?;
         self.check();
         Ok(self.decode(result, ty).v)
     }
@@ -1486,8 +1490,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let v = fast(self);
         self.builder.def_var(out, v);
         self.builder.ins().jump(join, &[]);
+        self.builder.set_cold_block(slow);
         self.builder.switch_to_block(slow);
         let v = self.slow_binop(op, left, right, ty)?;
+        self.builder.set_cold_block(self.builder.current_block().ok_or(Reject)?);
         self.builder.def_var(out, v);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
@@ -2139,7 +2145,9 @@ impl Emitter<'_, '_, '_> {
     /// Goes on if `active`, and to `done` otherwise.
     fn go_on(&mut self, active: Cv, done: Block) {
         let on = self.builder.create_block();
-        self.builder.ins().brif(active, on, &[], done, &[]);
+        // The second target comes next in the code, which spares the loop a jump.
+        let over = self.builder.ins().icmp_imm_s(IntCC::Equal, active, 0);
+        self.builder.ins().brif(over, done, &[], on, &[]);
         self.builder.switch_to_block(on);
     }
 

@@ -74,7 +74,7 @@ pub const OPS: [BinOp; 13] = [
 ];
 pub const CMPS: [CmpOp; 6] = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
 
-type Binop = extern "C" fn(*mut Ctx, i64, i64, i64, i64, i64, i64) -> i64;
+type Binop = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Compare = extern "C" fn(*mut Ctx, i64, i64, i64, i64, i64) -> i64;
 type Call1 = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
 type Callout = extern "C" fn(*mut Ctx, i64, i64, *mut i64) -> i64;
@@ -1023,10 +1023,13 @@ const fn value(ty: i64, bits: i64) -> Value {
     from_bits(bits, untag(ty))
 }
 
-extern "C" fn h_binop(ctx: *mut Ctx, op: i64, ta: i64, a: i64, tb: i64, b: i64, tr: i64) -> i64 {
+/// `code` holds the operator, the types of `a` and `b` and the result's, a byte each.
+extern "C" fn h_binop(ctx: *mut Ctx, code: i64, a: i64, b: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
-    let result = usize::try_from(op).ok().and_then(|op| OPS.get(op)).map_or_else(
+    let [op, ta, tb, tr, ..] = code.to_le_bytes();
+    let [ta, tb, tr] = [ta, tb, tr].map(i64::from);
+    let result = OPS.get(usize::from(op)).map_or_else(
         || Err(Ex::Unsupported("native operator".into())),
         |op| interp.binop(*op, value(ta, a), value(tb, b)),
     );
