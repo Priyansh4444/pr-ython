@@ -154,6 +154,9 @@ impl Iter {
                 })
             }
             Self::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
+            Self::Enumerate(..) | Self::Zip(..) | Self::Dict(.., ViewKind::Items) => {
+                return Some(self.next_items()?.map(|items| items.map(Value::short_tuple)));
+            }
             Self::Dict(dict, index, len, kind) => {
                 let dict = dict.borrow();
                 if dict.map.len() != *len {
@@ -164,11 +167,7 @@ impl Iter {
                     return Some(Ok(None));
                 };
                 *index = index.saturating_add(1);
-                Some(match kind {
-                    ViewKind::Keys => key.0.clone(),
-                    ViewKind::Values => value.clone(),
-                    ViewKind::Items => Value::pair(key.0.clone(), value.clone()),
-                })
+                Some(if matches!(kind, ViewKind::Values) { value.clone() } else { key.0.clone() })
             }
             Self::Reversed(list, index) => {
                 let Some(previous) = index.checked_sub(1) else {
@@ -176,16 +175,6 @@ impl Iter {
                 };
                 *index = previous;
                 list.borrow().get(previous).cloned()
-            }
-            Self::Enumerate(inner, count) => {
-                let (Value::Iter(inner), Some(following)) = (&*inner, count.checked_add(1)) else { return None };
-                match inner.try_borrow_mut().ok()?.next_simple()? {
-                    Ok(Some(value)) => {
-                        let index = std::mem::replace(count, following);
-                        Some(Value::pair(Value::Int(index), value))
-                    }
-                    ended => return Some(ended),
-                }
             }
             Self::Count(current, step) => {
                 let value = *current;
@@ -199,6 +188,98 @@ impl Iter {
         };
         Some(Ok(value))
     }
+
+    /// Whether `next_simple` answers, so that asking consumes nothing in vain.
+    fn is_simple(&self) -> bool {
+        match self {
+            Self::List(..)
+            | Self::Tuple(..)
+            | Self::Values(_)
+            | Self::Range(..)
+            | Self::Str(..)
+            | Self::Bytes(..)
+            | Self::Dict(..)
+            | Self::Reversed(..) => true,
+            Self::Enumerate(inner, count) => *count < i64::MAX && is_simple(inner),
+            Self::Zip(iters, strict) => !strict && !iters.is_empty() && iters.iter().all(is_simple),
+            _ => false,
+        }
+    }
+
+    /// How many items are left, where that is plain. Large ranges may well not be used up.
+    fn remaining(&self) -> usize {
+        match self {
+            Self::List(list, index) => list.borrow().len().saturating_sub(*index),
+            Self::Tuple(items, index) => items.len().saturating_sub(*index),
+            Self::Dict(_, index, len, _) => len.saturating_sub(*index),
+            Self::Range(start, end, step) => {
+                usize::try_from(range_len(*start, *end, *step).min(1_000_000)).unwrap_or_default()
+            }
+            Self::Enumerate(inner, _) => remaining(inner),
+            Self::Zip(iters, _) => iters.iter().map(remaining).min().unwrap_or_default(),
+            _ => 0,
+        }
+    }
+
+    /// The items of the next tuple of an iterator over tuples. A target that unpacks it needs
+    /// no more than these.
+    fn next_items(&mut self) -> Option<R<Option<Items>>> {
+        if !self.is_simple() {
+            return None;
+        }
+        match self {
+            Self::Dict(dict, index, len, ViewKind::Items) => {
+                let dict = dict.borrow();
+                if dict.map.len() != *len {
+                    *len = usize::MAX;
+                    return Some(Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration")));
+                }
+                Some(Ok(dict.map.get_index(*index).map(|(key, value)| {
+                    *index = index.saturating_add(1);
+                    smallvec![key.0.clone(), value.clone()]
+                })))
+            }
+            Self::Enumerate(inner, count) => Some(match next_of(inner)? {
+                Ok(Some(value)) => {
+                    let following = count.checked_add(1)?;
+                    Ok(Some(smallvec![Value::Int(std::mem::replace(count, following)), value]))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }),
+            Self::Zip(iters, _) => {
+                let mut items = Items::with_capacity(iters.len());
+                for iter in iters {
+                    match next_of(iter)? {
+                        Ok(Some(value)) => items.push(value),
+                        Ok(None) => return Some(Ok(None)),
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                Some(Ok(Some(items)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The items of a tuple on their way to the names it unpacks into.
+type Items = SmallVec<[Value; 3]>;
+
+fn is_simple(iter: &Value) -> bool {
+    matches!(iter, Value::Iter(iter) if iter.try_borrow().is_ok_and(|iter| iter.is_simple()))
+}
+
+fn remaining(iter: &Value) -> usize {
+    match iter {
+        Value::Iter(iter) => iter.try_borrow().map_or(0, |iter| iter.remaining()),
+        _ => 0,
+    }
+}
+
+fn next_of(iter: &Value) -> Option<R<Option<Value>>> {
+    let Value::Iter(iter) = iter else { return None };
+    iter.try_borrow_mut().ok()?.next_simple()
 }
 
 pub struct GenState {
@@ -243,16 +324,36 @@ impl Cursor {
         }
     }
 
-    fn capacity(&self) -> usize {
-        // A hint for unfiltered comprehensions. Limit eager allocation for large ranges.
-        match self {
-            Self::Simple(Iter::List(list, _)) => list.borrow().len(),
-            Self::Simple(Iter::Tuple(items, _)) => items.len(),
-            Self::Simple(Iter::Dict(_, _, len, _)) => *len,
-            Self::Simple(Iter::Range(start, end, step)) => {
-                usize::try_from(range_len(*start, *end, *step).min(1_000_000)).unwrap_or_default()
+    /// Assign the next item to `target`. Reports whether there was one.
+    fn bind(&mut self, interp: &mut Interp, target: &Expr, frame: &mut Frame) -> R<bool> {
+        if let Self::Shared(Value::Iter(iter)) = self
+            && let Expr::Tuple(targets) | Expr::List(targets) = target
+            && !targets.iter().any(|target| matches!(target, Expr::Starred(_)))
+        {
+            let items = iter.try_borrow_mut().ok().and_then(|mut iter| iter.next_items());
+            match items {
+                Some(Ok(Some(items))) if items.len() == targets.len() => {
+                    for (target, item) in targets.iter().zip(items) {
+                        interp.assign(target, item, frame)?;
+                    }
+                    return Ok(true);
+                }
+                Some(Ok(Some(items))) => return interp.assign(target, Value::short_tuple(items), frame).map(|()| true),
+                Some(Ok(None)) => return Ok(false),
+                Some(Err(error)) => return Err(error),
+                None => {}
             }
-            _ => 0,
+        }
+        let Some(item) = self.next(interp)? else { return Ok(false) };
+        interp.assign(target, item, frame).map(|()| true)
+    }
+
+    /// A hint for unfiltered comprehensions.
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Simple(iter) => iter.remaining(),
+            Self::Shared(value) => remaining(value),
+            Self::SplitLines(_) => 0,
         }
     }
 }
@@ -1304,8 +1405,9 @@ impl Interp {
         let mut it = self.cursor(iterable)?;
         loop {
             self.set_line(stmt.line);
-            let Some(item) = it.next(self)? else { break };
-            self.assign(target, item, f)?;
+            if !it.bind(self, target, f)? {
+                break;
+            }
             match self.block(body, f)? {
                 Flow::Break => return Ok(Flow::Normal),
                 result @ Flow::Return(_) => return Ok(result),
@@ -2003,6 +2105,10 @@ impl Interp {
                 [a, b] if !matches!((a, b), (Expr::Starred(_), _) | (_, Expr::Starred(_))) => {
                     let a = self.eval(a, f)?;
                     Ok(Value::pair(a, self.eval(b, f)?))
+                }
+                [first, second, third] if !items.iter().any(|item| matches!(item, Expr::Starred(_))) => {
+                    let items = [self.eval(first, f)?, self.eval(second, f)?, self.eval(third, f)?];
+                    Ok(Value::Tuple(Rc::new(items)))
                 }
                 items => Ok(Value::tuple(self.eval_items(items, f)?)),
             },
@@ -2779,12 +2885,17 @@ impl Interp {
                 Ok(Value::set(out))
             }
             CompKind::Dict => {
-                let mut out = Map::default();
+                let capacity = capacity.min(1 << 20);
+                let mut out = Map::with_capacity_and_hasher(capacity, super::value::Hasher64::default());
                 let value_expr =
                     comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
                 while let Some(key) = next(self, frame)? {
                     let value = self.eval(value_expr, frame)?;
                     out.insert(Self::key(key)?, value);
+                }
+                // Most keys came up more than once.
+                if out.len() < capacity >> 2 {
+                    out.shrink_to_fit();
                 }
                 Ok(Value::dict(out))
             }
@@ -2793,17 +2904,12 @@ impl Interp {
     }
 
     fn comp_item(&mut self, clause: &CompFor, elt: &Expr, cursor: &mut Cursor, frame: &mut Frame) -> R<Option<Value>> {
-        while let Some(item) = cursor.next(self)? {
-            if self.bind_comp_item(clause, item, frame)? {
+        while cursor.bind(self, &clause.target, frame)? {
+            if self.comp_conditions(clause, frame)? {
                 return self.eval(elt, frame).map(Some);
             }
         }
         Ok(None)
-    }
-
-    fn bind_comp_item(&mut self, clause: &CompFor, item: Value, frame: &mut Frame) -> R<bool> {
-        self.assign(&clause.target, item, frame)?;
-        self.comp_conditions(clause, frame)
     }
 
     fn comp_conditions(&mut self, clause: &CompFor, frame: &mut Frame) -> R<bool> {
@@ -2850,16 +2956,15 @@ impl Interp {
         frame: &mut Frame,
         stack: &mut SmallVec<[Cursor; 1]>,
     ) -> R<Option<Value>> {
-        while let Some(cursor) = stack.last_mut() {
-            let Some(item) = cursor.next(self)? else {
-                stack.pop();
-                continue;
-            };
-            let level = stack.len().saturating_sub(1);
+        while let (level, Some(cursor)) = (stack.len().saturating_sub(1), stack.last_mut()) {
             let Some([clause, rest @ ..]) = comp.fors.get(level..) else {
                 return unsupported("invalid comprehension level");
             };
-            if !self.bind_comp_item(clause, item, frame)? {
+            if !cursor.bind(self, &clause.target, frame)? {
+                stack.pop();
+                continue;
+            }
+            if !self.comp_conditions(clause, frame)? {
                 continue;
             }
             let Some(next) = rest.first() else {
@@ -2976,10 +3081,19 @@ impl Interp {
         };
         *cell.borrow_mut() = if matches!(result, Ok(Some(_))) {
             state
-        } else if matches!(state, Iter::Gen(_)) {
-            Iter::GenDone
         } else {
-            Iter::Done
+            match state {
+                Iter::Gen(_) => Iter::GenDone,
+                // These ask their sources again after the end or an error.
+                Iter::Zip(..)
+                | Iter::Enumerate(..)
+                | Iter::EnumerateOverflow(_)
+                | Iter::Map(..)
+                | Iter::Filter(..)
+                | Iter::Chain(..)
+                | Iter::User(_) => state,
+                _ => Iter::Done,
+            }
         };
         result
     }
@@ -2991,7 +3105,7 @@ impl Interp {
                 if iters.is_empty() {
                     return Ok(None);
                 }
-                Ok(self.next_many(iters, *strict)?.map(Value::tuple))
+                Ok(self.next_many(iters, *strict)?.map(|items| Value::short_tuple(items.into())))
             }
             Iter::Enumerate(inner, count) => {
                 let Some(value) = self.next(inner)? else {

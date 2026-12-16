@@ -430,6 +430,21 @@ impl Value {
         Self::Tuple(Rc::from(items))
     }
 
+    /// The tuple of items that were not collected on the heap, in one allocation when short.
+    pub fn short_tuple(items: smallvec::SmallVec<[Self; 3]>) -> Self {
+        match items.into_inner() {
+            Ok(items) => Self::Tuple(Rc::new(items)),
+            Err(items) => {
+                let len = items.len();
+                let mut rest = items.into_iter();
+                match (len, rest.next(), rest.next()) {
+                    (2, Some(first), Some(second)) => Self::pair(first, second),
+                    (_, first, second) => Self::Tuple(first.into_iter().chain(second).chain(rest).collect()),
+                }
+            }
+        }
+    }
+
     /// A pair, in one allocation.
     pub fn pair(first: Self, second: Self) -> Self {
         Self::Tuple(Rc::new([first, second]))
