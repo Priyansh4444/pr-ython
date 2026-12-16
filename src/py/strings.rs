@@ -363,13 +363,11 @@ fn is_title(bytes: &[u8]) -> bool {
     }) && any
 }
 
-fn predicate(s: &str, name: &str) -> R<Value> {
-    if !s.is_ascii() && !matches!(name, "isspace" | "isascii") {
-        return unsupported(format!("{name}() of non-ASCII text"));
-    }
+/// What a method that tells what a string is made of says of `s`, if it is one.
+pub fn predicate(s: &str, name: &str) -> Option<bool> {
     let b = s.as_bytes();
     let all = |test: fn(&u8) -> bool| !b.is_empty() && b.iter().all(test);
-    Ok(Value::Bool(match name {
+    Some(match name {
         "isdigit" | "isdecimal" | "isnumeric" => all(u8::is_ascii_digit),
         "isalpha" => all(u8::is_ascii_alphabetic),
         "isalnum" => all(u8::is_ascii_alphanumeric),
@@ -379,10 +377,11 @@ fn predicate(s: &str, name: &str) -> R<Value> {
         "isascii" => s.is_ascii(),
         "isprintable" => b.iter().all(|c| (0x20..0x7f).contains(c)),
         "istitle" => is_title(b),
-        _ => b.split_first().is_some_and(|(c, rest)| {
+        "isidentifier" => b.split_first().is_some_and(|(c, rest)| {
             (c.is_ascii_alphabetic() || *c == b'_') && rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
         }),
-    }))
+        _ => return None,
+    })
 }
 
 fn single_char(s: &str) -> Option<char> {
@@ -569,6 +568,9 @@ pub fn str_method(interp: &mut Interp, s: &Rc<str>, name: &str, args: &[Value], 
         | "isascii" | "isidentifier" | "istitle" | "isprintable" => {
             no_kw(&kw, name)?;
             predicate(s, name)
+                .filter(|_| s.is_ascii() || matches!(name, "isspace" | "isascii"))
+                .map(Value::Bool)
+                .ok_or_else(|| Ex::Unsupported(format!("{name}() of non-ASCII text")))
         }
         "ljust" | "rjust" | "center" | "zfill" => {
             if name != "zfill" {

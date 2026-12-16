@@ -705,22 +705,36 @@ fn generated_programs_match_cpython() {
     assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
 }
 
-/// Calls of every shape, right and wrong, with classes, operators and short generators.
-#[test]
-fn generated_object_programs_match_cpython() {
+/// Checks what `tool` generates, of which at least `percent` must run natively.
+fn mostly_native(tool: &str, count: usize, percent: usize) {
     let fixture = Fixture::new();
-    let (_, programs) = generated(&fixture, "fuzz_objects.py", 200);
+    let (_, programs) = generated(&fixture, tool, count);
     let count = programs.len();
-    let mut native = 0;
+    let mut native = 0_usize;
     for (path, expected) in &programs {
         let path = path.to_str().unwrap();
         let actual = fixture.capped(BIN, &["--native", path]);
         if !actual.stderr.starts_with(b"error[PRY006]") {
-            native += 1;
+            native = native.saturating_add(1);
             assert_same(path, expected, &actual);
         }
     }
-    assert!(native * 10 >= count * 9, "only {native} of {count} generated programs ran natively");
+    assert!(
+        native.saturating_mul(100) >= count.saturating_mul(percent),
+        "only {native} of {count} generated programs ran natively"
+    );
+}
+
+/// Calls of every shape, right and wrong, with classes, operators and short generators.
+#[test]
+fn generated_object_programs_match_cpython() {
+    mostly_native("fuzz_objects.py", 200, 90);
+}
+
+/// Loops over text that hold single characters, the empty string and `None` in variables.
+#[test]
+fn generated_text_programs_match_cpython() {
+    mostly_native("fuzz_text.py", 200, 70);
 }
 
 /// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs

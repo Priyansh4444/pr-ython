@@ -1486,10 +1486,9 @@ fn construct_range(args: &[Value]) -> R<Value> {
 
 pub fn parse_int(s: &str, base: i64) -> R<Value> {
     let invalid = || {
-        Interp::exc(
-            ExcKind::ValueError,
-            format!("invalid literal for int() with base {base}: {}", Value::str(s).repr_string()),
-        )
+        // CPython shows at most 200 characters.
+        let shown: String = Value::str(s).repr_string().chars().take(200).collect();
+        Interp::exc(ExcKind::ValueError, format!("invalid literal for int() with base {base}: {shown}"))
     };
     if !(base == 0 || (2..=36).contains(&base)) {
         return Err(Interp::exc(ExcKind::ValueError, "int() base must be >= 2 and <= 36, or 0"));

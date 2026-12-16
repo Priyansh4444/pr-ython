@@ -2026,10 +2026,14 @@ impl Interp {
         self.enter(func, frame)
     }
 
-    /// The result of a call with numbers alone, if the function is compiled for them.
+    /// The result of a call with numbers and single characters alone, if the function is compiled for them.
     #[inline]
     fn call_compiled(&mut self, func: &Function, args: &[Value]) -> Option<R<Value>> {
-        let scalar = |arg: &Value| matches!(arg, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+        let scalar = |arg: &Value| match arg {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => true,
+            Value::Str(text) => text.len() <= 1,
+            _ => false,
+        };
         if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
     }
 
@@ -2844,7 +2848,7 @@ impl Interp {
             let value = match (&callee, arg) {
                 (Value::Builtin(name), Expr::Comp(comp)) if comp.kind == CompKind::Gen => {
                     let reducer = super::native::Builtin::reducer(name);
-                    match (self.generator(comp, f, reducer)?, reducer) {
+                    match (self.generator(comp, f, reducer, false)?, reducer) {
                         (Generated::Answer(answer), _) => return self.invocation(line, |_| Ok(answer)),
                         (Generated::State(mut items), Some(reducer)) => {
                             return self.invocation(line, |this| super::builtins::reduce(this, reducer, &mut items));
@@ -2852,6 +2856,13 @@ impl Interp {
                         (Generated::State(items), None) => Self::make_iter(Iter::Gen(Box::new(items))),
                     }
                 }
+                (
+                    Value::Type(
+                        TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet | TypeKind::Dict,
+                    )
+                    | Value::Builtin("sorted"),
+                    Expr::Comp(_),
+                ) => self.eval_whole(arg, f)?,
                 _ => self.eval(arg, f)?,
             };
             return self.invocation(line, |this| this.call_one(callee, value));
@@ -2927,8 +2938,26 @@ impl Interp {
             }
         }
         let mut pos = Vec::with_capacity(args.len());
-        let kw = self.eval_args(args, &mut pos, f)?;
+        let kw = match args {
+            [Arg::Pos(arg)] if matches!(receiver, Value::Str(_)) && &**name == "join" => {
+                pos.push(self.eval_whole(arg, f)?);
+                Vec::new()
+            }
+            _ => self.eval_args(args, &mut pos, f)?,
+        };
         self.invocation(line, |this| super::builtins::call_method(this, receiver, name, pos, kw))
+    }
+
+    /// The value of an argument whose items the callee takes all at once: those of a generator
+    /// expression may come as a list.
+    fn eval_whole(&mut self, arg: &Expr, f: &mut Frame) -> R<Value> {
+        match arg {
+            Expr::Comp(comp) if comp.kind == CompKind::Gen => Ok(match self.generator(comp, f, None, true)? {
+                Generated::State(items) => Self::make_iter(Iter::Gen(Box::new(items))),
+                Generated::Answer(items) => items,
+            }),
+            _ => self.eval(arg, f),
+        }
     }
 
     /// Calls what is most often a user's function or class.
@@ -3215,9 +3244,15 @@ impl Interp {
         }
     }
 
-    /// The generator a generator expression makes. When the builtin `reduce` consumes it at
-    /// once, native code may answer instead.
-    fn generator(&mut self, comp: &Rc<Comp>, f: &mut Frame, reduce: Option<super::native::Builtin>) -> R<Generated> {
+    /// The generator a generator expression makes. When what consumes it at once is the builtin
+    /// `reduce`, native code may answer instead, or with a list if it takes the `whole`.
+    fn generator(
+        &mut self,
+        comp: &Rc<Comp>,
+        f: &mut Frame,
+        reduce: Option<super::native::Builtin>,
+        whole: bool,
+    ) -> R<Generated> {
         use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let source = self.loop_source(&first.iter, f)?;
@@ -3231,7 +3266,7 @@ impl Interp {
             }
             LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
-        if reduce.is_some()
+        if (reduce.is_some() || whole && comp.fors.len() == 1)
             && let Some(source) = cursor.private()
             && let Some(answer) = super::native::comprehension(self, comp, reduce, source, &frame.closure)
         {
@@ -3243,7 +3278,7 @@ impl Interp {
     #[inline(never)]
     fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
         if comp.kind == CompKind::Gen {
-            return Ok(match self.generator(comp, f, None)? {
+            return Ok(match self.generator(comp, f, None, false)? {
                 Generated::State(state) => Self::make_iter(Iter::Gen(Box::new(state))),
                 Generated::Answer(value) => value,
             });

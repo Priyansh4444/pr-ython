@@ -1,6 +1,6 @@
 //! Type inference for native regions. A region is a hot loop or a function called with
-//! numeric arguments. Every name it uses natively must hold one of `int`, `float` or `bool`
-//! for the whole region; statements that cannot run natively call back into the interpreter.
+//! numeric arguments. Every name it uses natively must hold one of `int`, `float` or `bool`,
+//! or a string of at most one character, for the whole region; statements that cannot run natively call back into the interpreter.
 
 use super::super::ast::{
     Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, FuncDef, Module, Name, Stmt, StmtKind, UnaryOp, Var,
@@ -18,9 +18,19 @@ pub enum Ty {
     Int,
     Float,
     Bool,
+    /// A string of at most one ASCII character, as its code point or [`EMPTY`].
+    Char,
+    /// Such a string or `None`, which is [`NONE`].
+    Maybe,
 }
 
+/// The code of the empty string: before every character, as the string is.
+pub const EMPTY: i64 = -1;
+/// The code of `None`.
+pub const NONE: i64 = -2;
+
 impl Ty {
+    /// The type of a number.
     pub const fn of(value: &Value) -> Option<Self> {
         match value {
             Value::Int(_) => Some(Self::Int),
@@ -30,8 +40,36 @@ impl Ty {
         }
     }
 
+    /// The type of a value that a variable of a region can hold.
+    pub fn held(value: &Value) -> Option<Self> {
+        match value {
+            Value::Str(s) if s.len() <= 1 => Some(Self::Char),
+            Value::None => Some(Self::Maybe),
+            _ => Self::of(value),
+        }
+    }
+
     pub const fn int_like(self) -> bool {
         matches!(self, Self::Int | Self::Bool)
+    }
+
+    /// Whether it is a code point rather than a number.
+    pub const fn text(self) -> bool {
+        matches!(self, Self::Char | Self::Maybe)
+    }
+
+    /// Whether a variable of this type can hold an `other`.
+    pub fn takes(self, other: Self) -> bool {
+        self == other || (self == Self::Maybe && other == Self::Char)
+    }
+
+    /// The type of something that is one of two values.
+    pub fn join(self, other: Self) -> Res<Self> {
+        match (self, other) {
+            (Self::Char, Self::Maybe) => Ok(Self::Maybe),
+            _ if self.takes(other) => Ok(self),
+            _ => Err(Reject),
+        }
     }
 }
 
@@ -132,6 +170,8 @@ pub enum Shape {
     While,
     /// A range, with its step when that is compiled in.
     Range(Option<i64>),
+    /// The characters of an ASCII string.
+    Chars,
     /// The items of a list or tuple.
     Items(Item<Elem>),
     /// The entries of a dict.
@@ -148,6 +188,7 @@ impl Shape {
     pub fn of(iter: &Iter, target: &Expr, steps: bool) -> Option<Self> {
         match iter {
             Iter::Range(_, _, step) => matches!(target, Expr::Name(_)).then(|| Self::Range(steps.then_some(*step))),
+            Iter::Str(text, _) => (matches!(target, Expr::Name(_)) && text.is_ascii()).then_some(Self::Chars),
             Iter::List(items, at) => {
                 let items = items.try_borrow().ok()?;
                 item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items)
@@ -206,17 +247,18 @@ impl Shape {
         Some(match self {
             Self::While => return None,
             Self::Range(_) => Item::One(Elem::Num(Ty::Int)),
+            Self::Chars => Item::One(Elem::Num(Ty::Char)),
             Self::Items(item) | Self::Dict(_, item) => item.clone(),
             Self::Enumerate(inner) => Item::Many(vec![Item::One(Elem::Num(Ty::Int)), inner.item()?]),
             Self::Zip(inner, _) => Item::Many(inner.iter().map(Self::item).collect::<Option<_>>()?),
         })
     }
 
-    /// The sequence slots it takes: one for each list, tuple or dict.
+    /// The sequence slots it takes: one for each string, list, tuple or dict.
     pub fn slots(&self) -> usize {
         match self {
             Self::While | Self::Range(_) => 0,
-            Self::Items(_) | Self::Dict(..) => 1,
+            Self::Chars | Self::Items(_) | Self::Dict(..) => 1,
             Self::Enumerate(inner) => inner.slots(),
             Self::Zip(inner, _) => inner.iter().map(Self::slots).sum(),
         }
@@ -311,6 +353,8 @@ pub enum Builtin {
     All,
     Enumerate,
     Zip,
+    Ord,
+    Chr,
 }
 
 impl Builtin {
@@ -328,6 +372,8 @@ impl Builtin {
             "all" => Self::All,
             "enumerate" => Self::Enumerate,
             "zip" => Self::Zip,
+            "ord" => Self::Ord,
+            "chr" => Self::Chr,
             _ => return None,
         })
     }
@@ -335,6 +381,60 @@ impl Builtin {
     /// The builtin called `name` if it reduces an iterable to one of its items or a number.
     pub fn reducer(name: &str) -> Option<Self> {
         Self::named(name).filter(|b| matches!(b, Self::Min | Self::Max | Self::Sum | Self::Any | Self::All))
+    }
+}
+
+/// The strings of at most one ASCII character among others.
+#[derive(Default)]
+pub struct Members {
+    /// A bit for each character.
+    pub chars: u128,
+    /// Whether the empty string is one.
+    pub empty: bool,
+    /// They are the parts of a string, where looking for `None` is an error.
+    pub text: bool,
+}
+
+impl Members {
+    fn all(&mut self, container: &Value) -> Res<()> {
+        match container {
+            Value::Str(text) => {
+                text.bytes().filter(u8::is_ascii).for_each(|byte| self.chars |= 1 << byte);
+                (self.empty, self.text) = (true, true);
+                Ok(())
+            }
+            Value::Tuple(items) => items.iter().try_for_each(|item| self.add(item)),
+            Value::FrozenSet(items) => items.iter().try_for_each(|item| self.add(&item.0)),
+            _ => Err(Reject),
+        }
+    }
+
+    fn add(&mut self, item: &Value) -> Res<()> {
+        match item {
+            Value::Str(text) => match text.as_bytes() {
+                [] => self.empty = true,
+                [byte] => self.chars |= 1 << byte,
+                _ => {}
+            },
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => {}
+            _ => return Err(Reject),
+        }
+        Ok(())
+    }
+
+    /// The characters a string method like `isdigit` is true for.
+    pub fn named(method: &str) -> Res<Self> {
+        let test = |text: &str| super::super::strings::predicate(text, method).is_some_and(|known| known);
+        if super::super::strings::predicate("", method).is_none() {
+            return Err(Reject);
+        }
+        let mut found = Self { empty: test(""), ..Self::default() };
+        for byte in 0..128_u8 {
+            if test(char::from(byte).encode_utf8(&mut [0; 4])) {
+                found.chars |= 1 << byte;
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -377,9 +477,43 @@ impl World<'_> {
         items.iter().all(|v| Ty::of(v) == Some(ty)).then_some((items, ty))
     }
 
-    pub fn constant(&self, slot: u32) -> Option<&Value> {
+    /// The value of a global that is bound once.
+    fn fixed(&self, slot: u32) -> Option<&Value> {
         self.consts.get(index(slot)).filter(|c| **c)?;
-        self.global(slot).filter(|v| Ty::of(v).is_some())
+        self.global(slot)
+    }
+
+    pub fn constant(&self, slot: u32) -> Option<&Value> {
+        self.fixed(slot).filter(|v| Ty::held(v).is_some())
+    }
+
+    /// The strings that `x in container` finds among those of at most one ASCII character, if
+    /// that never changes.
+    pub fn members(&self, container: &Expr) -> Res<(Members, Option<Guard>)> {
+        let mut found = Members::default();
+        match container {
+            Expr::Const(value) => found.all(value)?,
+            Expr::Tuple(items) | Expr::List(items) | Expr::Set(items) => {
+                items
+                    .iter()
+                    .try_for_each(|item| if let Expr::Const(item) = item { found.add(item) } else { Err(Reject) })?;
+            }
+            Expr::Name(name) => {
+                let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+                found.all(self.fixed(slot).ok_or(Reject)?)?;
+            }
+            Expr::Attr(module, attr) => {
+                let Expr::Name(name) = &**module else { return Err(Reject) };
+                let Var::Global(slot) = name.var.get() else { return Err(Reject) };
+                if !matches!(self.global(slot), Some(Value::Module("string"))) {
+                    return Err(Reject);
+                }
+                found.all(&super::super::modules::module_attr(self.interp, "string", &attr.id).map_err(|_| Reject)?)?;
+                return Ok((found, Some(Guard::Module(slot, "string"))));
+            }
+            _ => return Err(Reject),
+        }
+        Ok((found, None))
     }
 
     pub fn callee(&self, f: &Expr) -> Res<(Callee, Guard)> {
@@ -454,6 +588,9 @@ pub fn index(slot: u32) -> usize {
 
 pub fn bin_ty(op: BinOp, a: Ty, b: Ty, rhs: &Expr) -> Res<Ty> {
     use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, MatMul, Mod, Mul, Pow, Sub};
+    if a.text() || b.text() {
+        return Err(Reject);
+    }
     if a.int_like() && b.int_like() {
         return match op {
             BitAnd | BitOr | BitXor if a == Ty::Bool && b == Ty::Bool => Ok(Ty::Bool),
@@ -472,7 +609,7 @@ pub fn bin_ty(op: BinOp, a: Ty, b: Ty, rhs: &Expr) -> Res<Ty> {
 pub const fn unary_ty(op: UnaryOp, operand: Ty) -> Res<Ty> {
     match (op, operand) {
         (UnaryOp::Not, _) => Ok(Ty::Bool),
-        (UnaryOp::Invert, Ty::Float) => Err(Reject),
+        (UnaryOp::Invert, Ty::Float) | (_, Ty::Char | Ty::Maybe) => Err(Reject),
         (_, Ty::Float) => Ok(Ty::Float),
         _ => Ok(Ty::Int),
     }
@@ -480,10 +617,12 @@ pub const fn unary_ty(op: UnaryOp, operand: Ty) -> Res<Ty> {
 
 pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
     let one = || match args {
-        [t] => Ok(*t),
+        [t] if !t.text() => Ok(*t),
         _ => Err(Reject),
     };
     Ok(Some(match callee {
+        Callee::Builtin(Builtin::Ord | Builtin::Int) if args == [Ty::Char] => Ty::Int,
+        Callee::Builtin(Builtin::Chr) if one()?.int_like() => Ty::Char,
         Callee::Builtin(Builtin::Abs) => {
             if one()?.int_like() {
                 Ty::Int
@@ -492,7 +631,11 @@ pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
             }
         }
         Callee::Builtin(Builtin::Min | Builtin::Max) => match args {
-            [first, rest @ ..] if !rest.is_empty() && *first != Ty::Bool && rest.iter().all(|t| t == first) => *first,
+            [first, rest @ ..]
+                if !rest.is_empty() && !matches!(first, Ty::Bool | Ty::Maybe) && rest.iter().all(|t| t == first) =>
+            {
+                *first
+            }
             _ => return Err(Reject),
         },
         Callee::Builtin(Builtin::Int) => one().map(|_| Ty::Int)?,
@@ -505,7 +648,9 @@ pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
             | Builtin::Any
             | Builtin::All
             | Builtin::Enumerate
-            | Builtin::Zip,
+            | Builtin::Zip
+            | Builtin::Ord
+            | Builtin::Chr,
         )
         | Callee::Func(_) => return Err(Reject),
     }))
@@ -537,8 +682,10 @@ pub fn comp_items<T>(target: &Expr, item: Item<T>) -> Res<Vec<(u32, T)>> {
 /// or one thing, which may be a loop variable that is no number.
 pub fn fields(comp: &Comp) -> Res<Vec<&Expr>> {
     match (comp.kind, &comp.elt, &comp.value) {
-        (CompKind::List, Expr::Tuple(parts), None) if (1..=FIELDS).contains(&parts.len()) => Ok(parts.iter().collect()),
-        (CompKind::List | CompKind::Set, elt, None) => Ok(vec![elt]),
+        (CompKind::List | CompKind::Gen, Expr::Tuple(parts), None) if (1..=FIELDS).contains(&parts.len()) => {
+            Ok(parts.iter().collect())
+        }
+        (_, elt, None) => Ok(vec![elt]),
         (CompKind::Dict, key, Some(value)) => Ok(vec![key, value]),
         _ => Err(Reject),
     }
@@ -583,15 +730,31 @@ pub fn own_captures(comp: &Comp) -> Rc<[Var]> {
 pub fn reduce_ty(which: Builtin, elt: Ty, nonempty: bool) -> Res<Ty> {
     match which {
         Builtin::Sum if elt.int_like() => Ok(Ty::Int),
-        Builtin::Sum if nonempty => Ok(Ty::Float),
+        Builtin::Sum if nonempty && elt == Ty::Float => Ok(Ty::Float),
         Builtin::Any | Builtin::All => Ok(Ty::Bool),
-        Builtin::Min | Builtin::Max if elt != Ty::Bool => Ok(elt),
+        Builtin::Min | Builtin::Max if !matches!(elt, Ty::Bool | Ty::Maybe) => Ok(elt),
         _ => Err(Reject),
     }
 }
 
-pub const fn native_compare(op: CmpOp) -> bool {
-    matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+/// Whether values of these types compare natively.
+pub fn comparable(op: CmpOp, a: Ty, b: Ty) -> bool {
+    match op {
+        CmpOp::Eq | CmpOp::Ne => a.text() == b.text(),
+        CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => a.text() == b.text() && a != Ty::Maybe && b != Ty::Maybe,
+        CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot => false,
+    }
+}
+
+/// The type of a constant in an expression.
+pub fn const_ty(value: &Value) -> Res<Ty> {
+    Ty::held(value).ok_or(Reject)
+}
+
+/// The string and the method in `x.isdigit()` and the like.
+pub fn text_method<'a>(f: &'a Expr, args: &[Arg]) -> Option<(&'a Expr, &'a str)> {
+    let (Expr::Attr(text, attr), []) = (f, args) else { return None };
+    Some((text, &attr.id))
 }
 
 /// The variables of one region, with their types.
@@ -712,6 +875,8 @@ struct Typer<'a, 'w> {
     strict: bool,
     changed: bool,
     levels: Levels<Elem>,
+    /// The variables whose types on entry became part of the region, in that order.
+    seeded: Vec<Key>,
 }
 
 impl Typer<'_, '_> {
@@ -724,7 +889,7 @@ impl Typer<'_, '_> {
         strict: bool,
         mut pass: impl FnMut(&mut Typer) -> Res<()>,
     ) -> Res<bool> {
-        let mut t = Typer { session, w, scope, known, strict, changed: false, levels: Vec::new() };
+        let mut t = Typer { session, w, scope, known, strict, changed: false, levels: Vec::new(), seeded: Vec::new() };
         let mut any = false;
         loop {
             t.changed = false;
@@ -780,6 +945,13 @@ impl Typer<'_, '_> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) => {
+                if self.gathers(name, *op)? {
+                    if binds_expr(value) {
+                        return Err(Reject);
+                    }
+                    self.changed |= self.scope.callouts.insert(addr(s));
+                    return Ok(());
+                }
                 let ty = match (self.load(name)?, self.expr(value)?) {
                     (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
                     _ => None,
@@ -806,13 +978,22 @@ impl Typer<'_, '_> {
                 self.block(body)?;
                 self.block(orelse)
             }
+            StmtKind::Return(None) => (self.scope.is_loop && !self.scope.module_level).then_some(()).ok_or(Reject),
+            StmtKind::Assert(cond, ..) if !self.w.interp.optimize => {
+                self.tentative(s, |t| if t.scope.is_loop { t.expr(cond).map(drop) } else { Err(Reject) })
+            }
             StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Pass
+            | StmtKind::Assert(..)
             | StmtKind::AnnAssign(_, None, _)
             | StmtKind::Expr(Expr::Const(_)) => Ok(()),
+            // What a loop returns needs no one type.
+            StmtKind::Return(Some(value)) if self.scope.is_loop && !self.scope.module_level => {
+                self.tentative(s, |t| t.expr(value).map(drop))
+            }
             StmtKind::Return(Some(value)) if !self.scope.module_level => self.returned(value),
-            StmtKind::Expr(_) | StmtKind::AugAssign(..) => self.callout(s),
+            StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) => self.callout(s),
             _ => Err(Reject),
         }
     }
@@ -827,10 +1008,10 @@ impl Typer<'_, '_> {
         }
         let ty = self.expr(value)?;
         match (ty, self.scope.ret) {
-            (Some(t), Some(r)) if t != r => Err(Reject),
-            (Some(t), None) => {
-                self.scope.ret = Some(t);
-                self.changed = true;
+            (Some(t), r) => {
+                let joined = r.map_or(Ok(t), |r| r.join(t))?;
+                self.changed |= r != Some(joined);
+                self.scope.ret = Some(joined);
                 Ok(())
             }
             _ => Ok(()),
@@ -893,12 +1074,13 @@ impl Typer<'_, '_> {
         if self.scope.callouts.contains(&key) {
             return Ok(());
         }
-        let (plans, guards) = (self.session.plans.len(), self.session.guards.clone());
+        let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
         match pass(self) {
             Ok(()) => Ok(()),
             Err(Reject) if self.scope.is_loop && !binds(s) => {
                 self.session.truncate(plans);
                 self.session.guards = guards;
+                self.unseed(seeded);
                 self.scope.callouts.insert(key);
                 self.changed = true;
                 Ok(())
@@ -907,22 +1089,23 @@ impl Typer<'_, '_> {
         }
     }
 
-    /// Whether an assignment only rebinds sequence variables (the interpreter runs it).
-    /// Verification requires each of them to be indexed natively somewhere in the region.
-    fn rebinds_seqs(&self, targets: &[Expr]) -> Res<bool> {
+    /// Whether an assignment only rebinds sequence variables (the interpreter runs it). Those that
+    /// turn out not to be indexed natively anywhere in the region stay in the interpreter's slots.
+    fn rebinds_seqs(&mut self, targets: &[Expr]) -> Res<bool> {
         let mut all = self.scope.is_loop;
         for target in targets {
-            let key = match target {
-                Expr::Name(n) => seq_key(n.var.get()),
-                _ => None,
-            };
-            let seq = key.is_some_and(|key| {
-                self.scope.seqs.contains_key(&key)
-                    || (!self.scope.types.contains_key(&key) && self.w.value(key).and_then(Seq::of).is_some())
-            });
+            let Expr::Name(name) = target else { return Ok(false) };
+            let Some(key) = seq_key(name.var.get()) else { return Ok(false) };
+            if self.scope.seqs.contains_key(&key) {
+                continue;
+            }
+            // Never a string that the region can hold in a variable of its own: its type there may
+            // only come out later.
+            let rebinds = |value: &Value| Ty::held(value).is_none() && Seq::of(value).is_some();
+            let seq = self.w.value(key).is_some_and(rebinds);
             all &= seq;
-            if seq && self.strict && !key.is_some_and(|key| self.scope.seqs.contains_key(&key)) {
-                return Err(Reject);
+            if seq && self.strict {
+                self.keep(name)?;
             }
         }
         Ok(all)
@@ -973,16 +1156,31 @@ impl Typer<'_, '_> {
         if self.expr(at)?.is_some_and(|t| !t.int_like()) { Err(Reject) } else { Ok(()) }
     }
 
-    /// A comparison operand: `true` for a one-character string (an indexed ASCII string or
-    /// a one-character constant), compared by code point.
-    fn operand(&mut self, e: &Expr) -> Res<(bool, Option<Ty>)> {
+    /// A comparison operand, which may also be a constant character that is not ASCII.
+    fn operand(&mut self, e: &Expr) -> Res<Option<Ty>> {
         match e {
-            Expr::Sub(target, at) if matches!(&**target, Expr::Name(n) if self.seq(n).is_ok_and(|s| s == Seq::Str)) => {
-                self.index(at)?;
-                Ok((true, Some(Ty::Int)))
-            }
-            Expr::Const(Value::Str(s)) if s.chars().count() == 1 => Ok((true, Some(Ty::Int))),
-            _ => Ok((false, self.expr(e)?)),
+            Expr::Const(Value::Str(s)) if s.chars().count() == 1 => Ok(Some(Ty::Char)),
+            _ => self.expr(e),
+        }
+    }
+
+    /// `x in container` or `x is None`, where `x` is a string of at most one character.
+    fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Option<Ty>> {
+        let ty = self.expr(x)?;
+        if matches!(op, CmpOp::Is | CmpOp::IsNot) {
+            return if matches!(other, Expr::Const(Value::None)) { Ok(ty.map(|_| Ty::Bool)) } else { Err(Reject) };
+        }
+        let Some(ty) = ty else { return Ok(None) };
+        if !ty.text() {
+            return Err(Reject);
+        }
+        if let Ok((found, guard)) = self.w.members(other) {
+            self.session.guards.extend(guard);
+            return if ty == Ty::Char || !found.text { Ok(Some(Ty::Bool)) } else { Err(Reject) };
+        }
+        match other {
+            Expr::Name(name) if ty == Ty::Char && self.seq(name)? == Seq::Str => Ok(Some(Ty::Bool)),
+            _ => Err(Reject),
         }
     }
 
@@ -992,12 +1190,13 @@ impl Typer<'_, '_> {
         if self.scope.tests.contains(&key) {
             return Ok(());
         }
-        let (plans, guards) = (self.session.plans.len(), self.session.guards.clone());
+        let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
         match self.expr(cond) {
             Ok(_) => Ok(()),
             Err(Reject) if self.scope.is_loop && !binds_expr(cond) => {
                 self.session.truncate(plans);
                 self.session.guards = guards;
+                self.unseed(seeded);
                 self.scope.tests.insert(key);
                 self.changed = true;
                 Ok(())
@@ -1047,6 +1246,43 @@ impl Typer<'_, '_> {
         Ok(())
     }
 
+    /// Whether `name op= value` adds to a string that is longer than a region keeps in a variable.
+    /// The interpreter does that then, in its own slot.
+    fn gathers(&mut self, name: &Name, op: BinOp) -> Res<bool> {
+        let Some(key) = self.key(name).filter(|_| self.scope.is_loop) else { return Ok(false) };
+        if self.scope.kept.contains(&key) {
+            return Ok(true);
+        }
+        let text =
+            matches!(self.w.value(key), Some(Value::Str(_))) || self.scope.types.get(&key).is_some_and(|ty| ty.text());
+        if op != BinOp::Add || !text || self.scope.seqs.contains_key(&key) {
+            return Ok(false);
+        }
+        self.scope.types.remove(&key);
+        self.scope.entry.remove(&key);
+        self.keep(name)?;
+        Ok(true)
+    }
+
+    /// Whether the region has a string of at most one character in `name`, rather than one that it
+    /// goes over.
+    fn holds_text(&self, name: &Name) -> bool {
+        let Ok(Binding::Outer(var)) = binding(&self.levels, name.var.get()) else { return true };
+        let Some(key) = self.key_of(var) else { return false };
+        if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) {
+            return false;
+        }
+        self.scope.types.get(&key).copied().or_else(|| self.w.value(key).and_then(Ty::held)).is_some_and(Ty::text)
+    }
+
+    /// Leaves out the variables that only an expression the interpreter evaluates reads.
+    fn unseed(&mut self, from: usize) {
+        for key in self.seeded.drain(from..) {
+            self.scope.types.remove(&key);
+            self.scope.entry.remove(&key);
+        }
+    }
+
     fn bind(&mut self, target: &Expr, item: Item<Elem>) -> Res<()> {
         targets(target, item, &mut |name, elem| match elem {
             Elem::Num(ty) => self.store(name, Some(ty)),
@@ -1055,7 +1291,7 @@ impl Typer<'_, '_> {
     }
 
     fn seed(&mut self, key: Key) -> Res<()> {
-        if self.scope.kept.contains(&key) {
+        if self.scope.kept.contains(&key) || self.scope.seqs.contains_key(&key) {
             return Err(Reject);
         }
         if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
@@ -1064,9 +1300,10 @@ impl Typer<'_, '_> {
         let value = if key.0 { self.w.global(key.1) } else { self.w.slots.get(index(key.1)) };
         let ty = match value {
             Some(Value::Undef) => None,
-            Some(v) => Some(Ty::of(v).ok_or(Reject)?),
+            Some(v) => Some(Ty::held(v).ok_or(Reject)?),
             None => return Err(Reject),
         };
+        self.seeded.push(key);
         self.scope.entry.insert(key, ty);
         if let Some(ty) = ty {
             self.scope.types.insert(key, ty);
@@ -1082,7 +1319,7 @@ impl Typer<'_, '_> {
         };
         let Some(key) = self.key_of(var) else {
             let Var::Global(slot) = var else { return Err(Reject) };
-            return self.w.constant(slot).and_then(Ty::of).map(Some).ok_or(Reject);
+            return self.w.constant(slot).and_then(Ty::held).map(Some).ok_or(Reject);
         };
         self.seed(key)?;
         let ty = self.scope.types.get(&key).copied();
@@ -1095,15 +1332,13 @@ impl Typer<'_, '_> {
         let Some(ty) = ty else {
             return if self.strict { Err(Reject) } else { Ok(()) };
         };
-        match self.scope.types.get(&key) {
-            Some(old) if *old == ty => Ok(()),
-            Some(_) => Err(Reject),
-            None => {
-                self.scope.types.insert(key, ty);
-                self.changed = true;
-                Ok(())
-            }
+        let old = self.scope.types.get(&key).copied();
+        let joined = old.map_or(Ok(ty), |old| old.join(ty))?;
+        if old != Some(joined) {
+            self.scope.types.insert(key, joined);
+            self.changed = true;
         }
+        Ok(())
     }
 
     const fn known(&self, ty: Option<Ty>) -> Res<Option<Ty>> {
@@ -1112,7 +1347,7 @@ impl Typer<'_, '_> {
 
     fn expr(&mut self, expr: &Expr) -> Res<Option<Ty>> {
         let ty = match expr {
-            Expr::Const(value) => Some(Ty::of(value).ok_or(Reject)?),
+            Expr::Const(value) => Some(const_ty(value)?),
             Expr::Name(name) => self.load(name)?,
             Expr::Bin(op, lhs, rhs) => match (self.expr(lhs)?, self.expr(rhs)?) {
                 (Some(left), Some(right)) => Some(bin_ty(*op, left, right, rhs)?),
@@ -1124,25 +1359,30 @@ impl Typer<'_, '_> {
                 self.expr(cond)?;
                 join(self.expr(then)?, self.expr(other)?)?
             }
+            Expr::Compare(first, rest)
+                if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest.as_slice() =>
+            {
+                self.lookup(first, *op, other)?
+            }
             Expr::Compare(first, rest) => {
-                let (mut chars, ty) = self.operand(first)?;
-                let mut known = ty.is_some();
+                let mut left = self.operand(first)?;
+                let mut known = left.is_some();
                 for (op, operand) in rest {
-                    if !native_compare(*op) {
+                    let right = self.operand(operand)?;
+                    if let (Some(a), Some(b)) = (left, right)
+                        && !comparable(*op, a, b)
+                    {
                         return Err(Reject);
                     }
-                    let (is_char, ty) = self.operand(operand)?;
-                    if is_char != chars {
-                        return Err(Reject);
-                    }
-                    chars = is_char;
-                    known &= ty.is_some();
+                    known &= right.is_some();
+                    left = right;
                 }
                 known.then_some(Ty::Bool)
             }
             Expr::Sub(target, at) => {
                 let elem = match &**target {
                     Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
+                    Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
                     _ => self.list(target)?,
                 };
                 self.index(at)?;
@@ -1161,9 +1401,28 @@ impl Typer<'_, '_> {
         if let [Arg::Pos(Expr::Name(n))] = args
             && self.w.is_len(f)
         {
-            self.seq(n)?;
             self.guard(f)?;
+            if self.holds_text(n) {
+                return match self.load(n)? {
+                    Some(Ty::Char) => Ok(Some(Ty::Int)),
+                    Some(_) => Err(Reject),
+                    None => Ok(None),
+                };
+            }
+            self.seq(n)?;
             return Ok(Some(Ty::Int));
+        }
+        if let Some((text, method)) = text_method(f, args) {
+            let ty = if matches!(method, "lower" | "upper") {
+                Ty::Char
+            } else {
+                Members::named(method).map(|_| Ty::Bool)?
+            };
+            return match self.expr(text)? {
+                Some(Ty::Char) => Ok(Some(ty)),
+                Some(_) => Err(Reject),
+                None => Ok(None),
+            };
         }
         let mut tys = Vec::with_capacity(args.len());
         for arg in args {
@@ -1221,15 +1480,16 @@ impl Typer<'_, '_> {
     /// be part of one as it is.
     fn fields(&mut self, comp: &Comp) -> Res<()> {
         let fields = fields(comp)?;
-        self.scope.emits =
-            !matches!(comp.kind, CompKind::List) || fields.len() > 1 || matches!(comp.elt, Expr::Tuple(_));
+        self.scope.emits = !matches!(comp.kind, CompKind::List | CompKind::Gen)
+            || fields.len() > 1
+            || matches!(comp.elt, Expr::Tuple(_));
         for field in fields {
             if let Expr::Name(name) = field
                 && matches!(binding(&self.levels, name.var.get())?, Binding::Item(Elem::Any))
             {
                 self.scope.emits = true;
-            } else {
-                self.expr(field)?;
+            } else if self.expr(field)?.is_some_and(Ty::text) {
+                self.scope.emits = true;
             }
         }
         Ok(())
@@ -1248,7 +1508,7 @@ impl Typer<'_, '_> {
                 let item = match self.seq(name)? {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
-                    Seq::Str => return Err(Reject),
+                    Seq::Str => one(Ty::Char),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));
@@ -1333,8 +1593,7 @@ pub fn enumerate_start(args: &[Arg]) -> Res<Option<&Expr>> {
 
 fn join(a: Option<Ty>, b: Option<Ty>) -> Res<Option<Ty>> {
     match (a, b) {
-        (Some(x), Some(y)) if x != y => Err(Reject),
-        (Some(x), Some(_)) => Ok(Some(x)),
+        (Some(x), Some(y)) => x.join(y).map(Some),
         _ => Ok(None),
     }
 }
@@ -1361,6 +1620,9 @@ fn binds(s: &Stmt) -> bool {
             targets.iter().any(|t| target_binds(t) || binds_expr(t)) || binds_expr(value)
         }
         StmtKind::AugAssign(target, _, value) => target_binds(target) || binds_expr(target) || binds_expr(value),
+        StmtKind::Return(Some(value)) => binds_expr(value),
+        StmtKind::Raise(a, b) => [a, b].into_iter().flatten().any(binds_expr),
+        StmtKind::Assert(a, b, _) => [Some(a), b.as_ref()].into_iter().flatten().any(binds_expr),
         _ => true,
     }
 }
