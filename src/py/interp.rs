@@ -3804,7 +3804,12 @@ impl Interp {
                 values.extend(range_iter(start, end, step).map(Value::Int));
                 Ok(values)
             }
-            _ if let Some(deque) = super::deque::deque(value) => Ok(deque.borrow().items.iter().cloned().collect()),
+            Value::Obj(object) if let Obj::Deque(deque) = &**object => {
+                Ok(deque.borrow().items.iter().cloned().collect())
+            }
+            Value::Obj(object) if let Obj::DictView(ViewKind::Values, dict) = &**object => {
+                Ok(dict.borrow().map.values().cloned().collect())
+            }
             _ => {
                 let mut it = self.item_stream(value)?;
                 let mut out = Vec::new();

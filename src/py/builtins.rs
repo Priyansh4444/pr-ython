@@ -709,6 +709,48 @@ fn round(args: &[Value], mut kw: Kw) -> R<Value> {
     }
 }
 
+/// Runs an expression that gives an `Option` on an iterator over the borrowed values of a
+/// container. It must not run Python code, which could change the container.
+macro_rules! over_values {
+    ($source:expr, $items:ident => $result:expr) => {
+        match $source {
+            Value::List(list) => {
+                let list = list.borrow();
+                let $items = list.iter();
+                $result
+            }
+            Value::Tuple(tuple) => {
+                let $items = tuple.iter();
+                $result
+            }
+            Value::Obj(object) => match &**object {
+                Obj::DictView(ViewKind::Values, dict) => {
+                    let dict = dict.borrow();
+                    let $items = dict.map.values();
+                    $result
+                }
+                Obj::DictView(ViewKind::Keys, dict) => {
+                    let dict = dict.borrow();
+                    let $items = dict.map.keys().map(|key| &key.0);
+                    $result
+                }
+                Obj::Deque(deque) => {
+                    let deque = deque.borrow();
+                    let $items = deque.items.iter();
+                    $result
+                }
+                _ => None,
+            },
+            Value::Dict(dict) => {
+                let dict = dict.borrow();
+                let $items = dict.map.keys().map(|key| &key.0);
+                $result
+            }
+            _ => None,
+        }
+    };
+}
+
 fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let initial = take_kw(&mut kw, "start");
     no_kw(&kw, "sum")?;
@@ -741,12 +783,7 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     if let Some(total) = Interp::with_generator(source, |items| sum_at_once(interp, items, &result)) {
         return total;
     }
-    let numeric = match source {
-        Value::List(items) => sum_slice(&items.borrow(), &result),
-        Value::Tuple(items) => sum_slice(items, &result),
-        _ => None,
-    };
-    if let Some(total) = numeric {
+    if let Some(total) = over_values!(source, items => plain_sum(items, &result)) {
         return Ok(total);
     }
     if matches!(source, Value::Set(_) | Value::FrozenSet(_)) {
@@ -801,10 +838,9 @@ pub fn reduce(interp: &mut Interp, builtin: Reducer, items: &mut GenState) -> R<
     }
 }
 
-/// No Python code can run while the list is borrowed. A guard failure leaves
-/// the original sequence untouched for the normal, possibly mutating iterator.
-fn sum_slice(items: &[Value], start: &Value) -> Option<Value> {
-    let mut items = items.iter();
+/// A guard failure leaves the original sequence untouched for the normal, possibly mutating
+/// iterator.
+fn plain_sum<'a>(mut items: impl Iterator<Item = &'a Value>, start: &Value) -> Option<Value> {
     let first = match *start {
         Value::Int(mut total) => loop {
             match items.next() {
@@ -934,10 +970,10 @@ fn sum_items(
 
 /// Compare only like scalar types while borrowing the input.
 /// A strict improvement keeps the first tie and never replaces a leading NaN.
-fn slice_extremum(items: &[Value], is_max: bool) -> Option<Value> {
-    let (mut best, rest) = items.split_first()?;
+fn plain_extremum<'a>(mut items: impl Iterator<Item = &'a Value>, is_max: bool) -> Option<Value> {
+    let mut best = items.next()?;
     let better = if is_max { Ordering::Greater } else { Ordering::Less };
-    for item in rest {
+    for item in items {
         let order = match (item, best) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
@@ -970,15 +1006,11 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
         }
         return Ok(Value::Int(start));
     }
-    if plain {
-        let best = match args.as_slice() {
-            [Value::List(items)] => slice_extremum(&items.borrow(), is_max),
-            [Value::Tuple(items)] => slice_extremum(items, is_max),
-            _ => None,
-        };
-        if let Some(best) = best {
-            return Ok(best);
-        }
+    if let [source] = args.as_slice()
+        && plain
+        && let Some(best) = over_values!(source, items => plain_extremum(items, is_max))
+    {
+        return Ok(best);
     }
     let op = if is_max { CmpOp::Gt } else { CmpOp::Lt };
     let mut best: Option<(Value, Value)> = None;
