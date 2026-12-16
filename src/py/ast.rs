@@ -112,6 +112,8 @@ pub struct Comp {
     pub scope: ScopeInfo,
     /// First and last source lines: a generator expression's frame reports the line it runs.
     pub lines: (u32, u32),
+    /// Items the native tier was offered, or `u32::MAX` when it could not compile this.
+    pub native_items: Cell<u32>,
 }
 
 #[derive(Debug, Default)]

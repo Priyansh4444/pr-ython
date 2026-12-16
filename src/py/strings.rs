@@ -23,6 +23,7 @@ fn search_bounds<'a>(s: &'a Rc<str>, args: &[Value]) -> R<(usize, Option<&'a str
         None | Some(Value::None) => Ok(None),
         Some(Value::Int(value)) => Ok(Some(*value)),
         Some(Value::Bool(value)) => Ok(Some(i64::from(*value))),
+        Some(Value::BigInt(_) | Value::Instance(_)) => unsupported("a search bound beyond 64 bits"),
         _ => Err(Interp::type_error("slice indices must be integers or have an __index__ method")),
     };
     let (start, end) = (index(args.first())?, index(args.get(1))?);

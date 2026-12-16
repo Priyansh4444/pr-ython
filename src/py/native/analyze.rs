@@ -87,14 +87,25 @@ pub enum Shape {
     Step(i64),
     /// A list whose elements have this type.
     Items(Ty),
+    /// A tuple whose items all have this type.
+    Fixed(Ty),
+}
+
+/// What a region runs.
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    Loop(&'a Stmt),
+    /// A list comprehension, or with a builtin the reduction of a generator expression, over
+    /// items of this type. It sees the variables it captures as its frame's slots.
+    Comp(&'a Comp, Option<Builtin>, Ty),
 }
 
 /// Elements checked at each end of a list when its element type is first inferred.
 const SAMPLE: usize = 32;
 
 /// The variable a sequence name refers to: locals of the frame, or module globals.
-pub const fn seq_key(name: &Name) -> Option<Key> {
-    match name.var.get() {
+pub const fn seq_key(var: Var) -> Option<Key> {
+    match var {
         Var::Local(slot) => Some((false, slot)),
         Var::Global(slot) => Some((true, slot)),
         _ => None,
@@ -126,7 +137,7 @@ impl Guard {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Builtin {
     Abs,
     Min,
@@ -138,6 +149,29 @@ pub enum Builtin {
     Sum,
     Any,
     All,
+}
+
+impl Builtin {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "abs" => Self::Abs,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "int" => Self::Int,
+            "float" => Self::Float,
+            "range" => Self::Range,
+            "len" => Self::Len,
+            "sum" => Self::Sum,
+            "any" => Self::Any,
+            "all" => Self::All,
+            _ => return None,
+        })
+    }
+
+    /// The builtin called `name` if it reduces an iterable to one of its items or a number.
+    pub fn reducer(name: &str) -> Option<Self> {
+        Self::named(name).filter(|b| matches!(b, Self::Min | Self::Max | Self::Sum | Self::Any | Self::All))
+    }
 }
 
 pub enum Callee {
@@ -193,19 +227,7 @@ impl World<'_> {
                         Ok((Callee::Func(func.def.clone()), Guard::Func(slot, addr(&*func.def))))
                     }
                     Some(Value::Undef) => {
-                        let builtin = match &*name.id {
-                            "abs" => Builtin::Abs,
-                            "min" => Builtin::Min,
-                            "max" => Builtin::Max,
-                            "int" => Builtin::Int,
-                            "float" => Builtin::Float,
-                            "range" => Builtin::Range,
-                            "len" => Builtin::Len,
-                            "sum" => Builtin::Sum,
-                            "any" => Builtin::Any,
-                            "all" => Builtin::All,
-                            _ => return Err(Reject),
-                        };
+                        let builtin = Builtin::named(&name.id).ok_or(Reject)?;
                         Ok((Callee::Builtin(builtin), Guard::Undef(slot)))
                     }
                     _ => Err(Reject),
@@ -317,32 +339,50 @@ pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
     }))
 }
 
-/// A generator expression a reduction runs as a native loop: one `for` over a name, on one
-/// line, capturing nothing. Returns the loop variable's slot in the expression's own scope.
-pub fn reducible(comp: &Comp) -> Res<(u32, &CompFor)> {
+/// The only `for` of a comprehension that runs as a native loop, over a name. Returns the loop
+/// variable's slot in the comprehension's own scope.
+pub const fn single_for(comp: &Comp) -> Res<(u32, &CompFor)> {
     let [clause] = comp.fors.as_slice() else { return Err(Reject) };
     let Expr::Name(target) = &clause.target else { return Err(Reject) };
     let Var::Local(slot) = target.var.get() else { return Err(Reject) };
-    let simple = comp.kind == CompKind::Gen
-        && comp.value.is_none()
-        && comp.lines.0 == comp.lines.1
-        && comp.scope.cells.borrow().is_empty();
-    if simple { Ok((slot, clause)) } else { Err(Reject) }
+    if comp.value.is_none() { Ok((slot, clause)) } else { Err(Reject) }
 }
 
-/// The enclosing variable a name read inside a reduced generator expression refers to, or
-/// `None` for its loop variable. A captured variable is read directly: the expression runs to
-/// completion where it stands, and every other construct that captures stops native code.
-pub fn comp_var(var: Var, slot: u32, captures: &[Var]) -> Res<Option<Var>> {
-    match var {
-        Var::Local(local) if local == slot => Ok(None),
-        Var::Free(i) => match captures.get(index(i)) {
-            Some(outer @ Var::Local(_)) => Ok(Some(*outer)),
-            _ => Err(Reject),
-        },
-        Var::Global(_) => Ok(Some(var)),
-        Var::Local(_) | Var::Unresolved => Err(Reject),
+/// A generator expression a reduction inside a region runs as a native loop: it is on one line,
+/// which is the one its errors report.
+pub fn reducible(comp: &Comp) -> Res<(u32, &CompFor)> {
+    if comp.kind == CompKind::Gen && comp.lines.0 == comp.lines.1 { single_for(comp) } else { Err(Reject) }
+}
+
+/// The comprehensions native code is inside, outermost first: each one's loop variable's slot,
+/// what is known of that variable, and the enclosing variables it captures.
+pub type Levels<T> = Vec<(u32, T, Rc<[Var]>)>;
+
+/// What a name means where the comprehensions `levels` nest.
+pub enum Binding<T> {
+    /// The loop variable of one of them.
+    Item(T),
+    /// A variable of the region. One that a comprehension captures is read directly: the
+    /// comprehension runs to completion where it stands, and every other construct that
+    /// captures stops native code.
+    Outer(Var),
+}
+
+pub fn binding<T: Copy>(levels: &Levels<T>, mut var: Var) -> Res<Binding<T>> {
+    for (slot, item, captures) in levels.iter().rev() {
+        var = match var {
+            Var::Local(local) if local == *slot => return Ok(Binding::Item(*item)),
+            Var::Free(i) => *captures.get(index(i)).ok_or(Reject)?,
+            Var::Global(_) => var,
+            Var::Local(_) | Var::Unresolved => return Err(Reject),
+        };
     }
+    Ok(Binding::Outer(var))
+}
+
+/// How a comprehension that is a region of its own sees what it captures: as the region's slots.
+pub fn own_captures(comp: &Comp) -> Rc<[Var]> {
+    (0u32..).zip(comp.scope.captures.borrow().iter()).map(|(i, _)| Var::Local(i)).collect()
 }
 
 /// The result type of `which` over items of type `elt`. A float `sum` of nothing is the int
@@ -436,12 +476,12 @@ impl Session {
     }
 
     /// Infers every plan (and the loop root, if any) to a fixed point, then verifies.
-    pub fn solve(&mut self, w: &World, mut root: Option<(&Stmt, &mut Scope)>, known: &KnownMap) -> Res<()> {
+    pub fn solve(&mut self, w: &World, mut root: Option<(Body, &mut Scope)>, known: &KnownMap) -> Res<()> {
         for strict in [false, true] {
             for _ in 0..32 {
                 let mut changed = false;
-                if let Some((stmt, scope)) = root.as_mut() {
-                    changed |= Typer::run(self, w, scope, known, strict, |t| t.root(stmt))?;
+                if let Some((body, scope)) = root.as_mut() {
+                    changed |= Typer::run(self, w, scope, known, strict, |t| t.root(*body))?;
                 }
                 let mut i = 0;
                 while let Some(plan) = self.plans.get_mut(i) {
@@ -472,9 +512,7 @@ struct Typer<'a, 'w> {
     known: &'a KnownMap,
     strict: bool,
     changed: bool,
-    /// Inside a reduced generator expression: its loop variable's slot and type, and the
-    /// enclosing variables it captures.
-    comp: Option<(u32, Ty, Vec<Var>)>,
+    levels: Levels<Ty>,
 }
 
 impl Typer<'_, '_> {
@@ -487,7 +525,7 @@ impl Typer<'_, '_> {
         strict: bool,
         mut pass: impl FnMut(&mut Typer) -> Res<()>,
     ) -> Res<bool> {
-        let mut t = Typer { session, w, scope, known, strict, changed: false, comp: None };
+        let mut t = Typer { session, w, scope, known, strict, changed: false, levels: Vec::new() };
         let mut any = false;
         loop {
             t.changed = false;
@@ -499,7 +537,17 @@ impl Typer<'_, '_> {
         }
     }
 
-    fn root(&mut self, stmt: &Stmt) -> Res<()> {
+    fn root(&mut self, body: Body) -> Res<()> {
+        let stmt = match body {
+            Body::Loop(stmt) => stmt,
+            Body::Comp(comp, which, item) => {
+                let (slot, clause) = single_for(comp)?;
+                let elt = self.items(comp, clause, (slot, item, own_captures(comp)))?;
+                let Some(elt) = elt else { return Ok(()) };
+                self.scope.reductions.insert(addr(comp), (elt, true));
+                return which.map_or(Ok(()), |which| reduce_ty(which, elt, true).map(drop));
+            }
+        };
         match &stmt.kind {
             StmtKind::For(Expr::Name(n), _, body, orelse) => {
                 self.store(n, Some(self.scope.item.unwrap_or(Ty::Int)))?;
@@ -674,7 +722,7 @@ impl Typer<'_, '_> {
         let mut all = self.scope.is_loop;
         for target in targets {
             let key = match target {
-                Expr::Name(n) => seq_key(n),
+                Expr::Name(n) => seq_key(n.var.get()),
                 _ => None,
             };
             let seq = key.is_some_and(|key| {
@@ -691,10 +739,8 @@ impl Typer<'_, '_> {
 
     /// The sequence `name` refers to, fixed by its value when the region is compiled.
     fn seq(&mut self, name: &Name) -> Res<Seq> {
-        if self.comp.is_some() && matches!(name.var.get(), Var::Local(_)) {
-            return Err(Reject);
-        }
-        let key = seq_key(name).ok_or(Reject)?;
+        let Binding::Outer(var) = binding(&self.levels, name.var.get())? else { return Err(Reject) };
+        let key = seq_key(var).ok_or(Reject)?;
         if let Some(seq) = self.scope.seqs.get(&key) {
             return Ok(*seq);
         }
@@ -801,12 +847,9 @@ impl Typer<'_, '_> {
     }
 
     fn load(&mut self, name: &Name) -> Res<Option<Ty>> {
-        let var = match &self.comp {
-            Some((slot, ty, captures)) => match comp_var(name.var.get(), *slot, captures)? {
-                Some(var) => var,
-                None => return Ok(Some(*ty)),
-            },
-            None => name.var.get(),
+        let var = match binding(&self.levels, name.var.get())? {
+            Binding::Item(ty) => return Ok(Some(ty)),
+            Binding::Outer(var) => var,
         };
         let Some(key) = self.key_of(var) else {
             let Var::Global(slot) = var else { return Err(Reject) };
@@ -923,17 +966,20 @@ impl Typer<'_, '_> {
     fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<Option<Ty>> {
         let Callee::Builtin(which) = self.guard(f)? else { return Err(Reject) };
         let (slot, clause) = reducible(comp)?;
-        if self.comp.is_some() {
-            return Err(Reject);
-        }
         let (item, nonempty) = self.source(&clause.iter)?;
-        self.comp = Some((slot, item, comp.scope.captures.borrow().clone()));
-        let elt = clause.ifs.iter().try_for_each(|c| self.expr(c).map(drop)).and_then(|()| self.expr(&comp.elt));
-        self.comp = None;
-        let Some(elt) = elt? else { return Ok(None) };
+        let captures = comp.scope.captures.borrow().as_slice().into();
+        let Some(elt) = self.items(comp, clause, (slot, item, captures))? else { return Ok(None) };
         let nonempty = nonempty && clause.ifs.is_empty();
         self.scope.reductions.insert(addr(comp), (elt, nonempty));
         reduce_ty(which, elt, nonempty).map(Some)
+    }
+
+    /// The type of a comprehension's items, read with its loop variable and captures in `level`.
+    fn items(&mut self, comp: &Comp, clause: &CompFor, level: (u32, Ty, Rc<[Var]>)) -> Res<Option<Ty>> {
+        self.levels.push(level);
+        let elt = clause.ifs.iter().try_for_each(|c| self.expr(c).map(drop)).and_then(|()| self.expr(&comp.elt));
+        self.levels.pop();
+        elt
     }
 
     /// What a reduced generator expression iterates over: its item type, and whether it is

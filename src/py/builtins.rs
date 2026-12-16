@@ -620,9 +620,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
             Some(Value::Int(n)) if n >= 0 => usize::try_from(n).map_err(|_| integer_overflow()),
             Some(Value::Int(_)) => Err(Interp::exc(ExcKind::ValueError, "__len__() should return >= 0")),
             Some(Value::Bool(b)) => Ok(usize::from(b)),
-            Some(other) => {
-                Err(Interp::type_error(format!("'{}' object cannot be interpreted as an integer", other.type_name())))
-            }
+            Some(other) => Err(Interp::not_an_integer(&other)),
             None => Err(Interp::type_error(format!("object of type '{}' has no len()", v.type_name()))),
         };
     }
@@ -1380,11 +1378,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
                     u8::try_from(n).map_err(|_| Interp::exc(ExcKind::ValueError, "bytes must be in range(0, 256)"))
                 }
                 Value::Bool(b) => Ok(u8::from(b)),
-                Value::Instance(_) => unsupported("__index__ on an instance"),
-                other => Err(Interp::type_error(format!(
-                    "'{}' object cannot be interpreted as an integer",
-                    other.type_name()
-                ))),
+                other => Err(Interp::not_an_integer(&other)),
             });
             Rc::from(bytes.collect::<R<Vec<_>>>()?)
         }
@@ -1396,7 +1390,7 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
 fn construct_range(args: &[Value]) -> R<Value> {
     let bound = |value: &Value| match value {
         Value::Int(_) | Value::Bool(_) => Ok(as_int(value)),
-        other => Err(Interp::type_error(format!("'{}' object cannot be interpreted as an integer", other.type_name()))),
+        other => Err(Interp::not_an_integer(other)),
     };
     let (start, end, step) = match args {
         [end] => (0, bound(end)?, 1),

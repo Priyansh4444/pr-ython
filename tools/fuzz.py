@@ -150,6 +150,44 @@ class Gen:
         else:
             self.guarded(f"t = {self.pick('t + 1', 'a', 'x', 't * 0', 'sum(L)', 'len(L)')}", True)
 
+    def item(self):
+        """What a comprehension makes of its loop variable `v`."""
+        return self.pick(
+            "v", "v * v", "-v", "v + a", f"v * {self.pick(*INTS[:9])}", "v * x", "v / 7", "v % 13 == a % 13",
+            self.int_expr("v"), self.int_expr("v"), self.float_expr("v"), f"f({self.int_expr('v')}, k)",
+            f"({self.int_expr('v')}) if {self.condition()} else v", "L[v % len(L)]", "L[v]", "1", "v ** 2", "(v - x) ** 2",
+            f"{self.pick('sum', 'any', 'all', 'max')}({self.int_expr('w')} for w in range(v % 5))", "(v, a)", "str(v)",
+        )
+
+    def condition(self):
+        return self.pick("v % 3 == 0", "v > a", "v < x", "a > b", "v", "v % 5 and v > 100", "v < 0", "L[0] == v")
+
+    def comprehension(self, name):
+        """A comprehension over enough items to be compiled, in a function or not, run twice."""
+        size = self.r.choice([5, 9999, 10001, 12000, 30000])
+        source = self.pick(
+            f"list(range({size}))", f"[j * 0.5 - 100 for j in range({size})]", f"[j % 3 == 0 for j in range({size})]",
+            f"range({size})", f"range({size}, -50, -{self.r.randint(1, 3)})", f"tuple(range(-9, {size}))",
+        )
+        self.emit(f"Z = {source}")
+        if source.startswith(("list", "[")) and self.r.random() < 0.3:
+            self.emit(f"Z[{self.r.choice([0, 3, size // 2, size - 1])}] = {self.pick('2.5', '7', 'True', '2**70', 'None')}")
+        conditions = "".join(f" if {self.condition()}" for _ in range(self.r.choice([0, 0, 1, 1, 2])))
+        body = f"{self.item()} for v in Z{conditions}"
+        which = self.pick("[]", "[]", "sum", "sum", "min", "max", "any", "all")
+        body = f"[{body}]" if which == "[]" else f"{which}({body})"
+        if self.r.random() < 0.6:
+            self.emit(f"def {name}(Z, a, b, k, x, y, L):")
+            self.emit(f"    return {body}")
+            body = f"{name}(Z, a, b, k, x, y, L)"
+        self.emit("for step in range(2):")
+        self.emit("    try:")
+        self.emit(f"        q = {body}")
+        self.emit("        print(type(q).__name__, (len(q), q[:5], q[len(q) // 2:][:3], q[-3:]) if isinstance(q, list) else q)")
+        self.emit(f"    except {ERRORS} as e:")
+        self.emit("        print(type(e).__name__, e)")
+        self.emit(f"    {self.pick('a += 1', 'x = a', 'a = 2.5', 'L = [1, 2, 3]', 'Z = Z[:7]', 'b = -b')}")
+
     def program(self):
         r = self.r
         self.emit("errors = []")
@@ -179,6 +217,8 @@ class Gen:
             for _ in range(r.randint(1, 7)):
                 self.statement()
             self.depth -= 1
+        for i in range(r.choice([0, 1, 2, 3])):
+            self.comprehension(f"g{i}")
         self.emit("print(a, b, k, t, n, len(L))")
         self.emit("print(repr(x), repr(y), x == x, x < y)")
         self.emit("print(L[:50], M[:20], s)")

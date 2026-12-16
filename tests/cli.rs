@@ -405,9 +405,11 @@ fn native_probe_and_handoff_agree_on_the_first_virtualenv() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new();
-    let earlier = fixture.0.join("earlier");
-    let shim = fixture.0.join("shim");
-    let later = fixture.0.join("later");
+    // The system reports the working directory without symbolic links.
+    let root = fixture.0.canonicalize().unwrap();
+    let earlier = root.join("earlier");
+    let shim = root.join("shim");
+    let later = root.join("later");
     for dir in [&earlier, &shim, &later] {
         fs::create_dir(dir).unwrap();
     }
@@ -422,7 +424,7 @@ fn native_probe_and_handoff_agree_on_the_first_virtualenv() {
     let relative = PathBuf::from("later");
     for dirs in [vec![&shim, &shim, &later], vec![&earlier, &shim, &earlier, &later], vec![&shim, &relative]] {
         let result = clean_command(&launcher)
-            .current_dir(&fixture.0)
+            .current_dir(&root)
             .env("PATH", env::join_paths(dirs).unwrap())
             .args(["-c", "print('native')"])
             .output()

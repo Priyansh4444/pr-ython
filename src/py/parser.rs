@@ -1142,7 +1142,8 @@ impl Parser {
         }
         // The next token (its closing bracket, or what follows) bounds the lines it spans.
         let lines = (start, self.line());
-        Ok(Expr::Comp(Rc::new(Comp { kind, elt, value, fors, scope: ScopeInfo::default(), lines })))
+        let native_items = std::cell::Cell::new(0);
+        Ok(Expr::Comp(Rc::new(Comp { kind, elt, value, fors, scope: ScopeInfo::default(), lines, native_items })))
     }
 
     fn strings(&mut self) -> ParseResult<Expr> {

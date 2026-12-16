@@ -72,11 +72,14 @@ pub struct Frame {
     pub closure: Rc<[Rc<RefCell<Value>>]>,
     /// Class that defined the running method, for zero-argument `super()`.
     pub owner: Option<Rc<ClassObj>>,
+    /// The list, set or dict comprehension this is for, which `CPython` runs in the frame of
+    /// the enclosing function.
+    pub inlined: Option<Rc<Comp>>,
 }
 
 impl Frame {
     pub fn empty() -> Self {
-        Self { slots: SmallVec::new(), closure: Rc::from(Vec::new()), owner: None }
+        Self { slots: SmallVec::new(), closure: Rc::from(Vec::new()), owner: None, inlined: None }
     }
 }
 
@@ -202,6 +205,13 @@ pub struct GenState {
     pub comp: Rc<Comp>,
     pub frame: Frame,
     stack: SmallVec<[Cursor; 1]>,
+}
+
+/// What a generator expression comes to.
+enum Generated {
+    Items(Value),
+    /// The result of the builtin that consumes it.
+    Answer(Value),
 }
 
 enum LoopSource {
@@ -698,6 +708,16 @@ impl Interp {
         py_error(kind, vec![Value::string(message.into())], false)
     }
 
+    /// The error for a value used where only an integer will do. One that does have an integer
+    /// value, but beyond 64 bits or behind `__index__`, is left to `CPython`.
+    pub fn not_an_integer(value: &Value) -> Ex {
+        match value {
+            Value::BigInt(_) => Ex::Unsupported("an integer argument beyond 64 bits".into()),
+            Value::Instance(_) => Ex::Unsupported("__index__ on an instance".into()),
+            _ => Self::type_error(format!("'{}' object cannot be interpreted as an integer", value.type_name())),
+        }
+    }
+
     pub fn type_error(message: impl Into<String>) -> Ex {
         Self::exc(ExcKind::TypeError, message)
     }
@@ -794,7 +814,14 @@ impl Interp {
             Var::Unresolved => return unsupported("unresolved name"),
         };
         if matches!(value, Value::Undef) {
-            return Err(match name.var.get() {
+            let mut var = name.var.get();
+            if let (Var::Free(index), Some(comp)) = (var, &f.inlined) {
+                var = comp.scope.captures.borrow().get(slot_index(index)).copied().unwrap_or(Var::Unresolved);
+                if !matches!(var, Var::Local(_)) {
+                    return unsupported("a comprehension's unbound variable from further out");
+                }
+            }
+            return Err(match var {
                 Var::Free(_) => Self::exc(
                     ExcKind::NameError,
                     format!(
@@ -1547,7 +1574,7 @@ impl Interp {
                 *slot = Value::Cell(Rc::new(RefCell::new(Value::Undef)));
             }
         }
-        Frame { slots, closure, owner: None }
+        Frame { slots, closure, owner: None, inlined: None }
     }
 
     pub fn call_function(&mut self, func: &Rc<Function>, args: Vec<Value>, kwargs: Keywords) -> R<Value> {
@@ -1990,7 +2017,7 @@ impl Interp {
             }
             Expr::Dict(items) => self.eval_dict(items, f),
             Expr::Starred(_) => unsupported("starred expression"),
-            Expr::Comp(comp) => self.eval_comp(comp, f, false),
+            Expr::Comp(comp) => self.eval_comp(comp, f),
             Expr::FStr(parts) => {
                 let mut out = FString::default();
                 self.fstring(parts, f, &mut out)?;
@@ -2138,6 +2165,7 @@ impl Interp {
     fn slice_parts(&mut self, lo: Option<&Expr>, hi: Option<&Expr>, step: Option<&Expr>, f: &mut Frame) -> R<Slice> {
         let mut part = |expr: Option<&Expr>| match expr.map(|e| self.eval(e, f)).transpose()? {
             None | Some(Value::None) => Ok(None),
+            Some(Value::BigInt(_)) => unsupported("a slice index beyond 64 bits"),
             Some(value) => int_like(&value)
                 .map(Some)
                 .ok_or_else(|| Self::type_error("slice indices must be integers or None or have an __index__ method")),
@@ -2250,7 +2278,12 @@ impl Interp {
                 return self.invocation(line, |_| i64::try_from(n).map(Value::Int).map_err(|_| integer_overflow()));
             }
             let value = match (&callee, arg) {
-                (Value::Builtin("any" | "all"), Expr::Comp(comp)) => self.eval_comp(comp, f, true)?,
+                (Value::Builtin(name), Expr::Comp(comp)) if comp.kind == CompKind::Gen => {
+                    match self.generator(comp, f, super::native::Builtin::reducer(name))? {
+                        Generated::Items(items) => items,
+                        Generated::Answer(answer) => return self.invocation(line, |_| Ok(answer)),
+                    }
+                }
                 _ => self.eval(arg, f)?,
             };
             return self.invocation(line, |this| this.call_one(callee, value));
@@ -2306,6 +2339,7 @@ impl Interp {
             slots: SmallVec::with_capacity(size),
             closure: func.closure.clone(),
             owner: func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade),
+            inlined: None,
         };
         let mut scalars = receiver.is_none() && !args.is_empty();
         frame.slots.extend(receiver);
@@ -2507,30 +2541,41 @@ impl Interp {
         }
     }
 
-    fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame, boolean_reduction: bool) -> R<Value> {
+    /// The generator a generator expression makes. When the builtin `reduce` consumes it at
+    /// once, native code may answer instead.
+    fn generator(&mut self, comp: &Rc<Comp>, f: &mut Frame, reduce: Option<super::native::Builtin>) -> R<Generated> {
+        use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
-        let make_frame = |f: &Frame| Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
-        let generator = |frame, cursor| {
-            let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
-            Self::make_iter(Iter::Gen(Box::new(state)))
-        };
-        let iterable = if comp.kind == CompKind::Gen {
-            match self.loop_source(&first.iter, f)? {
-                LoopSource::Iterable(value) => value,
-                LoopSource::SplitLines(text) => return Ok(generator(make_frame(f), Cursor::SplitLines(text))),
-            }
-        } else {
-            self.eval(&first.iter, f)?
-        };
-        let mut frame = make_frame(f);
-        if comp.kind == CompKind::Gen {
-            let cursor = if boolean_reduction && self.unordered_reduction(comp, &frame, &iterable) {
+        let source = self.loop_source(&first.iter, f)?;
+        let frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        let cursor = match source {
+            LoopSource::SplitLines(text) => Cursor::SplitLines(text),
+            LoopSource::Iterable(iterable)
+                if matches!(reduce, Some(Any | All)) && self.unordered_reduction(comp, &frame, &iterable) =>
+            {
                 Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter()))
-            } else {
-                self.cursor(&iterable)?
-            };
-            return Ok(generator(frame, cursor));
+            }
+            LoopSource::Iterable(iterable) => self.cursor(&iterable)?,
+        };
+        if reduce.is_some()
+            && let Cursor::Simple(source) = &cursor
+            && let Some(answer) = super::native::comprehension(self, comp, reduce, source, &frame.closure)
+        {
+            return Ok(Generated::Answer(answer));
         }
+        let state = GenState { comp: comp.clone(), frame, stack: smallvec![cursor] };
+        Ok(Generated::Items(Self::make_iter(Iter::Gen(Box::new(state)))))
+    }
+
+    fn eval_comp(&mut self, comp: &Rc<Comp>, f: &mut Frame) -> R<Value> {
+        if comp.kind == CompKind::Gen {
+            let (Generated::Items(value) | Generated::Answer(value)) = self.generator(comp, f, None)?;
+            return Ok(value);
+        }
+        let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
+        let iterable = self.eval(&first.iter, f)?;
+        let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
+        frame.inlined = Some(comp.clone());
         if let [clause] = comp.fors.as_slice() {
             if comp.kind == CompKind::List
                 && let Some(values) = self
@@ -2543,6 +2588,12 @@ impl Interp {
                 return result;
             }
             let mut cursor = self.cursor(&iterable)?;
+            if comp.kind == CompKind::List
+                && let Cursor::Simple(source) = &cursor
+                && let Some(list) = super::native::comprehension(self, comp, None, source, &frame.closure)
+            {
+                return Ok(list);
+            }
             let capacity = if clause.ifs.is_empty() { cursor.capacity() } else { 0 };
             return self.materialize_comp(comp, &mut frame, capacity, |this, frame| {
                 this.comp_item(clause, &comp.elt, &mut cursor, frame)
@@ -3302,6 +3353,10 @@ impl Interp {
 
     fn float_binop(op: BinOp, left: &Value, right: &Value) -> R<Value> {
         use BinOp::{Add, Div, FloorDiv, Mod, Mul, Pow, Sub};
+        // The operator is wrong before an int is too large for it.
+        if !matches!(op, Add | Sub | Mul | Div | FloorDiv | Mod | Pow) {
+            return Err(Self::binop_type_error(binop_symbol(op), left, right));
+        }
         let lhs = as_float(left)?;
         let rhs = as_float(right)?;
         let value = match op {
@@ -3674,16 +3729,26 @@ impl Interp {
 
     fn seq_index(index: &Value, len: usize, what: &str) -> R<usize> {
         let Some(index) = int_like(index) else {
-            return Err(Self::type_error(format!(
-                "{what} indices must be integers or slices, not {}",
-                index.type_name()
-            )));
+            let given = index.type_name();
+            return Err(match (index, what) {
+                (Value::BigInt(_), "range object") => Self::exc(ExcKind::IndexError, "range object index out of range"),
+                (Value::BigInt(_), _) => Self::exc(ExcKind::IndexError, "cannot fit 'int' into an index-sized integer"),
+                (_, "string") => Self::type_error(format!("string indices must be integers, not '{given}'")),
+                (_, "range object") => {
+                    Self::type_error(format!("range indices must be integers or slices, not {given}"))
+                }
+                (_, "index") => Self::type_error(format!("byte indices must be integers or slices, not {given}")),
+                _ => Self::type_error(format!("{what} indices must be integers or slices, not {given}")),
+            });
         };
         usize::try_from(index.unsigned_abs())
             .ok()
             .and_then(|offset| if index < 0 { len.checked_sub(offset) } else { Some(offset) })
             .filter(|&pos| pos < len)
-            .ok_or_else(|| Self::exc(ExcKind::IndexError, format!("{what} index out of range")))
+            .ok_or_else(|| match what {
+                "index" => Self::exc(ExcKind::IndexError, "index out of range"),
+                _ => Self::exc(ExcKind::IndexError, format!("{what} index out of range")),
+            })
     }
 
     pub fn get_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
@@ -3736,7 +3801,7 @@ impl Interp {
 
     fn list_assignment_index(index: &Value, len: usize) -> R<usize> {
         Self::seq_index(index, len, "list").map_err(|error| match error {
-            Ex::Py(e) if e.kind == ExcKind::IndexError => {
+            Ex::Py(e) if e.kind == ExcKind::IndexError && !matches!(index, Value::BigInt(_)) => {
                 Self::exc(ExcKind::IndexError, "list assignment index out of range")
             }
             other => other,

@@ -635,10 +635,7 @@ fn int_arg(v: &Value) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Bool(b) => Ok(i64::from(*b)),
-        other => Err(Interp::exc(
-            ExcKind::TypeError,
-            format!("'{}' object cannot be interpreted as an integer", other.type_name()),
-        )),
+        other => Err(Interp::not_an_integer(other)),
     }
 }
 

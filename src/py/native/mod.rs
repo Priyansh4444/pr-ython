@@ -6,11 +6,12 @@
 mod analyze;
 mod emit;
 
-use super::ast::{BinOp, CmpOp, Expr, FuncDef, Module, Stmt};
-use super::interp::{Ex, Flow, Frame, Interp, MAX_DEPTH, R};
+use super::ast::{BinOp, CmpOp, Comp, Expr, FuncDef, Module, Stmt};
+use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
-use super::value::{ExcKind, Function, Value};
-use analyze::{Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
+use super::value::{ExcKind, Function, Value, range_len};
+pub use analyze::Builtin;
+use analyze::{Body, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
 use cranelift_codegen::ir::{AbiParam, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -32,7 +33,10 @@ const HOT_LOOP: u32 = 200;
 const LONG_LOOP: u32 = 2000;
 /// Calls interpreted before compiling a function.
 const HOT_CALLS: u32 = 50;
-/// `FuncDef::native_calls` of a function the native tier could not compile.
+/// Items a comprehension goes over in the interpreter before compiling, counting those ahead.
+/// That takes as long as compiling does.
+const HOT_ITEMS: u32 = 10_000;
+/// `FuncDef::native_calls` or `Comp::native_items` of what the native tier could not compile.
 const REJECTED: u32 = u32::MAX;
 
 pub const OPS: [BinOp; 13] = [
@@ -63,6 +67,7 @@ type ListSet = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
 type Seqs = extern "C" fn(*mut Ctx, *mut i64) -> i64;
 type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type NewNan = extern "C" fn(*mut Ctx, i64) -> i64;
+type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
 /// State shared between native code and its helpers.
@@ -84,13 +89,14 @@ pub struct Ctx {
     seqs: Seqs,
     hold: Hold,
     new_nan: NewNan,
+    pow: Pow,
     interp: *mut Interp,
     frame: *mut Frame,
     region: *const Region,
     error: Option<Ex>,
     promoted: bool,
     /// The region's sequences, held so their storage outlives every native access.
-    held: Vec<Value>,
+    held: SmallVec<[Value; 2]>,
     /// Native function frames unwound by an error, innermost first.
     frames: Vec<(Rc<str>, u32)>,
     /// The error is in a statement that spans several lines.
@@ -115,6 +121,7 @@ pub mod field {
     pub const SEQS: i32 = 104;
     pub const HOLD: i32 = 112;
     pub const NEW_NAN: i32 = 120;
+    pub const POW: i32 = 128;
 }
 
 const _: () = {
@@ -124,7 +131,7 @@ const _: () = {
     assert!(offset_of!(Ctx, call1) == 56 && offset_of!(Ctx, callout) == 64 && offset_of!(Ctx, fail) == 72);
     assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
     assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
-    assert!(offset_of!(Ctx, new_nan) == 120);
+    assert!(offset_of!(Ctx, new_nan) == 120 && offset_of!(Ctx, pow) == 128);
 };
 
 impl Ctx {
@@ -147,12 +154,13 @@ impl Ctx {
             seqs: h_seqs,
             hold: h_hold,
             new_nan: h_new_nan,
+            pow: h_pow,
             interp: std::ptr::from_mut(interp),
             frame,
             region,
             error: None,
             promoted: false,
-            held: Vec::new(),
+            held: SmallVec::new(),
             frames: Vec::new(),
             unclear: false,
         }
@@ -288,8 +296,10 @@ fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
     }
 }
 
-/// A compiled loop, specialized for the types its variables had on entry.
+/// A compiled loop or comprehension, specialized for the types its variables had on entry.
 pub struct Region {
+    /// The builtin that reduces a generator expression.
+    reduce: Option<Builtin>,
     vars: Vec<(Key, Ty)>,
     /// Sequences indexed natively, by variable.
     seqs: Vec<(Key, Seq)>,
@@ -301,6 +311,8 @@ pub struct Region {
     module_level: bool,
     guards: Vec<Guard>,
     code: Entry,
+    /// Times a comprehension could not finish.
+    failures: std::cell::Cell<u32>,
 }
 
 impl Region {
@@ -309,6 +321,7 @@ impl Region {
             (Shape::Any, Iteration::While | Iteration::Range(..)) => true,
             (Shape::Step(known), Iteration::Range(_, _, step)) => known == *step,
             (Shape::Items(ty), Iteration::List(items, _)) => analyze::list_fits(items, ty),
+            (Shape::Fixed(ty), Iteration::Tuple(items)) => items.iter().all(|v| Ty::of(v) == Some(ty)),
             _ => false,
         };
         root && self.seqs.iter().all(|(key, seq)| seq.fits(&read(globals, frame, *key)))
@@ -331,7 +344,7 @@ struct FnEntry {
 }
 
 enum Root<'a> {
-    Loop { stmt: &'a Stmt, scope: &'a Scope, order: Vec<Key>, shape: Shape },
+    Region { body: Body<'a>, scope: &'a Scope, order: Vec<Key>, shape: Shape },
     Func,
 }
 
@@ -423,9 +436,13 @@ impl Jit {
         let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut ctx.func)).collect();
         let b = FunctionBuilder::new(&mut ctx.func, builder);
         match root {
-            Root::Loop { stmt, scope, order, shape } => {
+            Root::Region { body, scope, order, shape } => {
                 let shared = emit::Shared { world, session, funcs, keep, base, target: module.target_config() };
-                emit::loop_region(b, shared, scope, (order.clone(), *shape), stmt)?;
+                let layout = (order.clone(), *shape);
+                match body {
+                    Body::Loop(stmt) => emit::loop_region(b, shared, scope, layout, stmt)?,
+                    Body::Comp(comp, which, _) => emit::comp_region(b, shared, scope, layout, (comp, *which))?,
+                }
             }
             Root::Func => {
                 let plan = session.plans.first().ok_or(Reject)?;
@@ -453,10 +470,10 @@ impl Jit {
         Ok(unsafe { std::mem::transmute::<*const u8, Entry>(code) })
     }
 
-    fn compile_loop(
+    fn compile_region(
         &mut self,
         interp: &Interp,
-        (stmt, frame): (&Stmt, &Frame),
+        (body, frame): (Body, &Frame),
         module_level: bool,
         shape: Shape,
     ) -> Res<Rc<Region>> {
@@ -465,10 +482,11 @@ impl Jit {
         let mut session = Session::default();
         let item = match shape {
             Shape::Items(ty) => Some(ty),
-            Shape::Any | Shape::Step(_) => None,
+            Shape::Any | Shape::Step(_) | Shape::Fixed(_) => None,
         };
+        let reduce = if let Body::Comp(_, which, _) = body { which } else { None };
         let mut scope = Scope { module_level, is_loop: true, item, ..Scope::default() };
-        session.solve(&world, Some((stmt, &mut scope)), &self.known)?;
+        session.solve(&world, Some((body, &mut scope)), &self.known)?;
         let mut order: Vec<Key> = scope.types.keys().copied().collect();
         order.sort_unstable();
         let vars = order.iter().map(|k| scope.types.get(k).map(|t| (*k, *t)).ok_or(Reject)).collect::<Res<Vec<_>>>()?;
@@ -477,8 +495,19 @@ impl Jit {
         let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
         seqs.sort_unstable_by_key(|(k, _)| *k);
         let slots = seqs.len().saturating_add(usize::from(item.is_some())).saturating_add(scope.loops.len());
-        let code = self.compile(&world, &session, &Root::Loop { stmt, scope: &scope, order, shape })?;
-        Ok(Rc::new(Region { vars, seqs, slots, shape, entry, module_level, guards, code }))
+        let code = self.compile(&world, &session, &Root::Region { body, scope: &scope, order, shape })?;
+        Ok(Rc::new(Region {
+            reduce,
+            vars,
+            seqs,
+            slots,
+            shape,
+            entry,
+            module_level,
+            guards,
+            code,
+            failures: std::cell::Cell::new(0),
+        }))
     }
 
     fn compile_function(&mut self, interp: &Interp, func: &Function, sig: Vec<Ty>) -> Res<Rc<FnEntry>> {
@@ -527,17 +556,18 @@ pub enum Iteration<'a> {
     Range(i64, i64, i64),
     /// A `for` over a list: the list and the index of the next item.
     List(&'a Rc<RefCell<Vec<Value>>>, usize),
+    /// All of a tuple.
+    Tuple(&'a Rc<[Value]>),
 }
 
 impl Iteration<'_> {
-    /// Whether at least 1000 iterations remain.
-    fn long(&self) -> bool {
+    /// The iterations that certainly remain.
+    fn len(&self) -> usize {
         match self {
-            Self::While => false,
-            Self::Range(cur, end, step) => {
-                (i128::from(*end).saturating_sub(i128::from(*cur))).checked_div(i128::from(*step)).unwrap_or(0) >= 1000
-            }
-            Self::List(items, at) => items.try_borrow().is_ok_and(|items| items.len().saturating_sub(*at) >= 1000),
+            Self::While => 0,
+            Self::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
+            Self::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
+            Self::Tuple(items) => items.len(),
         }
     }
 
@@ -550,6 +580,17 @@ impl Iteration<'_> {
                 let ty = items.try_borrow().ok()?.first().and_then(Ty::of)?;
                 analyze::list_fits(items, ty).then_some(Shape::Items(ty))
             }
+            Self::Tuple(items) => items.first().and_then(Ty::of).map(Shape::Fixed),
+        }
+    }
+
+    /// The type of the items of something other than a `while` loop, if it has one.
+    fn item(&self) -> Option<Ty> {
+        match self {
+            Self::While => None,
+            Self::Range(..) => Some(Ty::Int),
+            Self::List(items, _) => items.try_borrow().ok()?.first().and_then(Ty::of),
+            Self::Tuple(items) => items.first().and_then(Ty::of),
         }
     }
 
@@ -559,8 +600,119 @@ impl Iteration<'_> {
             Self::While => [0; 3],
             Self::Range(cur, end, step) => [*cur, *end, *step],
             Self::List(_, at) => [i64::try_from(*at).unwrap_or(i64::MAX), 0, 0],
+            Self::Tuple(items) => {
+                [items.as_ptr().expose_provenance(), items.len(), 0].map(|word| i64::try_from(word).unwrap_or(0))
+            }
         }
     }
+}
+
+/// Runs a region's code with `output` in [`Ctx::ret_bits`]. Returns its status, its variables as
+/// (value, bound) pairs, and its context.
+fn enter(
+    interp: &mut Interp,
+    region: &Rc<Region>,
+    frame: &mut Frame,
+    iteration: &Iteration,
+    output: i64,
+) -> (i64, SmallVec<[i64; 16]>, Ctx) {
+    let mut vars = SmallVec::new();
+    for (key, _) in &region.vars {
+        vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
+    }
+    vars.extend(iteration.state());
+    vars.resize(vars.len().saturating_add(region.slots.saturating_mul(3)), 0);
+    let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(region));
+    ctx.ret_bits = output;
+    ctx.held.resize(region.slots, Value::None);
+    if let (Iteration::List(items, _), Some(root)) = (iteration, ctx.held.get_mut(region.seqs.len())) {
+        *root = Value::List(Rc::clone(items));
+    }
+    // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
+    let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
+    (status, vars, ctx)
+}
+
+/// Runs a comprehension over `source` natively once it is hot: a list comprehension, or the
+/// generator expression that `reduce` consumes. `closure` is what it captures. `None` means the
+/// interpreter should run it. Nothing has happened then: the code has no effects, and what it
+/// cannot finish, errors included, is left to the interpreter.
+pub fn comprehension(
+    interp: &mut Interp,
+    comp: &Comp,
+    reduce: Option<Builtin>,
+    source: &Iter,
+    closure: &Rc<[Rc<RefCell<Value>>]>,
+) -> Option<Value> {
+    let heat = comp.native_items.get();
+    if heat == REJECTED {
+        return None;
+    }
+    let iteration = match source {
+        Iter::List(items, 0) => Iteration::List(items, 0),
+        Iter::Tuple(items, 0) => Iteration::Tuple(items),
+        Iter::Range(start, end, step) => Iteration::Range(*start, *end, *step),
+        _ => return None,
+    };
+    let len = iteration.len();
+    let items = u32::try_from(len).unwrap_or(u32::MAX);
+    let heat = heat.saturating_add(items).min(REJECTED.saturating_sub(1));
+    comp.native_items.set(heat);
+    if heat < HOT_ITEMS || items == 0 {
+        return None;
+    }
+    let jit = interp.native.as_ref()?;
+    let captured = closure.iter().map(|cell| cell.borrow().clone()).collect();
+    let mut frame = Frame { slots: captured, closure: closure.clone(), owner: None, inlined: None };
+    let key = addr(comp);
+    let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
+    let fits = |region: &Region, globals: &[Value], frame: &Frame| {
+        region.reduce == reduce && region.matches(globals, frame, &iteration)
+    };
+    let region = match regions.iter().find(|region| fits(region, &interp.globals, &frame)) {
+        Some(region) => region.clone(),
+        None if attempts >= 4 => return None,
+        None => {
+            let compiled = iteration.shape(attempts == 0).zip(iteration.item()).and_then(|(shape, item)| {
+                let mut jit = interp.native.take()?;
+                let body = Body::Comp(comp, reduce, item);
+                let compiled = jit.compile_region(interp, (body, &frame), true, shape).ok();
+                interp.native = Some(jit);
+                compiled
+            });
+            let entry = interp.native.as_mut()?.loops.entry(key).or_default();
+            entry.1 = entry.1.saturating_add(1);
+            entry.0.extend(compiled.clone());
+            if compiled.is_none() {
+                comp.native_items.set(if entry.0.is_empty() && entry.1 >= 2 { REJECTED } else { 0 });
+            }
+            compiled.filter(|region| fits(region, &interp.globals, &frame))?
+        }
+    };
+    let mut items: Vec<Value> = Vec::new();
+    if reduce.is_none() {
+        items.try_reserve_exact(len).ok()?;
+    }
+    let output = i64::try_from(items.as_mut_ptr().expose_provenance()).ok()?;
+    let (status, _, ctx) = enter(interp, &region, &mut frame, &iteration, output);
+    if status != 2 {
+        // Types can differ between the items of a list. Do not keep running into it.
+        if region.failures.replace(region.failures.get().saturating_add(1)) >= 2 {
+            comp.native_items.set(REJECTED);
+        }
+        return None;
+    }
+    if reduce.is_some() {
+        return Some(from_bits(ctx.ret_bits, untag(ctx.ret_tag)));
+    }
+    let count = usize::try_from(ctx.ret_bits).ok().filter(|count| *count <= len)?;
+    // SAFETY: the code wrote `count` whole values from the start of the buffer, which has room
+    // for one per source item.
+    unsafe { items.set_len(count) };
+    if count < len.checked_div(2)? {
+        items.shrink_to_fit();
+    }
+    Some(Value::list(items))
 }
 
 /// Runs the rest of a loop natively. `None` means the interpreter should continue.
@@ -577,7 +729,7 @@ pub fn run_loop(
     }
     let long = visit == Visit::Long;
     let module_level = interp.stack.len() == 1 && frame.slots.is_empty();
-    let long = long || iteration.long();
+    let long = long || iteration.len() >= 1000;
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
@@ -596,7 +748,7 @@ pub fn run_loop(
             // A loop seen with another step before gets a version that reads the step at run time.
             let shape = iteration.shape(attempts == 0)?;
             let mut jit = interp.native.take()?;
-            let compiled = jit.compile_loop(interp, (stmt, frame), module_level, shape).ok();
+            let compiled = jit.compile_region(interp, (Body::Loop(stmt), frame), module_level, shape).ok();
             let entry = jit.loops.entry(key).or_default();
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
@@ -604,20 +756,7 @@ pub fn run_loop(
             compiled.filter(|region| region.matches(&interp.globals, frame, iteration))?
         }
     };
-    let mut vars =
-        Vec::with_capacity(region.vars.len().saturating_add(region.seqs.len()).saturating_mul(2).saturating_add(3));
-    for (key, _) in &region.vars {
-        vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
-    }
-    vars.extend(iteration.state());
-    vars.resize(vars.len().saturating_add(region.slots.saturating_mul(3)), 0);
-    let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(&region));
-    ctx.held = vec![Value::None; region.slots];
-    if let (Iteration::List(items, _), Some(root)) = (iteration, ctx.held.get_mut(region.seqs.len())) {
-        *root = Value::List(Rc::clone(items));
-    }
-    // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
-    let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
+    let (status, vars, mut ctx) = enter(interp, &region, frame, iteration, 0);
     for (i, (key, ty)) in region.vars.iter().enumerate() {
         let bits = vars.get(i.saturating_mul(2)).copied().unwrap_or_default();
         if vars.get(i.saturating_mul(2).saturating_add(1)).is_some_and(|bound| *bound != 0) {
@@ -787,6 +926,11 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
 
 extern "C" fn h_new_nan(_: *mut Ctx, bits: i64) -> i64 {
     super::value::fresh_nan(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed()
+}
+
+extern "C" fn h_pow(_: *mut Ctx, base: i64, exponent: i64) -> i64 {
+    let [base, exponent] = [base, exponent].map(|bits| f64::from_bits(bits.cast_unsigned()));
+    base.powf(exponent).to_bits().cast_signed()
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {

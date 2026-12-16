@@ -231,8 +231,7 @@ fn index(value: &Value) -> R<i64> {
     match value {
         Value::Int(n) => Ok(*n),
         Value::Bool(b) => Ok(i64::from(*b)),
-        Value::Instance(_) => unsupported("__index__ on an instance"),
-        other => Err(Interp::type_error(format!("'{}' object cannot be interpreted as an integer", other.type_name()))),
+        other => Err(Interp::not_an_integer(other)),
     }
 }
 
