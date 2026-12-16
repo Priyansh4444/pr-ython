@@ -61,8 +61,8 @@ The card game simulation above takes 6.9 G cycles against 6.1 G in CPython
 its time creating generators over two or three items, each calling a small
 function, and the interpreter's setup for those outweighs the work. The second
 simulation had the same problem and is now slightly ahead, at 5.7 G against
-6.0 G. Comprehensions that build tuples or dictionaries from `zip` are slower
-than CPython's as well. Scripts handed to CPython pay for the hand-off on top of
+6.0 G. Comprehensions that build dictionaries are slower than CPython's as
+well. Scripts handed to CPython pay for the hand-off on top of
 CPython's own time.
 
 ## Compiled comprehensions
@@ -90,10 +90,24 @@ items. Other work ran on the machine, so small differences mean nothing:
 | `sum(1 for … if …)` | 46.7 | 23.8 | 1.3 |
 | Primes with a nested `all` | 111.3 | 56.0 | 7.2 |
 | List of strings | 138.1 | 87.8 | 89.3 |
-| List of pairs from `zip` | 93.4 | 110.6 | 111.5 |
-| Dictionary from `zip` | 67.8 | 206.9 | 166.8 |
 
-The last two do not compile and lose to CPython.
+Comprehensions that build tuples or dictionaries do not compile. `zip`,
+`enumerate` and `.items()` now hand their items straight to the names that
+unpack them, without a tuple in between, and dictionaries keep the table
+entries of consecutive integers next to each other. For 12 runs over 300,000
+items, in millions of user-mode cycles on an efficiency core:
+
+| Comprehension | CPython 3.15.3 | Before | After |
+| --- | ---: | ---: | ---: |
+| List of pairs from `zip` | 667 | 1,001 | 632 |
+| Dictionary from `zip` | 520 | 2,197 | 810 |
+
+Dictionaries still lose to CPython.
+
+Short loop and function bodies without loops or calls of their own now wait
+until compiling them can pay off, after 3,000 to 12,000 runs. A loop of 2,000
+iterations takes about half the cycles it did. The price is paid by small
+functions called 8,000 to 16,000 times, which take 20 to 30% more.
 
 ## Standard streams
 
