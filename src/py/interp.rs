@@ -1841,6 +1841,9 @@ impl Interp {
                 .zip(items.iter().cloned())
                 .try_for_each(|(target, item)| self.assign(target, item, f));
         }
+        if not_iterable(value) {
+            return Err(Self::type_error(format!("cannot unpack non-iterable {} object", value.type_name())));
+        }
         let mut items = self.collect_values(value)?;
         let Some(star) = star else {
             if items.len() != targets.len() {
@@ -4122,6 +4125,29 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         }),
         Value::Set(s) => set_order_checked(&s.borrow()).is_none(),
         Value::FrozenSet(s) => set_order_checked(s).is_none(),
+        _ => false,
+    }
+}
+
+/// Whether `value` certainly has no iterator.
+fn not_iterable(value: &Value) -> bool {
+    match value {
+        Value::None
+        | Value::Ellipsis
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Func(_)
+        | Value::Builtin(_)
+        | Value::Method(_)
+        | Value::Bound(_)
+        | Value::Module(_)
+        | Value::Type(_)
+        | Value::ExcType(_)
+        | Value::Exc(_)
+        | Value::Class(_) => true,
+        Value::Instance(_) => !["__iter__", "__getitem__"].iter().any(|name| super::classes::has_special(value, name)),
         _ => false,
     }
 }
