@@ -376,6 +376,15 @@ impl Cursor {
         interp.assign(target, item, frame).map(|()| true)
     }
 
+    /// The iterator, if nothing else can advance it.
+    fn private(&mut self) -> Option<&mut Iter> {
+        match self {
+            Self::Simple(iter) => Some(iter),
+            Self::Shared(Value::Iter(iter)) => Rc::get_mut(iter).map(RefCell::get_mut),
+            Self::Shared(_) | Self::SplitLines(_) => None,
+        }
+    }
+
     /// A hint for unfiltered comprehensions.
     fn capacity(&self) -> usize {
         match self {
@@ -1227,7 +1236,7 @@ impl Interp {
                     LoopSource::SplitLines(text) => self.line_loop(stmt.line, target, &text, blocks, f),
                     LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
-                    LoopSource::Iterable(value) => self.for_stmt(stmt, target, &value, blocks, f),
+                    LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
                 };
             }
             StmtKind::Break => return Ok(Flow::Break),
@@ -1308,7 +1317,7 @@ impl Interp {
         let mut count = 0;
         loop {
             if let Some(visit) = super::native::Visit::after(count)
-                && let Some(result) = super::native::run_loop(self, stmt, f, &super::native::Iteration::While, visit)
+                && let Some(result) = super::native::run_loop(self, stmt, f, None, visit)
             {
                 return result;
             }
@@ -1337,7 +1346,7 @@ impl Interp {
         while range_active(cur, end, step) {
             if let Some(visit) = super::native::Visit::after(count)
                 && let Some(result) =
-                    super::native::run_loop(self, stmt, f, &super::native::Iteration::Range(cur, end, step), visit)
+                    super::native::run_loop(self, stmt, f, Some(&mut Iter::Range(cur, end, step)), visit)
             {
                 return result;
             }
@@ -1403,11 +1412,14 @@ impl Interp {
     ) -> R<Flow> {
         let (mut at, mut count) = (0, 0);
         loop {
-            if let Some(visit) = super::native::Visit::after(count)
-                && let Some(result) =
-                    super::native::run_loop(self, stmt, f, &super::native::Iteration::List(items, at), visit)
-            {
-                return result;
+            if let Some(visit) = super::native::Visit::after(count) {
+                let mut iter = Iter::List(items.clone(), at);
+                if let Some(result) = super::native::run_loop(self, stmt, f, Some(&mut iter), visit) {
+                    return result;
+                }
+                if let Iter::List(_, next) = iter {
+                    at = next;
+                }
             }
             count = count.saturating_add(1);
             let Some(item) = items.borrow().get(at).cloned() else { break };
@@ -1427,13 +1439,21 @@ impl Interp {
         &mut self,
         stmt: &Stmt,
         target: &Expr,
-        iterable: &Value,
+        iterable: Value,
         (body, orelse): (&[Stmt], &[Stmt]),
         f: &mut Frame,
     ) -> R<Flow> {
-        feedback!("for {}", shape!(iterable));
+        feedback!("for {}", shape!(&iterable));
         let mut it = self.cursor(iterable)?;
+        let mut count = 0;
         loop {
+            if let Some(visit) = super::native::Visit::after(count)
+                && let Some(iter) = it.private()
+                && let Some(result) = super::native::run_loop(self, stmt, f, Some(iter), visit)
+            {
+                return result;
+            }
+            count = count.saturating_add(1);
             self.set_line(stmt.line);
             if !it.bind(self, target, f)? {
                 break;
@@ -2687,17 +2707,17 @@ impl Interp {
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let source = self.loop_source(&first.iter, f)?;
         let frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
-        let cursor = match source {
+        let mut cursor = match source {
             LoopSource::SplitLines(text) => Cursor::SplitLines(text),
             LoopSource::Iterable(iterable)
                 if matches!(reduce, Some(Any | All)) && self.unordered_reduction(comp, &frame, &iterable) =>
             {
                 Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter()))
             }
-            LoopSource::Iterable(iterable) => self.cursor(&iterable)?,
+            LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
         if reduce.is_some()
-            && let Cursor::Simple(source) = &cursor
+            && let Some(source) = cursor.private()
             && let Some(answer) = super::native::comprehension(self, comp, reduce, source, &frame.closure)
         {
             return Ok(Generated::Answer(answer));
@@ -2723,22 +2743,21 @@ impl Interp {
             {
                 return Ok(Value::list(values));
             }
-            if let Some(result) = self.enumerated_comp(comp, clause, &iterable, &mut frame) {
-                return result;
-            }
-            let mut cursor = self.cursor(&iterable)?;
-            if comp.kind == CompKind::List
-                && let Cursor::Simple(source) = &cursor
-                && let Some(list) = super::native::comprehension(self, comp, None, source, &frame.closure)
+            let mut cursor = self.cursor(iterable)?;
+            if let Some(source) = cursor.private()
+                && let Some(made) = super::native::comprehension(self, comp, None, source, &frame.closure)
             {
-                return Ok(list);
+                return Ok(made);
+            }
+            if let Some(result) = self.enumerated_comp(comp, clause, &mut cursor, &mut frame) {
+                return result;
             }
             let capacity = if clause.ifs.is_empty() { cursor.capacity() } else { 0 };
             return self.materialize_comp(comp, &mut frame, capacity, |this, frame| {
                 this.comp_item(clause, &comp.elt, &mut cursor, frame)
             });
         }
-        let mut stack = smallvec![self.cursor(&iterable)?];
+        let mut stack = smallvec![self.cursor(iterable)?];
         self.materialize_comp(comp, &mut frame, 0, |this, frame| this.nested_comp_item(comp, frame, &mut stack))
     }
 
@@ -2746,17 +2765,12 @@ impl Interp {
         &mut self,
         comp: &Comp,
         clause: &CompFor,
-        iterable: &Value,
+        cursor: &mut Cursor,
         frame: &mut Frame,
     ) -> Option<R<Value>> {
         let (Expr::Tuple(targets) | Expr::List(targets)) = &clause.target else { return None };
         let [Expr::Name(index), Expr::Name(item)] = targets.as_slice() else { return None };
-        let Value::Iter(iter) = iterable else { return None };
-        if Rc::strong_count(iter) != 1 {
-            return None;
-        }
-        let state = iter.try_borrow().ok()?;
-        let Iter::Enumerate(inner, start) = &*state else { return None };
+        let Iter::Enumerate(inner, start) = cursor.private()? else { return None };
         let mut current = Some(*start);
         Some(self.materialize_comp(comp, frame, 0, |this, frame| {
             while let Some(next) = this.next(inner)? {
@@ -3004,7 +3018,7 @@ impl Interp {
                 return self.eval(&comp.elt, frame).map(Some);
             };
             let iterable = self.eval(&next.iter, frame)?;
-            stack.push(self.cursor(&iterable)?);
+            stack.push(self.cursor(iterable)?);
         }
         Ok(None)
     }
@@ -3021,9 +3035,14 @@ impl Interp {
         })
     }
 
-    fn cursor(&mut self, value: &Value) -> R<Cursor> {
-        Self::simple_iter(value)
-            .map_or_else(|| self.iter_value(value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
+    /// Where a loop over `value` starts. It is the only one to refer to a new iterator, whose
+    /// reference the caller gives up.
+    fn cursor(&mut self, value: Value) -> R<Cursor> {
+        if matches!(value, Value::Iter(_)) {
+            return Ok(Cursor::Shared(value));
+        }
+        Self::simple_iter(&value)
+            .map_or_else(|| self.iter_value(&value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
     }
 
     pub(super) fn item_stream<'a>(&mut self, value: &'a Value) -> R<ItemStream<'a>> {
@@ -3035,7 +3054,7 @@ impl Interp {
         {
             return Ok(ItemStream(ItemSource::Generator(iter)));
         }
-        self.cursor(value).map(|cursor| ItemStream(ItemSource::Cursor(cursor)))
+        self.cursor(value.clone()).map(|cursor| ItemStream(ItemSource::Cursor(cursor)))
     }
 
     pub fn make_iter(iter: Iter) -> Value {

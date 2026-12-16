@@ -6,12 +6,12 @@
 mod analyze;
 mod emit;
 
-use super::ast::{BinOp, CmpOp, Comp, Expr, FuncDef, Module, Stmt, StmtKind};
+use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
-use super::value::{ExcKind, Function, Value, range_len};
+use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Value, range_len};
 pub use analyze::Builtin;
-use analyze::{Body, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
+use analyze::{Body, FIELDS, Guard, Key, Known, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{self, AbiParam, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -81,6 +81,8 @@ type Seqs = extern "C" fn(*mut Ctx, *mut i64) -> i64;
 type Hold = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type NewNan = extern "C" fn(*mut Ctx, i64) -> i64;
 type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
+type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
+type Emit = extern "C" fn(*mut Ctx) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
 /// State shared between native code and its helpers.
@@ -103,6 +105,11 @@ pub struct Ctx {
     hold: Hold,
     new_nan: NewNan,
     pow: Pow,
+    keep: Keep,
+    emit: Emit,
+    /// The parts of the item `emit` takes, each a tag and a word.
+    fields: [[i64; 2]; FIELDS],
+    made: Made,
     interp: *mut Interp,
     frame: *mut Frame,
     region: *const Region,
@@ -135,6 +142,9 @@ pub mod field {
     pub const HOLD: i32 = 112;
     pub const NEW_NAN: i32 = 120;
     pub const POW: i32 = 128;
+    pub const KEEP: i32 = 136;
+    pub const EMIT: i32 = 144;
+    pub const FIELDS: i32 = 152;
 }
 
 const _: () = {
@@ -145,7 +155,48 @@ const _: () = {
     assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
     assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
     assert!(offset_of!(Ctx, new_nan) == 120 && offset_of!(Ctx, pow) == 128);
+    assert!(offset_of!(Ctx, keep) == 136 && offset_of!(Ctx, emit) == 144 && offset_of!(Ctx, fields) == 152);
 };
+
+/// The result of a comprehension as it grows.
+enum Made {
+    Nothing,
+    Items(Vec<Value>),
+    /// Tuples of so many parts.
+    Tuples(Vec<Value>, usize),
+    Set(KeySet),
+    Dict(Map),
+}
+
+impl Made {
+    /// The empty result of `comp`, with room for `len` items if none are left out.
+    fn new(comp: &Comp, len: usize) -> Self {
+        let filtered = comp.fors.iter().any(|clause| !clause.ifs.is_empty());
+        let len = if filtered { 0 } else { len.min(1 << 20) };
+        match (comp.kind, &comp.elt) {
+            (CompKind::List, Expr::Tuple(parts)) => Self::Tuples(Vec::with_capacity(len), parts.len()),
+            (CompKind::List, _) => Self::Items(Vec::with_capacity(len)),
+            (CompKind::Set, _) => Self::Set(KeySet::default()),
+            (CompKind::Dict, _) => Self::Dict(Map::with_capacity_and_hasher(len, super::value::KeyState::default())),
+            (CompKind::Gen, _) => Self::Nothing,
+        }
+    }
+
+    fn finish(self) -> Option<Value> {
+        match self {
+            Self::Nothing => None,
+            Self::Items(items) | Self::Tuples(items, _) => Some(Value::list(items)),
+            Self::Set(set) => Some(Value::set(set)),
+            Self::Dict(mut map) => {
+                // Most keys came up more than once.
+                if map.len() < map.capacity() >> 2 {
+                    map.shrink_to_fit();
+                }
+                Some(Value::dict(map))
+            }
+        }
+    }
+}
 
 impl Ctx {
     fn new(interp: &mut Interp, frame: *mut Frame, region: *const Region) -> Self {
@@ -168,6 +219,10 @@ impl Ctx {
             hold: h_hold,
             new_nan: h_new_nan,
             pow: h_pow,
+            keep: h_keep,
+            emit: h_emit,
+            fields: [[0; 2]; FIELDS],
+            made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
             frame,
             region,
@@ -219,10 +274,26 @@ impl Ctx {
 /// variants apart, and a `bool`, `int` or `float` payload at offset 8. Compiled code reads and
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
+    use super::super::value::{Key, KeyState, Map, Value};
+
     pub const SIZE: i64 = 24;
-    pub const BOOL_AT: i32 = 8;
-    pub const NUMBER_AT: i32 = 8;
+    pub const PAYLOAD: i32 = 8;
     pub const TAGS: [i64; 3] = [3, 4, 2];
+    /// A tuple's payload is the address of its reference counts, which its items follow, and
+    /// then the number of items.
+    pub const TUPLE: i64 = 8;
+    pub const COUNTS: i32 = 16;
+
+    /// The size of a dict's entries, and where in them the key and the value are.
+    pub fn dict() -> Option<[i32; 3]> {
+        let mut map = Map::with_capacity_and_hasher(2, KeyState::default());
+        map.extend([Value::Int(0), Value::Int(1)].map(|key| (Key(key), Value::None)));
+        let start = std::ptr::from_ref(map.as_slice()).cast::<u8>().addr();
+        let ((first, value), (second, _)) = (map.get_index(0)?, map.get_index(1)?);
+        let [size, key, value] = [(&second.0, std::ptr::from_ref(&first.0).addr()), (&first.0, start), (value, start)]
+            .map(|(to, from)| std::ptr::from_ref(to).addr().checked_sub(from).and_then(|n| i32::try_from(n).ok()));
+        Some([size?, key?, value?])
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 24);
@@ -247,12 +318,20 @@ pub fn layout_ok() -> bool {
         // SAFETY: as above; bytes 8..16 are the payload of an `Int` or `Float`.
         unsafe { std::ptr::from_ref(v).cast::<u8>().add(8).cast::<[u8; 8]>().read() }
     };
+    let items: Rc<[Value]> = Rc::new([Value::None, Value::Int(1)]);
+    let tuple = Value::Tuple(Rc::clone(&items));
+    // SAFETY: as above; the payload of a `Tuple` is the address and the length of its `Rc`.
+    let words = unsafe { std::ptr::from_ref(&tuple).cast::<u8>().add(8).cast::<[[u8; 8]; 2]>().read() };
+    let [counts, len] = words.map(usize::from_ne_bytes);
     // SAFETY: as above; byte 8 is the payload of a `Bool`.
     let flag_byte = unsafe { std::ptr::from_ref(&flag).cast::<u8>().add(8).read() };
     [tag(&int), tag(&float), tag(&flag)] == layout::TAGS
         && i64::from_ne_bytes(word(&int)) == -0x1234_5678_9abc_def0
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
         && flag_byte == 1
+        && tag(&tuple) == layout::TUPLE
+        && len == items.len()
+        && items.as_ptr().addr().checked_sub(counts) == usize::try_from(layout::COUNTS).ok()
 }
 
 pub const fn tag(ty: Ty) -> i64 {
@@ -262,6 +341,9 @@ pub const fn tag(ty: Ty) -> i64 {
         Ty::Bool => 2,
     }
 }
+
+/// The tag of a part of an item that is the address of a value.
+pub const KEPT: i64 = 3;
 
 const fn untag(tag: i64) -> Option<Ty> {
     match tag {
@@ -316,10 +398,13 @@ pub struct Region {
     vars: Vec<(Key, Ty)>,
     /// Sequences indexed natively, by variable.
     seqs: Vec<(Key, Seq)>,
-    /// Sequence slots: the named sequences, then the list a `for` root iterates over, then
-    /// one per nested list loop. Each holds (cell, data, length) after the range state.
+    /// Sequence slots: the named sequences, then those the root goes over, then one for each that
+    /// a nested loop does. Each holds (cell, data, length) after the variables; then comes the
+    /// root's state.
     slots: usize,
     shape: Shape,
+    /// A comprehension whose items go to [`h_emit`].
+    emits: bool,
     entry: Vec<Option<Ty>>,
     module_level: bool,
     guards: Vec<Guard>,
@@ -329,15 +414,14 @@ pub struct Region {
 }
 
 impl Region {
-    fn matches(&self, globals: &[Value], frame: &Frame, iteration: &Iteration) -> bool {
-        let root = match (self.shape, iteration) {
-            (Shape::Any, Iteration::While | Iteration::Range(..)) => true,
-            (Shape::Step(known), Iteration::Range(_, _, step)) => known == *step,
-            (Shape::Items(ty), Iteration::List(items, _)) => analyze::list_fits(items, ty),
-            (Shape::Fixed(ty), Iteration::Tuple(items)) => items.iter().all(|v| Ty::of(v) == Some(ty)),
-            _ => false,
-        };
-        root && self.seqs.iter().all(|(key, seq)| seq.fits(&read(globals, frame, *key)))
+    /// Where the root's state begins, after the variables and the slots.
+    const fn state_at(&self) -> usize {
+        self.vars.len().saturating_mul(2).saturating_add(self.slots.saturating_mul(3))
+    }
+
+    fn matches(&self, globals: &[Value], frame: &Frame, shape: &Shape) -> bool {
+        self.shape.covers(shape)
+            && self.seqs.iter().all(|(key, seq)| seq.fits(&read(globals, frame, *key)))
             && self.vars.iter().zip(&self.entry).all(|((key, _), entry)| {
                 let value = read(globals, frame, *key);
                 if matches!(value, Value::Undef) {
@@ -357,7 +441,7 @@ struct FnEntry {
 }
 
 enum Root<'a> {
-    Region { body: Body<'a>, scope: &'a Scope, order: Vec<Key>, shape: Shape },
+    Region { body: Body<'a>, scope: &'a Scope, order: Vec<Key> },
     Func,
 }
 
@@ -456,12 +540,11 @@ impl Jit {
         let funcs: Vec<_> = ids.iter().map(|id| module.declare_func_in_func(*id, &mut body)).collect();
         let b = FunctionBuilder::new(&mut body, builder);
         match root {
-            Root::Region { body, scope, order, shape } => {
+            Root::Region { body, scope, order } => {
                 let shared = emit::Shared { world, session, funcs, keep, base, target: module.target_config() };
-                let layout = (order.clone(), *shape);
                 match body {
-                    Body::Loop(stmt) => emit::loop_region(b, shared, scope, layout, stmt)?,
-                    Body::Comp(comp, which, _) => emit::comp_region(b, shared, scope, layout, (comp, *which))?,
+                    Body::Loop(stmt) => emit::loop_region(b, shared, scope, order.clone(), stmt)?,
+                    Body::Comp(comp, which) => emit::comp_region(b, shared, scope, order.clone(), (comp, *which))?,
                 }
             }
             Root::Func => {
@@ -502,12 +585,8 @@ impl Jit {
         let consts = self.consts.clone();
         let world = World { interp, consts: &consts, slots: &frame.slots };
         let mut session = Session::default();
-        let item = match shape {
-            Shape::Items(ty) => Some(ty),
-            Shape::Any | Shape::Step(_) | Shape::Fixed(_) => None,
-        };
-        let reduce = if let Body::Comp(_, which, _) = body { which } else { None };
-        let mut scope = Scope { module_level, is_loop: true, item, ..Scope::default() };
+        let reduce = if let Body::Comp(_, which) = body { which } else { None };
+        let mut scope = Scope { module_level, is_loop: true, shape, ..Scope::default() };
         session.solve(&world, Some((body, &mut scope)), &self.known)?;
         let mut order: Vec<Key> = scope.types.keys().copied().collect();
         order.sort_unstable();
@@ -516,14 +595,15 @@ impl Jit {
         let guards = session.guards.iter().cloned().collect();
         let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
         seqs.sort_unstable_by_key(|(k, _)| *k);
-        let slots = seqs.len().saturating_add(usize::from(item.is_some())).saturating_add(scope.loops.len());
-        let code = self.compile(&world, &session, &Root::Region { body, scope: &scope, order, shape })?;
+        let slots = seqs.len().saturating_add(scope.shape.slots()).saturating_add(scope.loops.len());
+        let code = self.compile(&world, &session, &Root::Region { body, scope: &scope, order })?;
         Ok(Rc::new(Region {
             reduce,
             vars,
             seqs,
             slots,
-            shape,
+            shape: scope.shape,
+            emits: scope.emits,
             entry,
             module_level,
             guards,
@@ -571,94 +651,112 @@ impl Visit {
     }
 }
 
-/// Where a loop the interpreter offers stands.
-pub enum Iteration<'a> {
-    While,
-    /// A `for` over a range: the next value, the end and the step.
-    Range(i64, i64, i64),
-    /// A `for` over a list: the list and the index of the next item.
-    List(&'a Rc<RefCell<Vec<Value>>>, usize),
-    /// All of a tuple.
-    Tuple(&'a Rc<[Value]>),
+fn word(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-impl Iteration<'_> {
-    /// The iterations that certainly remain.
-    fn len(&self) -> usize {
-        match self {
-            Self::While => 0,
-            Self::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
-            Self::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
-            Self::Tuple(items) => items.len(),
-        }
-    }
-
-    /// The root's compiled shape: a range keeps its step only on the first attempt.
-    fn shape(&self, first: bool) -> Option<Shape> {
-        match self {
-            Self::While => Some(Shape::Any),
-            Self::Range(_, _, step) => Some(if first { Shape::Step(*step) } else { Shape::Any }),
-            Self::List(items, _) => {
-                let ty = items.try_borrow().ok()?.first().and_then(Ty::of)?;
-                analyze::list_fits(items, ty).then_some(Shape::Items(ty))
-            }
-            Self::Tuple(items) => items.first().and_then(Ty::of).map(Shape::Fixed),
-        }
-    }
-
-    /// The type of the items of something other than a `while` loop, if it has one.
-    fn item(&self) -> Option<Ty> {
-        match self {
-            Self::While => None,
-            Self::Range(..) => Some(Ty::Int),
-            Self::List(items, _) => items.try_borrow().ok()?.first().and_then(Ty::of),
-            Self::Tuple(items) => items.first().and_then(Ty::of),
-        }
-    }
-
-    /// The root's state as stored after the variable pairs.
-    fn state(&self) -> [i64; 3] {
-        match self {
-            Self::While => [0; 3],
-            Self::Range(cur, end, step) => [*cur, *end, *step],
-            Self::List(_, at) => [i64::try_from(*at).unwrap_or(i64::MAX), 0, 0],
-            Self::Tuple(items) => {
-                [items.as_ptr().expose_provenance(), items.len(), 0].map(|word| i64::try_from(word).unwrap_or(0))
-            }
-        }
+/// How many items `iter` has left, or 0 if native code does not go over such iterators.
+fn remaining(iter: &Iter) -> usize {
+    let inner = |iter: &Value| match iter {
+        Value::Iter(iter) => iter.try_borrow().map_or(0, |iter| remaining(&iter)),
+        _ => 0,
+    };
+    match iter {
+        Iter::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
+        Iter::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
+        Iter::Tuple(items, at) => items.len().saturating_sub(*at),
+        Iter::Dict(_, at, len, _) => len.saturating_sub(*at),
+        Iter::Enumerate(iter, _) => inner(iter),
+        Iter::Zip(iters, _) => iters.iter().map(inner).min().unwrap_or(0),
+        _ => 0,
     }
 }
 
-/// Runs a region's code with `output` in [`Ctx::ret_bits`]. Returns its status, its variables as
-/// (value, bound) pairs, and its context.
+/// Appends the words that say where `iter` stands, and what it goes over, both in the order of
+/// the parts of its [`Shape`].
+fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Value; 2]>) {
+    let mut inner = |iter: &Value, state: &mut SmallVec<[i64; 16]>| {
+        if let Value::Iter(iter) = iter {
+            place(&iter.borrow(), state, held);
+        }
+    };
+    match iter {
+        Iter::Range(cur, end, step) => state.extend([*cur, *end, *step]),
+        Iter::List(items, at) => {
+            state.push(word(*at));
+            held.push(Value::List(Rc::clone(items)));
+        }
+        Iter::Tuple(items, at) => {
+            state.push(word(*at));
+            held.push(Value::Tuple(Rc::clone(items)));
+        }
+        Iter::Dict(dict, at, len, _) => {
+            state.extend([word(*at), word(*len)]);
+            held.push(Value::Dict(Rc::clone(dict)));
+        }
+        Iter::Enumerate(iter, count) => {
+            state.push(*count);
+            inner(iter, state);
+        }
+        Iter::Zip(iters, _) => iters.iter().for_each(|iter| inner(iter, state)),
+        _ => {}
+    }
+}
+
+/// Moves `iter` to where native code left it, which wrote the same words as [`place`].
+fn resume(iter: &mut Iter, state: &mut dyn Iterator<Item = i64>) {
+    let mut next = || state.next().unwrap_or(i64::MAX);
+    let index = |word| usize::try_from(word).unwrap_or(usize::MAX);
+    match iter {
+        Iter::Range(cur, ..) => (*cur, _, _) = (next(), next(), next()),
+        Iter::List(_, at) | Iter::Tuple(_, at) => *at = index(next()),
+        Iter::Dict(_, at, ..) => (*at, _) = (index(next()), next()),
+        Iter::Enumerate(Value::Iter(iter), count) => {
+            *count = next();
+            resume(&mut iter.borrow_mut(), state);
+        }
+        Iter::Zip(iters, _) => {
+            for iter in iters {
+                if let Value::Iter(iter) = iter {
+                    resume(&mut iter.borrow_mut(), state);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs a region's code with `output` in [`Ctx::ret_bits`], from where `iter` stands. Returns its
+/// status, its variables as (value, bound) pairs with the slots and the state after them, and its
+/// context.
 fn enter(
     interp: &mut Interp,
     region: &Rc<Region>,
     frame: &mut Frame,
-    iteration: &Iteration,
-    output: i64,
+    iter: Option<&Iter>,
+    (output, made): (i64, Made),
 ) -> (i64, SmallVec<[i64; 16]>, Ctx) {
     let mut vars = SmallVec::new();
     for (key, _) in &region.vars {
         vars.extend(<[i64; 2]>::from(to_bits(&read(&interp.globals, frame, *key))));
     }
-    vars.extend(iteration.state());
-    vars.resize(vars.len().saturating_add(region.slots.saturating_mul(3)), 0);
+    vars.resize(region.state_at(), 0);
     let mut ctx = Ctx::new(interp, std::ptr::from_mut(frame), Rc::as_ptr(region));
-    ctx.ret_bits = output;
-    ctx.held.resize(region.slots, Value::None);
-    if let (Iteration::List(items, _), Some(root)) = (iteration, ctx.held.get_mut(region.seqs.len())) {
-        *root = Value::List(Rc::clone(items));
+    (ctx.ret_bits, ctx.made) = (output, made);
+    ctx.held.resize(region.seqs.len(), Value::None);
+    if let Some(iter) = iter {
+        place(iter, &mut vars, &mut ctx.held);
     }
+    ctx.held.resize(region.slots, Value::None);
     // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
     let status = unsafe { (region.code)(&raw mut ctx, vars.as_mut_ptr()) };
     (status, vars, ctx)
 }
 
-/// Runs a comprehension over `source` natively once it is hot: a list comprehension, or the
-/// generator expression that `reduce` consumes. `closure` is what it captures. `None` means the
-/// interpreter should run it. Nothing has happened then: the code has no effects, and what it
-/// cannot finish, errors included, is left to the interpreter.
+/// Runs a comprehension over `source` natively once it is hot: a list, set or dict comprehension,
+/// or the generator expression that `reduce` consumes. `closure` is what it captures. `None`
+/// means the interpreter should run it. Nothing has happened then: the code has no effects, and
+/// what it cannot finish, errors included, is left to the interpreter.
 pub fn comprehension(
     interp: &mut Interp,
     comp: &Comp,
@@ -670,13 +768,7 @@ pub fn comprehension(
     if heat == REJECTED {
         return None;
     }
-    let iteration = match source {
-        Iter::List(items, 0) => Iteration::List(items, 0),
-        Iter::Tuple(items, 0) => Iteration::Tuple(items),
-        Iter::Range(start, end, step) => Iteration::Range(*start, *end, *step),
-        _ => return None,
-    };
-    let len = iteration.len();
+    let len = remaining(source);
     let items = u32::try_from(len).unwrap_or(u32::MAX);
     let heat = heat.saturating_add(items).min(REJECTED.saturating_sub(1));
     comp.native_items.set(heat);
@@ -684,21 +776,23 @@ pub fn comprehension(
     if heat < if jit.eager { 1000 } else { HOT_ITEMS } || items == 0 {
         return None;
     }
+    let target = &comp.fors.first()?.target;
     let captured = closure.iter().map(|cell| cell.borrow().clone()).collect();
     let mut frame = Frame { slots: captured, closure: closure.clone(), owner: None, inlined: None };
     let key = addr(comp);
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
+    // The interpreter has to find out that a zip is uneven.
+    let shape = Shape::of(source, target, true).filter(|shape| !matches!(shape, Shape::Zip(_, true)));
     let fits = |region: &Region, globals: &[Value], frame: &Frame| {
-        region.reduce == reduce && region.matches(globals, frame, &iteration)
+        region.reduce == reduce && shape.as_ref().is_some_and(|shape| region.matches(globals, frame, shape))
     };
     let region = match regions.iter().find(|region| fits(region, &interp.globals, &frame)) {
         Some(region) => region.clone(),
         None if attempts >= 4 => return None,
         None => {
-            let compiled = iteration.shape(attempts == 0).zip(iteration.item()).and_then(|(shape, item)| {
+            let compiled = shape.as_ref().and_then(|_| Shape::of(source, target, attempts == 0)).and_then(|shape| {
                 let mut jit = interp.native.take()?;
-                let body = Body::Comp(comp, reduce, item);
-                let compiled = jit.compile_region(interp, (body, &frame), true, shape).ok();
+                let compiled = jit.compile_region(interp, (Body::Comp(comp, reduce), &frame), true, shape).ok();
                 interp.native = Some(jit);
                 compiled
             });
@@ -712,11 +806,14 @@ pub fn comprehension(
         }
     };
     let mut items: Vec<Value> = Vec::new();
-    if reduce.is_none() {
+    let mut made = Made::Nothing;
+    if region.emits {
+        made = Made::new(comp, len);
+    } else if reduce.is_none() {
         items.try_reserve_exact(len).ok()?;
     }
     let output = i64::try_from(items.as_mut_ptr().expose_provenance()).ok()?;
-    let (status, _, ctx) = enter(interp, &region, &mut frame, &iteration, output);
+    let (status, _, ctx) = enter(interp, &region, &mut frame, Some(source), (output, made));
     if status != 2 {
         // Types can differ between the items of a list. Do not keep running into it.
         if region.failures.replace(region.failures.get().saturating_add(1)) >= 2 {
@@ -726,6 +823,9 @@ pub fn comprehension(
     }
     if reduce.is_some() {
         return Some(from_bits(ctx.ret_bits, untag(ctx.ret_tag)));
+    }
+    if region.emits {
+        return ctx.made.finish();
     }
     let count = usize::try_from(ctx.ret_bits).ok().filter(|count| *count <= len)?;
     // SAFETY: the code wrote `count` whole values from the start of the buffer, which has room
@@ -738,12 +838,9 @@ pub fn comprehension(
 }
 
 /// Whether to compile a loop at a hot visit, given its count in `Jit::visits`.
-fn worthwhile(stmt: &Stmt, iteration: &Iteration, visit: Visit, eager: bool, visits: &mut u32) -> bool {
+fn worthwhile(stmt: &Stmt, iter: Option<&Iter>, visit: Visit, eager: bool, visits: &mut u32) -> bool {
     // Only running a `while` loop tells.
-    let left = match iteration {
-        Iteration::While => None,
-        _ => Some(u32::try_from(iteration.len()).unwrap_or(u32::MAX)),
-    };
+    let left = iter.map(|iter| u32::try_from(remaining(iter)).unwrap_or(u32::MAX));
     if let (false, Some(left), StmtKind::For(_, _, body, _)) = (eager, left, &stmt.kind)
         && let Some(size) = analyze::bounded_size(body)
     {
@@ -759,12 +856,13 @@ fn worthwhile(stmt: &Stmt, iteration: &Iteration, visit: Visit, eager: bool, vis
     *visits >= 4
 }
 
-/// Runs the rest of a loop natively. `None` means the interpreter should continue.
+/// Runs the rest of a loop natively: a `while`, or a `for` from where `iter` stands. `None` means
+/// the interpreter should continue, which is there with `iter` moved to the next item.
 pub fn run_loop(
     interp: &mut Interp,
     stmt: &Stmt,
     frame: &mut Frame,
-    iteration: &Iteration,
+    iter: Option<&mut Iter>,
     visit: Visit,
 ) -> Option<R<Flow>> {
     let key = addr(stmt);
@@ -772,26 +870,33 @@ pub fn run_loop(
         return None;
     }
     let module_level = interp.stack.len() == 1 && frame.slots.is_empty();
+    // A loop seen with another step before gets a version that reads the step at run time.
+    let shape = |steps| match (&stmt.kind, iter.as_deref()) {
+        (StmtKind::For(target, ..), Some(iter)) => Shape::of(iter, target, steps),
+        _ => Some(Shape::While),
+    };
+    let known = shape(true)?;
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
-    let region = match regions.iter().find(|region| region.matches(globals, frame, iteration)) {
+    let region = match regions.iter().find(|region| region.matches(globals, frame, &known)) {
         Some(region) => region.clone(),
         None if attempts >= 4 || visit == Visit::Start => return None,
-        None if !worthwhile(stmt, iteration, visit, jit.eager, jit.visits.entry(key).or_insert(0)) => return None,
+        None if !worthwhile(stmt, iter.as_deref(), visit, jit.eager, jit.visits.entry(key).or_insert(0)) => {
+            return None;
+        }
         None => {
-            // A loop seen with another step before gets a version that reads the step at run time.
-            let shape = iteration.shape(attempts == 0)?;
+            let shape = shape(attempts == 0)?;
             let mut jit = interp.native.take()?;
             let compiled = jit.compile_region(interp, (Body::Loop(stmt), frame), module_level, shape).ok();
             let entry = jit.loops.entry(key).or_default();
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
             interp.native = Some(jit);
-            compiled.filter(|region| region.matches(&interp.globals, frame, iteration))?
+            compiled.filter(|region| region.matches(&interp.globals, frame, &known))?
         }
     };
-    let (status, vars, mut ctx) = enter(interp, &region, frame, iteration, 0);
+    let (status, vars, mut ctx) = enter(interp, &region, frame, iter.as_deref(), (0, Made::Nothing));
     for (i, (key, ty)) in region.vars.iter().enumerate() {
         let bits = vars.get(i.saturating_mul(2)).copied().unwrap_or_default();
         if vars.get(i.saturating_mul(2).saturating_add(1)).is_some_and(|bound| *bound != 0) {
@@ -801,6 +906,10 @@ pub fn run_loop(
     Some(match status {
         0 => Ok(Flow::Normal),
         2 => Ok(Flow::Return(from_bits(ctx.ret_bits, untag(ctx.ret_tag)))),
+        3 => {
+            resume(iter?, &mut vars.iter().skip(region.state_at()).copied());
+            return None;
+        }
         _ => Err(ctx.take_error(interp)),
     })
 }
@@ -987,6 +1096,7 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
         5 => Interp::exc(ExcKind::ValueError, "min() iterable argument is empty"),
         6 => Interp::exc(ExcKind::ValueError, "max() iterable argument is empty"),
         7 => Interp::exc(ExcKind::IndexError, "tuple index out of range"),
+        8 => Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"),
         _ => Ex::Unsupported("native sequence changed".into()),
     };
     ctx.set_error(error)
@@ -1011,6 +1121,45 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
             // SAFETY: `def` was exposed from a function definition the JIT keeps alive.
             let def = unsafe { &*std::ptr::with_exposed_provenance::<FuncDef>(def) };
             ctx.frames.push((def.name.clone(), line));
+        }
+    }
+    0
+}
+
+/// The value at an address that native code read off a list, tuple or dict.
+fn kept(at: i64) -> Value {
+    let at = usize::try_from(at).unwrap_or(0);
+    // SAFETY: the address is that of an item in a value the context holds, which has not changed
+    // since native code found the item there.
+    unsafe { &*std::ptr::with_exposed_provenance::<Value>(at) }.clone()
+}
+
+/// Binds a loop variable that native code does not read.
+extern "C" fn h_keep(ctx: *mut Ctx, at: i64, global: i64, slot: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    // SAFETY: loop regions always carry their frame.
+    let frame = unsafe { &mut *ctx.frame };
+    write(interp, frame, (global != 0, u32::try_from(slot).unwrap_or(u32::MAX)), kept(at));
+    0
+}
+
+/// Adds the item in [`Ctx::fields`] to a comprehension's result.
+extern "C" fn h_emit(ctx: *mut Ctx) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    let mut parts = ctx.fields.iter().map(|[tag, word]| if *tag == KEPT { kept(*word) } else { value(*tag, *word) });
+    let mut next = || parts.next().unwrap_or(Value::None);
+    match &mut ctx.made {
+        Made::Nothing => {}
+        Made::Items(items) => items.push(next()),
+        Made::Tuples(items, 2) => items.push(Value::pair(next(), next())),
+        Made::Tuples(items, count) => items.push(Value::short_tuple(&mut parts.take(*count).collect())),
+        Made::Set(set) => {
+            set.insert(DictKey(next()));
+        }
+        Made::Dict(map) => {
+            map.insert(DictKey(next()), next());
         }
     }
     0
@@ -1066,7 +1215,7 @@ extern "C" fn h_list_set(ctx: *mut Ctx, list: i64, at: i64, ty: i64, bits: i64) 
 }
 
 /// Reads each named sequence of the region from its variable and holds it, then writes every
-/// slot's (cell, data, length) after the range state in `vars`. Compiled code reads and writes
+/// slot's (cell, data, length) after them in `vars`. Compiled code reads and writes
 /// elements through `data` until the next callout, the only place a list can be resized or
 /// rebound; then it calls this again. A cell of 0 means the slot holds no fitting sequence.
 extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
@@ -1079,19 +1228,20 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         let same = match (&current, &*held) {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
             (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b),
+            (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };
         if !same {
             let fits = match (&current, seq) {
-                (Value::List(_), Seq::List(_)) => true,
+                (Value::List(_), Seq::List(_)) | (Value::Dict(_), Seq::Dict(..)) => true,
                 (Value::Str(s), Seq::Str) => s.is_ascii(),
                 _ => false,
             };
             *held = if fits { current } else { Value::None };
         }
     }
-    let base = region.vars.len().saturating_mul(2).saturating_add(3);
-    // SAFETY: `vars` holds the variable pairs, the range state, then three words per slot.
+    let base = region.vars.len().saturating_mul(2);
+    // SAFETY: `vars` holds the variable pairs, then three words per slot.
     let out = unsafe { std::slice::from_raw_parts_mut(vars.add(base), region.slots.saturating_mul(3)) };
     let (out, _) = out.as_chunks_mut::<3>();
     for (held, slot) in ctx.held.iter().zip(out) {
@@ -1100,6 +1250,13 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
                 .try_borrow_mut()
                 .map_or([0; 3], |mut list| [expose(&**items), list.as_mut_ptr().expose_provenance(), list.len()]),
             Value::Str(s) => [s.as_ptr().expose_provenance(), s.as_ptr().expose_provenance(), s.len()],
+            Value::Tuple(items) => {
+                [items.as_ptr().expose_provenance(), items.as_ptr().expose_provenance(), items.len()]
+            }
+            Value::Dict(dict) => dict.try_borrow().map_or([0; 3], |entries| {
+                let data = std::ptr::from_ref(entries.map.as_slice()).cast::<u8>().expose_provenance();
+                [expose(&**dict), data, entries.map.len()]
+            }),
             _ => [0; 3],
         };
         *slot = [cell, data, len].map(|word| i64::try_from(word).unwrap_or(0));
@@ -1107,14 +1264,14 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     0
 }
 
-/// Holds the list sequence `seq` currently refers to in `slot`, for a nested loop over it.
+/// Holds the list or dict that sequence `seq` currently refers to in `slot`, for a nested loop over it.
 /// Compiled code refreshes the slots afterwards.
 extern "C" fn h_hold(ctx: *mut Ctx, slot: i64, seq: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
     let (Ok(slot), Ok(seq)) = (usize::try_from(slot), usize::try_from(seq)) else { return ctx.set_error(changed()) };
     let list = match ctx.held.get(seq) {
-        Some(list @ Value::List(_)) => list.clone(),
+        Some(list @ (Value::List(_) | Value::Dict(_))) => list.clone(),
         _ => Value::None,
     };
     let Some(held) = ctx.held.get_mut(slot) else { return ctx.set_error(changed()) };

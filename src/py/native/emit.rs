@@ -1,12 +1,14 @@
 //! Cranelift code generation for analyzed regions.
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
+use super::super::objects::ViewKind;
 use super::super::value::Value;
 use super::analyze::{
-    Binding, Builtin, Callee, Key, Levels, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, bin_ty,
-    binding, call_ty, index, own_captures, reduce_ty, reducible, seq_key, single_for, unary_ty,
+    Binding, Builtin, Callee, Elem, Item, Key, Levels, Plan, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr,
+    bin_ty, binding, call_ty, comp_items, dict_view, enumerate_start, fields, index, own_captures, reduce_ty,
+    reducible, seq_key, single_for, targets, unary_ty, view_item, visit,
 };
-use super::{CMPS, OPS, field, layout, tag, value_tag};
+use super::{CMPS, KEPT, OPS, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -19,6 +21,7 @@ pub const fn clif(ty: Ty) -> Type {
     if matches!(ty, Ty::Float) { types::F64 } else { types::I64 }
 }
 
+#[derive(Clone, Copy)]
 struct Range {
     start: Cv,
     end: Cv,
@@ -26,13 +29,39 @@ struct Range {
     const_step: Option<i64>,
 }
 
-/// What a reduced generator expression iterates over.
+/// What a loop goes over, with variables for where it stands.
 enum Source {
-    Range(Range),
-    /// A sequence slot holding a list of this element type.
-    List(usize, Ty),
-    /// A tuple's items, all of this type: their address and count.
-    Tuple(Cv, Cv, Ty),
+    Range(Range, Variable),
+    Entries(Entries),
+    /// The number of the next item, and the items.
+    Enumerate(Variable, Box<Self>),
+    Zip(Vec<Self>, bool),
+}
+
+/// Values in memory at a fixed distance from each other.
+struct Entries {
+    base: Base,
+    /// The index of the next one.
+    at: Variable,
+    /// How many there must be, for a dict.
+    count: Option<Variable>,
+    stride: i64,
+    /// Where in an entry its parts are, and what they are.
+    parts: Item<(i32, Item<Elem>)>,
+}
+
+enum Base {
+    /// A sequence slot.
+    Slot(usize),
+    /// The items of a constant tuple, which need no checks: their address and count.
+    Fixed(Cv, Cv),
+}
+
+/// One of the items a loop binds: a number, or the address of any other value.
+#[derive(Clone, Copy)]
+enum Loaded {
+    Num(V),
+    At(Cv),
 }
 
 /// `traceback` frame marker for [`field::UNWIND`]: a generator expression's frame.
@@ -101,7 +130,7 @@ pub struct Emitter<'a, 'w, 'f> {
     line: i64,
     sigs: HashMap<usize, SigRef>,
     mode: Mode,
-    levels: Levels<V>,
+    levels: Levels<Loaded>,
 }
 
 /// Starts a region's entry: `fn(ctx, vars) -> status`, with variables in `order` as (value,
@@ -131,25 +160,30 @@ fn region<'a, 'w, 'f>(
     Ok((emitter, vars))
 }
 
-/// The region entry for a loop.
-pub fn loop_region(
-    builder: FunctionBuilder,
-    sh: Shared,
-    scope: &Scope,
-    (order, shape): (Vec<Key>, Shape),
-    stmt: &Stmt,
-) -> Res<()> {
+/// The region entry for a loop. When the next item is none the loop was compiled for, the region
+/// ends with status 3 and where it stands in the root's state, for the interpreter to go on.
+pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: Vec<Key>, stmt: &Stmt) -> Res<()> {
     let (mut emitter, vars) = region(builder, sh, scope, order)?;
     emitter.line = line_of(stmt);
     match &stmt.kind {
-        StmtKind::For(Expr::Name(name), _, body, orelse) => {
-            if let Shape::Items(ty) = shape {
-                let slot = emitter.seqs.len();
-                let start = emitter.state(vars, 0)?;
-                return emitter.finish_region(true, |e| e.list_loop(name, (slot, start, ty), body, orelse));
-            }
-            let range = emitter.root_range(vars, shape)?;
-            emitter.finish_region(true, |e| e.for_loop(name, &range, body, orelse))
+        StmtKind::For(target, _, body, orelse) => {
+            let mut cursors = Vec::new();
+            let source = emitter.root_source(vars, &mut cursors)?;
+            emitter.finish_region(true, |e| {
+                let (bail, done) = (e.builder.create_block(), e.builder.create_block());
+                e.for_loop(target, &source, Some(bail), (body, orelse))?;
+                e.builder.ins().jump(done, &[]);
+                e.builder.switch_to_block(bail);
+                for (i, cursor) in cursors.into_iter().enumerate() {
+                    if let Some(cursor) = cursor {
+                        let (at, value) = (e.state_at(i)?, e.builder.use_var(cursor));
+                        e.builder.ins().store(MemFlagsData::trusted(), value, vars, at);
+                    }
+                }
+                e.leave(3)?;
+                e.builder.switch_to_block(done);
+                Ok(())
+            })
         }
         StmtKind::While(cond, body, orelse) => emitter.finish_region(true, |e| e.while_loop(cond, body, orelse)),
         _ => Err(Reject),
@@ -158,25 +192,21 @@ pub fn loop_region(
 
 /// The region entry for a comprehension. It has no effects but its result: on any error the
 /// interpreter runs the comprehension instead. A reduction returns its answer, where a sum of
-/// nothing is the int 0. A list comprehension writes its items to the address in
-/// [`field::RET_BITS`], which has room for one per source item, and returns their count.
+/// nothing is the int 0. Otherwise the result's items go to the helper that makes it, or if they
+/// are numbers of a list to the address in [`field::RET_BITS`], which has room for one per
+/// source item; then the region returns their count.
 pub fn comp_region(
     builder: FunctionBuilder,
     sh: Shared,
     scope: &Scope,
-    (order, shape): (Vec<Key>, Shape),
+    order: Vec<Key>,
     (comp, which): (&Comp, Option<Builtin>),
 ) -> Res<()> {
     let (mut emitter, vars) = region(builder, sh, scope, order)?;
-    let source = match shape {
-        Shape::Items(ty) => Source::List(emitter.seqs.len(), ty),
-        Shape::Fixed(ty) => Source::Tuple(emitter.state(vars, 0)?, emitter.state(vars, 1)?, ty),
-        Shape::Step(_) | Shape::Any => Source::Range(emitter.root_range(vars, shape)?),
-    };
+    let source = emitter.root_source(vars, &mut Vec::new())?;
     emitter.finish_region(false, |e| {
-        let Some(which) = which else { return e.list_items(comp, &source) };
-        let (_, clause) = single_for(comp)?;
-        let (total, seen) = e.reduce(which, comp, clause, &own_captures(comp), &source)?;
+        let Some(which) = which else { return e.collect(comp, &source) };
+        let (total, seen) = e.reduce(which, comp, &own_captures(comp), &source, Some(e.err))?;
         if which == Builtin::Sum && total.ty == Ty::Float {
             let (some, none) = (e.builder.create_block(), e.builder.create_block());
             let seen = e.builder.use_var(seen);
@@ -192,31 +222,100 @@ pub fn comp_region(
 }
 
 impl Emitter<'_, '_, '_> {
-    /// Word `i` of the root's state.
-    fn state(&mut self, vars: Cv, i: usize) -> Res<Cv> {
-        let at = Self::offset(self.order_len().saturating_mul(2).saturating_add(i))?;
-        Ok(self.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, at))
+    /// Where word `i` of the root's state is, after the variables and the sequence slots.
+    fn state_at(&self, i: usize) -> Res<i32> {
+        let slots = self.cells.len().saturating_mul(3);
+        Self::offset(self.order_len().saturating_mul(2).saturating_add(slots).saturating_add(i))
     }
 
-    /// The range a root runs over, from its state: the next value, the end and the step.
-    fn root_range(&mut self, vars: Cv, shape: Shape) -> Res<Range> {
-        let const_step = if let Shape::Step(step) = shape { Some(step) } else { None };
-        let (start, end) = (self.state(vars, 0)?, self.state(vars, 1)?);
-        let step = match const_step {
-            Some(step) => self.int(step),
-            None => self.state(vars, 2)?,
+    /// What the root goes over, from its state. `cursors` gets the variable of each word of the
+    /// state that changes.
+    fn root_source(&mut self, vars: Cv, cursors: &mut Vec<Option<Variable>>) -> Res<Source> {
+        let mut slot = self.seqs.len();
+        self.state_source(&self.scope.shape.clone(), vars, cursors, &mut slot)
+    }
+
+    fn state_source(
+        &mut self,
+        shape: &Shape,
+        vars: Cv,
+        cursors: &mut Vec<Option<Variable>>,
+        slot: &mut usize,
+    ) -> Res<Source> {
+        let mut word = |this: &mut Self, moves: bool| {
+            let at = this.state_at(cursors.len())?;
+            let value = this.builder.ins().load(types::I64, MemFlagsData::trusted(), vars, at);
+            let var = this.var(value);
+            cursors.push(moves.then_some(var));
+            Ok((value, var))
         };
-        Ok(Range { start, end, step, const_step })
+        Ok(match shape {
+            Shape::While => return Err(Reject),
+            Shape::Range(const_step) => {
+                let ((start, cur), (end, _), (step, _)) = (word(self, true)?, word(self, false)?, word(self, false)?);
+                let step = const_step.map_or(step, |step| self.int(step));
+                Source::Range(Range { start, end, step, const_step: *const_step }, cur)
+            }
+            Shape::Items(item) => {
+                let (_, at) = word(self, true)?;
+                let entries = Self::items(next_slot(slot), at, item.clone());
+                Source::Entries(entries)
+            }
+            Shape::Dict(view, item) => {
+                let ((_, at), (_, count)) = (word(self, true)?, word(self, false)?);
+                Source::Entries(Self::entries(next_slot(slot), (at, count), *view, item)?)
+            }
+            Shape::Enumerate(inner) => {
+                let (_, count) = word(self, true)?;
+                Source::Enumerate(count, Box::new(self.state_source(inner, vars, cursors, slot)?))
+            }
+            Shape::Zip(inner, strict) => {
+                let inner = inner.iter().map(|shape| self.state_source(shape, vars, cursors, slot));
+                Source::Zip(inner.collect::<Res<_>>()?, *strict)
+            }
+        })
+    }
+
+    /// The items of the list or tuple in a sequence slot.
+    const fn items(slot: usize, at: Variable, item: Item<Elem>) -> Entries {
+        Entries { base: Base::Slot(slot), at, count: None, stride: layout::SIZE, parts: Item::One((0, item)) }
+    }
+
+    /// The entries of the dict in a sequence slot, as `view` shows them.
+    fn entries(slot: usize, (at, count): (Variable, Variable), view: ViewKind, item: &Item<Elem>) -> Res<Entries> {
+        let [stride, key, value] = layout::dict().ok_or(Reject)?;
+        let parts = match (view, item) {
+            (ViewKind::Keys, key_item) => Item::One((key, key_item.clone())),
+            (ViewKind::Values, value_item) => Item::One((value, value_item.clone())),
+            (ViewKind::Items, Item::Many(items)) if let [key_item, value_item] = items.as_slice() => {
+                Item::Many(vec![Item::One((key, key_item.clone())), Item::One((value, value_item.clone()))])
+            }
+            (ViewKind::Items, _) => return Err(Reject),
+        };
+        Ok(Entries { base: Base::Slot(slot), at, count: Some(count), stride: i64::from(stride), parts })
+    }
+
+    /// A new variable holding `value`.
+    fn var(&mut self, value: Cv) -> Variable {
+        let var = self.builder.declare_var(types::I64);
+        self.builder.def_var(var, value);
+        var
+    }
+
+    /// Ends the region with `code`.
+    fn leave(&mut self, code: i64) -> Res<()> {
+        let Mode::Loop { exit, status, .. } = self.mode else { return Err(Reject) };
+        let code = self.int(code);
+        self.builder.def_var(status, code);
+        self.builder.ins().jump(exit, &[]);
+        Ok(())
     }
 
     /// Emits a region's root with `root`, then its normal, error and exit paths. An error sets
     /// the line of the running frame when the region `reports` errors.
     fn finish_region(mut self, reports: bool, root: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
         root(&mut self)?;
-        let Mode::Loop { exit, status, .. } = self.mode else { return Err(Reject) };
-        let zero = self.int(0);
-        self.builder.def_var(status, zero);
-        self.builder.ins().jump(exit, &[]);
+        self.leave(0)?;
         // Error exit: record the line, then leave with status 1.
         self.builder.switch_to_block(self.err);
         if reports {
@@ -224,9 +323,8 @@ impl Emitter<'_, '_, '_> {
             let none = self.int(0);
             self.helper(field::UNWIND, &[none, line])?;
         }
-        let one = self.int(1);
-        self.builder.def_var(status, one);
-        self.builder.ins().jump(exit, &[]);
+        self.leave(1)?;
+        let Mode::Loop { exit, status, .. } = self.mode else { return Err(Reject) };
         self.builder.switch_to_block(exit);
         self.spill();
         let code = self.builder.use_var(status);
@@ -235,59 +333,42 @@ impl Emitter<'_, '_, '_> {
         Ok(())
     }
 
-    /// `for name in list`, from item `start` on, with the list in sequence slot `slot`. The
-    /// length is read on every iteration, like the list iterator does.
-    fn list_loop(
-        &mut self,
-        name: &Name,
-        (slot, start, ty): (usize, Cv, Ty),
-        body: &[Stmt],
-        orelse: &[Stmt],
-    ) -> Res<()> {
-        let cur = self.builder.declare_var(types::I64);
-        self.builder.def_var(cur, start);
-        let (header, inner, other, after) = (
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-        );
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(header);
-        let i = self.builder.use_var(cur);
-        let len = self.cell(slot, |c| c.len)?;
-        let active = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
-        self.builder.ins().brif(active, inner, &[], other, &[]);
-        self.builder.switch_to_block(inner);
-        let item = self.element(slot, i, ty)?;
-        let next = self.builder.ins().iadd_imm_s(i, 1);
-        self.builder.def_var(cur, next);
-        self.store(name, item)?;
-        self.loops.push((header, after));
-        self.block(body)?;
-        self.loops.pop();
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(other);
-        self.block(orelse)?;
-        self.builder.ins().jump(after, &[]);
-        self.builder.switch_to_block(after);
-        Ok(())
+    /// `for target in iter` nested in a region. The loop holds the sequences it started with.
+    fn nested_for(&mut self, target: &Expr, iter: &Expr, blocks: (&[Stmt], &[Stmt])) -> Res<()> {
+        let mut holds = Ok(Vec::new());
+        visit(iter, &mut |name| {
+            if let (Ok(slots), Some(slot)) = (&mut holds, self.held_slot(name)) {
+                match self.slot_of(name) {
+                    Ok((_, seq)) => slots.push((slot, seq)),
+                    Err(reject) => holds = Err(reject),
+                }
+            }
+        });
+        let holds = holds?;
+        for &(slot, seq) in &holds {
+            let slot = self.int(i64::try_from(slot).map_err(|_| Reject)?);
+            let seq = self.int(i64::try_from(seq).map_err(|_| Reject)?);
+            self.helper(field::HOLD, &[slot, seq])?;
+            self.check();
+        }
+        if !holds.is_empty() {
+            self.refresh_seqs()?;
+        }
+        let source = self.source(iter)?;
+        self.for_loop(target, &source, None, blocks)
     }
 
-    /// `for name in seq` nested in a region: the loop holds the list it started with.
-    fn seq_loop(&mut self, s: &Stmt, name: &Name, seq: &Expr, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
-        let (Seq::List(ty), index) = self.slot_of(seq)? else { return Err(Reject) };
-        let position = self.scope.loops.iter().position(|a| *a == addr(s)).ok_or(Reject)?;
-        let slot = self.seqs.len().saturating_add(usize::from(self.scope.item.is_some())).saturating_add(position);
-        let slot_v = self.int(i64::try_from(slot).map_err(|_| Reject)?);
-        let seq_v = self.int(i64::try_from(index).map_err(|_| Reject)?);
-        self.helper(field::HOLD, &[slot_v, seq_v])?;
-        self.check();
-        self.refresh_seqs()?;
-        self.present(slot)?;
-        let start = self.int(0);
-        self.list_loop(name, (slot, start, ty), body, orelse)
+    /// The slot in which a nested loop holds the sequence it finds under this very name.
+    fn held_slot(&self, name: &Expr) -> Option<usize> {
+        let position = self.scope.loops.iter().position(|a| *a == addr(name))?;
+        Some(self.seqs.len().saturating_add(self.scope.shape.slots()).saturating_add(position))
     }
+}
+
+/// Takes the next of the slots the root's sequences are in.
+const fn next_slot(slot: &mut usize) -> usize {
+    let next = slot.saturating_add(1);
+    std::mem::replace(slot, next)
 }
 
 /// A native function: `fn(ctx, args...) -> ret`.
@@ -380,7 +461,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         let mut seqs: Vec<(Key, Seq)> = scope.seqs.iter().map(|(k, s)| (*k, *s)).collect();
         seqs.sort_unstable_by_key(|(k, _)| *k);
-        let count = seqs.len().saturating_add(usize::from(scope.item.is_some())).saturating_add(scope.loops.len());
+        let count = seqs.len().saturating_add(scope.shape.slots()).saturating_add(scope.loops.len());
         let cells = (0..count)
             .map(|_| Cells {
                 cell: builder.declare_var(types::I64),
@@ -549,7 +630,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             return Ok(());
         }
         self.helper(field::SEQS, &[vars])?;
-        let base = self.order_len().saturating_mul(2).saturating_add(3);
+        let base = self.order_len().saturating_mul(2);
         for (i, cells) in self.cells.clone().into_iter().enumerate() {
             let at = base.saturating_add(i.saturating_mul(3));
             for (word, var) in [cells.cell, cells.data, cells.len].into_iter().enumerate() {
@@ -578,7 +659,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn list(&self, target: &Expr) -> Res<(Ty, usize)> {
         match self.slot_of(target)? {
             (Seq::List(ty), slot) => Ok((ty, slot)),
-            (Seq::Str, _) => Err(Reject),
+            (Seq::Str | Seq::Dict(..), _) => Err(Reject),
         }
     }
 
@@ -621,11 +702,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let out = self.builder.declare_var(clif(ty));
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
         let at = self.element_at(slot, i, ty, helper_path)?;
-        let v = match ty {
-            Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, layout::BOOL_AT),
-            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, layout::NUMBER_AT),
-        };
-        self.builder.def_var(out, v);
+        let v = self.payload(at, layout::PAYLOAD, ty);
+        self.builder.def_var(out, v.v);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
         let cell = self.cell(slot, |c| c.cell)?;
@@ -645,9 +723,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
         let at = self.element_at(slot, i, v.ty, helper_path)?;
         if v.ty == Ty::Bool {
-            self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::BOOL_AT);
+            self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         } else {
-            self.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::NUMBER_AT);
+            self.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         }
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
@@ -729,7 +807,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn load(&mut self, name: &Name) -> Res<V> {
         let var = match binding(&self.levels, name.var.get())? {
-            Binding::Item(item) => return Ok(item),
+            Binding::Item(Loaded::Num(item)) => return Ok(item),
+            Binding::Item(Loaded::At(_)) => return Err(Reject),
             Binding::Outer(var) => var,
         };
         let Some(key) = self.key_of(var) else {
@@ -802,13 +881,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(())
             }
             StmtKind::While(cond, body, orelse) => self.while_loop(cond, body, orelse),
-            StmtKind::For(Expr::Name(name), seq @ Expr::Name(_), body, orelse) => {
-                self.seq_loop(s, name, seq, body, orelse)
-            }
-            StmtKind::For(Expr::Name(name), Expr::Call(_, args, _), body, orelse) => {
-                let range = self.range(args)?;
-                self.for_loop(name, &range, body, orelse)
-            }
+            StmtKind::For(target, iter, body, orelse) => self.nested_for(target, iter, (body, orelse)),
             StmtKind::Break => {
                 let (_, brk) = *self.loops.last().ok_or(Reject)?;
                 self.jump_dead(brk);
@@ -963,41 +1036,38 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
-    fn for_loop(&mut self, name: &Name, range: &Range, body: &[Stmt], orelse: &[Stmt]) -> Res<()> {
-        let Range { start, step, .. } = *range;
-        let cur = self.builder.declare_var(types::I64);
-        self.builder.def_var(cur, start);
-        let (header, inner, latch, next, other, after) = (
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-        );
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(header);
-        let i = self.builder.use_var(cur);
-        let active = self.range_active(range, i);
-        self.builder.ins().brif(active, inner, &[], other, &[]);
-        self.builder.switch_to_block(inner);
-        self.store(name, V { v: i, ty: Ty::Int })?;
-        self.loops.push((latch, after));
-        self.block(body)?;
-        self.loops.pop();
-        self.builder.ins().jump(latch, &[]);
-        self.builder.switch_to_block(latch);
-        let i = self.builder.use_var(cur);
-        let (n, overflow) = self.builder.ins().sadd_overflow(i, step);
-        self.builder.ins().brif(overflow, other, &[], next, &[]);
-        self.builder.switch_to_block(next);
-        self.builder.def_var(cur, n);
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(other);
+    fn for_loop(
+        &mut self,
+        target: &Expr,
+        source: &Source,
+        bail: Option<Block>,
+        (body, orelse): (&[Stmt], &[Stmt]),
+    ) -> Res<()> {
+        let after = self.builder.create_block();
+        self.each(source, bail, |this, item, next| {
+            this.bind(target, item)?;
+            this.loops.push((next, after));
+            this.block(body)?;
+            this.loops.pop();
+            Ok(())
+        })?;
         self.block(orelse)?;
         self.builder.ins().jump(after, &[]);
         self.builder.switch_to_block(after);
         Ok(())
+    }
+
+    /// Assigns a loop's item to its target. A value that is no number goes to the interpreter's
+    /// slot.
+    fn bind(&mut self, target: &Expr, item: Item<Loaded>) -> Res<()> {
+        targets(target, item, &mut |name, item| match item {
+            Loaded::Num(v) => self.store(name, v),
+            Loaded::At(at) => {
+                let (global, slot) = self.key(name).ok_or(Reject)?;
+                let (global, slot) = (self.int(i64::from(global)), self.int(i64::from(slot)));
+                self.helper(field::KEEP, &[at, global, slot]).map(drop)
+            }
+        })
     }
 
     fn callout(&mut self, node: usize, kind: i64) -> Res<Cv> {
@@ -1499,7 +1569,15 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.call_value(value, &values, Ty::Float)
             }
             Callee::Math(value, ret, name) => self.math(value, &values, ret, name),
-            Callee::Builtin(Builtin::Range | Builtin::Len | Builtin::Sum | Builtin::Any | Builtin::All) => Err(Reject),
+            Callee::Builtin(
+                Builtin::Range
+                | Builtin::Len
+                | Builtin::Sum
+                | Builtin::Any
+                | Builtin::All
+                | Builtin::Enumerate
+                | Builtin::Zip,
+            ) => Err(Reject),
         }
     }
 
@@ -1567,10 +1645,9 @@ impl Emitter<'_, '_, '_> {
     /// no generator object. Errors inside the expression get its `<genexpr>` frame.
     fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<V> {
         let (Callee::Builtin(which), _) = self.sh.world.callee(f)? else { return Err(Reject) };
-        let (_, clause) = reducible(comp)?;
-        let source = self.source(&clause.iter)?;
+        let source = self.source(&reducible(comp)?.iter)?;
         let captures = comp.scope.captures.borrow().as_slice().into();
-        self.reduce(which, comp, clause, &captures, &source).map(|(total, _)| total)
+        self.reduce(which, comp, &captures, &source, None).map(|(total, _)| total)
     }
 
     /// Reduces the items a comprehension makes from `source`. Also returns the variable that
@@ -1579,10 +1656,11 @@ impl Emitter<'_, '_, '_> {
         &mut self,
         which: Builtin,
         comp: &Comp,
-        clause: &CompFor,
         captures: &Rc<[Var]>,
         source: &Source,
+        bail: Option<Block>,
     ) -> Res<(V, Variable)> {
+        let clause = single_for(comp)?;
         let &(elt_ty, nonempty) = self.scope.reductions.get(&addr(comp)).ok_or(Reject)?;
         let ty = reduce_ty(which, elt_ty, nonempty)?;
         let acc = self.builder.declare_var(clif(ty));
@@ -1599,9 +1677,9 @@ impl Emitter<'_, '_, '_> {
         self.builder.def_var(seen, zero);
         let (done, comp_err) = (self.builder.create_block(), self.builder.create_block());
         let (outer_err, outer_line) = (self.err, self.line);
-        self.each(source, |this, item, next| {
+        self.each(source, bail, |this, item, next| {
             (this.err, this.line) = (comp_err, i64::from(comp.lines.0));
-            let v = this.item(comp, (clause, captures), item, next)?;
+            let v = this.level((clause, captures), item, next, |this| this.expr(&comp.elt))?;
             (this.err, this.line) = (outer_err, outer_line);
             if v.ty != elt_ty {
                 return Err(Reject);
@@ -1641,68 +1719,149 @@ impl Emitter<'_, '_, '_> {
         Ok((total, seen))
     }
 
-    /// The item a comprehension makes with its loop variable at `item`, or a jump to `next`
-    /// when a condition rules it out.
-    fn item(&mut self, comp: &Comp, (clause, captures): (&CompFor, &Rc<[Var]>), item: V, next: Block) -> Res<V> {
-        let (slot, _) = single_for(comp)?;
-        self.levels.push((slot, item, captures.clone()));
+    /// Emits a comprehension's conditions, then `made` from its items, with its loop variables
+    /// bound to `item`. Jumps to `next` when a condition rules it out.
+    fn level<T>(
+        &mut self,
+        (clause, captures): (&CompFor, &Rc<[Var]>),
+        item: Item<Loaded>,
+        next: Block,
+        made: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
+        self.levels.push((comp_items(&clause.target, item)?, captures.clone()));
         for cond in &clause.ifs {
             let pass = self.builder.create_block();
             let c = self.cond(cond)?;
             self.builder.ins().brif(c, pass, &[], next, &[]);
             self.builder.switch_to_block(pass);
         }
-        let v = self.expr(&comp.elt);
+        let made = made(self);
         self.levels.pop();
-        v
+        made
     }
 
-    /// Writes a list comprehension's items out as `Value`s and returns their count.
-    fn list_items(&mut self, comp: &Comp, source: &Source) -> Res<()> {
-        let (_, clause) = single_for(comp)?;
-        let captures = own_captures(comp);
-        let (out, count) = (self.builder.declare_var(types::I64), self.builder.declare_var(types::I64));
-        let start = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::RET_BITS);
-        self.builder.def_var(out, start);
+    /// Collects the items of a list, set or dict comprehension and returns their count.
+    fn collect(&mut self, comp: &Comp, source: &Source) -> Res<()> {
+        let (clause, captures) = (single_for(comp)?, own_captures(comp));
+        let fields = fields(comp)?;
         let zero = self.int(0);
-        self.builder.def_var(count, zero);
-        self.each(source, |this, item, next| {
-            let v = this.item(comp, (clause, &captures), item, next)?;
-            let at = this.builder.use_var(out);
-            let tag = this.int(value_tag(v.ty));
-            this.builder.ins().store(MemFlagsData::trusted(), tag, at, 0);
-            if v.ty == Ty::Bool {
-                this.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::BOOL_AT);
-            } else {
-                this.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::NUMBER_AT);
-            }
-            let at = this.builder.ins().iadd_imm_s(at, layout::SIZE);
-            this.builder.def_var(out, at);
-            let n = this.builder.use_var(count);
-            let n = this.builder.ins().iadd_imm_s(n, 1);
-            this.builder.def_var(count, n);
-            Ok(())
+        let count = self.var(zero);
+        let start = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::RET_BITS);
+        let out = self.var(start);
+        self.each(source, Some(self.err), |this, item, next| {
+            this.level((clause, &captures), item, next, |this| {
+                if this.scope.emits {
+                    for (i, field) in fields.iter().enumerate() {
+                        this.field(field, i)?;
+                    }
+                    this.helper(field::EMIT, &[])?;
+                } else {
+                    let v = this.expr(&comp.elt)?;
+                    let at = this.builder.use_var(out);
+                    let tag = this.int(value_tag(v.ty));
+                    this.builder.ins().store(MemFlagsData::trusted(), tag, at, 0);
+                    if v.ty == Ty::Bool {
+                        this.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
+                    } else {
+                        this.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
+                    }
+                    let at = this.builder.ins().iadd_imm_s(at, layout::SIZE);
+                    this.builder.def_var(out, at);
+                }
+                let n = this.builder.use_var(count);
+                let n = this.builder.ins().iadd_imm_s(n, 1);
+                this.builder.def_var(count, n);
+                Ok(())
+            })
         })?;
         let count = V { v: self.builder.use_var(count), ty: Ty::Int };
         self.ret(count)
     }
 
-    /// The iterable of a reduced generator expression, evaluated in the enclosing scope.
+    /// Writes part `i` of an item for the helper that collects them, as a tag and a word.
+    fn field(&mut self, e: &Expr, i: usize) -> Res<()> {
+        let kept = match e {
+            Expr::Name(name) => match binding(&self.levels, name.var.get())? {
+                Binding::Item(Loaded::At(at)) => Some(at),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (tag, word) = if let Some(at) = kept {
+            (self.int(KEPT), at)
+        } else {
+            let v = self.expr(e)?;
+            (self.int(tag(v.ty)), self.bits(v))
+        };
+        let at = field::FIELDS.saturating_add(Self::offset(i.saturating_mul(2))?);
+        self.builder.ins().store(MemFlagsData::trusted(), tag, self.ctx, at);
+        self.builder.ins().store(MemFlagsData::trusted(), word, self.ctx, at.saturating_add(8));
+        Ok(())
+    }
+
+    /// What a nested loop or a reduced generator expression goes over, evaluated in the enclosing
+    /// scope.
     fn source(&mut self, iter: &Expr) -> Res<Source> {
-        match iter {
+        let (f, args) = match iter {
             Expr::Name(name) => {
+                let zero = self.int(0);
+                let at = self.var(zero);
                 if let Some((items, ty)) = self.sh.world.const_tuple(name) {
                     let items = items.clone();
                     let (data, len) = self.tuple_data(items)?;
-                    return Ok(Source::Tuple(data, self.int(len), ty));
+                    let base = Base::Fixed(data, self.int(len));
+                    return Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }));
                 }
-                let (Seq::List(ty), slot) = self.slot_of(iter)? else { return Err(Reject) };
-                self.present(slot)?;
-                Ok(Source::List(slot, ty))
+                let (seq, slot) = self.running_slot(iter)?;
+                return match seq {
+                    Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
+                    Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
+                    Seq::Str => Err(Reject),
+                };
             }
-            Expr::Call(_, args, _) => Ok(Source::Range(self.range(args)?)),
+            Expr::Call(f, args, _) => (&**f, args.as_slice()),
+            _ => return Err(Reject),
+        };
+        if let Some((dict, view)) = dict_view(f, args) {
+            let (Seq::Dict(key, value), slot) = self.running_slot(dict)? else { return Err(Reject) };
+            let zero = self.int(0);
+            let at = self.var(zero);
+            return self.view_source(slot, at, view, &view_item(view, Item::One(key), Item::One(value)));
+        }
+        match (self.sh.world.callee(f)?.0, args) {
+            (Callee::Builtin(Builtin::Range), args) => {
+                let range = self.range(args)?;
+                Ok(Source::Range(range, self.var(range.start)))
+            }
+            (Callee::Builtin(Builtin::Enumerate), [Arg::Pos(iter), start @ ..]) => {
+                let inner = self.source(iter)?;
+                let start = match enumerate_start(start)? {
+                    Some(start) => self.index(start)?,
+                    None => self.int(0),
+                };
+                Ok(Source::Enumerate(self.var(start), Box::new(inner)))
+            }
+            (Callee::Builtin(Builtin::Zip), args) => {
+                let sources = args.iter().map(|arg| if let Arg::Pos(e) = arg { self.source(e) } else { Err(Reject) });
+                Ok(Source::Zip(sources.collect::<Res<_>>()?, false))
+            }
             _ => Err(Reject),
         }
+    }
+
+    /// The sequence under `name` and the slot to iterate over it in: a loop's own, or else the
+    /// name's, which nothing changes in the course of a reduction.
+    fn running_slot(&mut self, name: &Expr) -> Res<(Seq, usize)> {
+        let (seq, slot) = self.slot_of(name)?;
+        let slot = self.held_slot(name).unwrap_or(slot);
+        self.present(slot)?;
+        Ok((seq, slot))
+    }
+
+    fn view_source(&mut self, slot: usize, at: Variable, view: ViewKind, item: &Item<Elem>) -> Res<Source> {
+        let len = self.cell(slot, |c| c.len)?;
+        let count = self.var(len);
+        Self::entries(slot, (at, count), view, item).map(Source::Entries)
     }
 
     /// A constant tuple's item address and count. The tuple stays alive as long as the code.
@@ -1718,11 +1877,7 @@ impl Emitter<'_, '_, '_> {
         let size = self.int(layout::SIZE);
         let offset = self.builder.ins().imul(i, size);
         let at = self.builder.ins().iadd(data, offset);
-        let v = match ty {
-            Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, layout::BOOL_AT),
-            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, layout::NUMBER_AT),
-        };
-        V { v, ty }
+        self.payload(at, layout::PAYLOAD, ty)
     }
 
     /// `name[at]` for a constant tuple: its items never change, so only the index is checked.
@@ -1740,47 +1895,156 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// Runs `body` on each item of `source`; `body` gets the block that moves to the next item.
-    fn each(&mut self, source: &Source, mut body: impl FnMut(&mut Self, V, Block) -> Res<()>) -> Res<()> {
-        let cur = self.builder.declare_var(types::I64);
-        let start = if let Source::Range(range) = source { range.start } else { self.int(0) };
-        self.builder.def_var(cur, start);
-        let (header, inner, latch, next, after) = (
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-        );
+    /// An item the loop was not compiled for leads to `bail`, with the loop before that item, or
+    /// else fails.
+    fn each(
+        &mut self,
+        source: &Source,
+        bail: Option<Block>,
+        body: impl FnOnce(&mut Self, Item<Loaded>, Block) -> Res<()>,
+    ) -> Res<()> {
+        let (header, after) = (self.builder.create_block(), self.builder.create_block());
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(header);
-        let i = self.builder.use_var(cur);
-        let active = match source {
-            Source::Range(range) => self.range_active(range, i),
-            Source::List(slot, _) => {
-                let len = self.cell(*slot, |c| c.len)?;
-                self.builder.ins().icmp(IntCC::SignedLessThan, i, len)
-            }
-            Source::Tuple(_, len, _) => self.builder.ins().icmp(IntCC::SignedLessThan, i, *len),
-        };
-        self.builder.ins().brif(active, inner, &[], after, &[]);
-        self.builder.switch_to_block(inner);
-        let item = match source {
-            Source::Range(_) => V { v: i, ty: Ty::Int },
-            Source::List(slot, ty) => self.element(*slot, i, *ty)?,
-            Source::Tuple(data, _, ty) => self.tuple_item(*data, i, *ty),
-        };
-        body(self, item, latch)?;
-        self.builder.ins().jump(latch, &[]);
-        self.builder.switch_to_block(latch);
-        let i = self.builder.use_var(cur);
-        let step = if let Source::Range(range) = source { range.step } else { self.int(1) };
-        let (n, overflow) = self.builder.ins().sadd_overflow(i, step);
-        self.builder.ins().brif(overflow, after, &[], next, &[]);
-        self.builder.switch_to_block(next);
-        self.builder.def_var(cur, n);
+        let mut moves = Vec::new();
+        let item = self.next(source, after, bail, &mut moves)?;
+        for (cursor, next) in moves {
+            self.builder.def_var(cursor, next);
+        }
+        body(self, item, header)?;
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(after);
         Ok(())
+    }
+
+    /// The next item of `source`, or a jump to `done`. Puts what its variables become in `moves`.
+    fn next(
+        &mut self,
+        source: &Source,
+        done: Block,
+        bail: Option<Block>,
+        moves: &mut Vec<(Variable, Cv)>,
+    ) -> Res<Item<Loaded>> {
+        match source {
+            Source::Range(range, cur) => {
+                let i = self.builder.use_var(*cur);
+                let active = self.range_active(range, i);
+                self.go_on(active, done);
+                let next = if let Some(step @ (1 | -1)) = range.const_step {
+                    self.builder.ins().iadd_imm_s(i, step)
+                } else {
+                    let (next, overflow) = self.builder.ins().sadd_overflow(i, range.step);
+                    self.builder.ins().select(overflow, range.end, next)
+                };
+                moves.push((*cur, next));
+                Ok(Item::One(Loaded::Num(V { v: i, ty: Ty::Int })))
+            }
+            Source::Entries(entries) => {
+                let i = self.builder.use_var(entries.at);
+                let (data, len, checked) = match entries.base {
+                    Base::Slot(slot) => (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?, true),
+                    Base::Fixed(data, len) => (data, len, false),
+                };
+                if let Some(count) = entries.count {
+                    let count = self.builder.use_var(count);
+                    let changed = self.builder.ins().icmp(IntCC::NotEqual, len, count);
+                    self.unless(changed, bail, 8)?;
+                }
+                let active = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
+                self.go_on(active, done);
+                let next = self.builder.ins().iadd_imm_s(i, 1);
+                moves.push((entries.at, next));
+                let offset = self.builder.ins().imul_imm_s(i, entries.stride);
+                let at = self.builder.ins().iadd(data, offset);
+                match &entries.parts {
+                    Item::One((offset, item)) => self.loaded(at, *offset, item, (checked, bail)),
+                    Item::Many(parts) => {
+                        let parts = parts.iter().map(|part| {
+                            let Item::One((offset, item)) = part else { return Err(Reject) };
+                            self.loaded(at, *offset, item, (checked, bail))
+                        });
+                        parts.collect::<Res<_>>().map(Item::Many)
+                    }
+                }
+            }
+            Source::Enumerate(count, inner) => {
+                let item = self.next(inner, done, bail, moves)?;
+                let (n, one) = (self.builder.use_var(*count), self.int(1));
+                let (next, overflow) = self.builder.ins().sadd_overflow(n, one);
+                self.unless(overflow, bail, 4)?;
+                moves.push((*count, next));
+                Ok(Item::Many(vec![Item::One(Loaded::Num(V { v: n, ty: Ty::Int })), item]))
+            }
+            Source::Zip(sources, strict) => {
+                // The interpreter finds out whether the others end there as well.
+                let done = if *strict { bail.ok_or(Reject)? } else { done };
+                let items = sources.iter().map(|source| self.next(source, done, bail, moves));
+                items.collect::<Res<_>>().map(Item::Many)
+            }
+        }
+    }
+
+    /// Goes on if `active`, and to `done` otherwise.
+    fn go_on(&mut self, active: Cv, done: Block) {
+        let on = self.builder.create_block();
+        self.builder.ins().brif(active, on, &[], done, &[]);
+        self.builder.switch_to_block(on);
+    }
+
+    /// Goes to `bail` if `bad`, or fails with `code` where there is none.
+    fn unless(&mut self, bad: Cv, bail: Option<Block>, code: i64) -> Res<()> {
+        let Some(bail) = bail else { return self.fail_if(bad, code) };
+        let fine = self.builder.create_block();
+        self.builder.ins().brif(bad, bail, &[], fine, &[]);
+        self.builder.switch_to_block(fine);
+        Ok(())
+    }
+
+    /// The value at `at + offset` as an `item`, which it is `checked` to be.
+    fn loaded(
+        &mut self,
+        at: Cv,
+        offset: i32,
+        item: &Item<Elem>,
+        (checked, bail): (bool, Option<Block>),
+    ) -> Res<Item<Loaded>> {
+        let expected = match item {
+            Item::One(Elem::Any) => {
+                return Ok(Item::One(Loaded::At(self.builder.ins().iadd_imm_s(at, i64::from(offset)))));
+            }
+            Item::One(Elem::Num(ty)) => value_tag(*ty),
+            Item::Many(_) => layout::TUPLE,
+        };
+        if checked {
+            let tag = self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, offset);
+            let other = self.builder.ins().icmp_imm_s(IntCC::NotEqual, tag, expected);
+            self.unless(other, bail, 4)?;
+        }
+        let payload = offset.saturating_add(layout::PAYLOAD);
+        match item {
+            Item::One(Elem::Num(ty)) => Ok(Item::One(Loaded::Num(self.payload(at, payload, *ty)))),
+            Item::One(Elem::Any) => Err(Reject),
+            Item::Many(items) => {
+                let data = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload);
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload.saturating_add(8));
+                let expected = i64::try_from(items.len()).map_err(|_| Reject)?;
+                let other = self.builder.ins().icmp_imm_s(IntCC::NotEqual, len, expected);
+                self.unless(other, bail, 4)?;
+                let offsets = (layout::COUNTS..).step_by(usize::try_from(layout::SIZE).map_err(|_| Reject)?);
+                let items =
+                    items.iter().zip(offsets).map(|(item, offset)| self.loaded(data, offset, item, (checked, bail)));
+                items.collect::<Res<_>>().map(Item::Many)
+            }
+        }
+    }
+
+    /// The number of type `ty` at `at + offset`.
+    fn payload(&mut self, at: Cv, offset: i32, ty: Ty) -> V {
+        let v = match ty {
+            Ty::Bool => self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, offset),
+            Ty::Int | Ty::Float => self.builder.ins().load(clif(ty), MemFlagsData::trusted(), at, offset),
+        };
+        V { v, ty }
     }
 
     /// Folds one item into a reduction's accumulator; `any` and `all` stop at `done`.

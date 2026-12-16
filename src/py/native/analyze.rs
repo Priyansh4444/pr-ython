@@ -5,9 +5,11 @@
 use super::super::ast::{
     Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, FuncDef, Module, Name, Stmt, StmtKind, UnaryOp, Var,
 };
-use super::super::interp::Interp;
-use super::super::value::{Function, Value};
+use super::super::interp::{Interp, Iter, Sources};
+use super::super::objects::ViewKind;
+use super::super::value::{Function, Map, Value};
 use cranelift_module::FuncId;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -36,13 +38,47 @@ impl Ty {
 /// A variable: whether it is a module global, and its slot.
 pub type Key = (bool, u32);
 
-/// A sequence the region indexes natively. Its value stays in the interpreter's slot.
+/// What an item is to a region: a number it computes with, or any value, which it only hands on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Elem {
+    Num(Ty),
+    Any,
+}
+
+impl Elem {
+    fn of(value: &Value) -> Self {
+        Ty::of(value).map_or(Self::Any, Self::Num)
+    }
+}
+
+/// What the target of a loop is bound to: one thing, or the parts of a tuple it unpacks.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Item<T> {
+    One(T),
+    Many(Vec<Self>),
+}
+
+/// Pairs each name in `target` with its part of `item`, in the order they are bound.
+pub fn targets<'t, T>(target: &'t Expr, item: Item<T>, bind: &mut dyn FnMut(&'t Name, T) -> Res<()>) -> Res<()> {
+    match (target, item) {
+        (Expr::Name(name), Item::One(item)) => bind(name, item),
+        (Expr::Tuple(names) | Expr::List(names), Item::Many(items)) if names.len() == items.len() => {
+            names.iter().zip(items).try_for_each(|(name, item)| targets(name, item, bind))
+        }
+        _ => Err(Reject),
+    }
+}
+
+/// A sequence the region indexes or iterates over natively. Its value stays in the interpreter's
+/// slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seq {
     /// A list whose elements all had this type when the region was compiled.
     List(Ty),
     /// An ASCII string, indexed by byte.
     Str,
+    /// A dict with such keys and values, for loops over it.
+    Dict(Elem, Elem),
 }
 
 impl Seq {
@@ -51,6 +87,7 @@ impl Seq {
         match (value, self) {
             (Value::List(items), Self::List(ty)) => list_fits(items, ty),
             (Value::Str(s), Self::Str) => s.is_ascii(),
+            (Value::Dict(_), Self::Dict(..)) => Self::of(value) == Some(self),
             _ => false,
         }
     }
@@ -66,39 +103,158 @@ impl Seq {
                 sample.into_iter().all(|v| Ty::of(v) == Some(ty)).then_some(Self::List(ty))
             }
             Value::Str(s) if s.is_ascii() => Some(Self::Str),
+            Value::Dict(dict) => {
+                let ends = |map: &Map| Some([map.first()?, map.last()?].map(|(k, v)| (Elem::of(&k.0), Elem::of(v))));
+                let [first, last] = ends(&dict.try_borrow().ok()?.map)?;
+                (first == last).then_some(Self::Dict(first.0, first.1))
+            }
             _ => None,
         }
     }
 }
 
 /// Whether a list's first and last elements have type `ty` (or it is empty).
-pub fn list_fits(items: &std::cell::RefCell<Vec<Value>>, ty: Ty) -> bool {
+fn list_fits(items: &RefCell<Vec<Value>>, ty: Ty) -> bool {
     items
         .try_borrow()
         .is_ok_and(|items| [items.first(), items.last()].into_iter().flatten().all(|v| Ty::of(v) == Some(ty)))
 }
 
-/// What a loop region's root iterates over, as far as its compiled code depends on it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a region's root goes over, as far as its compiled code depends on it.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum Shape {
-    /// A `while` loop, or a range whose step is read at run time.
-    Any,
-    /// A range with this step, compiled in as a constant.
-    Step(i64),
-    /// A list whose elements have this type.
-    Items(Ty),
-    /// A tuple whose items all have this type.
-    Fixed(Ty),
+    /// Nothing: the root is a `while` loop.
+    #[default]
+    While,
+    /// A range, with its step when that is compiled in.
+    Range(Option<i64>),
+    /// The items of a list or tuple.
+    Items(Item<Elem>),
+    /// The entries of a dict.
+    Dict(ViewKind, Item<Elem>),
+    Enumerate(Box<Self>),
+    /// Iterators side by side, and whether they must be equally long.
+    Zip(Vec<Self>, bool),
+}
+
+impl Shape {
+    /// What `iter` will yield, if every part of `target` gets one kind of thing and nobody else
+    /// can advance the iterators inside. A range keeps its step if `steps`. Only the first and the
+    /// last item are looked at: compiled code checks each one it comes to.
+    pub fn of(iter: &Iter, target: &Expr, steps: bool) -> Option<Self> {
+        match iter {
+            Iter::Range(_, _, step) => matches!(target, Expr::Name(_)).then(|| Self::Range(steps.then_some(*step))),
+            Iter::List(items, at) => {
+                let items = items.try_borrow().ok()?;
+                item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items)
+            }
+            Iter::Tuple(items, at) => item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items),
+            Iter::Dict(dict, at, len, kind) => {
+                let dict = dict.try_borrow().ok()?;
+                let (first, last) = (dict.map.get_index(*at)?, dict.map.last()?);
+                let keys = |target| item_of(target, (&first.0.0, &last.0.0));
+                let values = |target| item_of(target, (first.1, last.1));
+                let item = match kind {
+                    _ if dict.map.len() != *len => return None,
+                    ViewKind::Keys => keys(target)?,
+                    ViewKind::Values => values(target)?,
+                    ViewKind::Items => {
+                        let [key, value] = parts(target)? else { return None };
+                        Item::Many(vec![keys(key)?, values(value)?])
+                    }
+                };
+                Some(Self::Dict(*kind, item))
+            }
+            Iter::Enumerate(inner, _) => {
+                let [Expr::Name(_), item] = parts(target)? else { return None };
+                Self::inner(inner, item, steps).map(|inner| Self::Enumerate(Box::new(inner)))
+            }
+            Iter::Zip(iters, sources) => {
+                let targets = parts(target).filter(|targets| targets.len() == iters.len() && !targets.is_empty())?;
+                let inner = iters.iter().zip(targets).map(|(iter, target)| Self::inner(iter, target, steps));
+                inner.collect::<Option<_>>().map(|inner| Self::Zip(inner, matches!(sources, Sources::Strict)))
+            }
+            _ => None,
+        }
+    }
+
+    fn inner(iter: &Value, target: &Expr, steps: bool) -> Option<Self> {
+        let Value::Iter(iter) = iter else { return None };
+        if Rc::strong_count(iter) != 1 {
+            return None;
+        }
+        Self::of(&*iter.try_borrow().ok()?, target, steps)
+    }
+
+    /// Whether code compiled for `self` also runs `other`, which knows its steps.
+    pub fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Range(None), Self::Range(_)) => true,
+            (Self::Enumerate(a), Self::Enumerate(b)) => a.covers(b),
+            (Self::Zip(a, strict), Self::Zip(b, other)) => {
+                strict == other && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.covers(b))
+            }
+            _ => self == other,
+        }
+    }
+
+    pub fn item(&self) -> Option<Item<Elem>> {
+        Some(match self {
+            Self::While => return None,
+            Self::Range(_) => Item::One(Elem::Num(Ty::Int)),
+            Self::Items(item) | Self::Dict(_, item) => item.clone(),
+            Self::Enumerate(inner) => Item::Many(vec![Item::One(Elem::Num(Ty::Int)), inner.item()?]),
+            Self::Zip(inner, _) => Item::Many(inner.iter().map(Self::item).collect::<Option<_>>()?),
+        })
+    }
+
+    /// The sequence slots it takes: one for each list, tuple or dict.
+    pub fn slots(&self) -> usize {
+        match self {
+            Self::While | Self::Range(_) => 0,
+            Self::Items(_) | Self::Dict(..) => 1,
+            Self::Enumerate(inner) => inner.slots(),
+            Self::Zip(inner, _) => inner.iter().map(Self::slots).sum(),
+        }
+    }
+}
+
+/// The targets a tuple is unpacked into.
+const fn parts(target: &Expr) -> Option<&[Expr]> {
+    match target {
+        Expr::Tuple(targets) | Expr::List(targets) => Some(targets.as_slice()),
+        _ => None,
+    }
+}
+
+/// What binding either of two values to `target` gives each name, if it is the same.
+fn item_of(target: &Expr, (first, last): (&Value, &Value)) -> Option<Item<Elem>> {
+    match (target, first, last) {
+        (Expr::Name(_), ..) => {
+            let elem = Elem::of(first);
+            (elem == Elem::of(last)).then_some(Item::One(elem))
+        }
+        (Expr::Tuple(targets) | Expr::List(targets), Value::Tuple(a), Value::Tuple(b))
+            if targets.len() == a.len() && a.len() == b.len() =>
+        {
+            let items = targets.iter().zip(a.iter().zip(b.iter())).map(|(target, ends)| item_of(target, ends));
+            items.collect::<Option<_>>().map(Item::Many)
+        }
+        _ => None,
+    }
 }
 
 /// What a region runs.
 #[derive(Clone, Copy)]
 pub enum Body<'a> {
     Loop(&'a Stmt),
-    /// A list comprehension, or with a builtin the reduction of a generator expression, over
-    /// items of this type. It sees the variables it captures as its frame's slots.
-    Comp(&'a Comp, Option<Builtin>, Ty),
+    /// A list, set or dict comprehension, or with a builtin the reduction of a generator
+    /// expression. It sees the variables it captures as its frame's slots.
+    Comp(&'a Comp, Option<Builtin>),
 }
+
+/// The most parts of a tuple that a comprehension makes natively.
+pub const FIELDS: usize = 8;
 
 /// Elements checked at each end of a list when its element type is first inferred.
 const SAMPLE: usize = 32;
@@ -149,6 +305,8 @@ pub enum Builtin {
     Sum,
     Any,
     All,
+    Enumerate,
+    Zip,
 }
 
 impl Builtin {
@@ -164,6 +322,8 @@ impl Builtin {
             "sum" => Self::Sum,
             "any" => Self::Any,
             "all" => Self::All,
+            "enumerate" => Self::Enumerate,
+            "zip" => Self::Zip,
             _ => return None,
         })
     }
@@ -334,33 +494,59 @@ pub fn call_ty(callee: &Callee, args: &[Ty]) -> Res<Option<Ty>> {
         Callee::Builtin(Builtin::Int) => one().map(|_| Ty::Int)?,
         Callee::Builtin(Builtin::Float) => one().map(|_| Ty::Float)?,
         Callee::Math(_, ret, _) => one().map(|_| *ret)?,
-        Callee::Builtin(Builtin::Range | Builtin::Len | Builtin::Sum | Builtin::Any | Builtin::All)
+        Callee::Builtin(
+            Builtin::Range
+            | Builtin::Len
+            | Builtin::Sum
+            | Builtin::Any
+            | Builtin::All
+            | Builtin::Enumerate
+            | Builtin::Zip,
+        )
         | Callee::Func(_) => return Err(Reject),
     }))
 }
 
-/// The only `for` of a comprehension that runs as a native loop, over a name. Returns the loop
-/// variable's slot in the comprehension's own scope.
-pub const fn single_for(comp: &Comp) -> Res<(u32, &CompFor)> {
-    let [clause] = comp.fors.as_slice() else { return Err(Reject) };
-    let Expr::Name(target) = &clause.target else { return Err(Reject) };
-    let Var::Local(slot) = target.var.get() else { return Err(Reject) };
-    if comp.value.is_none() { Ok((slot, clause)) } else { Err(Reject) }
+/// The only `for` of a comprehension that runs as a native loop.
+pub const fn single_for(comp: &Comp) -> Res<&CompFor> {
+    if let [clause] = comp.fors.as_slice() { Ok(clause) } else { Err(Reject) }
 }
 
 /// A generator expression a reduction inside a region runs as a native loop: it is on one line,
 /// which is the one its errors report.
-pub fn reducible(comp: &Comp) -> Res<(u32, &CompFor)> {
+pub fn reducible(comp: &Comp) -> Res<&CompFor> {
     if comp.kind == CompKind::Gen && comp.lines.0 == comp.lines.1 { single_for(comp) } else { Err(Reject) }
 }
 
-/// The comprehensions native code is inside, outermost first: each one's loop variable's slot,
-/// what is known of that variable, and the enclosing variables it captures.
-pub type Levels<T> = Vec<(u32, T, Rc<[Var]>)>;
+/// The loop variables of a comprehension, by their slots in its own scope.
+pub fn comp_items<T>(target: &Expr, item: Item<T>) -> Res<Vec<(u32, T)>> {
+    let mut items = Vec::new();
+    targets(target, item, &mut |name, item| {
+        let Var::Local(slot) = name.var.get() else { return Err(Reject) };
+        items.push((slot, item));
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+/// What each item of a comprehension's result is made of: a tuple's parts, a key and its value,
+/// or one thing, which may be a loop variable that is no number.
+pub fn fields(comp: &Comp) -> Res<Vec<&Expr>> {
+    match (comp.kind, &comp.elt, &comp.value) {
+        (CompKind::List, Expr::Tuple(parts), None) if (1..=FIELDS).contains(&parts.len()) => Ok(parts.iter().collect()),
+        (CompKind::List | CompKind::Set, elt, None) => Ok(vec![elt]),
+        (CompKind::Dict, key, Some(value)) => Ok(vec![key, value]),
+        _ => Err(Reject),
+    }
+}
+
+/// The comprehensions native code is inside, outermost first: each one's loop variables and what
+/// is known of them, and the enclosing variables it captures.
+pub type Levels<T> = Vec<(Vec<(u32, T)>, Rc<[Var]>)>;
 
 /// What a name means where the comprehensions `levels` nest.
 pub enum Binding<T> {
-    /// The loop variable of one of them.
+    /// A loop variable of one of them.
     Item(T),
     /// A variable of the region. One that a comprehension captures is read directly: the
     /// comprehension runs to completion where it stands, and every other construct that
@@ -369,12 +555,15 @@ pub enum Binding<T> {
 }
 
 pub fn binding<T: Copy>(levels: &Levels<T>, mut var: Var) -> Res<Binding<T>> {
-    for (slot, item, captures) in levels.iter().rev() {
+    for (items, captures) in levels.iter().rev() {
         var = match var {
-            Var::Local(local) if local == *slot => return Ok(Binding::Item(*item)),
+            Var::Local(local) => {
+                let item = items.iter().rev().find(|(slot, _)| *slot == local);
+                return item.map(|(_, item)| Binding::Item(*item)).ok_or(Reject);
+            }
             Var::Free(i) => *captures.get(index(i)).ok_or(Reject)?,
             Var::Global(_) => var,
-            Var::Local(_) | Var::Unresolved => return Err(Reject),
+            Var::Unresolved => return Err(Reject),
         };
     }
     Ok(Binding::Outer(var))
@@ -416,10 +605,14 @@ pub struct Scope {
     pub seqs: HashMap<Key, Seq>,
     /// Statements that store into sequences or rebind them, run by the interpreter.
     pub callouts: HashSet<usize>,
-    /// The element type of the list a `for` root iterates over.
-    pub item: Option<Ty>,
-    /// Nested `for` loops over a sequence, each holding its list in a slot of its own.
+    /// What the root goes over.
+    pub shape: Shape,
+    /// The names of sequences that nested `for` loops go over. Each loop holds its own in a slot.
     pub loops: Vec<usize>,
+    /// Loop variables with values that are no numbers, which only the interpreter reads.
+    pub kept: HashSet<Key>,
+    /// Whether the helper that makes a comprehension's result takes its items one at a time.
+    pub emits: bool,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
 }
@@ -512,7 +705,7 @@ struct Typer<'a, 'w> {
     known: &'a KnownMap,
     strict: bool,
     changed: bool,
-    levels: Levels<Ty>,
+    levels: Levels<Elem>,
 }
 
 impl Typer<'_, '_> {
@@ -538,19 +731,21 @@ impl Typer<'_, '_> {
     }
 
     fn root(&mut self, body: Body) -> Res<()> {
+        let item = self.scope.shape.item();
         let stmt = match body {
             Body::Loop(stmt) => stmt,
-            Body::Comp(comp, which, item) => {
-                let (slot, clause) = single_for(comp)?;
-                let elt = self.items(comp, clause, (slot, item, own_captures(comp)))?;
-                let Some(elt) = elt else { return Ok(()) };
+            Body::Comp(comp, which) => {
+                let clause = single_for(comp)?;
+                let level = (comp_items(&clause.target, item.ok_or(Reject)?)?, own_captures(comp));
+                let Some(which) = which else { return self.level(clause, level, |t| t.fields(comp)) };
+                let Some(elt) = self.level(clause, level, |t| t.expr(&comp.elt))? else { return Ok(()) };
                 self.scope.reductions.insert(addr(comp), (elt, true));
-                return which.map_or(Ok(()), |which| reduce_ty(which, elt, true).map(drop));
+                return reduce_ty(which, elt, true).map(drop);
             }
         };
         match &stmt.kind {
-            StmtKind::For(Expr::Name(n), _, body, orelse) => {
-                self.store(n, Some(self.scope.item.unwrap_or(Ty::Int)))?;
+            StmtKind::For(target, _, body, orelse) => {
+                self.bind(target, item.ok_or(Reject)?)?;
                 self.block(body)?;
                 self.block(orelse)
             }
@@ -599,30 +794,9 @@ impl Typer<'_, '_> {
                 self.block(body)?;
                 self.block(orelse)
             }
-            StmtKind::For(Expr::Name(name), Expr::Name(seq), body, orelse) => {
-                let Seq::List(ty) = self.seq(seq)? else { return Err(Reject) };
-                if !self.scope.loops.contains(&addr(s)) {
-                    self.scope.loops.push(addr(s));
-                }
-                self.store(name, Some(ty))?;
-                self.block(body)?;
-                self.block(orelse)
-            }
-            StmtKind::For(Expr::Name(name), Expr::Call(f, args, _), body, orelse) => {
-                if !matches!(self.w.callee(f)?, (Callee::Builtin(Builtin::Range), _))
-                    || args.is_empty()
-                    || args.len() > 3
-                {
-                    return Err(Reject);
-                }
-                self.guard(f)?;
-                for arg in args {
-                    let Arg::Pos(e) = arg else { return Err(Reject) };
-                    if self.expr(e)?.is_some_and(|t| !t.int_like()) {
-                        return Err(Reject);
-                    }
-                }
-                self.store(name, Some(Ty::Int))?;
+            StmtKind::For(target, iter, body, orelse) => {
+                let (item, _) = self.source(iter, true)?;
+                self.bind(target, item)?;
                 self.block(body)?;
                 self.block(orelse)
             }
@@ -666,6 +840,17 @@ impl Typer<'_, '_> {
                 let Expr::Name(name) = name else { return Err(Reject) };
                 self.store(name, ty)?;
             }
+            return Ok(());
+        }
+        let names = || targets.iter().filter_map(|t| if let Expr::Name(name) = t { Some(name) } else { None });
+        if names().count() == targets.len()
+            && (names().all(|name| self.keeps(name)) || matches!(value, Expr::Name(name) if self.keeps(name)))
+        {
+            names().try_for_each(|name| self.keep(name))?;
+            if binds_expr(value) {
+                return Err(Reject);
+            }
+            self.changed |= self.scope.callouts.insert(addr(s));
             return Ok(());
         }
         if self.rebinds_seqs(targets)? {
@@ -744,7 +929,11 @@ impl Typer<'_, '_> {
         if let Some(seq) = self.scope.seqs.get(&key) {
             return Ok(*seq);
         }
-        if !self.scope.is_loop || self.scope.types.contains_key(&key) || self.scope.entry.contains_key(&key) {
+        if !self.scope.is_loop
+            || self.scope.types.contains_key(&key)
+            || self.scope.entry.contains_key(&key)
+            || self.scope.kept.contains(&key)
+        {
             return Err(Reject);
         }
         let seq = self.w.value(key).and_then(Seq::of).ok_or(Reject)?;
@@ -758,7 +947,7 @@ impl Typer<'_, '_> {
         match target {
             Expr::Name(n) => match self.seq(n)? {
                 Seq::List(ty) => Ok(ty),
-                Seq::Str => Err(Reject),
+                Seq::Str | Seq::Dict(..) => Err(Reject),
             },
             _ => Err(Reject),
         }
@@ -812,6 +1001,12 @@ impl Typer<'_, '_> {
     }
 
     fn guard(&mut self, f: &Expr) -> Res<Callee> {
+        // A variable of the region can change without the guard noticing.
+        if let Expr::Name(name) = if let Expr::Attr(module, _) = f { module } else { f }
+            && self.key(name).is_some_and(|key| self.scope.types.contains_key(&key) || self.scope.kept.contains(&key))
+        {
+            return Err(Reject);
+        }
         let (callee, guard) = self.w.callee(f)?;
         self.session.guards.insert(guard);
         Ok(callee)
@@ -829,7 +1024,34 @@ impl Typer<'_, '_> {
         }
     }
 
+    fn keeps(&self, name: &Name) -> bool {
+        self.key(name).is_some_and(|key| self.scope.kept.contains(&key))
+    }
+
+    /// Leaves a variable in the interpreter's slot, for values that are no numbers.
+    fn keep(&mut self, name: &Name) -> Res<()> {
+        let key = self.key(name).filter(|_| self.scope.is_loop).ok_or(Reject)?;
+        if self.scope.types.contains_key(&key)
+            || self.scope.seqs.contains_key(&key)
+            || matches!(self.w.value(key), None | Some(Value::Cell(_)))
+        {
+            return Err(Reject);
+        }
+        self.changed |= self.scope.kept.insert(key);
+        Ok(())
+    }
+
+    fn bind(&mut self, target: &Expr, item: Item<Elem>) -> Res<()> {
+        targets(target, item, &mut |name, elem| match elem {
+            Elem::Num(ty) => self.store(name, Some(ty)),
+            Elem::Any => self.keep(name),
+        })
+    }
+
     fn seed(&mut self, key: Key) -> Res<()> {
+        if self.scope.kept.contains(&key) {
+            return Err(Reject);
+        }
         if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
             return Ok(());
         }
@@ -848,7 +1070,8 @@ impl Typer<'_, '_> {
 
     fn load(&mut self, name: &Name) -> Res<Option<Ty>> {
         let var = match binding(&self.levels, name.var.get())? {
-            Binding::Item(ty) => return Ok(Some(ty)),
+            Binding::Item(Elem::Num(ty)) => return Ok(Some(ty)),
+            Binding::Item(Elem::Any) => return Err(Reject),
             Binding::Outer(var) => var,
         };
         let Some(key) = self.key_of(var) else {
@@ -965,51 +1188,140 @@ impl Typer<'_, '_> {
     /// `sum`, `any`, `all`, `min` or `max` of a generator expression, run as a native loop.
     fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<Option<Ty>> {
         let Callee::Builtin(which) = self.guard(f)? else { return Err(Reject) };
-        let (slot, clause) = reducible(comp)?;
-        let (item, nonempty) = self.source(&clause.iter)?;
-        let captures = comp.scope.captures.borrow().as_slice().into();
-        let Some(elt) = self.items(comp, clause, (slot, item, captures))? else { return Ok(None) };
+        let clause = reducible(comp)?;
+        let (item, nonempty) = self.source(&clause.iter, false)?;
+        let level = (comp_items(&clause.target, item)?, comp.scope.captures.borrow().as_slice().into());
+        let Some(elt) = self.level(clause, level, |t| t.expr(&comp.elt))? else { return Ok(None) };
         let nonempty = nonempty && clause.ifs.is_empty();
         self.scope.reductions.insert(addr(comp), (elt, nonempty));
         reduce_ty(which, elt, nonempty).map(Some)
     }
 
-    /// The type of a comprehension's items, read with its loop variable and captures in `level`.
-    fn items(&mut self, comp: &Comp, clause: &CompFor, level: (u32, Ty, Rc<[Var]>)) -> Res<Option<Ty>> {
+    /// Types a comprehension's conditions, then `made` from its items, with its loop variables and
+    /// captures in `level`.
+    fn level<T>(
+        &mut self,
+        clause: &CompFor,
+        level: (Vec<(u32, Elem)>, Rc<[Var]>),
+        made: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
         self.levels.push(level);
-        let elt = clause.ifs.iter().try_for_each(|c| self.expr(c).map(drop)).and_then(|()| self.expr(&comp.elt));
+        let made = clause.ifs.iter().try_for_each(|c| self.expr(c).map(drop)).and_then(|()| made(self));
         self.levels.pop();
-        elt
+        made
     }
 
-    /// What a reduced generator expression iterates over: its item type, and whether it is
-    /// never empty. The iterable is evaluated in the enclosing scope.
-    fn source(&mut self, iter: &Expr) -> Res<(Ty, bool)> {
-        match iter {
+    /// The items of a list, set or dict comprehension. A loop variable that is no number can only
+    /// be part of one as it is.
+    fn fields(&mut self, comp: &Comp) -> Res<()> {
+        let fields = fields(comp)?;
+        self.scope.emits =
+            !matches!(comp.kind, CompKind::List) || fields.len() > 1 || matches!(comp.elt, Expr::Tuple(_));
+        for field in fields {
+            if let Expr::Name(name) = field
+                && matches!(binding(&self.levels, name.var.get())?, Binding::Item(Elem::Any))
+            {
+                self.scope.emits = true;
+            } else {
+                self.expr(field)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a `for` statement in the region or a reduced generator expression goes over: its items,
+    /// and whether there certainly are any. A statement holds the sequences, since its body can
+    /// bind their names to others. The iterable is evaluated in the enclosing scope.
+    fn source(&mut self, iter: &Expr, hold: bool) -> Res<(Item<Elem>, bool)> {
+        let one = |ty| Item::One(Elem::Num(ty));
+        let (f, args) = match iter {
             Expr::Name(name) => {
                 if let Some((_, ty)) = self.w.const_tuple(name) {
-                    return Ok((ty, true));
+                    return Ok((one(ty), true));
                 }
-                match self.seq(name)? {
-                    Seq::List(ty) => Ok((ty, false)),
-                    Seq::Str => Err(Reject),
-                }
+                let item = match self.seq(name)? {
+                    Seq::List(ty) => one(ty),
+                    Seq::Dict(key, _) => Item::One(key),
+                    Seq::Str => return Err(Reject),
+                };
+                self.hold(iter, hold);
+                return Ok((item, false));
             }
-            Expr::Call(f, args, _)
-                if matches!(self.w.callee(f), Ok((Callee::Builtin(Builtin::Range), _)))
-                    && (1..=3).contains(&args.len()) =>
-            {
-                self.guard(f)?;
+            Expr::Call(f, args, _) => (&**f, args.as_slice()),
+            _ => return Err(Reject),
+        };
+        if let Some((dict, view)) = dict_view(f, args) {
+            let Expr::Name(name) = dict else { return Err(Reject) };
+            let Seq::Dict(key, value) = self.seq(name)? else { return Err(Reject) };
+            self.hold(dict, hold);
+            return Ok((view_item(view, Item::One(key), Item::One(value)), false));
+        }
+        match (self.guard(f)?, args) {
+            (Callee::Builtin(Builtin::Range), args) if (1..=3).contains(&args.len()) => {
                 for arg in args {
                     let Arg::Pos(e) = arg else { return Err(Reject) };
-                    if self.expr(e)?.is_some_and(|t| !t.int_like()) {
-                        return Err(Reject);
-                    }
+                    self.index(e)?;
                 }
-                Ok((Ty::Int, false))
+                Ok((one(Ty::Int), false))
+            }
+            (Callee::Builtin(Builtin::Enumerate), [Arg::Pos(iter), start @ ..]) => {
+                let (inner, some) = self.source(iter, hold)?;
+                if let Some(start) = enumerate_start(start)?
+                    && self.expr(start)?.is_some_and(|ty| ty != Ty::Int)
+                {
+                    return Err(Reject);
+                }
+                Ok((Item::Many(vec![one(Ty::Int), inner]), some))
+            }
+            (Callee::Builtin(Builtin::Zip), args) if !args.is_empty() => {
+                let (mut items, mut some) = (Vec::with_capacity(args.len()), true);
+                for arg in args {
+                    let Arg::Pos(iter) = arg else { return Err(Reject) };
+                    let (item, nonempty) = self.source(iter, hold)?;
+                    some &= nonempty;
+                    items.push(item);
+                }
+                Ok((Item::Many(items), some))
             }
             _ => Err(Reject),
         }
+    }
+
+    fn hold(&mut self, name: &Expr, hold: bool) {
+        if hold && !self.scope.loops.contains(&addr(name)) {
+            self.scope.loops.push(addr(name));
+        }
+    }
+}
+
+/// The dict and the view in `d.items()`, `d.keys()` or `d.values()`.
+pub fn dict_view<'a>(f: &'a Expr, args: &[Arg]) -> Option<(&'a Expr, ViewKind)> {
+    let (Expr::Attr(dict, attr), []) = (f, args) else { return None };
+    let view = match &*attr.id {
+        "items" => ViewKind::Items,
+        "keys" => ViewKind::Keys,
+        "values" => ViewKind::Values,
+        _ => return None,
+    };
+    Some((dict, view))
+}
+
+/// What a view of a dict yields, from what its keys and values are.
+pub fn view_item<T>(view: ViewKind, key: Item<T>, value: Item<T>) -> Item<T> {
+    match view {
+        ViewKind::Keys => key,
+        ViewKind::Values => value,
+        ViewKind::Items => Item::Many(vec![key, value]),
+    }
+}
+
+/// The start in the arguments of `enumerate` after the first.
+pub fn enumerate_start(args: &[Arg]) -> Res<Option<&Expr>> {
+    match args {
+        [] => Ok(None),
+        [Arg::Pos(start)] => Ok(Some(start)),
+        [Arg::Kw(name, start)] if &**name == "start" => Ok(Some(start)),
+        _ => Err(Reject),
     }
 }
 
@@ -1094,7 +1406,7 @@ pub fn bounded_size(body: &[Stmt]) -> Option<u32> {
 }
 
 /// Calls `visitor` on `expr` and every subexpression evaluated in the same scope or a comprehension.
-fn visit(expr: &Expr, visitor: &mut dyn FnMut(&Expr)) {
+pub fn visit(expr: &Expr, visitor: &mut dyn FnMut(&Expr)) {
     visitor(expr);
     let mut go = |child: &Expr| visit(child, visitor);
     match expr {
