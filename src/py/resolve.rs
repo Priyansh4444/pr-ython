@@ -409,6 +409,12 @@ fn first_clause(comp: &Comp) -> Result<&super::ast::CompFor, String> {
     comp.fors.first().ok_or_else(|| "missing comprehension clause".into())
 }
 
+/// Whether a library function of this name makes classes, whose attributes the program names in
+/// strings.
+fn makes_classes(name: &str) -> bool {
+    matches!(name, "namedtuple" | "NamedTuple")
+}
+
 fn slot_index(len: usize) -> Result<u32, String> {
     u32::try_from(len).map_err(|_| "too many scope slots".into())
 }
@@ -693,6 +699,7 @@ impl<'a> Resolver<'a> {
         bound: &'a Name,
         bound_to: Option<&str>,
     ) -> Result<(), String> {
+        self.has_classes |= member.as_deref().is_some_and(makes_classes);
         self.imports.push(Import { module: module.clone(), member });
         let Some(target) = bound_to else { return self.bind_name(bound) };
         self.modules.import(bound, target);
@@ -773,6 +780,7 @@ impl<'a> Resolver<'a> {
             Expr::Attr(object, attr) => {
                 self.modules.calls_vars |= &*attr.id == super::attrs::VARS_SNAPSHOT;
                 self.attrs.insert(attr.id.clone());
+                self.has_classes |= makes_classes(&attr.id);
                 if matches!(&**object, Expr::Name(_) | Expr::Attr(..)) {
                     self.modules.reads.push((&**object, &*attr.id));
                 }

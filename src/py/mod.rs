@@ -41,6 +41,7 @@ mod json;
 mod lexer;
 mod library;
 mod modules;
+mod named;
 mod native;
 mod norm;
 mod objects;
@@ -167,7 +168,9 @@ const ATTRS: &[&str] = &[
 ];
 
 pub fn attr_supported(name: &str) -> bool {
-    ATTRS.binary_search(&name).is_ok() || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
+    ATTRS.binary_search(&name).is_ok()
+        || named::ATTRS.contains(&name)
+        || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
 
 fn display_file(mode: &Mode) -> String {

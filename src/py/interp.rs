@@ -3165,6 +3165,7 @@ impl Interp {
         // Descriptors can run code and arguments can rebind the method.
         if matches!(receiver, Value::Module(_) | Value::Instance(_) | Value::Class(_) | Value::None)
             || matches!(&receiver, Value::Obj(obj) if matches!(&**obj, Obj::Super(..)))
+            || matches!(&receiver, Value::Tuple(items) if items.class().is_some())
         {
             let callee = self.read_attr(&receiver, attr)?;
             return self.eval_callee(callee, args, line, f);
@@ -3865,7 +3866,7 @@ impl Interp {
                 Obj::File(_) => Iter::Lines(obj.clone()),
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
-                Obj::Match(_) | Obj::Completed(_) | Obj::Stat(_) => {
+                Obj::Match(_) | Obj::Completed(_) => {
                     return Err(Self::type_error(format!("'{}' object is not iterable", obj.type_name())));
                 }
                 _ => return unsupported(format!("iterating {}", obj.type_name())),
@@ -4183,6 +4184,9 @@ impl Interp {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
             }
             // Only `python -b` warns about bytes, and that flag (like PYTHONWARNINGS) goes to CPython.
+            Value::Tuple(items) if items.class().is_some() => {
+                super::classes::to_str(self, value)?.map_or_else(|| self.repr(value), Ok)
+            }
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) | Value::Module(_) => self.repr(value),
             Value::Obj(object) if object.any_content(|_| true) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
@@ -4289,6 +4293,9 @@ impl Interp {
         match (op, &left, &right) {
             (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
+            (_, Tuple(_), _) | (_, _, Tuple(_)) if super::classes::any_user(&left, &right) => {
+                super::classes::binop(self, op, left, right)
+            }
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Shared::from([lhs.as_ref(), rhs.as_ref()].concat()))),
             (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
@@ -4351,9 +4358,7 @@ impl Interp {
             {
                 unsupported("type union")
             }
-            _ if super::classes::is_user(&left) || super::classes::is_user(&right) => {
-                super::classes::binop(self, op, left, right)
-            }
+            _ if super::classes::any_user(&left, &right) => super::classes::binop(self, op, left, right),
             _ if super::datetime::of(&left).is_some() || super::datetime::of(&right).is_some() => {
                 super::datetime::binop(op, &left, &right)
             }
@@ -5048,6 +5053,7 @@ impl Interp {
             }
             Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),
             Value::Class(class) => super::classes::class_attr(class, name),
+            Value::Tuple(items) if let Some(class) = items.class() => super::named::attr(self, obj, class, name),
             _ => super::builtins::get_attr(self, obj, name),
         }
     }
@@ -5587,8 +5593,9 @@ fn identity(a: &Value, b: &Value) -> R<bool> {
                 unsupported("identity of equal bytes")
             }
         }
-        (Value::Tuple(x), Value::Tuple(y)) if !Shared::ptr_eq(x, y) && !x.is_empty() => {
-            if py_eq(a, b) {
+        (Value::Tuple(x), Value::Tuple(y)) if !a.is(b) && !Shared::ptr_eq(x, y) => {
+            // No two of a class of their own are one constant.
+            if x.class().is_none() && y.class().is_none() && py_eq(a, b) {
                 unsupported("identity of equal tuples")
             } else {
                 Ok(false)
@@ -5707,7 +5714,7 @@ pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
     let message = match (op, left, right) {
         (BinOp::Add, Bytes(_), other) => format!("can't concat {} to bytes", other.type_name()),
         (BinOp::Add, Str(_) | List(_) | Tuple(_), other) => {
-            let name = left.type_name();
+            let name = if let Tuple(_) = left { "tuple" } else { left.type_name() };
             format!("can only concatenate {name} (not \"{}\") to {name}", other.type_name())
         }
         (BinOp::Add, left, other) if super::deque::deque(left).is_some() => {

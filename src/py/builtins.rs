@@ -290,7 +290,8 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
     let attr = attribute_name(attr)?;
     let found = if &*attr == "__name__" {
         name_of(interp, target)
-    } else if !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
+    } else if !matches!(target, Value::Tuple(items) if items.class().is_some())
+        && !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
         || attr.starts_with("__")
     {
         unsupported(format!("{name}() on {}", target.type_name()))
@@ -1351,6 +1352,9 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
     match (a, t) {
         (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
         (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
+        (Value::Class(class), Value::Type(kind)) if !matches!(class.layout, super::named::Layout::Object) => {
+            Ok(*kind == TypeKind::Tuple)
+        }
         (Value::Class(x), Value::ExcType(k)) => Ok(x.exc_base.is_some_and(|b| b.is_subclass(*k))),
         (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
         (Value::ExcType(_), Value::Class(_)) => Ok(false),
@@ -1367,6 +1371,7 @@ pub fn type_of(v: &Value) -> R<Value> {
             Ok(error.class.as_ref().map_or_else(|| Value::ExcType(error.kind), |class| Value::Class(class.clone())))
         }
         Value::Instance(instance) => Ok(Value::Class(instance.class.clone())),
+        Value::Tuple(items) if let Some(class) = items.class() => Ok(Value::Class(class.clone())),
         _ => builtin_type(v).map(Value::Type).ok_or_else(|| Ex::Unsupported("type() of this object".into())),
     }
 }
@@ -1533,7 +1538,8 @@ fn construct_collection(interp: &mut Interp, kind: TypeKind, args: &[Value], kw:
     match kind {
         TypeKind::List | TypeKind::Tuple => {
             if kind == TypeKind::Tuple
-                && let Some(value @ Value::Tuple(_)) = source
+                && let Some(value @ Value::Tuple(items)) = source
+                && items.class().is_none()
             {
                 return Ok(value.clone());
             }
@@ -2134,6 +2140,9 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
             super::classes::set_instance_attr(interp, &inst, obj, name, value)
         }
         Value::Class(c) => super::classes::set_class_attr(c, name, value),
+        Value::Tuple(items) if let Some(class) = items.class() => {
+            super::named::set_attr(interp, obj, class, name, value)
+        }
         Value::Exc(e) => super::classes::set_exception_attr(e, name, value),
         Value::Obj(o) => match &**o {
             Obj::Namespace(fields) => {
@@ -2170,6 +2179,7 @@ pub fn call_method(interp: &mut Interp, receiver: Value, name: &str, args: Vec<V
     let resolve = match &receiver {
         Value::Instance(_) | Value::Class(_) | Value::Bound(_) | Value::Func(_) => true,
         Value::Exc(error) => error.class.as_ref().is_some_and(|class| class.lookup(name).is_some()),
+        Value::Tuple(items) => items.class().is_some_and(|class| class.lookup(name).is_some()),
         Value::Obj(obj) => match &**obj {
             Obj::Super(..) => true,
             Obj::Property(get, set) => {

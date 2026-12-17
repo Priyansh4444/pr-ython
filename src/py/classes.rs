@@ -2,16 +2,17 @@
 //! exceptions subclasses, `super()`, and dataclasses.
 
 use super::ast::{BinOp, ClassDef, CmpOp};
-use super::attrs::{AttrMap, AttrName, Found, intern, is_special};
+use super::attrs::{AttrMap, AttrName, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Flow, Frame, Interp, R, unsupported};
+use super::named::Layout;
 use super::objects::{Obj, ViewKind};
 use super::shared::Text;
 use super::value::{
     ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Hasher64,
-    Instance, Key, Map, TypeKind, Value, intern_type_name, py_eq, repr_separator,
+    Instance, Key, Map, TypeKind, Value, py_eq, repr_separator,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -68,14 +69,22 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     }
     let mut bases = Vec::new();
     let mut exc_base = None;
+    let mut layout = Layout::Object;
     for b in &def.bases {
         match interp.eval(b, f)? {
             Value::Class(c) => {
                 if exc_base.is_none() {
                     exc_base = c.exc_base;
                 }
+                if let Layout::Tuple(_) = &c.layout {
+                    if def.bases.len() > 1 || c.type_name.contains('.') {
+                        return unsupported("these bases with a named tuple");
+                    }
+                    layout = c.layout.clone();
+                }
                 bases.push(c);
             }
+            Value::Builtin(&"typing.NamedTuple") if def.bases.len() == 1 => layout = super::named::empty(),
             Value::Type(TypeKind::Object) => {}
             Value::ExcType(kind) => {
                 if kind.is_subclass(ExcKind::OSError)
@@ -118,22 +127,26 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     };
 
     let dict = class_dict(interp, def, f)?;
-    let class = Rc::new(ClassObj {
-        id: super::attrs::next_class_id(),
-        name: def.name.clone(),
-        type_name: intern_type_name(&def.name),
-        module: interp.module_name(interp.line()),
-        qualname: (!def.nested.get()).then(|| def.name.clone()),
-        mro,
-        annotations: def.fields.clone(),
-        dict: RefCell::new(dict),
-        init: Cell::default(),
-        specials: [const { Cell::new(("", Found::NONE)) }; 4],
-        hidden_methods: Cell::new(false),
-        instance_size: Cell::new(0),
-        exc_base,
-        dataclass: RefCell::new(None),
-    });
+    match &layout {
+        Layout::Tuple(_) if bases.is_empty() => {}
+        Layout::Tuple(_) => super::named::check_specials(&dict)?,
+        Layout::Object => {
+            if let Some(name) = dict.keys().find(|name| UNMODELED.contains(&&***name)) {
+                return unsupported(format!("special method {name}"));
+            }
+        }
+    }
+    let tuple = matches!(layout, Layout::Tuple(_));
+    let operators = tuple && (super::named::has_operators(&dict) || bases.iter().any(|base| base.operators));
+    let mut class = if tuple && bases.is_empty() {
+        super::modules::through_library(super::named::define(interp, def, &dict))?
+    } else {
+        let qualname = (!def.nested.get()).then(|| def.name.clone());
+        ClassObj::new(def.name.clone(), interp.module_name(interp.line()), qualname, mro, dict, layout)
+    };
+    class.annotations.clone_from(&def.fields);
+    (class.exc_base, class.operators) = (exc_base, operators);
+    let class = Rc::new(class);
     let weak = Rc::downgrade(&class);
     for value in class.dict.borrow().values() {
         set_owner(value, &weak);
@@ -163,6 +176,9 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
         _ => return unsupported("control flow out of a class body"),
     }
     let mut dict = AttrMap::default();
+    if let Some(doc) = super::ast::docstring(&def.body) {
+        dict.insert(&intern("__doc__"), doc);
+    }
     for (name, value) in def.slot_names.borrow().iter().zip(&frame.slots) {
         let value = match value {
             Value::Cell(c) => c.borrow().clone(),
@@ -171,14 +187,6 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
         if !matches!(value, Value::Undef) {
             dict.insert(name, value);
         }
-    }
-    for name in dict.keys() {
-        if UNMODELED.contains(&&**name) {
-            return unsupported(format!("special method {name}"));
-        }
-    if let Some(doc) = super::ast::docstring(&def.body) {
-        dict.insert(&intern("__doc__"), doc);
-    }
     }
     Ok(dict)
 }
@@ -203,6 +211,9 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
 // ------------------------------------------------------------------ instantiation
 
 pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, kw: Kw) -> R<Value> {
+    if let Layout::Tuple(fields) = &class.layout {
+        return super::named::instantiate(interp, class, fields, args, kw);
+    }
     let init = class.lookup_cached("__init__", &class.init);
     if let Some(kind) = class.exc_base {
         if init.is_none() && !kw.is_empty() {
@@ -257,9 +268,10 @@ pub fn init_returned(result: &Value) -> R<()> {
 
 // ------------------------------------------------------------------ attributes
 
-fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: &Rc<ClassObj>) -> R<Value> {
+pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: &Rc<ClassObj>) -> R<Value> {
     Ok(match (&attr, receiver) {
         (Value::Func(_), Some((_, receiver))) => attr.bound_to(receiver),
+        (Value::Builtin(name), Some((_, receiver))) if name.starts_with("namedtuple.") => attr.bound_to(receiver),
         (Value::Obj(obj), receiver) => match (&**obj, receiver) {
             (Obj::StaticMethod(f), _) => f.clone(),
             (Obj::ClassMethod(f), _) => f.clone().bound_to(&Value::Class(class.clone())),
@@ -267,6 +279,7 @@ fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: 
                 return interp.call_one(get.clone(), receiver.clone());
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
+            (Obj::Field(_), None) => return unsupported("the descriptor of a field"),
             _ => attr,
         },
         _ => attr,
@@ -293,7 +306,7 @@ pub enum Attr {
 /// The most common cases of reading an attribute spelled out in the program.
 #[inline]
 pub fn plain_attr(receiver: &Value, name: &AttrName) -> Option<Attr> {
-    let Value::Instance(inst) = receiver else { return None };
+    let Value::Instance(inst) = receiver else { return super::named::plain_attr(receiver, name) };
     let value = inst.peek(name, |value| Some(Attr::Value(value.clone())));
     value.or_else(|| {
         inst.class.peek(name, |attr| match attr {
@@ -327,12 +340,14 @@ pub fn method(receiver: &Value, name: &AttrName) -> Option<(Rc<Function>, Option
     let class = match receiver {
         Value::Instance(inst) => &inst.class,
         Value::Class(class) if !name.special || &*name.id == "__init__" => class,
+        Value::Tuple(items) => items.class()?,
         _ => return None,
     };
     class.peek(name, |attr| match (attr, receiver) {
         (Value::Func(function), Value::Instance(inst)) if !inst.hides(name) => {
             Some((function.clone(), Some(receiver.clone())))
         }
+        (Value::Func(function), Value::Tuple(_)) => Some((function.clone(), Some(receiver.clone()))),
         (Value::Func(function), Value::Class(_)) => Some((function.clone(), None)),
         (Value::Obj(_), Value::Instance(inst)) if inst.owns(name) => None,
         (Value::Obj(obj), _) => match &**obj {
@@ -550,6 +565,7 @@ fn receiver_class(v: &Value) -> Option<Rc<ClassObj>> {
         Value::Instance(i) => Some(i.class.clone()),
         Value::Class(c) => Some(c.clone()),
         Value::Exc(e) => e.class.clone(),
+        Value::Tuple(items) => items.class().cloned(),
         _ => None,
     }
 }
@@ -574,6 +590,10 @@ pub fn super_attr(interp: &mut Interp, owner: &Rc<ClassObj>, receiver: &Value, n
             Ok(Value::Builtin(if name == "__str__" { &"BaseException.__str__" } else { &"BaseException.__repr__" })
                 .bound_to(receiver))
         }
+        ("__new__", Value::Class(class)) if matches!(class.layout, Layout::Tuple(_)) => {
+            Ok(Value::Builtin(&"namedtuple.__new__"))
+        }
+        ("__repr__" | "__str__", Value::Tuple(_)) => Ok(Value::Builtin(&"namedtuple.__repr__").bound_to(receiver)),
         _ => unsupported(format!("super().{name} on a builtin base")),
     }
 }
@@ -619,6 +639,7 @@ fn user_class(value: &Value) -> Option<&Rc<ClassObj>> {
     match value {
         Value::Instance(inst) => Some(&inst.class),
         Value::Exc(exc) => exc.class.as_ref(),
+        Value::Tuple(items) => items.class(),
         _ => None,
     }
 }
@@ -628,6 +649,7 @@ fn user_class(value: &Value) -> Option<&Rc<ClassObj>> {
 fn refines(value: &Value, other: &Value) -> bool {
     match (user_class(value), user_class(other)) {
         (Some(class), Some(base)) => !Rc::ptr_eq(class, base) && class.is_subclass(base),
+        (Some(_), None) => matches!((value, other), (Value::Tuple(_), Value::Tuple(_))),
         _ => false,
     }
 }
@@ -719,6 +741,21 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
         Value::List(list) => {
             let items = list.borrow().clone();
             repr_sequence(interp, &items, out, depth, false)?;
+        }
+        Value::Tuple(tuple) if let Some((name, fields)) = tuple.labels() => {
+            if has_special(v, "__repr__") {
+                out.push_str(&repr(interp, v)?);
+                return Ok(());
+            }
+            out.push_str(name);
+            out.push('(');
+            for (index, (field, item)) in fields.names.iter().zip(tuple.iter()).enumerate() {
+                repr_separator(index, out);
+                out.push_str(field);
+                out.push('=');
+                repr_container(interp, item, out, depth)?;
+            }
+            out.push(')');
         }
         Value::Tuple(tuple) => repr_sequence(interp, tuple, out, depth, true)?,
         Value::Obj(object) => match &**object {
@@ -820,7 +857,9 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
         Value::Instance(_) | Value::Class(_) | Value::Bound(_) => true,
         Value::Exc(e) => e.class.is_some() || e.holds_objects(),
         Value::List(l) => l.borrow().iter().any(|x| contains_user_objects(x, depth)),
-        Value::Tuple(t) => t.iter().any(|x| contains_user_objects(x, depth)),
+        Value::Tuple(t) => {
+            is_user(v) || has_special(v, "__repr__") || t.iter().any(|x| contains_user_objects(x, depth))
+        }
         Value::Dict(d) => {
             let d = d.borrow();
             matches!(&d.kind, DictKind::Default(factory) if contains_user_objects(factory, depth))
@@ -854,8 +893,13 @@ pub fn is_user(v: &Value) -> bool {
     match v {
         Value::Instance(_) => true,
         Value::Exc(e) => e.class.is_some(),
+        Value::Tuple(items) => items.class().is_some_and(|class| class.operators),
         _ => false,
     }
+}
+
+pub fn any_user(a: &Value, b: &Value) -> bool {
+    is_user(a) || is_user(b)
 }
 
 pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
@@ -878,10 +922,27 @@ pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     if !is_user(&a) && !is_user(&b) {
         return interp.binop(op, a, b);
     }
-    if super::objects::is_set_view(&b) && matches!(op, BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+    let object = |value: &Value| matches!(value, Value::Instance(_) | Value::Exc(_));
+    let own = |value: &Value, name| matches!(value, Value::Tuple(_)) && has_special(value, name);
+    // A class that has these does not join or repeat as a sequence.
+    let joins = op != BinOp::Add || !own(&a, "__add__");
+    if op == BinOp::Mul && [&a, &b].into_iter().any(|value| own(value, "__mul__") || own(value, "__rmul__")) {
+        return unsupported("repeating a named tuple with a product of its own");
+    }
+    if joins && !object(&a) && !object(&b) {
+        let plain = |value: Value| match value {
+            Value::Tuple(items) if items.class().is_some() => Value::tuple(items.to_vec()),
+            value => value,
+        };
+        let result = interp.binop(op, plain(a.clone()), plain(b.clone()));
+        if result.is_ok() || op == BinOp::Mod && matches!(a, Value::Str(_)) {
+            return result;
+        }
+    } else if super::objects::is_set_view(&b) && matches!(op, BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+    {
         return super::objects::view_binop(interp, op, &a, &b);
     }
-    if let Some(error) = super::interp::sequence_error(op, &a, &b) {
+    if joins && let Some(error) = super::interp::sequence_error(op, &a, &b) {
         return Err(error);
     }
     Err(Interp::exc(
@@ -1078,6 +1139,9 @@ pub fn dataclass(args: Vec<Value>, mut kw: Kw) -> R<Value> {
 
 pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> R<Value> {
     let (init, repr, eq, order) = flags;
+    if !matches!(class.layout, Layout::Object) {
+        return unsupported("a dataclass that is not a plain class");
+    }
     if order && !eq {
         return Err(Interp::exc(ExcKind::ValueError, "eq must be true if order is true"));
     }
@@ -1192,18 +1256,8 @@ fn dataclass_init(interp: &mut Interp, inst: &Instance, info: &DataclassInfo, ar
         .filter(|(param, value)| value.is_none() && param.default.is_none() && param.factory.is_none())
         .map(|(param, _)| format!("'{}'", param.name))
         .collect();
-    if let Some((last, rest)) = missing.split_last() {
-        let message = match rest {
-            [] => format!("{}.__init__() missing 1 required positional argument: {last}", class.name),
-            [first] => format!("{}.__init__() missing 2 required positional arguments: {first} and {last}", class.name),
-            _ => format!(
-                "{}.__init__() missing {} required positional arguments: {}, and {last}",
-                class.name,
-                missing.len(),
-                rest.join(", ")
-            ),
-        };
-        return Err(Interp::exc(ExcKind::TypeError, message));
+    if let Some(message) = missing_arguments(&missing) {
+        return Err(Interp::exc(ExcKind::TypeError, format!("{}.__init__() {message}", class.name)));
     }
     let optional = info.fields.iter().filter(|field| !field.init).map(|field| (field, None));
     for (field, arg) in params.into_iter().zip(values).chain(optional) {
@@ -1219,6 +1273,16 @@ fn dataclass_init(interp: &mut Interp, inst: &Instance, info: &DataclassInfo, ar
         inst.dict.borrow_mut().insert(&field.name, value);
     }
     Ok(())
+}
+
+/// The end of the message about arguments a call lacks.
+pub fn missing_arguments(missing: &[String]) -> Option<String> {
+    let (last, rest) = missing.split_last()?;
+    Some(match rest {
+        [] => format!("missing 1 required positional argument: {last}"),
+        [first] => format!("missing 2 required positional arguments: {first} and {last}"),
+        _ => format!("missing {} required positional arguments: {}, and {last}", missing.len(), rest.join(", ")),
+    })
 }
 
 fn flag(kw: &mut Kw, name: &str, default: bool) -> bool {
@@ -1277,7 +1341,13 @@ pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
             let items = list.borrow().clone();
             items.iter().map(|item| asdict(interp, item, tuple)).collect::<R<_>>().map(Value::list)
         }
-        Value::Tuple(items) => items.iter().map(|item| asdict(interp, item, tuple)).collect::<R<_>>().map(Value::tuple),
+        Value::Tuple(items) => {
+            let converted = items.iter().map(|item| asdict(interp, item, tuple)).collect::<R<_>>()?;
+            match items.labels() {
+                Some((_, fields)) => fields.copied(items, converted),
+                None => Ok(Value::tuple(converted)),
+            }
+        }
         Value::Dict(dict) => {
             let items = plain_dict_items(dict, "asdict of a dict subclass")?;
             let mut map = Map::default();
@@ -1380,6 +1450,7 @@ pub fn isinstance_class(v: &Value, class: &Rc<ClassObj>) -> bool {
     match v {
         Value::Instance(i) => i.class.is_subclass(class),
         Value::Exc(e) => e.class.as_ref().is_some_and(|c| c.is_subclass(class)),
+        Value::Tuple(items) => items.class().is_some_and(|c| c.is_subclass(class)),
         _ => false,
     }
 }

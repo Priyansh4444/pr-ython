@@ -18,7 +18,6 @@ pub enum Obj {
     Pattern(Rc<Pattern>),
     Match(MatchObj),
     Completed(Completed),
-    Stat(Stat),
     DictView(ViewKind, Rc<RefCell<Dict>>),
     Stream(u8),
     Hash(RefCell<HashState>),
@@ -28,6 +27,8 @@ pub enum Obj {
     Namespace(RefCell<Vec<(Text, Value)>>),
     StaticMethod(Value),
     ClassMethod(Value),
+    /// What a class based on a named tuple has under the name of an item, with the item's index.
+    Field(usize),
     /// getter, setter
     Property(Value, Option<Value>),
     /// owner class, receiver
@@ -128,13 +129,6 @@ pub struct Completed {
     pub stderr: Value,
 }
 
-#[derive(Debug)]
-pub struct Stat {
-    pub size: i64,
-    pub mtime: f64,
-    pub mode: i64,
-}
-
 #[derive(Debug, Clone)]
 pub enum HashState {
     Md5(md5::Md5),
@@ -157,7 +151,6 @@ impl Obj {
             Self::Pattern(_) => "re.Pattern",
             Self::Match(_) => "re.Match",
             Self::Completed(_) => "CompletedProcess",
-            Self::Stat(_) => "os.stat_result",
             Self::DictView(kind, dict) => kind.name(&dict.borrow()),
             Self::Stream(_) => "_io.TextIOWrapper",
             Self::Hash(_) => "_hashlib.HASH",
@@ -167,6 +160,7 @@ impl Obj {
             Self::Namespace(_) => "types.SimpleNamespace",
             Self::StaticMethod(_) => "staticmethod",
             Self::ClassMethod(_) => "classmethod",
+            Self::Field(_) => "_collections._tuplegetter",
             Self::Property(..) => "property",
             Self::Super(..) => "super",
             Self::Cached(..) => "functools._lru_cache_wrapper",
@@ -323,9 +317,6 @@ impl Obj {
                 }
                 out.push(')');
             }
-            Self::Stat(s) => {
-                let _ = write!(out, "os.stat_result(st_mode={}, st_size={})", s.mode, s.size);
-            }
             other => {
                 let _ = write!(out, "<{} object>", other.type_name());
             }
@@ -445,10 +436,6 @@ pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
         (Obj::Namespace(x), Obj::Namespace(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(name, w)| name == k && same_or_eq(v, w)))
-        }
-        (Obj::Stat(_), Obj::Stat(_)) => {
-            mark_unreproducible("comparing stat results");
-            false
         }
         _ => false,
     }
