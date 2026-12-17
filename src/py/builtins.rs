@@ -1472,9 +1472,9 @@ pub(super) fn int_from_value(value: &Value) -> R<Value> {
 
 fn int_from_bytes(bytes: &Shared<u8>, base: i64) -> R<Value> {
     let invalid = || {
-        let value = Value::Bytes(bytes.clone()).repr_string();
-        let message = format!("invalid literal for int() with base {base}: {value}");
-        Interp::exc(ExcKind::ValueError, message)
+        // CPython shows at most 200 characters.
+        let shown: String = Value::Bytes(bytes.clone()).repr_string().chars().take(200).collect();
+        Interp::exc(ExcKind::ValueError, format!("invalid literal for int() with base {base}: {shown}"))
     };
     match parse_int(std::str::from_utf8(bytes).map_err(|_| invalid())?, base) {
         Err(Ex::Py(_)) => Err(invalid()),
