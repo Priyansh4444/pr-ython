@@ -54,7 +54,7 @@ macro_rules! stdlib {
                 $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { unsupported(format!("{module}.{name}")) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, name) }
         }
     };
 }
@@ -62,16 +62,19 @@ macro_rules! stdlib {
 stdlib! { interp;
     "sys" => [exit, getrecursionlimit] {
         "argv" => interp.argv.clone(),
+        // `sys.path`, where its library entries cannot be seen.
+        "path for imports" => interp.search_path()?,
         "stdin" => stream(0),
         "stdout" => stream(1),
         "stderr" => stream(2),
         "platform" => Value::str(if cfg!(target_os = "macos") { "darwin" } else { "linux" }),
         "byteorder" => Value::str("little"),
+        "executable" => interp.executable()?,
         "maxsize" => Value::Int(i64::MAX),
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
-        stat, lstat, fspath, system, chdir, kill,
+        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link,
     ] {
         "environ" => interp.environ().clone(),
         "sep" => Value::str("/"),
@@ -85,7 +88,7 @@ stdlib! { interp;
     },
     "os.path" => [
         join, exists, isfile, isdir, islink, lexists, basename, dirname, split, splitext, abspath, normpath, realpath,
-        expanduser, isabs, getsize, getmtime, relpath, commonprefix,
+        expanduser, isabs, getsize, getmtime, relpath, samefile, commonpath,
     ] {
         "sep" => Value::str("/"),
     },
@@ -172,6 +175,8 @@ stdlib! { interp;
         contains, getitem, not_, truth, concat,
     ],
     "textwrap" => [dedent, indent],
+    "gettext" => [gettext, ngettext],
+    "_colorize" => [can_colorize, get_theme, decolor],
     "string" => [capwords] {
         "ascii_letters" => Value::str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
         "ascii_lowercase" => Value::str("abcdefghijklmnopqrstuvwxyz"),
@@ -200,11 +205,14 @@ stdlib! { interp;
     ],
     "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
-    "__future__" => [] { "annotations" => Value::Builtin(&"__future__.feature"), },
+    "__future__" => [] {
+        "absolute_import" | "annotations" | "division" | "generator_stop" | "generators" | "nested_scopes"
+            | "print_function" | "unicode_literals" | "with_statement" => Value::Builtin(&"__future__.feature"),
+    },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
-    "difflib" => [unified_diff],
+    "difflib" => [unified_diff, get_close_matches],
     "tomllib" => [load, loads] {
         "TOMLDecodeError" => Value::ExcType(ExcKind::TomlDecodeError),
     },
@@ -234,8 +242,18 @@ stdlib! { interp;
     },
 }
 
-pub fn import(_interp: &Interp, name: &str) -> R<Value> {
-    module_static(name).map_or_else(|| unsupported(format!("import {name}")), |m| Ok(Value::Module(m)))
+/// `gettext` without a catalog, which returns the messages as they are.
+fn gettext_function(interp: &Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    if !kw.is_empty() {
+        return unsupported("gettext keyword arguments");
+    }
+    interp.no_message_catalog()?;
+    if name == "gettext" {
+        let [message] = exact_args(args, name)?;
+        return Ok(message.clone());
+    }
+    let [one, many, count] = exact_args(args, name)?;
+    Ok(if matches!(count, Value::Int(1)) { one.clone() } else { many.clone() })
 }
 
 /// The module that `name` is within `module`, for the packages that have one here.
@@ -247,26 +265,10 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `import name` is native. `urllib` alone has no `parse` unless another import loaded it.
-pub fn importable(name: &str) -> bool {
-    name != "urllib" && module_static(name).is_some()
-}
-
 /// `__import__(name)` returns the top-level package, as `import a.b` binds `a`.
-pub fn dynamic_import(name: &str) -> R<Value> {
-    let top = name.split('.').next().unwrap_or(name);
-    match (module_static(name), module_static(top)) {
-        (Some(_), Some(top)) if importable(name) => Ok(Value::Module(top)),
-        _ => unsupported(format!("import {name}")),
-    }
-}
-
-pub fn import_from(interp: &Interp, module: &Value, module_name: &str, attr: &str) -> R<Value> {
-    if let Value::Module(m) = module {
-        module_attr(interp, m, attr)
-    } else {
-        unsupported(format!("from {module_name} import"))
-    }
+pub fn dynamic_import(interp: &mut Interp, name: &str) -> R<Value> {
+    let module = interp.import(name)?;
+    name.split_once('.').map_or(Ok(module), |(top, _)| interp.import(top))
 }
 
 pub fn arg(args: &[Value], index: usize) -> R<&Value> {
@@ -279,6 +281,11 @@ pub fn exact_args<'a, const N: usize>(args: &'a [Value], name: &str) -> R<&'a [V
     }
     arity(args, N, N, name)?;
     unsupported("invalid positional arguments")
+}
+
+/// Fails for a call with other arguments than the keywords already taken.
+pub fn no_kw_args(kw: &Kw, args: &[Value], name: &str) -> R<()> {
+    if kw.is_empty() && args.is_empty() { Ok(()) } else { unsupported(format!("{name}() with these arguments")) }
 }
 
 pub fn positional_or_keyword(args: &[Value], index: usize, kw: &mut Kw, name: &str) -> Option<Value> {
@@ -401,7 +408,7 @@ fn module_function(
             _ => unsupported(name),
         },
         "os" => super::fs::os_function(interp, func, args, kw),
-        "os.path" => super::fs::os_path_function(func, args, kw),
+        "os.path" => super::fs::os_path_function(interp, func, args, kw),
         "json" => match func {
             "loads" => super::json::loads(args, kw),
             "dumps" => super::json::dumps(interp, args, kw),
@@ -423,6 +430,8 @@ fn module_function(
         "dataclasses" => dataclasses_function(interp, func, args, kw),
         "operator" => operator_function(interp, func, args, &kw),
         "textwrap" => textwrap_function(interp, func, &args, kw),
+        "_colorize" => super::colorize::function(interp, func, &args, kw),
+        "gettext" => gettext_function(interp, func, &args, &kw),
         "string" => capwords(interp, &args, kw),
         "typing" if func == "cast" => {
             let [_, value] = exact_args(&args, func)?;

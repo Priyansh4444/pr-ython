@@ -24,6 +24,7 @@ mod bigint;
 mod bisect;
 mod builtins;
 mod classes;
+mod colorize;
 mod counter;
 mod csv;
 mod datetime;
@@ -36,6 +37,7 @@ mod fs;
 mod generator;
 mod heapq;
 mod html;
+pub mod imports;
 mod interp;
 mod json;
 mod lexer;
@@ -124,7 +126,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
         {
             return None;
         }
-        if module != "sqlite3" && modules::module_static(module).is_none() {
+        if module != "sqlite3" && modules::module_static(module).is_none() && !imports::is_library_file(module) {
             return Some(module);
         }
         let tail = tail.trim_start_matches(space);
@@ -138,7 +140,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 /// Attribute and method names the runtime implements on any object.
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    "CRC", "__cause__", "__class__", "__context__", "__func__", "__init__", "__module__", "__name__", "__next__",
+    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__",
     "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor",
     "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length",
     "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close",
@@ -166,18 +168,13 @@ const ATTRS: &[&str] = &[
     "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "timeout", "timestamp",
     "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year",
     "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union",
-    "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "weekday", "with_name", "with_stem",
+    "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem",
     "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines",
     "writerow", "writerows", "year", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok() || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
-}
-
-fn shadowed(dir: &Path, module: &str) -> bool {
-    let top = module.split('.').next().unwrap_or(module);
-    dir.join(format!("{top}.py")).exists() || dir.join(top).is_dir()
 }
 
 fn display_file(mode: &Mode) -> String {
@@ -257,46 +254,6 @@ fn interpreter_panic_never_requests_a_replay() {
     assert!(matches!(result, Outcome::Exit(1)));
 }
 
-fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, String> {
-    if let Some(name) = resolved.unbound.first() {
-        return Err(format!("name '{name}' is not provided natively"));
-    }
-    let search_dir = if resolved.imports.is_empty() {
-        None
-    } else {
-        match mode {
-            Mode::File(path) => {
-                std::fs::canonicalize(path).unwrap_or_else(|_| absolute(path)).parent().map(Path::to_path_buf)
-            }
-            _ => std::env::current_dir().ok(),
-        }
-    };
-    for import in &resolved.imports {
-        let module = &*import.module;
-        if module != "__future__" && search_dir.as_deref().is_some_and(|d| shadowed(d, module)) {
-            return Err(format!("module {module} is shadowed by a local file"));
-        }
-        if !modules::importable(module) && import.member.is_none() || modules::module_static(module).is_none() {
-            return Err(format!("module {module} is not provided natively"));
-        }
-        if let Some(member) = &import.member
-            && !modules::has_attr(module, member)
-        {
-            return Err(format!("{module}.{member} is not provided natively"));
-        }
-    }
-    if let Some((module, attr)) = &resolved.missing {
-        return Err(format!("{module}.{attr} is not provided natively"));
-    }
-    if !resolved.has_classes
-        && let Some(attr) =
-            resolved.attrs.iter().filter(|attr| !attr_supported(attr) && !resolved.user_attrs.contains(*attr)).min()
-    {
-        return Err(format!("attribute .{attr} is not provided natively"));
-    }
-    Ok(search_dir)
-}
-
 /// Ends a run whose output may differ from `CPython`'s: hand off when nothing has happened yet,
 /// otherwise stop with an error rather than finish with a possibly wrong answer.
 fn unreproducible(interp: &mut Interp, reason: &str) -> Outcome {
@@ -319,7 +276,7 @@ fn syntax_error(request: &Request) -> Option<Outcome> {
     // A program on the command line gets a line break at its end.
     let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
     let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
-    let mut interp = Interp::new(Vec::new(), Vec::new());
+    let mut interp = Interp::new(&[], Vec::new());
     interp.write_stderr(&report);
     interp.out.finish().then_some(Outcome::Exit(1))
 }
@@ -336,20 +293,20 @@ fn run_inner(request: Request) -> Outcome {
         Ok(resolved) => resolved,
         Err(message) => return Outcome::Fallback(message),
     };
-    let search_dir = match check(&resolved, &request.mode) {
-        Ok(directory) => directory,
-        Err(message) => return Outcome::Fallback(message),
-    };
+    let mut interp = Interp::new(&resolved.globals, request.argv);
+    let search = (!resolved.imports.is_empty()).then(|| imports::script_directory(&request.mode)).flatten();
+    let library = request.cpython.as_deref();
+    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&resolved, search.as_deref(), library) {
+        return Outcome::Fallback(message);
+    }
     if request.check_only {
         return Outcome::Exit(0);
     }
 
     let file = display_file(&request.mode);
-    let mut interp = Interp::new(resolved.globals, request.argv);
     interp.strict = request.strict;
     interp.out.strict = request.strict;
     interp.optimize = request.optimize;
-    interp.script_dir = search_dir;
 
     for (line, ch) in warnings {
         let mut text = format!(
@@ -370,11 +327,7 @@ fn run_inner(request: Request) -> Outcome {
     if let Mode::File(path) = &request.mode {
         interp.set_global("__file__", Value::string(absolute(path).to_string_lossy().into_owned()));
     }
-    let doc = match module.body.first().map(|s| &s.kind) {
-        Some(ast::StmtKind::Expr(ast::Expr::Const(Value::Str(s)))) => Value::Str(s.clone()),
-        _ => Value::None,
-    };
-    interp.set_global("__doc__", doc);
+    interp.set_global("__doc__", module.doc());
 
     let result = interp.run_module(&module, resolved.has_jit_sites);
     // CPython does so after a program from a file, and before it reports an exception.
@@ -516,9 +469,12 @@ fn format_exception(
         // A frame the same as the one above is shown three times, then counted.
         for group in frames.chunk_by(|above, below| above == below) {
             for (function, line) in group.iter().take(3) {
+                let (module, line) = imports::place(*line);
+                let module = module.and_then(|index| interp.imports.get(index));
+                let (file, source) = module.map_or((*file, *source), |module| (&module.file, &module.source));
                 let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
-                if *file != "<stdin>"
-                    && let Some(text) = source_line(source, *line)
+                if file != "<stdin>"
+                    && let Some(text) = source_line(source, line)
                 {
                     let text = text.trim();
                     if !text.is_empty() {

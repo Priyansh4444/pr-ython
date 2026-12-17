@@ -733,7 +733,8 @@ pub struct Interp {
     environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>>,
-    pub script_dir: Option<std::path::PathBuf>,
+    /// The Python files the program imports.
+    pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
     pub file: String,
     /// The lines that have shown a warning, and which.
@@ -767,12 +768,12 @@ impl Drop for Interp {
 }
 
 impl Interp {
-    pub fn new(global_names: Vec<Text>, argv: Vec<String>) -> Self {
+    pub fn new(global_names: &[Text], argv: Vec<String>) -> Self {
         Self {
             strict: false,
             globals: vec![Value::Undef; global_names.len()],
             builtins: global_names.iter().map(|name| super::builtins::builtin_value(name)).collect(),
-            global_names,
+            global_names: global_names.to_vec(),
             out: Output::new(),
             stack: Vec::new(),
             no_items: Shared::from([]),
@@ -783,7 +784,7 @@ impl Interp {
             environ: std::cell::OnceCell::new(),
             optimize: false,
             regex_cache: HashMap::new(),
-            script_dir: None,
+            imports: super::imports::Imports::default(),
             file: String::new(),
             warned: Vec::new(),
             stdin_consumed: false,
@@ -799,6 +800,12 @@ impl Interp {
                 Effects::Native
             },
         }
+    }
+
+    /// Makes room for the variables of an imported module.
+    pub fn add_globals(&mut self, names: &[Text]) {
+        self.globals.resize(self.globals.len().saturating_add(names.len()), Value::Undef);
+        self.builtins.extend(names.iter().map(|name| super::builtins::builtin_value(name)));
     }
 
     /// `os.environ`: the process environment as it was when the program first looked.
@@ -860,6 +867,7 @@ impl Interp {
         if !self.strict && matches!(self.effects, Effects::Cpython) {
             return unsupported("external side effect delegated by PR_YTHON_EFFECTS=cpython");
         }
+        self.settle_imports()?;
         // Whatever a partly read file holds must be known before the first effect: a decoding
         // problem found later could no longer go to CPython.
         for file in std::mem::take(&mut self.lazy_files) {
@@ -1023,6 +1031,9 @@ impl Interp {
             Var::Global(slot) => match self.globals.get(slot_index(slot)) {
                 Some(Value::Undef) => {
                     let builtin = self.builtins.get(slot_index(slot)).cloned().flatten();
+                    if builtin.is_none() && self.imports.in_library(self.line()) {
+                        return unsupported(format!("name '{}' in the library", name.id));
+                    }
                     return builtin
                         .ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)));
                 }
@@ -1141,18 +1152,27 @@ impl Interp {
 
     pub fn run_module(&mut self, module: &Module, has_jit_sites: bool) -> R<()> {
         let mut frame = Frame::empty();
-        if has_jit_sites && super::native::layout_ok() {
-            let mode = std::env::var_os("PR_YTHON_JIT");
-            if mode.as_ref().is_none_or(|v| v != "0") {
-                let eager = mode.is_some_and(|v| v == "eager");
-                self.native = Some(Box::new(super::native::Jit::new(module, self.globals.len(), eager)));
-            }
+        if has_jit_sites || self.imports.jit_sites {
+            self.start_native_code(Some(module));
         }
         self.stack.push(("<module>", 0));
         match self.block(&module.body, &mut frame)? {
             Flow::Normal => Ok(()),
             _ => unsupported("unexpected control flow at module level"),
         }
+    }
+
+    /// Starts the native tier for the program and the modules loaded so far.
+    pub fn start_native_code(&mut self, program: Option<&Module>) {
+        let mode = std::env::var_os("PR_YTHON_JIT");
+        if mode.as_ref().is_some_and(|mode| mode == "0") || !super::native::layout_ok() {
+            return;
+        }
+        let mut native = super::native::Jit::new(mode.is_some_and(|mode| mode == "eager"));
+        for (module, first) in program.map(|module| (module, 0)).into_iter().chain(self.imports.bodies()) {
+            native.add_module(module, first, self.globals.len());
+        }
+        self.native = Some(Box::new(native));
     }
 
     pub fn block(&mut self, body: &[Stmt], f: &mut Frame) -> R<Flow> {
@@ -1572,24 +1592,24 @@ impl Interp {
                 let class = super::classes::define_class(self, def, f)?;
                 self.store(name, class, f);
             }
-            StmtKind::Import(names) => {
+            StmtKind::Import(names, lazy) => {
                 for (module, bound, full) in names {
-                    let value = super::modules::import(self, module)?;
-                    let value = if *full {
-                        value
-                    } else {
-                        super::modules::import(
-                            self,
-                            module.split_once('.').map_or_else(|| module.as_ref(), |(head, _)| head),
-                        )?
+                    if *lazy && let Some(value) = self.import_lazily(module)? {
+                        self.store(bound, value, f);
+                        continue;
+                    }
+                    let whole = self.import(module)?;
+                    let value = match module.split_once('.') {
+                        Some((head, _)) if !full => self.import(head)?,
+                        _ => whole,
                     };
                     self.store(bound, value, f);
                 }
             }
             StmtKind::ImportFrom(module, names) => {
-                let value = super::modules::import(self, module)?;
+                let value = self.import(module)?;
                 for (attr, bound) in names {
-                    let item = super::modules::import_from(self, &value, module, attr)?;
+                    let item = self.import_member(&value, attr)?;
                     self.store(bound, item, f);
                 }
             }
@@ -2461,6 +2481,10 @@ impl Interp {
                     Subscript::Slice((lo, hi, step)) => Self::del_slice(&obj, lo, hi, step),
                 }
             }
+            Expr::Attr(object, name) => {
+                let object = self.eval(object, f)?;
+                super::classes::delete_attr(&object, &name.id)
+            }
             _ => unsupported("del target"),
         }
     }
@@ -2753,8 +2777,7 @@ impl Interp {
                 map.insert(Self::key(key)?, value);
             } else {
                 let other = self.eval(value, f)?;
-                let given = other.full_type_name();
-                let message = || format!("'{given}' object is not a mapping");
+                let message = || format!("'{}' object is not a mapping", other.full_type_name());
                 map.extend(Self::unpacked_mapping(&other, message)?);
             }
         }
@@ -2843,9 +2866,7 @@ impl Interp {
     fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             // To others the slice itself is a key, if they take any.
-            Expr::Slice(..) if !matches!(obj, Value::List(_)) => {
-                unsupported(format!("changing a slice of {}", obj.type_name()))
-            }
+            Expr::Slice(..) if !matches!(obj, Value::List(_)) => unsupported("changing a slice of no list"),
             Expr::Slice(lo, hi, step) => {
                 self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
@@ -2862,17 +2883,27 @@ impl Interp {
         f: &mut Frame,
         sliced: Option<&Value>,
     ) -> R<Slice> {
-        let mut invalid = None;
-        let mut part = |expr: Option<&Expr>| -> R<Option<i64>> {
-            let Some(value) = expr.map(|e| self.eval(e, f)).transpose()? else { return Ok(None) };
-            let index = int_like(&value);
-            if index.is_none() && !matches!(value, Value::None) {
-                invalid.get_or_insert(value);
+        let mut part = |expr: Option<&Expr>, seen: usize| match expr.map(|e| self.eval(e, f)).transpose()? {
+            None | Some(Value::None) => Ok(None),
+            Some(value) => {
+                int_like(&value).map(Some).ok_or_else(|| self.invalid_slice(&value, [hi, step], seen, f, sliced))
             }
-            Ok(index)
         };
-        let parts = (part(lo)?, part(hi)?, part(step)?);
-        invalid.map_or(Ok(parts), |value| Err(Self::slice_error(sliced, &value)))
+        Ok((part(lo, 0)?, part(hi, 1)?, part(step, 2)?))
+    }
+
+    /// The error for `bound` in a slice, whose other parts are evaluated before it is raised.
+    #[cold]
+    fn invalid_slice(
+        &mut self,
+        bound: &Value,
+        rest: [Option<&Expr>; 2],
+        seen: usize,
+        f: &mut Frame,
+        sliced: Option<&Value>,
+    ) -> Ex {
+        let rest = rest.into_iter().skip(seen).flatten().try_for_each(|part| self.eval(part, f).map(drop));
+        rest.err().unwrap_or_else(|| Self::slice_error(sliced, bound))
     }
 
     #[cold]
@@ -3303,8 +3334,7 @@ impl Interp {
                 Arg::Kw(name, e) => kw.push((name.clone(), self.eval(e, f)?)),
                 Arg::StarStar(e) => {
                     let v = self.eval(e, f)?;
-                    let given = v.full_type_name();
-                    let message = || format!("Value after ** must be a mapping, not {given}");
+                    let message = || format!("Value after ** must be a mapping, not {}", v.full_type_name());
                     for (k, v) in Self::unpacked_mapping(&v, message)? {
                         match k.0 {
                             Value::Str(s) if kw.iter().any(|(name, _)| *name == s) => {
@@ -4162,7 +4192,7 @@ impl Interp {
                 super::classes::to_str(self, value)?.map_or_else(|| super::classes::repr(self, value), Ok)
             }
             // Only `python -b` warns about bytes, and that flag (like PYTHONWARNINGS) goes to CPython.
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) => self.repr(value),
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) | Value::Module(_) => self.repr(value),
             Value::Obj(object) if object.any_content(|_| true) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
@@ -4186,7 +4216,10 @@ impl Interp {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
             Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
+            Value::Module(module) => self.module_repr(module),
             Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
+            // `argparse` makes one in case a function has no name.
+            other if address_repr(other) && self.imports.in_library(self.line()) => Ok(value.repr_string()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
@@ -4213,6 +4246,10 @@ impl Interp {
     /// Shows a `DeprecationWarning` at the line that runs, once, as the program itself sees them.
     pub fn deprecated(&mut self, message: &'static str) {
         let line = self.line();
+        // Only the program's own lines show one.
+        if super::imports::place(line).0.is_some() {
+            return;
+        }
         if self.warned.contains(&(line, message)) {
             return;
         }
@@ -4808,10 +4845,10 @@ impl Interp {
     }
 
     pub fn get_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<Value> {
-        if step == Some(0) && !matches!(obj, Value::List(_) | Value::Tuple(_) | Value::Bytes(_) | Value::Str(_)) {
-            return Self::get_slice(obj, None, None, None).and_then(|_| Self::slice_step(step)).map(Value::Int);
+        if step == Some(0) {
+            return Err(Self::zero_step(obj));
         }
-        let step = Self::slice_step(step)?;
+        let step = step.unwrap_or(1);
         match obj {
             Value::List(list) => Ok(Value::list(slice_items(&list.borrow(), lo, hi, step))),
             Value::Tuple(tuple) => Ok(Value::tuple(slice_items(tuple, lo, hi, step))),
@@ -4855,6 +4892,13 @@ impl Interp {
             Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),
             other => Err(Self::not_subscriptable(other)),
         }
+    }
+
+    /// The error for a step of zero, unless `obj` takes no slices at all.
+    #[cold]
+    fn zero_step(obj: &Value) -> Ex {
+        let error = Self::exc(ExcKind::ValueError, "slice step cannot be zero");
+        Self::get_slice(obj, None, None, None).err().unwrap_or(error)
     }
 
     fn slice_step(step: Option<i64>) -> R<i64> {
@@ -5003,8 +5047,14 @@ impl Interp {
 
     pub fn get_attr(&mut self, obj: &Value, name: &str) -> R<Value> {
         feedback!("attr {}.{name}", obj.type_name());
+        if super::attrs::is_snapshot(name) {
+            return super::classes::snapshot(obj);
+        }
         match obj {
-            Value::Module(m) => super::modules::module_attr(self, m, name),
+            Value::Module(m) => {
+                self.finish_lazy_import(m)?;
+                super::modules::module_attr(self, m, name)
+            }
             Value::Instance(inst) => super::classes::instance_attr(self, obj, inst, name),
             Value::Class(class) => super::classes::class_attr(class, name),
             _ => super::builtins::get_attr(self, obj, name),

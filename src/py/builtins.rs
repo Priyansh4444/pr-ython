@@ -22,6 +22,8 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 fn exception_kind(name: &str) -> Option<ExcKind> {
+    // Their old names.
+    let name = if matches!(name, "IOError" | "EnvironmentError") { "OSError" } else { name };
     let kind = ExcKind::from_name(name)?;
     (!kind.name().contains('.')).then_some(kind)
 }
@@ -186,13 +188,13 @@ builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
-    "getattr" | "hasattr" | "setattr" => attribute_builtin(interp, name, &args, &kw),
+    "getattr" | "hasattr" | "setattr" | "delattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
     "__import__" => {
         no_kw(&kw, name)?;
         match args.as_slice() {
             // The static check vetted literal names; other names could be shadowed by local files.
-            [Value::Str(module)] => super::modules::dynamic_import(module),
+            [Value::Str(module)] => super::modules::dynamic_import(interp, module),
             _ => unsupported("__import__ with a computed name or extra arguments"),
         }
     },
@@ -268,6 +270,11 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
         set_attr(interp, target, &attribute_name(attr)?, value.clone())?;
         return Ok(Value::None);
     }
+    if name == "delattr" {
+        let ([target, attr], _) = positional(args, 2, name)?;
+        super::classes::delete_attr(target, &attribute_name(attr)?)?;
+        return Ok(Value::None);
+    }
     let getattr = name == "getattr";
     let (target, attr, default) = match args {
         [target, attr] => (target, attr, None),
@@ -281,12 +288,16 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
         }
     };
     let attr = attribute_name(attr)?;
-    if !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
+    let found = if &*attr == "__name__" {
+        name_of(interp, target)
+    } else if !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
         || attr.starts_with("__")
     {
-        return unsupported(format!("{name}() on {}", target.type_name()));
-    }
-    match interp.get_attr(target, &attr) {
+        unsupported(format!("{name}() on {}", target.type_name()))
+    } else {
+        interp.get_attr(target, &attr)
+    };
+    match found {
         Ok(value) => Ok(if getattr { value } else { Value::Bool(true) }),
         Err(Ex::Py(error)) if error.kind == ExcKind::AttributeError && error.class.is_none() => {
             if getattr {
@@ -296,6 +307,47 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
             }
         }
         Err(error) => Err(error),
+    }
+}
+
+/// `target.__name__` for `getattr` and `hasattr`, which libraries use to tell functions from
+/// other values.
+fn name_of(interp: &mut Interp, target: &Value) -> R<Value> {
+    let nameless = match target {
+        Value::Instance(inst) => {
+            inst.dict.borrow().get("__name__").is_none()
+                && inst.class.lookup("__name__").is_none()
+                && inst.class.lookup("__getattr__").is_none()
+        }
+        Value::Obj(object) => {
+            matches!(&**object, Obj::Path(_) | Obj::Namespace(_) | Obj::Pattern(_) | Obj::Partial(..) | Obj::Stream(_))
+        }
+        _ => false,
+    };
+    if nameless {
+        let message = format!("'{}' object has no attribute '__name__'", target.short_type_name());
+        return Err(Interp::exc(ExcKind::AttributeError, message));
+    }
+    match target {
+        Value::Func(_) | Value::Class(_) | Value::Type(_) | Value::ExcType(_) | Value::Builtin(_) => {
+            interp.get_attr(target, "__name__")
+        }
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Bytes(_)
+        | Value::List(_)
+        | Value::Tuple(_)
+        | Value::Dict(_)
+        | Value::Set(_)
+        | Value::FrozenSet(_) => Err(Interp::exc(
+            ExcKind::AttributeError,
+            format!("'{}' object has no attribute '__name__'", target.short_type_name()),
+        )),
+        _ => unsupported(format!("__name__ of {}", target.type_name())),
     }
 }
 
@@ -2067,7 +2119,10 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     }
     match name {
         "__name__" => Ok(Value::Str(function.def.name.clone())),
-        "__module__" => Ok(Value::str("__main__")),
+        "__module__" => {
+            let Some(statement) = function.def.body.first() else { return unsupported("the module of a lambda") };
+            Ok(Value::str(interp.module_name(statement.line)))
+        }
         "__qualname__" => function
             .owner
             .borrow()
@@ -2227,6 +2282,7 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
         Value::Module(module) => {
+            interp.finish_lazy_import(module)?;
             let callee = super::modules::module_attr(interp, module, name)?;
             interp.call(callee, args, kw)
         }
@@ -2398,9 +2454,6 @@ fn dict_method(
     if !matches!(name, "update" | "subtract") {
         no_kw(&kw, name)?;
     }
-    if matches!(name, "keys" | "values" | "items" | "popitem" | "copy" | "clear" | "total" | "elements") {
-        arity(args, 0, 0, name)?;
-    }
     match name {
         "get" => {
             let ([key], tail) = positional(args, 2, name)?;
@@ -2424,12 +2477,16 @@ fn dict_method(
             })
         }
         "keys" | "values" | "items" => {
+            arity(args, 0, 0, name)?;
             let kind = match name {
                 "keys" => ViewKind::Keys,
                 "values" => ViewKind::Values,
                 _ => ViewKind::Items,
             };
             Ok(Value::Obj(Rc::new(Obj::DictView(kind, dict.clone()))))
+        }
+        "popitem" | "copy" | "clear" | "total" | "elements" if !args.is_empty() => {
+            Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() takes no arguments")))
         }
         "popitem" => dict
             .borrow_mut()

@@ -30,6 +30,9 @@ pub enum Classes {
     Ascii,
     /// The regex engine's own Unicode classes.
     Engine,
+    /// Those of `re.ASCII`, in ASCII text or in any.
+    Flagged,
+    FlaggedInAny,
     /// `CPython`'s word characters, for text with characters the engine disagrees about.
     Python,
 }
@@ -37,7 +40,7 @@ pub enum Classes {
 impl Classes {
     const fn word(self) -> (&'static str, &'static str) {
         match self {
-            Self::Ascii => ("[0-9A-Za-z_]", "[^0-9A-Za-z_]"),
+            Self::Ascii | Self::Flagged | Self::FlaggedInAny => ("[0-9A-Za-z_]", "[^0-9A-Za-z_]"),
             Self::Engine => ("\\w", "\\W"),
             Self::Python => (WORD, NON_WORD),
         }
@@ -48,12 +51,14 @@ impl Classes {
         match (letter, self) {
             ('w', _) => self.word().0,
             ('W', _) => self.word().1,
-            ('d', Self::Ascii) => "[0-9]",
-            ('D', Self::Ascii) => "[^0-9]",
+            ('d', Self::Ascii | Self::Flagged | Self::FlaggedInAny) => "[0-9]",
+            ('D', Self::Ascii | Self::Flagged | Self::FlaggedInAny) => "[^0-9]",
             ('d', _) => "\\d",
             ('D', _) => "\\D",
             ('s', Self::Ascii) => "[\\t-\\r\\x1c-\\x20]",
             (_, Self::Ascii) => "[^\\t-\\r\\x1c-\\x20]",
+            ('s', Self::Flagged | Self::FlaggedInAny) => "[\\t-\\r\\x20]",
+            (_, Self::Flagged | Self::FlaggedInAny) => "[^\\t-\\r\\x20]",
             ('s', _) => "[\\s\\x1c-\\x1f]",
             _ => "[^\\s\\x1c-\\x1f]",
         }
@@ -325,15 +330,16 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
         'a' => out.push_str("\\x07"),
         'b' if in_class => out.push_str("\\x08"),
         'x' | 'u' | 'U' | '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
-        'Z' if !in_class => out.push_str("\\z"),
+        'Z' | 'z' if !in_class => out.push_str("\\z"),
         '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
             return Err("multi-digit backreference".into());
         }
         'w' | 'W' | 'd' | 'D' | 's' | 'S' => out.push_str(classes.escape(c)),
-        'b' | 'B' if classes == Classes::Python && !in_class => {
+        'b' | 'B' if matches!(classes, Classes::Python | Classes::FlaggedInAny) && !in_class => {
+            let word = classes.word().0;
             // The two sides must disagree for \b and agree for \B.
             let (right, other) = if c == 'b' { ('!', '=') } else { ('=', '!') };
-            write!(out, "(?:(?<={WORD})(?{right}{WORD})|(?<!{WORD})(?{other}{WORD}))")
+            write!(out, "(?:(?<={word})(?{right}{word})|(?<!{word})(?{other}{word}))")
                 .map_err(|_| "cannot write word boundary")?;
         }
         'n' | 't' | 'r' => push_escape(out, c),
@@ -401,7 +407,15 @@ fn needs_python_words(source: &str, text: &str) -> bool {
 /// text.
 fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
     let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
-    let classes = if !p.classes || text.is_ascii() {
+    let classes = if p.flags & ASCII != 0 {
+        if text.is_ascii() {
+            Classes::Flagged
+        } else if p.flags & IGNORECASE != 0 {
+            return unsupported("ASCII-only case folding");
+        } else {
+            Classes::FlaggedInAny
+        }
+    } else if !p.classes || text.is_ascii() {
         Classes::Ascii
     } else if needs_python_words(source, text) {
         Classes::Python
@@ -426,14 +440,64 @@ fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
     Ok(matcher)
 }
 
+/// A verbose pattern without its whitespace and comments. Where those separate characters that
+/// mean something else together, the pattern is left to `CPython`.
+fn without_comments(source: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let (mut in_class, mut escape) = (false, false);
+    while let Some(c) = chars.next() {
+        if !in_class && (matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') || c == '#') {
+            if c == '#' {
+                chars.by_ref().find(|c| *c == '\n');
+            }
+            let next = chars.peek().copied().unwrap_or(' ');
+            let (last, braces) =
+                (out.chars().last(), out.rsplit_once('{').is_some_and(|(_, rest)| !rest.contains('}')));
+            if braces
+                || escape && next.is_ascii_alphanumeric()
+                || matches!(last, Some('(' | '*' | '+' | '?' | '}')) && matches!(next, '?' | '+' | '*' | '{')
+            {
+                return Err("whitespace in this place of a verbose pattern".into());
+            }
+            continue;
+        }
+        out.push(c);
+        escape = c == '\\' || escape && c.is_ascii_alphanumeric();
+        match c {
+            '\\' => {
+                let escaped = chars.next().ok_or("bad escape (end of pattern)")?;
+                out.push(escaped);
+                escape = matches!(escaped, '0'..='9' | 'x' | 'u' | 'U' | 'N');
+            }
+            '[' if !in_class => {
+                in_class = true;
+                // A bracket right at the start is one of the characters.
+                for first in ['^', ']'] {
+                    out.extend(chars.next_if_eq(&first));
+                }
+            }
+            ']' => in_class = false,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 fn compile_source(source: &str, flags: i64, classes: Classes, anchor: Option<bool>) -> R<Matcher> {
+    if flags & VERBOSE != 0 {
+        let source = without_comments(source).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
+        return compile_source(&source, flags & !VERBOSE, classes, anchor);
+    }
     let translated = translate(source, flags, classes).map_err(|m| Ex::Unsupported(format!("regex: {m}")))?;
     let prefix = if anchor.is_none() { literal_prefix(source, flags) } else { None };
     Matcher::new(&translated, anchor, prefix.as_deref())
 }
 
 fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
-    if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE) != 0 {
+    if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE | ASCII | VERBOSE) != 0
+        || flags & (UNICODE | ASCII) == UNICODE | ASCII
+    {
         return unsupported("regex flags");
     }
     let key = (source.clone(), flags);
@@ -443,13 +507,14 @@ fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option
     if flags & IGNORECASE != 0 && !source.is_ascii() {
         return unsupported("case-insensitive non-ASCII pattern");
     }
-    let matcher = compile_source(source, flags, Classes::Ascii, anchor)?;
+    let classes = if flags & ASCII == 0 { Classes::Ascii } else { Classes::Flagged };
+    let matcher = compile_source(source, flags, classes, anchor)?;
     let pattern = Rc::new(Pattern {
         source: Value::Str(source.clone()),
-        flags: flags | UNICODE,
+        flags: if flags & ASCII == 0 { flags | UNICODE } else { flags },
         group_names: matcher.group_names(),
         classes: source.contains('\\'),
-        matchers: RefCell::new(vec![((Classes::Ascii, anchor), Rc::new(matcher))]),
+        matchers: RefCell::new(vec![((classes, anchor), Rc::new(matcher))]),
     });
     interp.regex_cache.insert(key, pattern.clone());
     Ok(pattern)

@@ -1755,7 +1755,10 @@ fn target_names<'e>(t: &'e Expr, f: &mut dyn FnMut(&'e Name)) {
 }
 
 /// Globals bound exactly once, by an unconditional top-level statement.
-pub fn constant_globals(module: &Module, count: usize) -> Vec<bool> {
+/// `module` has those of the first `count` ones that start at `first`.
+pub fn constant_globals(module: &Module, first: usize, count: usize) -> Vec<bool> {
+    let count = count.saturating_sub(first);
+    let index = |slot| index(slot).wrapping_sub(first);
     let mut stores = vec![0u32; count];
     let mut top = vec![false; count];
     for stmt in &module.body {
@@ -1773,7 +1776,7 @@ pub fn constant_globals(module: &Module, count: usize) -> Vec<bool> {
                 }
             }
             StmtKind::AnnAssign(Expr::Name(n), Some(_), _) | StmtKind::Def(n, ..) => mark(n),
-            StmtKind::Import(names) => names.iter().for_each(|(_, n, _)| mark(n)),
+            StmtKind::Import(names, _) => names.iter().for_each(|(_, n, _)| mark(n)),
             StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| mark(n)),
             _ => {}
         }
@@ -1877,7 +1880,7 @@ fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
             class.decorators.iter().for_each(|d| count_expr(d, f));
             count_block(&class.body, f);
         }
-        StmtKind::Import(names) => names.iter().for_each(|(_, n, _)| f(n)),
+        StmtKind::Import(names, _) => names.iter().for_each(|(_, n, _)| f(n)),
         StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| f(n)),
         StmtKind::Del(ts) => ts.iter().for_each(|t| targets(t, f)),
         StmtKind::Assert(a, b, _) => {

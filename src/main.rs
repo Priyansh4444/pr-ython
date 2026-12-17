@@ -130,7 +130,7 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
     let interpreter = Interpreter { launcher: &launcher, alias };
     match args {
         [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
-        [flag, paths @ ..] if flag == "--check" => return check_files(paths),
+        [flag, paths @ ..] if flag == "--check" => return check_files(&interpreter, paths),
         [flag, rest @ ..] if flag == "--native" => return run_native_strict(&interpreter, rest),
         [flag, rest @ ..] if flag == "--warm" => return warm::command(rest),
         _ => {}
@@ -150,7 +150,10 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         {
             imports = warm::imports(&request.source);
         }
-        if let Some(module) = py::leading_external_import(&request.source) {
+        let search = py::imports::script_directory(&request.mode);
+        if let Some(module) = py::leading_external_import(&request.source)
+            && !search.is_some_and(|directory| directory.join(format!("{module}.py")).exists())
+        {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                 eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");
             }
@@ -225,7 +228,7 @@ impl Invocation {
         let (mode, source) = match self.source {
             Source::Command(code) => (py::Mode::Command, code),
             Source::File(path) => {
-                let source = read_regular_text(&path, SOURCE_LIMIT)?;
+                let source = read_source(&path)?;
                 (py::Mode::File(path), source)
             }
             Source::Stdin => {
@@ -256,6 +259,15 @@ impl Invocation {
             cpython: None,
         })
     }
+}
+
+/// The text of a Python file pr-ython can run.
+fn read_source(path: &Path) -> io::Result<String> {
+    let source = read_regular_text(path, SOURCE_LIMIT)?;
+    if source.contains('\0') || declares_other_encoding(&source) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected bounded UTF-8 Python source"));
+    }
+    Ok(source)
 }
 
 /// Whether one of the first two lines declares an encoding other than UTF-8, as PEP 263
@@ -297,7 +309,8 @@ fn run_native_strict(interpreter: &Interpreter<'_>, args: &[OsString]) -> u8 {
 }
 
 /// Parse and statically check scripts without executing them.
-fn check_files(paths: &[OsString]) -> u8 {
+fn check_files(interpreter: &Interpreter<'_>, paths: &[OsString]) -> u8 {
+    let cpython = reference(interpreter).map(|(path, _)| path);
     let mut native = 0usize;
     for path in paths {
         let path = Path::new(path);
@@ -311,7 +324,7 @@ fn check_files(paths: &[OsString]) -> u8 {
                     optimize: false,
                     check_only: true,
                     strict: false,
-                    cpython: None,
+                    cpython: cpython.clone(),
                 };
                 match py::run(request) {
                     py::Outcome::Exit(_) => {

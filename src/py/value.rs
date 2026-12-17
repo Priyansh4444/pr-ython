@@ -139,6 +139,8 @@ pub struct ClassObj {
     pub name: Text,
     /// Interned name for error messages.
     pub type_name: &'static str,
+    /// The module whose code defined it.
+    pub module: &'static str,
     /// Qualified name, unknown for classes defined inside functions.
     pub qualname: Option<Text>,
     /// Method resolution order without the class itself.
@@ -372,7 +374,10 @@ impl ExcObj {
     pub fn display_name(&self) -> String {
         self.class.as_ref().map_or_else(
             || self.kind.display_name().to_string(),
-            |class| class.qualname.as_ref().unwrap_or(&class.name).to_string(),
+            |class| {
+                let name = class.qualname.as_ref().unwrap_or(&class.name);
+                if class.module == "__main__" { name.to_string() } else { format!("{}.{name}", class.module) }
+            },
         )
     }
 
@@ -683,7 +688,7 @@ impl Value {
             Self::Obj(o) => o.repr_into(out, depth),
             Self::Class(c) => {
                 let _ = match &c.qualname {
-                    Some(q) => write!(out, "<class '__main__.{q}'>"),
+                    Some(q) => write!(out, "<class '{}.{q}'>", c.module),
                     None => write!(out, "<class '{}'>", c.name),
                 };
             }

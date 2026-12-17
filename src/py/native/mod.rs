@@ -513,7 +513,7 @@ pub struct Jit {
 }
 
 impl Jit {
-    pub fn new(module: &Module, globals: usize, eager: bool) -> Self {
+    pub fn new(eager: bool) -> Self {
         Self {
             eager,
             module: None,
@@ -521,12 +521,23 @@ impl Jit {
             entries: HashMap::default(),
             loops: HashMap::default(),
             visits: HashMap::default(),
-            consts: analyze::constant_globals(module, globals).into(),
+            consts: Rc::new([]),
             keep: Vec::new(),
             defs: Vec::new(),
             builder: FunctionBuilderContext::new(),
             context: Context::new(),
         }
+    }
+
+    /// Learns which variables of a module are constant. They are those from `first` on, and the
+    /// last of them is the last of `globals` if the module was loaded last.
+    pub fn add_module(&mut self, module: &Module, first: usize, globals: usize) {
+        let mut consts = self.consts.to_vec();
+        consts.resize(globals.max(consts.len()), false);
+        for (known, constant) in consts.iter_mut().skip(first).zip(analyze::constant_globals(module, first, globals)) {
+            *known |= constant;
+        }
+        self.consts = consts.into();
     }
 
     fn jit_module(&mut self) -> Res<&mut JITModule> {

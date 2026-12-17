@@ -70,7 +70,7 @@ pub(super) fn take_balanced(text: &str, open: char, close: char) -> Option<(&str
     None
 }
 
-fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
+fn parse_spec(mut text: &str, value: &Value) -> R<Spec> {
     const ALIGN: &[char] = &['<', '>', '=', '^'];
     let spec = text;
     let mut chars = text.chars();
@@ -82,11 +82,7 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
     } else {
         (None, take_char(&mut text, ALIGN))
     };
-    let sign = take_char(&mut text, &['+', '-', ' ']);
-    if sign == Some('-') && name == "str" {
-        return unsupported("a sign in the format of a string");
-    }
-    let sign = sign.unwrap_or('-');
+    let sign = take_char(&mut text, &['+', '-', ' ']).unwrap_or_default();
     if text.starts_with('z') {
         return unsupported("z format option");
     }
@@ -105,20 +101,25 @@ fn parse_spec(mut text: &str, name: &str) -> R<Spec> {
     let mut chars = text.chars();
     let ty = chars.next();
     if !chars.as_str().is_empty() {
-        let message = format!("Invalid format specifier '{spec}' for object of type '{name}'");
+        let message = format!("Invalid format specifier '{spec}' for object of type '{}'", value.type_name());
         return Err(Interp::exc(ExcKind::ValueError, message));
     }
-    match (grouping, ty) {
-        // It can be a digit, as of a width.
-        (_, Some(ty)) if !ty.is_ascii() => return unsupported("a format type outside ASCII"),
-        (Some(_), Some(',' | '_')) => return unsupported("two kinds of grouping"),
-        (Some(separator), Some(ty)) if !(if separator == '_' { "defgEFG%boxX" } else { "defgEFG%" }).contains(ty) => {
-            return Err(Interp::exc(ExcKind::ValueError, format!("Cannot specify '{separator}' with '{ty}'.")));
-        }
-        _ => {}
+    if let (Some(separator), Some(ty)) = (grouping, ty) {
+        ungrouped(separator, ty)?;
     }
     let fill = fill.unwrap_or(if zero { '0' } else { ' ' });
     Ok(Spec { fill, align, sign, alt, zero, width, grouping, precision, ty, argument: Argument::Only })
+}
+
+/// Fails if digits of this type are not grouped with this separator.
+fn ungrouped(separator: char, ty: char) -> R<()> {
+    match ty {
+        'd' | 'e' | 'f' | 'g' | 'E' | 'F' | 'G' | '%' => Ok(()),
+        'b' | 'o' | 'x' | 'X' if separator == '_' => Ok(()),
+        ',' | '_' => unsupported("two kinds of grouping"),
+        ty if !ty.is_ascii() => unsupported("a format type outside ASCII"),
+        _ => Err(Interp::exc(ExcKind::ValueError, format!("Cannot specify '{separator}' with '{ty}'."))),
+    }
 }
 
 pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String> {
@@ -139,12 +140,14 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
             }
         };
     }
-    let s = parse_spec(spec, value.type_name())?;
+    let s = parse_spec(spec, value)?;
     match value {
         Value::Str(text) => format_str(text, &s),
         Value::Int(_) | Value::Bool(_) => match s.ty {
             Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(as_float(value)?, &s),
-            Some(code) if !"bcdnoxX".contains(code) => Err(format_code(code, value.type_name())),
+            Some(code) if !matches!(code, 'b' | 'c' | 'd' | 'n' | 'o' | 'x' | 'X') => {
+                Err(format_code(code, value.type_name()))
+            }
             _ => format_int(as_int(value), &s),
         },
         Value::Float(f) => format_float(*f, &s),
@@ -153,6 +156,10 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
 }
 
 fn format_code(ty: char, name: &str) -> Ex {
+    if !ty.is_ascii() {
+        // It can be a digit, as of a width.
+        return Ex::Unsupported("a format type outside ASCII".into());
+    }
     Interp::exc(ExcKind::ValueError, format!("Unknown format code '{ty}' for object of type '{name}'"))
 }
 
@@ -193,7 +200,7 @@ fn truncate(body: &str, precision: Option<usize>) -> &str {
 fn format_str(text: &str, s: &Spec) -> R<String> {
     let error = match s.ty {
         Some(t) if t != 's' => return Err(format_code(t, "str")),
-        _ if s.sign != '-' => "Sign not allowed in string format specifier",
+        _ if s.sign != '\0' => "Sign not allowed in string format specifier",
         _ if s.alt => "Alternate form (#) not allowed in string format specifier",
         _ if s.align == Some('=') => "'=' alignment not allowed in string format specifier",
         _ if s.grouping == Some('_') => "Cannot specify '_' with 's'.",
@@ -380,18 +387,19 @@ fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec
             _ => {}
         }
     }
-    let mut size = |text: &mut &str| -> R<i64> {
+    let mut size = |text: &mut &str| -> R<(usize, bool)> {
         if take_char(text, &['*']).is_some() {
-            next_arg()
+            let size = next_arg()?;
+            Ok((usize::try_from(size.unsigned_abs()).unwrap_or(usize::MAX), size < 0))
         } else {
-            Ok(i64::try_from(take_digits(text)?.unwrap_or(0)).unwrap_or(i64::MAX))
+            Ok((take_digits(text)?.unwrap_or(0), false))
         }
     };
-    let width = size(text)?;
-    let left = left || width < 0;
-    let width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
+    let (width, negative) = size(text)?;
+    let left = left || negative;
     let precision = if take_char(text, &['.']).is_some() {
-        Some(usize::try_from(size(text)?.max(0)).unwrap_or(usize::MAX))
+        let (digits, negative) = size(text)?;
+        Some(if negative { 0 } else { digits })
     } else {
         None
     };
@@ -519,11 +527,6 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
     while let Some((literal, field)) = rest.split_once('%') {
         out.push_str(literal);
         rest = field;
-        if let Some(field) = rest.strip_prefix('%') {
-            out.push('%');
-            rest = field;
-            continue;
-        }
         let key = if let Some(field) = rest.strip_prefix('(') {
             let (key, tail) = take_balanced(field, '(', ')')
                 .ok_or_else(|| Interp::exc_inexact(ExcKind::ValueError, "incomplete format"))?;
@@ -541,7 +544,11 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
             return unsupported("missing percent format type");
         };
         if ty == '%' {
-            return unsupported("a conversion %% with options");
+            if !field.starts_with('%') {
+                return unsupported("a conversion %% with options");
+            }
+            out.push('%');
+            continue;
         }
         let value;
         let arg = if let Some(key) = key {

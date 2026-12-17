@@ -195,7 +195,8 @@ def written(root):
             mode = os.lstat(path).st_mode
             digest.update(f"{os.path.relpath(path, root)} {mode}\n".encode(errors="surrogateescape"))
             if stat.S_ISREG(mode) and os.access(path, os.R_OK):
-                digest.update(Path(path).read_bytes())
+                with open(path, "rb") as file:
+                    digest.update(hashlib.file_digest(file, "sha256").digest())
             elif stat.S_ISLNK(mode):
                 digest.update(os.readlink(path).encode(errors="surrogateescape"))
     return digest.hexdigest()

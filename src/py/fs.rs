@@ -1828,7 +1828,7 @@ pub fn walk_next(interp: &mut Interp, mut state: Box<WalkState>) -> (R<Option<Va
     (item, iter)
 }
 
-pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     reject_kw(kw, name)?;
     match name {
         "join" => {
@@ -1885,9 +1885,40 @@ pub fn os_path_function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
             Ok(if name == "getsize" { Value::Int(meta.len().cast_signed()) } else { Value::Float(mtime(&meta)) })
         }
         "relpath" => relpath(args),
-        "commonprefix" => unsupported("os.path.commonprefix, which warns"),
+        "samefile" => {
+            let [first, second] = exact_args(args, name)?;
+            let mut files = [first, second].into_iter().map(|path| {
+                let path = system_path(&path, "stat")?;
+                let meta = fs::metadata(&path).map_err(|e| Interp::os_error(&e, &path))?;
+                Ok((meta.dev(), meta.ino()))
+            });
+            let first = files.next().transpose()?;
+            Ok(Value::Bool(first == files.next().transpose()?))
+        }
+        "commonpath" => {
+            let [paths] = exact_args(args, name)?;
+            common_path(&interp.collect_values(&paths)?)
+        }
         _ => unsupported(format!("os.path.{name}")),
     }
+}
+
+fn common_path(paths: &[Value]) -> R<Value> {
+    let paths = paths.iter().map(fspath).collect::<R<Vec<String>>>()?;
+    let value_error = |message: &str| Err(Interp::exc(ExcKind::ValueError, message));
+    let Some(first) = paths.first() else { return value_error("commonpath() arg is an empty sequence") };
+    let absolute = first.starts_with('/');
+    if paths.iter().any(|path| path.starts_with('/') != absolute) {
+        return value_error("Can't mix absolute and relative paths");
+    }
+    let mut common = components(first);
+    common.retain(|part| *part != ".");
+    for path in &paths {
+        let parts = path.split('/').filter(|part| !part.is_empty() && *part != ".");
+        let shared = common.iter().zip(parts).take_while(|(a, b)| **a == *b).count();
+        common.truncate(shared);
+    }
+    Ok(Value::string(format!("{}{}", if absolute { "/" } else { "" }, common.join("/"))))
 }
 
 fn relpath(args: Vec<Value>) -> R<Value> {
@@ -1913,6 +1944,26 @@ fn relpath(args: Vec<Value>) -> R<Value> {
 
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+/// `os.readlink`, `os.symlink` and `os.link`.
+fn link_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    reject_kw(kw, name)?;
+    if name == "readlink" {
+        let [path] = exact_args(args, name)?;
+        let path = system_path(&path, name)?;
+        let link = fs::read_link(&path).map_err(|e| Interp::os_error(&e, &path))?;
+        return link
+            .into_os_string()
+            .into_string()
+            .map(Value::string)
+            .or_else(|_| unsupported("a link outside of UTF-8"));
+    }
+    let (from, to) = two_paths(args, name)?;
+    interp.commit_after(|| {
+        let result = if name == "symlink" { symlink(&from, &to) } else { fs::hard_link(&from, &to) };
+        result.map(|()| Value::None).map_err(|e| Interp::os_error2(&e, &from, Some(&to)))
+    })
 }
 
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -1959,6 +2010,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let (from, to) = two_paths(args, name)?;
             rename(interp, &from, &to).map(|()| Value::None)
         }
+        "readlink" | "symlink" | "link" => link_function(interp, name, args, kw),
         "getenv" => {
             reject_kw(kw, name)?;
             arity(&args, 1, 2, name)?;
@@ -2017,8 +2069,32 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
     }
 }
 
+/// `shutil.get_terminal_size()`, as an object with the two attributes.
+fn terminal_size(interp: &Interp) -> Value {
+    let Value::Dict(environ) = interp.environ() else { return Value::None };
+    let environ = environ.borrow();
+    let given = |name: &str| match environ.map.get(&super::value::StrKey(name)) {
+        Some(Value::Str(text)) => text.trim().parse::<i64>().ok().filter(|size| *size > 0),
+        _ => None,
+    };
+    let (mut columns, mut lines) = (given("COLUMNS"), given("LINES"));
+    if columns.is_none() || lines.is_none() {
+        // SAFETY: an all-zero winsize is valid, and the call writes no more than one.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            (libc::ioctl(1, libc::TIOCGWINSZ, &raw mut size) == 0).then_some(size)
+        };
+        let known = |size: Option<u16>| size.map(i64::from).filter(|size| *size > 0);
+        columns = columns.or_else(|| known(size.map(|size| size.ws_col)));
+        lines = lines.or_else(|| known(size.map(|size| size.ws_row)));
+    }
+    let size = [("columns", columns.unwrap_or(80)), ("lines", lines.unwrap_or(24))];
+    Value::Obj(Rc::new(Obj::Namespace(size.map(|(name, size)| (name.into(), Value::Int(size))).to_vec().into())))
+}
+
 pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
+        "get_terminal_size" if args.is_empty() && kw.is_empty() => Ok(terminal_size(interp)),
         "which" => {
             reject_kw(kw, name)?;
             which(interp, one_path(args, name)?)
@@ -2190,7 +2266,10 @@ fn move_path(interp: &mut Interp, src: &str, dst: &str, dst_arg: Value) -> R<Val
     interp.commit()?;
     if fs::rename(src, target).is_err() {
         if is_symlink(src) {
-            return unsupported("moving a symlink across file systems");
+            let link = fs::read_link(src).map_err(|e| Interp::os_error(&e, src))?;
+            std::os::unix::fs::symlink(&link, target)
+                .map_err(|e| Interp::os_error2(&e, &link.to_string_lossy(), Some(target)))?;
+            fs::remove_file(src).map_err(|e| Interp::os_error(&e, src))?;
         } else if is_dir(src) {
             let inside = |p: &str| {
                 let absolute = if p.starts_with('/') { normpath(p) } else { normpath(&os_join(&cwd()?, p)) };

@@ -6,7 +6,7 @@ use super::ast::{
     ScopeInfo, Stmt, StmtKind, UnaryOp,
 };
 use super::attrs::AttrName;
-use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, unescape};
+use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, tokenize_at, unescape};
 use super::shared::{Shared, Text};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
@@ -31,7 +31,12 @@ const AUG_OPS: [(&str, BinOp); 12] = [
 ];
 
 pub fn parse_module(source: &str) -> ParseResult<Module> {
-    let mut parser = Parser::new(tokenize(source)?);
+    parse_module_at(source, 1)
+}
+
+/// Parses a source whose lines count from `line`.
+pub fn parse_module_at(source: &str, line: u32) -> ParseResult<Module> {
+    let mut parser = Parser::new(tokenize_at(source, line)?);
     let mut body = Vec::new();
     while !parser.at(&Tok::Eof) {
         if !parser.eat(&Tok::Newline) {
@@ -166,6 +171,58 @@ fn other_exception(kind: &Expr) -> bool {
 
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
+}
+
+/// `sys.path` where the program adds to it or looks for an entry, and cannot see all of it.
+fn search_path(expr: Expr) -> Expr {
+    match expr {
+        Expr::Attr(object, name)
+            if &*name.id == "path" && matches!(&*object, Expr::Name(object) if &*object.id == "sys") =>
+        {
+            Expr::Attr(object, Box::new(AttrName::new(super::imports::SEARCH_PATH.into())))
+        }
+        other => other,
+    }
+}
+
+/// `vars(object)` or `object.__dict__` where the program only looks at it for a moment, so that a
+/// copy does. Elsewhere it could change the object through it, or see later changes.
+fn snapshot(expr: Expr) -> Expr {
+    let snapshot = |object, name: &str| Expr::Attr(object, Box::new(AttrName::new(name.into())));
+    match expr {
+        Expr::Attr(object, name) if &*name.id == "__dict__" => snapshot(object, super::attrs::DICT_SNAPSHOT),
+        Expr::Call(function, mut args, line) => match (&*function, args.as_slice()) {
+            (Expr::Name(name), [Arg::Pos(_)]) if &*name.id == "vars" => match args.pop() {
+                Some(Arg::Pos(object)) => snapshot(boxed(object), super::attrs::VARS_SNAPSHOT),
+                _ => Expr::Call(function, args, line),
+            },
+            _ => Expr::Call(function, args, line),
+        },
+        other => other,
+    }
+}
+
+/// Whether a call only looks at its arguments while it runs.
+fn only_reads(function: &Expr) -> bool {
+    match function {
+        Expr::Name(name) => {
+            matches!(&*name.id, "dict" | "len" | "list" | "print" | "repr" | "set" | "sorted" | "str" | "tuple")
+        }
+        Expr::Attr(object, name) => {
+            matches!(&*name.id, "dumps" | "dump") && matches!(&**object, Expr::Name(name) if &*name.id == "json")
+        }
+        _ => false,
+    }
+}
+
+fn snapshots(function: &Expr, args: Vec<Arg>) -> Vec<Arg> {
+    let reads = only_reads(function);
+    let arg = |arg| match arg {
+        Arg::Pos(value) if reads => Arg::Pos(snapshot(value)),
+        Arg::StarStar(value) => Arg::StarStar(snapshot(value)),
+        other => other,
+    };
+    args.into_iter().map(arg).collect()
 }
 
 impl Parser {
@@ -503,7 +560,7 @@ impl Parser {
 
     /// `match` is a soft keyword: a statement only when not used as a name.
     fn statement_keyword(&self) -> bool {
-        !self.at_kw("match") || !matches!(self.token_at(1).tok, Tok::Op("=" | "." | "(" | "[" | ",") | Tok::Newline)
+        self.at_kw("async") || !matches!(self.token_at(1).tok, Tok::Op("=" | "." | "(" | "[" | ",") | Tok::Newline)
     }
 
     fn if_rest(&mut self) -> ParseResult<StmtKind> {
@@ -613,6 +670,9 @@ impl Parser {
         }
         if self.at_kw("yield") {
             return self.yielded(Vec::new());
+        }
+        if let Some(kind) = self.soft_keyword_statement()? {
+            return Ok(kind);
         }
         let first = self.star_expressions()?;
         let op = match self.tok() {
@@ -742,6 +802,35 @@ impl Parser {
         Ok(Some(kind))
     }
 
+    /// `lazy import`, `lazy from` and `type`, whose first words are also names.
+    fn soft_keyword_statement(&mut self) -> ParseResult<Option<StmtKind>> {
+        let Tok::Name(word) = self.tok() else { return Ok(None) };
+        let Tok::Name(next) = &self.token_at(1).tok else { return Ok(None) };
+        match (&**word, &**next) {
+            ("lazy", "import") => {
+                self.advance(2);
+                let StmtKind::Import(names, _) = self.import()? else { return self.err("expected names") };
+                Ok(Some(StmtKind::Import(names, true)))
+            }
+            ("lazy", "from") => {
+                self.advance(2);
+                match self.import_from()? {
+                    StmtKind::ImportFrom(module, names) if super::modules::module_static(&module).is_some() => {
+                        Ok(Some(StmtKind::ImportFrom(module, names)))
+                    }
+                    _ => self.err("lazy imports of names are unsupported"),
+                }
+            }
+            ("type", _) if !self.token_at(1).keyword && matches!(self.token_at(2).tok, Tok::Op("=")) => {
+                // Nothing binds the name, so a program that reads it cannot run natively.
+                self.advance(3);
+                self.test()?;
+                Ok(Some(StmtKind::Pass))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn import(&mut self) -> ParseResult<StmtKind> {
         let mut names = Vec::new();
         loop {
@@ -753,7 +842,7 @@ impl Parser {
                 names.push((module, Name::new(top), false));
             }
             if !self.eat_op(",") {
-                return Ok(StmtKind::Import(names));
+                return Ok(StmtKind::Import(names, false));
             }
         }
     }
@@ -982,10 +1071,19 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> ParseResult<Expr> {
-        let left = self.binary(0)?;
+        let mut left = self.binary(0)?;
         let mut ops = Vec::new();
         while let Some(op) = self.comparison_op() {
-            ops.push((op, self.binary(0)?));
+            let right = self.binary(0)?;
+            let right = match op {
+                CmpOp::In | CmpOp::NotIn => search_path(snapshot(right)),
+                CmpOp::Eq | CmpOp::Ne => snapshot(right),
+                _ => right,
+            };
+            if ops.is_empty() && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                left = snapshot(left);
+            }
+            ops.push((op, right));
         }
         if ops.is_empty() {
             return Ok(left);
@@ -1063,7 +1161,12 @@ impl Parser {
             if self.eat_op(".") {
                 named = self.line();
                 let name = self.ident()?;
-                expr = Expr::Attr(boxed(expr), Box::new(AttrName::new(name)));
+                let object = match &*name {
+                    "insert" | "append" => search_path(expr),
+                    "items" | "keys" | "values" | "get" | "copy" => snapshot(expr),
+                    _ => expr,
+                };
+                expr = Expr::Attr(boxed(object), Box::new(AttrName::new(name)));
             } else if self.eat_op("(") {
                 if matches!(
                     expr,
@@ -1079,12 +1182,13 @@ impl Parser {
                 }
                 // The name of a method on a later line counts, but not for every kind of call.
                 let line = if matches!(expr, Expr::Attr(..)) && named != start { 0 } else { start };
-                expr = Expr::Call(boxed(expr), self.call_args()?, line);
+                let args = snapshots(&expr, self.call_args()?);
+                expr = Expr::Call(boxed(expr), args, line);
                 self.site(position, operator);
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;
-                expr = Expr::Sub(boxed(expr), boxed(index));
+                expr = Expr::Sub(boxed(snapshot(expr)), boxed(index));
                 self.site(position, operator);
             } else {
                 return Ok(expr);
@@ -1349,6 +1453,9 @@ fn special_annotation(expr: &Expr) -> bool {
 
 fn check_target(expr: &Expr, allow_starred: bool) -> Result<(), String> {
     match expr {
+        Expr::Sub(object, _) if matches!(&**object, Expr::Attr(_, name) if super::attrs::is_snapshot(&name.id)) => {
+            Err("assignment to an item of __dict__ is unsupported".into())
+        }
         Expr::Name(_) | Expr::Attr(..) | Expr::Sub(..) => Ok(()),
         Expr::Tuple(items) | Expr::List(items) => {
             let mut stars = 0usize;

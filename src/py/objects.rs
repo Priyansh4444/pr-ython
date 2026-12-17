@@ -392,7 +392,7 @@ impl ViewKind {
 }
 
 fn flag_names(flags: i64) -> String {
-    [(2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE")]
+    [(2, "IGNORECASE"), (8, "MULTILINE"), (16, "DOTALL"), (64, "VERBOSE"), (256, "ASCII")]
         .into_iter()
         .filter_map(|(bit, name)| (flags & bit != 0).then_some(name))
         .collect::<Vec<_>>()
