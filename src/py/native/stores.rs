@@ -5,7 +5,9 @@
 use super::super::builtins::missing_key;
 use super::super::interp::{Ex, Frame, Interp, Items};
 use super::super::value::hash::Query;
-use super::super::value::{Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, TupleKey, TypeKind, Value};
+use super::super::value::{
+    Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TupleKey, TypeKind, Value,
+};
 use super::analyze::{FIELDS, Ty};
 use super::{Ctx, KEPT, changed, kept, parts, read, to_bits, untag, value, word};
 use std::borrow::Cow;
@@ -17,6 +19,8 @@ pub const SLOT: i64 = 7;
 /// The tag of a tuple of values from [`Ctx::fields`]: the first one, and [`FIELDS`] times as much
 /// as how many there are.
 pub const TUPLE: i64 = 8;
+/// The tag of a key that [`h_put`] finds where it was looked up.
+pub const FOUND: i64 = 9;
 
 const INT: i64 = super::tag(Ty::Int);
 
@@ -214,23 +218,33 @@ impl Task for Put<'_> {
             dict.map.insert(own(), self.value);
             return Some(());
         };
-        match (dict.map.value_at(at)?, self.value) {
-            // Replacing a number by another takes no general drop.
-            (Value::Int(old), Value::Int(new)) => *old = new,
-            (Value::Float(old), Value::Float(new)) => *old = new,
-            (old, new) => drop(std::mem::replace(old, new)),
-        }
-        Some(())
+        replace(&mut dict.map, at, self.value)
     }
 }
 
-/// `dict[key] = value`.
+/// Gives the entry at a position of a dict another value.
+fn replace(map: &mut Map, at: usize, value: Value) -> Option<()> {
+    match (map.value_at(at)?, value) {
+        // Replacing a number by another takes no general drop.
+        (Value::Int(old), Value::Int(new)) => *old = new,
+        (Value::Float(old), Value::Float(new)) => *old = new,
+        (old, new) => drop(std::mem::replace(old, new)),
+    }
+    Some(())
+}
+
+/// `dict[key] = value`. The tag [`FOUND`] says that the key is at `hint`.
 pub extern "C" fn h_put(ctx: *mut Ctx, slot: i64, hint: i64, tag: i64, key: i64, value: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
     let Some([kind, _]) = ctx.fields.last().copied() else { return give_up(ctx) };
     let Some(value) = make(ctx, interp, kind, value) else { return give_up(ctx) };
     let Value::Dict(dict) = held(ctx, slot) else { return give_up(ctx) };
+    if tag == FOUND {
+        let at = hint.checked_sub(1).and_then(|at| usize::try_from(at).ok());
+        let done = at.and_then(|at| replace(&mut dict.try_borrow_mut().ok()?.map, at, value));
+        return if done.is_some() { 0 } else { give_up(ctx) };
+    }
     match with_key(ctx, interp, tag, key, Put { dict, hint, value }) {
         Some(Some(())) => 0,
         _ => give_up(ctx),

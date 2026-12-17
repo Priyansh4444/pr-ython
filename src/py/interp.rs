@@ -3166,6 +3166,9 @@ impl Interp {
                 (Quick::Pop, Value::List(list)) => list.borrow_mut().pop(),
                 (Quick::Pop, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Right),
                 (Quick::PopLeft, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Left),
+                (Quick::PopItem, Value::Dict(dict)) => {
+                    dict.borrow_mut().map.pop().map(|(key, value)| Value::tuple(vec![key.0, value]))
+                }
                 (Quick::Pop, Value::Set(set)) => return Some(super::sets::pop(&mut set.borrow_mut())),
                 _ => None,
             }

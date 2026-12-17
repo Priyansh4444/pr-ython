@@ -4,7 +4,7 @@
 use super::super::super::ast::{BinOp, CmpOp, Expr, Stmt, StmtKind};
 use super::super::analyze::stores::{Act, act, get};
 use super::super::analyze::{Binding, Elem, FIELDS, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit};
-use super::super::stores::{SLOT, TUPLE, change};
+use super::super::stores::{FOUND, SLOT, TUPLE, change};
 use super::super::{KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -14,6 +14,16 @@ use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
 enum Thing {
     One((Cv, Cv)),
     Parts(Vec<(Cv, Cv)>),
+}
+
+/// Whether evaluating `e` leaves every dict as it is.
+fn plain(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Name(_) => true,
+        Expr::Bin(_, a, b) => plain(a) && plain(b),
+        Expr::Unary(_, a) => plain(a),
+        _ => false,
+    }
 }
 
 /// Where in the context's fields the parts of a tuple to store go. Those of a key come first.
@@ -205,12 +215,19 @@ impl Emitter<'_, '_, '_> {
         Some(found.map(|at| self.builder.ins().icmp_imm_s(cc, at, 0)))
     }
 
-    fn put(&mut self, slot: usize, hint: Option<Cv>, key: &Thing, value: &Thing) -> Res<()> {
-        let (kind, word) = self.place(key, 0)?;
+    /// `hint` is where the key was when it was looked up, and whether it is certainly still there.
+    fn put(&mut self, slot: usize, hint: Option<(Cv, bool)>, key: &Thing, value: &Thing) -> Res<()> {
+        let (mut kind, word) = self.place(key, 0)?;
         let value = self.place(value, ITEM)?;
         self.set_field(FIELDS.saturating_sub(1), value)?;
         let unknown = self.int(0);
-        let hint = hint.unwrap_or(unknown);
+        let hint = hint.map_or(unknown, |(at, still)| {
+            if still {
+                let known = self.int(FOUND);
+                kind = self.builder.ins().select(at, known, kind);
+            }
+            at
+        });
         let args = [self.slot(slot)?, hint, kind, word, value.1];
         self.helper(field::PUT, &args)?;
         self.check();
@@ -249,7 +266,9 @@ impl Emitter<'_, '_, '_> {
             return Err(Reject);
         }
         let new = Thing::One((self.int(tag(ty)), self.bits(v)));
-        self.put(slot, Some(at), &key, &new)
+        // Nothing in plain arithmetic moves the entry that was found.
+        let still = plain(value);
+        self.put(slot, Some((at, still)), &key, &new)
     }
 
     /// `del dict[key]`.

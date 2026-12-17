@@ -246,9 +246,9 @@ impl Map {
         self.entries.get(at).and_then(Entry::live)
     }
 
-    /// The value at a position.
+    /// The value of the entry at a position, unless that was removed.
     pub fn value_at(&mut self, at: usize) -> Option<&mut Value> {
-        self.entries.get_mut(at).map(|entry| &mut entry.value)
+        self.entries.get_mut(at).filter(|entry| entry.live().is_some()).map(|entry| &mut entry.value)
     }
 
     /// The first entry from a position on, and the position after it.
@@ -283,6 +283,11 @@ impl Map {
         let hash = key.spot();
         match self.find(hash, key) {
             Ok((_, at)) => return Some(at),
+            // Holes cost nothing until the entries would have to move anyway.
+            Err(_) if next == self.entries.capacity() && self.holes > FEW && wide(self.holes) > next / 4 => {
+                self.close_holes();
+                self.index.add(hash, self.entries.len());
+            }
             Err(slot) if self.index.room > 0 => self.index.set(slot, hash, next),
             Err(_) => {
                 self.index.resize(self.len().saturating_mul(2), |at| at);
@@ -367,9 +372,6 @@ impl Map {
             while self.entries.get(wide(self.start)).is_some_and(|entry| entry.live().is_none()) {
                 self.start = self.start.saturating_add(1);
             }
-        }
-        if self.holes > FEW && wide(self.holes) > self.len() {
-            self.close_holes();
         }
         Some((entry.key, entry.value))
     }
