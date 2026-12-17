@@ -145,6 +145,16 @@ pub fn is_member(value: &Value) -> bool {
     member(value).is_some()
 }
 
+/// What members hash by that have no data type: their name.
+fn name_of(value: &Value) -> Option<Value> {
+    member(value)?.0.dict.borrow().get("_name_").cloned()
+}
+
+/// What stands for a member where it is hashed.
+pub fn hashed_by(value: &Value) -> Option<Value> {
+    plain(value).or_else(|| name_of(value))
+}
+
 /// Whether there may be values that are numbers or strings without looking like it.
 pub fn mixed() -> bool {
     MIXED.with(Cell::get)

@@ -204,6 +204,7 @@ stdlib! { interp;
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
         ),
     },
+    "warnings" => [warn, simplefilter, filterwarnings, resetwarnings, catch_warnings],
     "enum" => [auto, unique] {
         "Enum" => Value::Class(super::enums::base("Enum")),
         "ReprEnum" => Value::Class(super::enums::base("ReprEnum")),
@@ -381,6 +382,7 @@ fn implemented_in_c(module: &str, func: &str) -> bool {
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
         "hashlib" => !matches!(func, "new" | "file_digest"),
+        "warnings" => func == "warn",
         "os.path" => func == "normpath",
         "csv" => matches!(func, "reader" | "writer"),
         "random" => matches!(func, "random" | "getrandbits"),
@@ -432,7 +434,21 @@ pub fn call_function_of(
     kw: Kw,
 ) -> R<Value> {
     let Some(func) = name.get(module.len().saturating_add(1)..) else { return unsupported(name) };
-    let (mut args, mut kw) = (args, kw);
+    if interp.warnings.library_calls.is_some() && !implemented_in_c(module, func) {
+        return interp.in_library_call(|interp| call_python_function(interp, module, func, name, args, kw));
+    }
+    call_python_function(interp, module, func, name, args, kw)
+}
+
+/// `call_function_of`, as Python code if `CPython` implements it so.
+fn call_python_function(
+    interp: &mut Interp,
+    module: &'static str,
+    func: &'static str,
+    name: &'static str,
+    mut args: Vec<Value>,
+    mut kw: Kw,
+) -> R<Value> {
     let result = if super::enums::mixed()
         && !KEEPS_ITEMS.contains(&module)
         && super::enums::unwrap_args(&mut args, &mut kw, matches!(module, "subprocess" | "shlex" | "os.path"))
@@ -492,6 +508,7 @@ fn module_function(
         "typing" if func == "NamedTuple" => super::named::typed(interp, &args, &kw),
         "namedtuple" => super::named::function(interp, func, args, kw),
         "enum" => super::enums::function(interp, func, &args, &kw),
+        "warnings" => super::warnings::function(interp, func, &args, kw),
         "typing" => unsupported(format!("calling typing.{func}")),
         "types" => {
             if !args.is_empty() {
@@ -597,6 +614,7 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Match(m) => Ok(super::re::match_attr(m, name)),
         Obj::Pattern(p) => Ok(super::re::pattern_attr(p, name)),
         Obj::Completed(c) => Ok(super::process::completed_attr(c, name)),
+        Obj::Caught(caught) => Ok(caught.attr(name)),
         Obj::TempDir(dir) => Ok((name == "name").then(|| Value::Str(dir.name.clone()))),
         Obj::Time(time) => super::datetime::attr(time, name),
         Obj::Deque(deque) if name == "maxlen" => Ok(Some(match deque.borrow().maxlen {
@@ -648,7 +666,6 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
 }
 
 pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
-    let result = obj_method(interp, o, name, args, kw);
     // Files, streams, regular expressions, hashes and the csv reader and writer are C types;
     // paths, subprocess results and the dict forms of csv are Python classes.
     if matches!(
@@ -666,9 +683,9 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::Time(_)
             | Obj::Entry(_)
     ) {
-        result
+        obj_method(interp, o, name, args, kw)
     } else {
-        through_library(result)
+        through_library(interp.in_library_call(|interp| obj_method(interp, o, name, args, kw)))
     }
 }
 

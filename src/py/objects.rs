@@ -51,6 +51,9 @@ pub enum Obj {
     DictWriter(super::csv::DictWriter),
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
+    CatchWarnings(Box<super::warnings::Catch>),
+    /// `warnings.WarningMessage`
+    Caught(Box<super::warnings::Caught>),
     Deque(RefCell<super::deque::Deque>),
     ByteArray(super::bytearray::Buffer),
     /// The objects of `datetime` and `time`.
@@ -221,6 +224,8 @@ impl Obj {
             Self::DictWriter(_) => "DictWriter",
             Self::Random(_) => "Random",
             Self::TempDir(_) => "TemporaryDirectory",
+            Self::CatchWarnings(_) => "catch_warnings",
+            Self::Caught(_) => "WarningMessage",
             Self::Deque(_) => "collections.deque",
             Self::ByteArray(_) => "bytearray",
             Self::Time(time) => time.type_name(),
@@ -274,6 +279,7 @@ impl Obj {
         match self {
             Self::Path(p) => Some(p.to_string()),
             Self::Time(time) => Some(time.text()),
+            Self::Caught(caught) => Some(caught.text()),
             _ => None,
         }
     }
@@ -292,6 +298,10 @@ impl Obj {
                 out.push('>');
             }
             Self::Member(member) => member.repr_into(out),
+            Self::CatchWarnings(catch) => out.push_str(catch.text()),
+            Self::Caught(caught) => {
+                let _ = write!(out, "<WarningMessage {}>", caught.text());
+            }
             Self::Path(p) => {
                 out.push_str("PosixPath(");
                 str_repr(p, out);
@@ -351,16 +361,12 @@ impl Obj {
                 out.push_str("])");
             }
             Self::Stream(fd) => {
-                let name = match fd {
-                    0 => "<stdin>",
-                    1 => "<stdout>",
-                    _ => "<stderr>",
+                let (name, mode) = match fd {
+                    0 => ("stdin", "r"),
+                    1 => ("stdout", "w"),
+                    _ => ("stderr", "w"),
                 };
-                let _ = write!(
-                    out,
-                    "<_io.TextIOWrapper name='{name}' mode='{}' encoding='utf-8'>",
-                    if *fd == 0 { "r" } else { "w" }
-                );
+                let _ = write!(out, "<_io.TextIOWrapper name='<{name}>' mode='{mode}' encoding='utf-8'>");
             }
             Self::Namespace(fields) => {
                 out.push_str("namespace(");

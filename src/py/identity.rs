@@ -37,7 +37,9 @@ pub fn unhashable(value: &Value) -> &Value {
 }
 
 pub fn hash(value: &Value) -> R<i64> {
-    if let Some(plain) = super::enums::plain(value) {
+    if is_hashable(value)
+        && let Some(plain) = super::enums::hashed_by(value)
+    {
         return hash(&plain);
     }
     Ok(match value {
