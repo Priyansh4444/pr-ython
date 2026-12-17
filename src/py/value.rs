@@ -263,6 +263,7 @@ exc_kinds! {
     BaseException => "BaseException", None;
     SystemExit => "SystemExit", Some(ExcKind::BaseException);
     KeyboardInterrupt => "KeyboardInterrupt", Some(ExcKind::BaseException);
+    GeneratorExit => "GeneratorExit", Some(ExcKind::BaseException);
     Exception => "Exception", Some(ExcKind::BaseException);
     ArithmeticError => "ArithmeticError", Some(ExcKind::Exception);
     ZeroDivisionError => "ZeroDivisionError", Some(ExcKind::ArithmeticError);

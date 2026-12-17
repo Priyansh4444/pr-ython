@@ -147,6 +147,8 @@ pub struct FuncDef {
     pub body: Vec<Stmt>,
     /// Whether it yields, so that calls only make a generator.
     pub generator: bool,
+    /// Whether a statement in it may notice that the generator is given up at a `yield` inside.
+    pub notices: bool,
     pub scope: ScopeInfo,
     /// The native tier's progress towards compiling it, or `u32::MAX` once that failed: functions
     /// are nearly always called with one signature, so one failure stops the attempts.

@@ -24,6 +24,10 @@ ERRORS = "(ZeroDivisionError, IndexError, OverflowError, ValueError, TypeError, 
 class Gen:
     def __init__(self, rng):
         self.r = rng
+        # Draws of its own, so that seeds keep the programs they had but for the walrus targets.
+        state = rng.getstate()
+        self.walrus = random.Random(rng.random())
+        rng.setstate(state)
         self.lines = []
         self.depth = 0
         self.names = 0
@@ -176,10 +180,10 @@ class Gen:
         if source.startswith(("list", "[")) and self.r.random() < 0.3:
             self.emit(f"Z[{self.r.choice([0, 3, size // 2, size - 1])}] = {self.pick('2.5', '7', 'True', '2**70', 'None')}")
         conditions = "".join(f" if {self.condition()}" for _ in range(self.r.choice([0, 0, 1, 1, 2])))
-        item, kept = self.item(), self.r.random() < 0.15
+        item, kept = self.item(), self.walrus.random() < 0.15
         if kept:
-            item = self.pick(f"(w := {item})", "(w := (w or 0) + v % 7)", "(w, w := v)[0]" if conditions else "(w := v)")
-            conditions += self.pick("", "", " if (w := v) != 3", " if w != v or v")
+            item = self.walrus.choice([f"(w := {item})", "(w := (w or 0) + v % 7)", "(w := v)"])
+            conditions += self.walrus.choice(["", "", " if (w := v) != 3", " if w != v or v"])
         body = f"{item} for v in Z{conditions}"
         which = self.pick("[]", "[]", "sum", "sum", "min", "max", "any", "all")
         body = f"[{body}]" if which == "[]" else f"{which}({body})"

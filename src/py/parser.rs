@@ -63,6 +63,8 @@ struct Parser {
     /// Whether a `yield` here belongs to a function, and whether there was one in the statement.
     in_function: bool,
     yields: bool,
+    /// Whether one of the function may run code when its generator is given up.
+    notices: bool,
 }
 
 /// Only populated when reparsing a failed line for a traceback.
@@ -155,15 +157,22 @@ fn same(left: &str, right: &str) -> bool {
     left.len() == right.len() && left.bytes().zip(right.bytes()).all(|(a, b)| a == b)
 }
 
-/// Whether an `except` clause names an exception other than those that end a generator. A name that
-/// is not capitalized may stand for any.
-fn other_exception(kind: &Expr) -> bool {
-    let name = match kind {
-        Expr::Name(name) => &name.id,
-        Expr::Attr(_, name) => &name.id,
-        _ => return false,
+/// Whether an `except` clause may catch the `GeneratorExit` that giving up a generator raises at its
+/// `yield`. A name that is not capitalized may stand for any exception.
+pub(super) fn notices_exit(handler: &ExceptClause) -> bool {
+    let other = |kind: &Expr| {
+        let name = match kind {
+            Expr::Name(name) => &name.id,
+            Expr::Attr(_, name) => &name.id,
+            _ => return false,
+        };
+        name.starts_with(|c: char| c.is_ascii_uppercase()) && !matches!(&**name, "BaseException" | "GeneratorExit")
     };
-    name.starts_with(|c: char| c.is_ascii_uppercase()) && !matches!(&**name, "BaseException" | "GeneratorExit")
+    match &handler.kind {
+        None => true,
+        Some(Expr::Tuple(kinds)) => !kinds.iter().all(other),
+        Some(kind) => !other(kind),
+    }
 }
 
 fn boxed(e: Expr) -> Box<Expr> {
@@ -180,6 +189,7 @@ impl Parser {
             locations: None,
             in_function: false,
             yields: false,
+            notices: false,
         }
     }
 
@@ -330,13 +340,14 @@ impl Parser {
         result
     }
 
-    /// Reads the body of a function or class. Reports whether it yields.
-    fn body(&mut self, function: bool) -> ParseResult<(Vec<Stmt>, bool)> {
-        let outside = (std::mem::replace(&mut self.in_function, function), std::mem::take(&mut self.yields));
+    /// Reads the body of a function or class. Reports whether it yields, and what that is in.
+    fn body(&mut self, function: bool) -> ParseResult<(Vec<Stmt>, bool, bool)> {
+        let outside = (self.in_function, self.yields, self.notices);
+        (self.in_function, self.yields, self.notices) = (function, false, false);
         let body = self.block()?;
-        let yields = self.yields;
-        (self.in_function, self.yields) = outside;
-        Ok((body, yields))
+        let (yields, notices) = (self.yields, self.notices);
+        (self.in_function, self.yields, self.notices) = outside;
+        Ok((body, yields, notices))
     }
 
     fn any_statement(&mut self, out: &mut Vec<Stmt>) -> ParseResult<()> {
@@ -430,9 +441,7 @@ impl Parser {
             },
             _ => false,
         };
-        if self.yields && !items.iter().all(opens) {
-            return self.err("yield in this 'with' statement is unsupported");
-        }
+        self.notices |= self.yields && !items.iter().all(opens);
         Ok(StmtKind::With(items, body))
     }
 
@@ -461,7 +470,7 @@ impl Parser {
         if self.eat_op("->") {
             self.test()?;
         }
-        (def.body, def.generator) = self.body(true)?;
+        (def.body, def.generator, def.notices) = self.body(true)?;
         if def.generator {
             // The native tier leaves it alone, as if compiling it had failed.
             def.native_calls.set(u32::MAX);
@@ -483,7 +492,7 @@ impl Parser {
                 }
             }
         }
-        let (body, _) = self.body(false)?;
+        let (body, ..) = self.body(false)?;
         let fields = body
             .iter()
             .filter_map(|stmt| match &stmt.kind {
@@ -557,16 +566,7 @@ impl Parser {
         if handlers.is_empty() && finally.is_empty() {
             return self.err("expected 'except' or 'finally' block");
         }
-        // Giving up a generator raises `GeneratorExit` at its `yield`, which must go unnoticed.
-        let yields = |block: &[Stmt]| block.iter().any(|stmt| stmt.yields);
-        let notices = |handler: &ExceptClause| match &handler.kind {
-            None => true,
-            Some(Expr::Tuple(kinds)) => !kinds.iter().all(other_exception),
-            Some(kind) => !other_exception(kind),
-        };
-        if !finally.is_empty() && self.yields || yields(&body) && handlers.iter().any(notices) {
-            return self.err("yield in this 'try' statement is unsupported");
-        }
+        self.notices |= self.yields && (!finally.is_empty() || handlers.iter().any(notices_exit));
         Ok(StmtKind::Try { body, handlers, orelse, finally })
     }
 
@@ -610,8 +610,8 @@ impl Parser {
         {
             return Ok(kind);
         }
-        if self.at_kw("yield") {
-            return self.yielded(Vec::new());
+        if let Some(kind) = self.whole_yield(&mut Vec::new())? {
+            return Ok(kind);
         }
         let first = self.star_expressions()?;
         let op = match self.tok() {
@@ -649,8 +649,8 @@ impl Parser {
                     self.check(&value, true)?;
                     targets.push(value);
                     self.advance(1);
-                    if self.at_kw("yield") {
-                        return self.yielded(targets);
+                    if let Some(kind) = self.whole_yield(&mut targets)? {
+                        return Ok(kind);
                     }
                     value = self.star_expressions()?;
                 }
@@ -659,6 +659,25 @@ impl Parser {
             _ if matches!(first, Expr::Starred(_)) => self.err("can't use starred expression here"),
             _ => Ok(StmtKind::Expr(first)),
         }
+    }
+
+    /// A `yield`, in parentheses or not, that ends the statement.
+    fn whole_yield(&mut self, targets: &mut Vec<Expr>) -> ParseResult<Option<StmtKind>> {
+        if self.at_kw("yield") {
+            return self.yielded(std::mem::take(targets)).map(Some);
+        }
+        let start = self.pos;
+        if self.eat_op("(") && self.at_kw("yield") {
+            let kind = self.yielded(Vec::new())?;
+            if self.eat_op(")")
+                && self.at_simple_end()
+                && let StmtKind::Yield { value, from, .. } = kind
+            {
+                return Ok(Some(StmtKind::Yield { targets: std::mem::take(targets), value, from }));
+            }
+        }
+        self.pos = start;
+        Ok(None)
     }
 
     fn yielded(&mut self, targets: Vec<Expr>) -> ParseResult<StmtKind> {
@@ -813,6 +832,7 @@ impl Parser {
             kwarg: None,
             body: Vec::new(),
             generator: false,
+            notices: false,
             scope: ScopeInfo::default(),
             native_calls: std::cell::Cell::new(0),
         };

@@ -8,7 +8,7 @@ use super::ast::{
 use super::attrs::{AttrName, Quick};
 use super::classes::Attr;
 use super::deque::{Side, deque};
-use super::generator::Generator;
+use super::generator::{self, Generator, Resume};
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
@@ -261,6 +261,10 @@ impl Iter {
         }
     }
 
+    pub(super) const fn is_generator(&self) -> bool {
+        matches!(self, Self::Gen(_) | Self::Function(_) | Self::Running | Self::GenDone)
+    }
+
     /// Whether `next_simple` answers, so that asking consumes nothing in vain.
     fn is_simple(&self) -> bool {
         match self {
@@ -456,6 +460,14 @@ impl Cursor {
             Self::Simple(iter) => Some(iter),
             Self::Shared(Value::Iter(iter)) => Rc::get_mut(iter).map(RefCell::get_mut),
             Self::Shared(_) | Self::SplitLines(_) => None,
+        }
+    }
+
+    /// The iterator, if it is an object.
+    pub(super) const fn shared(&self) -> Option<&Value> {
+        match self {
+            Self::Shared(value) => Some(value),
+            Self::Simple(_) | Self::SplitLines(_) => None,
         }
     }
 
@@ -708,7 +720,7 @@ fn write_fd(fd: u8, data: &[u8]) -> Result<(), (usize, i32)> {
 
 /// Where the exception leaving a statement was raised.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Raised {
+pub(super) enum Raised {
     /// By an expression in it, on any of its lines.
     #[default]
     Within,
@@ -729,7 +741,7 @@ pub struct Interp {
     pub handling: Vec<Rc<ExcObj>>,
     /// What the iterator returned that ended last, for whoever asks right after that.
     pub returned: Value,
-    raised: Raised,
+    pub(super) raised: Raised,
     pub argv: Value,
     /// `os.environ`, copied from the process environment on first use.
     environ: std::cell::OnceCell<Value>,
@@ -853,6 +865,9 @@ impl Interp {
     }
 
     fn may_commit(&mut self) -> R<()> {
+        if generator::any_waits() && !self.out.committed() {
+            return unsupported("a side effect while a generator waits to clean up");
+        }
         if self.out.overflowed {
             return unsupported("native output buffer limit exceeded");
         }
@@ -1151,7 +1166,11 @@ impl Interp {
             }
         }
         self.stack.push(("<module>", 0));
-        match self.block(&module.body, &mut frame)? {
+        let result = self.block(&module.body, &mut frame);
+        if generator::any_waits() {
+            super::value::mark_unreproducible("a generator that still waits to clean up at the end");
+        }
+        match result? {
             Flow::Normal => Ok(()),
             _ => unsupported("unexpected control flow at module level"),
         }
@@ -1451,9 +1470,10 @@ impl Interp {
 
     /// Records where a new exception was raised and which one was being handled then.
     pub(super) fn record(&self, exc: &Rc<ExcObj>) {
-        if exc.traceback.borrow().is_empty() {
-            exc.traceback.borrow_mut().clone_from(&self.stack);
+        if !exc.traceback.borrow().is_empty() {
+            return;
         }
+        exc.traceback.borrow_mut().clone_from(&self.stack);
         if let Some(current) = self.handling.last()
             && !Rc::ptr_eq(current, exc)
             && exc.context.borrow().is_none()
@@ -1472,7 +1492,7 @@ impl Interp {
     }
 
     /// An exception raised again: below `frames` of the current ones comes the traceback it had.
-    fn raise_again(&self, exc: &Rc<ExcObj>, frames: usize) {
+    pub(super) fn raise_again(&self, exc: &Rc<ExcObj>, frames: usize) {
         let mut traceback = exc.traceback.borrow_mut();
         if !traceback.is_empty() {
             let outer = self.stack.get(..frames).unwrap_or_default();
@@ -1770,6 +1790,19 @@ impl Interp {
     ) -> R<Flow> {
         feedback!("for {}", shape!(&iterable));
         let mut it = self.cursor(iterable)?;
+        let result = self.for_items(stmt, target, &mut it, (body, orelse), f);
+        if generator::any_waits() { self.give_up(&it, result) } else { result }
+    }
+
+    #[inline]
+    fn for_items(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        it: &mut Cursor,
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
         let mut count = 0;
         loop {
             if let Some(visit) = super::native::Visit::after(count)
@@ -1826,7 +1859,7 @@ impl Interp {
         Ok(Ex::Py(obj))
     }
 
-    fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
+    pub(super) fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
         match value {
             Value::Exc(e) => Ok(e),
             Value::ExcType(kind) => Ok(Rc::new(ExcObj::new(kind, Vec::new(), true))),
@@ -1928,74 +1961,51 @@ impl Interp {
             return self.block(body, f);
         };
         let manager = self.eval(context, f)?;
-        let entered = match &manager {
-            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => manager.clone(),
-            Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Value::Str(dir.name.clone()),
-            Value::Instance(_) | Value::Exc(_)
-                if super::classes::has_special(&manager, "__enter__")
-                    && super::classes::has_special(&manager, "__exit__") =>
-            {
-                return self.user_with(&manager, target.as_ref(), rest, body, f);
-            }
-            Value::Instance(_) => {
-                return Err(Self::exc_inexact(
-                    ExcKind::TypeError,
-                    format!("'{}' object does not support the context manager protocol", manager.type_name()),
-                ));
-            }
-            _ => return unsupported(format!("context manager of type {}", manager.type_name())),
-        };
-        if let Some(target) = target {
-            self.assign(target, entered, f)?;
-        }
-        let result = self.with_stmt(rest, body, f);
-        if let Value::Obj(obj) = &manager
-            && let Obj::TempDir(dir) = &**obj
-            && dir.delete
-        {
-            let cleaned = dir.cleanup();
-            return if result.is_ok() { cleaned.and(result) } else { result };
-        }
-        Self::leave_file(&manager, result)
-    }
-
-    /// Closes a file after a `with` block that ended in `result`.
-    pub(super) fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
-        if let Value::Obj(obj) = manager
-            && let Obj::File(file) = &**obj
-        {
-            let path = file.borrow().path.clone();
-            if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
-                && result.is_ok()
-            {
-                return Err(Self::os_error(&error, &path));
-            }
-        }
-        result
-    }
-
-    fn user_with(
-        &mut self,
-        manager: &Value,
-        target: Option<&Expr>,
-        rest: &[(Expr, Option<Expr>)],
-        body: &[Stmt],
-        f: &mut Frame,
-    ) -> R<Flow> {
         let line = self.line();
-        let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?.unwrap_or(Value::None);
-        let result = target.map_or(Ok(()), |t| self.assign(t, entered, f)).and_then(|()| self.with_stmt(rest, body, f));
+        let entered = self.enter_manager(&manager)?;
+        let result = target.as_ref().map_or(Ok(()), |target| self.assign(target, entered, f));
+        let result = result.and_then(|()| self.with_stmt(rest, body, f));
+        self.leave_manager(&manager, result, line)
+    }
+
+    /// What a `with` statement assigns to its target.
+    pub(super) fn enter_manager(&mut self, manager: &Value) -> R<Value> {
+        match manager {
+            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => Ok(manager.clone()),
+            Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
+            Value::Instance(_) | Value::Exc(_)
+                if super::classes::has_special(manager, "__enter__")
+                    && super::classes::has_special(manager, "__exit__") =>
+            {
+                let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?;
+                Ok(entered.unwrap_or(Value::None))
+            }
+            Value::Instance(_) => Err(Self::exc_inexact(
+                ExcKind::TypeError,
+                format!("'{}' object does not support the context manager protocol", manager.type_name()),
+            )),
+            _ => unsupported(format!("context manager of type {}", manager.type_name())),
+        }
+    }
+
+    /// Ends a `with` block on `line` that ended in `result`.
+    pub(super) fn leave_manager(&mut self, manager: &Value, result: R<Flow>, line: u32) -> R<Flow> {
+        if let Value::Obj(obj) = manager {
+            return match &**obj {
+                Obj::TempDir(dir) if dir.delete => {
+                    let cleaned = dir.cleanup();
+                    if result.is_ok() { cleaned.and(result) } else { result }
+                }
+                _ => Self::leave_file(manager, result),
+            };
+        }
         match result {
             Err(Ex::Py(exc)) => {
                 let kind = exc.class.as_ref().map_or(Value::ExcType(exc.kind), |class| Value::Class(class.clone()));
                 self.handle(&exc);
                 self.set_line(line);
-                let suppress = super::classes::call_special(
-                    self,
-                    manager,
-                    "__exit__",
-                    vec![kind, Value::Exc(exc.clone()), Value::None],
-                );
+                let details = vec![kind, Value::Exc(exc.clone()), Value::None];
+                let suppress = super::classes::call_special(self, manager, "__exit__", details);
                 self.handling.pop();
                 let suppress = suppress?.unwrap_or(Value::None);
                 if self.truthy(&suppress)? {
@@ -2012,6 +2022,21 @@ impl Interp {
                 Ok(flow)
             }
         }
+    }
+
+    /// Closes a file after a `with` block that ended in `result`.
+    fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
+        if let Value::Obj(obj) = manager
+            && let Obj::File(file) = &**obj
+        {
+            let path = file.borrow().path.clone();
+            if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
+                && result.is_ok()
+            {
+                return Err(Self::os_error(&error, &path));
+            }
+        }
+        result
     }
 
     fn decorated_function(&mut self, def: &Rc<FuncDef>, decorators: &[Expr], f: &mut Frame) -> R<Value> {
@@ -3930,7 +3955,7 @@ impl Interp {
     fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
             Iter::Gen(g) => self.gen_next(g),
-            Iter::Function(generator) => self.resume(generator),
+            Iter::Function(generator) => self.resume(generator, Resume::Next),
             Iter::Zip(iters, sources) => {
                 if iters.is_empty() {
                     return Ok(None);

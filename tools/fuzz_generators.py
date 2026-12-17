@@ -2,10 +2,11 @@
 
     python3 tools/fuzz_generators.py OUT_DIR [--seed S] [--count N]
 
-The generators yield inside loops, branches, `try` and `with`, delegate to each other, and leave
+The generators yield inside loops, branches, `try`, `finally` and `with`, delegate to each other, and leave
 those statements by `break`, `continue`, `return`, errors and exhaustion. The programs run them to
 the end, stop part of the way, interleave them, and send to, throw into and close them. Every
-program is deterministic and ends.
+program is deterministic and ends. None yields after it is closed, as CPython reports that with an
+address.
 """
 import argparse
 import random
@@ -76,6 +77,10 @@ class Gen:
             self.depth -= 1
             self.body(deep + 1)
             self.emit("note(f.closed)")
+        elif kind < 0.84 and deep < 4:
+            managers = [f"M({self.value()}, {self.pick(0, 0, 0, 1, 'n % 2')}){self.pick('', ' as got')}" for _ in range(self.pick(1, 1, 2))]
+            self.emit(f"with {', '.join(managers)}:")
+            self.body(deep + 1)
         elif kind < 0.90:
             self.emit(self.pick("n += 1", "n += i", "note(n)", "seen.append(i)", "i, j = j, i", "j = n % 3", "n -= j", "note(got)"))
         elif self.r.random() < 0.6:
@@ -117,7 +122,7 @@ class Gen:
     def trying(self, deep):
         self.emit("try:")
         self.body(deep + 1)
-        final = not self.plain and self.r.random() < 0.4
+        final = self.r.random() < 0.3
         if not final or self.r.random() < 0.5:
             for _ in range(self.r.randint(1, 2)):
                 self.emit(f"except {self.pick(*CAUGHT)}{self.pick('', ' as e')}:")
@@ -131,7 +136,7 @@ class Gen:
             self.emit("finally:")
             looping, self.looping = self.looping, 0
             self.depth += 1
-            self.emit(self.pick("note('finally')", "n += 1", "yield 'last'", "seen.append(n)"))
+            self.emit(self.pick("note('finally')", "n += 1", "seen.append(n)"))
             self.depth -= 1
             self.looping = looping
 
@@ -168,11 +173,12 @@ class Gen:
             [f"print([y for x in {call} for y in (x, 1)][:20])"], [f"g = {call}", "while True: print(next(g))"],
             [f"print(len(tuple({call})), {{repr(x) for x in {other}}} == 0, ', '.join(map(repr, {call})))"],
         ]
-        if not self.plain:
-            options += [
-                [f"g = {call}", "print(next(g))", "print(g.send(5), g.send(None))", "print(list(g))"],
+        if self.r.random() < 0.4:
+            options = [
+                [f"g = {call}", "print(next(g))", f"print(g.send({self.pick(5, None, None, None)}), g.send(None))", "print(list(g))"],
                 [f"g = {call}", "print(next(g), next(g, None))", f"print(g.throw({self.pick(*ERRORS)}('in')))", "print(list(g))"],
-                [f"g = {call}", "print(next(g, None))", "g.close()", "print(list(g))"],
+                [f"g = {call}", "print(next(g, None))", "print(g.close())", "print(list(g))"],
+                [f"g = {call}", "next(g)", f"while True: print(g.send({self.pick('len(seen) % 3', 'None', 'None')}))"],
             ]
         return self.pick(*options)
 
@@ -180,6 +186,9 @@ class Gen:
         for line in (
             "# Opened and read by the generators.", "NAME = __file__", "seen = []", "left = 60",
             "def note(x):", "    seen.append(x)", "    if len(seen) > 40: del seen[:20]", "    return len(seen)",
+            "class M:", "    def __init__(self, name, quiet): self.name = name; self.quiet = quiet",
+            "    def __enter__(self): print('enter', self.name); return note(1)",
+            "    def __exit__(self, kind, e, tb): print('exit', self.name, kind and kind.__name__, e); return self.quiet and kind is not GeneratorExit",
             "def fuel():", "    global left", "    left -= 1", "    return left > 0",
         ):
             self.emit(line)

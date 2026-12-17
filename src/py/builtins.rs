@@ -642,13 +642,7 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
 /// The next item, or else the `StopIteration` with what a generator returned.
 fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Value> {
     interp.returned = Value::None;
-    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| {
-        let args = match std::mem::replace(&mut interp.returned, Value::None) {
-            Value::None => Vec::new(),
-            value => vec![value],
-        };
-        Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, args, true)))
-    })
+    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| interp.stop_iteration())
 }
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
@@ -2214,6 +2208,12 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
+        Value::Iter(_)
+            if kw.is_empty()
+                && let Some(result) = interp.generator_method(&receiver, name, &args) =>
+        {
+            result
+        }
         Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
