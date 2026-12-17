@@ -78,6 +78,8 @@ pub struct Imports {
     lazy: bool,
     /// Whether the program changes `sys.path`.
     extends: bool,
+    /// Of all modules.
+    pub resources: super::resolve::Resources,
     /// Whether a module has code worth compiling.
     pub jit_sites: bool,
 }
@@ -178,6 +180,9 @@ impl Interp {
             let name = &*import.module;
             if super::modules::module_static(name).is_some() {
                 self.unshadowed(name)?;
+                if name == "warnings" {
+                    self.warnings.library_calls = Some(Vec::new());
+                }
                 if let Some(member) = &import.member
                     && !super::modules::has_attr(name, member)
                 {
@@ -217,6 +222,10 @@ impl Interp {
             self.version()?;
         }
         features.add(resolved);
+        self.imports.resources.add(resolved.resources);
+        if self.imports.resources.can_show() {
+            return unsupported("files that may stay open where a ResourceWarning shows");
+        }
         Ok(())
     }
 

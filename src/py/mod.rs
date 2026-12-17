@@ -68,6 +68,7 @@ mod toml;
 mod traceback;
 mod urls;
 mod value;
+mod warnings;
 
 use interp::{Ex, Interp};
 use std::fmt::Write as _;
@@ -151,6 +152,7 @@ const ATTRS: &[&str] = &[
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok()
         || named::ATTRS.contains(&name)
+        || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
 

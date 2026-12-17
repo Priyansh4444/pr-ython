@@ -944,7 +944,7 @@ fn deprecated_positions(
     {
         return unsupported("re function with too many arguments");
     }
-    interp.deprecated(warning);
+    interp.deprecated(warning)?;
     kw.extend(names.into_iter().zip(given).map(|(name, value)| (Text::from(name), value)));
     Ok(())
 }

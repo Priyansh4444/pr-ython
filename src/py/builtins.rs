@@ -1469,7 +1469,9 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut 
         TypeKind::List | TypeKind::Tuple | TypeKind::Set | TypeKind::FrozenSet => {
             construct_collection(interp, kind, &args, &kw)
         }
-        TypeKind::Counter => super::modules::through_library(construct_mapping(interp, kind, args, kw)),
+        TypeKind::Counter => {
+            super::modules::through_library(interp.in_library_call(|interp| construct_mapping(interp, kind, args, kw)))
+        }
         TypeKind::Dict | TypeKind::OrderedDict | TypeKind::DefaultDict => construct_mapping(interp, kind, args, kw),
         TypeKind::Bytes => {
             let encoding = take_kw(&mut kw, "encoding");
@@ -2292,8 +2294,12 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
             // Counter's own methods are Python code: their frames show in a traceback.
             let counter = matches!(dict.borrow().kind, DictKind::Counter)
                 && matches!(name, "most_common" | "elements" | "update" | "subtract" | "total");
-            let result = dict_method(interp, &receiver, dict, name, &args, kw);
-            if counter { super::modules::through_library(result) } else { result }
+            if !counter {
+                return dict_method(interp, &receiver, dict, name, &args, kw);
+            }
+            super::modules::through_library(
+                interp.in_library_call(|interp| dict_method(interp, &receiver, dict, name, &args, kw)),
+            )
         }
         Value::Set(set) => {
             no_kw(&kw, name)?;

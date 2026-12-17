@@ -29,6 +29,27 @@ pub struct Resolved {
     pub from_source: Vec<Text>,
     /// Whether it adds to `sys.path`.
     pub extends_path: bool,
+    pub resources: Resources,
+}
+
+/// Whether a `ResourceWarning` can show, which a file has that is left open.
+#[derive(Clone, Copy, Default)]
+pub struct Resources {
+    /// How often it opens files other than in a `with` statement.
+    pub opened: usize,
+    /// Whether it changes the filters of `warnings` so that they let it through.
+    shown: bool,
+}
+
+impl Resources {
+    pub const fn add(&mut self, other: Self) {
+        self.opened = self.opened.saturating_add(other.opened);
+        self.shown |= other.shown;
+    }
+
+    pub const fn can_show(self) -> bool {
+        self.opened != 0 && self.shown
+    }
 }
 
 pub struct Import {
@@ -73,6 +94,7 @@ struct Resolver<'a> {
     loads: Vec<Text>,
     loop_depth: usize,
     modules: Modules<'a>,
+    resources: Resources,
 }
 
 /// Which names can only be modules, and the attributes read from names.
@@ -167,6 +189,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         loads: Vec::new(),
         loop_depth: 0,
         modules: Modules::default(),
+        resources: Resources::default(),
     };
     for name in module_names.map(Text::from) {
         resolver.global(&name)?;
@@ -190,7 +213,75 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         has_classes: resolver.has_classes,
         has_jit_sites: resolver.has_jit_sites,
         unbound,
+        resources: resolver.resources,
     })
+}
+
+/// The name of a variable or an attribute.
+fn last_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(name) => Some(&name.id),
+        Expr::Attr(_, name) => Some(&name.id),
+        _ => None,
+    }
+}
+
+/// Whether this is a function that opens what has to be closed.
+fn opens(expr: &Expr) -> bool {
+    matches!(
+        last_name(expr),
+        Some(
+            "open"
+                | "fdopen"
+                | "popen"
+                | "scandir"
+                | "Popen"
+                | "FileType"
+                | "ZipFile"
+                | "GzipFile"
+                | "TemporaryDirectory"
+                | "TemporaryFile"
+                | "NamedTemporaryFile"
+                | "SpooledTemporaryFile"
+        )
+    )
+}
+
+/// The position of the category among the arguments of a function that adds a warning filter.
+fn filters_warnings(function: &Expr) -> Option<usize> {
+    match last_name(function)? {
+        "simplefilter" => Some(1),
+        "filterwarnings" => Some(2),
+        "resetwarnings" => Some(usize::MAX),
+        "catch_warnings" => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether a filter with these arguments might show a `ResourceWarning`.
+fn shows_resources(args: &[Arg], category: usize) -> bool {
+    let named = |wanted: &str| {
+        args.iter().find_map(|arg| match arg {
+            Arg::Kw(name, value) if **name == *wanted => Some(value),
+            _ => None,
+        })
+    };
+    if args.iter().any(|arg| matches!(arg, Arg::Star(_) | Arg::StarStar(_))) {
+        return true;
+    }
+    let at = |index: usize| match args.get(index) {
+        Some(Arg::Pos(value)) => Some(value),
+        _ => None,
+    };
+    let action = if category == 0 { named("action") } else { named("action").or_else(|| at(0)) };
+    if category == 0 && action.is_none() {
+        return false;
+    }
+    if matches!(action, Some(Expr::Const(super::value::Value::Str(action))) if &**action == "ignore") {
+        return false;
+    }
+    let category = named("category").or_else(|| if category == 0 { None } else { at(category) });
+    category.and_then(last_name).is_none_or(|name| matches!(name, "Warning" | "ResourceWarning"))
 }
 
 impl Bindings {
@@ -663,7 +754,7 @@ impl<'a> Resolver<'a> {
             StmtKind::Try { body, handlers, orelse, finally } => self.try_blocks(body, handlers, orelse, finally)?,
             StmtKind::With(items, body) => {
                 for (ctx, t) in items {
-                    self.expr(ctx)?;
+                    self.manager(ctx)?;
                     if let Some(t) = t {
                         self.target(t)?;
                     }
@@ -700,6 +791,15 @@ impl<'a> Resolver<'a> {
             StmtKind::Assert(test, msg, _) => {
                 std::iter::once(test).chain(msg).try_for_each(|expr| self.expr(expr))?;
             }
+        }
+        Ok(())
+    }
+
+    /// The expression of a `with` statement, which closes the file that it opens.
+    fn manager(&mut self, expr: &'a Expr) -> Result<(), String> {
+        self.expr(expr)?;
+        if matches!(expr, Expr::Call(function, ..) if opens(function)) {
+            self.resources.opened = self.resources.opened.saturating_sub(1);
         }
         Ok(())
     }
@@ -802,6 +902,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
+        if opens(expr) {
+            self.resources.opened = self.resources.opened.saturating_add(1);
+        }
         match expr {
             Expr::Name(name) => return self.load_name(name),
             Expr::Attr(object, attr) => {
@@ -829,6 +932,9 @@ impl<'a> Resolver<'a> {
                     && let [Arg::Pos(Expr::Const(super::value::Value::Str(module)))] = args.as_slice() =>
             {
                 self.imports.push(Import { module: module.clone(), member: None });
+            }
+            Expr::Call(func, args, _) if let Some(category) = filters_warnings(func) => {
+                self.resources.shown |= shows_resources(args, category);
             }
             Expr::Call(func, args, _)
                 if args.is_empty() && matches!(&**func, Expr::Name(name) if &*name.id == "super") =>

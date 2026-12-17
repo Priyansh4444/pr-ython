@@ -780,8 +780,7 @@ pub struct Interp {
     pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
     pub file: String,
-    /// The lines that have shown a warning, and which.
-    warned: Vec<(u32, &'static str)>,
+    pub warnings: super::warnings::State,
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
@@ -829,7 +828,7 @@ impl Interp {
             regex_cache: HashMap::new(),
             imports: super::imports::Imports::default(),
             file: String::new(),
-            warned: Vec::new(),
+            warnings: super::warnings::State::default(),
             stdin_consumed: false,
             stdin_buffer: None,
             native: None,
@@ -2106,6 +2105,7 @@ impl Interp {
         match manager {
             Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_) | Obj::Archive(_)) => Ok(manager.clone()),
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
+            Value::Obj(obj) if let Obj::CatchWarnings(catch) = &**obj => self.catch_warnings(catch),
             Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(manager, "__enter__")
@@ -2133,6 +2133,10 @@ impl Interp {
                 Obj::TempDir(dir) if dir.delete => {
                     let cleaned = dir.cleanup();
                     if result.is_ok() { cleaned.and(result) } else { result }
+                }
+                Obj::CatchWarnings(catch) => {
+                    self.restore_warnings(catch);
+                    result
                 }
                 _ => Self::leave_file(manager, result),
             };
@@ -4466,30 +4470,6 @@ impl Interp {
     pub fn write_stdout(&mut self, text: &str) -> R<()> {
         self.out.text(1, text.as_bytes());
         self.check_stdout()
-    }
-
-    /// Shows a `DeprecationWarning` at the line that runs, once, as the program itself sees them.
-    pub fn deprecated(&mut self, message: &'static str) {
-        let line = self.line();
-        // Only the program's own lines show one.
-        if super::imports::place(line).0.is_some() {
-            return;
-        }
-        if self.warned.contains(&(line, message)) {
-            return;
-        }
-        self.warned.push((line, message));
-        let mut text = format!("{}:{line}: DeprecationWarning: {message}\n", self.file);
-        // CPython reads the line at this point too.
-        if self.file.starts_with('/')
-            && let Ok(source) = std::fs::read_to_string(&self.file)
-            && let Some(source) = super::source_line(&source, line).map(str::trim).filter(|source| !source.is_empty())
-        {
-            text.push_str("  ");
-            text.push_str(source);
-            text.push('\n');
-        }
-        self.write_stderr(&text);
     }
 
     pub fn write_stderr(&mut self, text: &str) {
