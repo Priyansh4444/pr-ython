@@ -466,7 +466,7 @@ pub fn encode(s: &str, encoding: Option<Value>, function: &str) -> R<Value> {
     }
 }
 
-fn expandtabs(s: &str, size: Option<&Value>) -> R<Value> {
+pub fn expandtabs(s: &str, size: Option<&Value>) -> R<Value> {
     let size = size.map_or(Ok(8), |v| expect_int(v, "tabsize"))?;
     let size = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
     let mut out = String::new();

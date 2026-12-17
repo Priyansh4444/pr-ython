@@ -176,6 +176,9 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
         if UNMODELED.contains(&&**name) {
             return unsupported(format!("special method {name}"));
         }
+    if let Some(doc) = super::ast::docstring(&def.body) {
+        dict.insert(&intern("__doc__"), doc);
+    }
     }
     Ok(dict)
 }
