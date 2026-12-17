@@ -2438,12 +2438,20 @@ impl Interp {
             }
             // The error names different types from CPython 3.15.3 on.
             (_, BinOp::Mul)
-                if matches!(rhs, Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_))
-                    && (super::classes::is_user(&current)
-                        || matches!(
-                            current,
-                            Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Range(_)
-                        )) =>
+                if !matches!(
+                    current,
+                    Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Bool(_)
+                        | Value::BigInt(_)
+                        | Value::None
+                        | Value::Bytes(_)
+                        | Value::Str(_)
+                        | Value::List(_)
+                        | Value::Tuple(_)
+                ) && super::deque::deque(&current).is_none()
+                    && (matches!(rhs, Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_))
+                        || super::deque::deque(&rhs).is_some()) =>
             {
                 return unsupported("*= of a sequence onto an object that does not repeat it");
             }
