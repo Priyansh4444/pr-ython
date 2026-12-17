@@ -3,7 +3,7 @@
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
-use super::objects::{FileKind, FileObj, LineEnd, Obj, Stat};
+use super::objects::{FileKind, FileObj, LineEnd, Obj};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
@@ -1383,17 +1383,40 @@ fn path_relative_to(path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<V
 }
 
 fn mtime(meta: &fs::Metadata) -> f64 {
-    let seconds: f64 = meta.mtime().as_();
-    let nanos: f64 = meta.mtime_nsec().as_();
+    timestamp(meta.mtime(), meta.mtime_nsec())
+}
+
+fn timestamp(seconds: i64, nanos: i64) -> f64 {
+    let (seconds, nanos): (f64, f64) = (seconds.as_(), nanos.as_());
     seconds + nanos / 1e9
 }
 
 pub fn stat_value(meta: &fs::Metadata) -> Value {
-    Value::Obj(Rc::new(Obj::Stat(Stat {
-        size: meta.len().cast_signed(),
-        mtime: mtime(meta),
-        mode: i64::from(meta.mode()),
-    })))
+    let times =
+        [(meta.atime(), meta.atime_nsec()), (meta.mtime(), meta.mtime_nsec()), (meta.ctime(), meta.ctime_nsec())];
+    let [accessed, modified, changed] = times.map(|(seconds, _)| Value::Int(seconds));
+    let unsigned =
+        |number: u64| i64::try_from(number).map_or_else(|_| Value::BigInt(Rc::new(number.into())), Value::Int);
+    let mut hidden = Vec::with_capacity(10);
+    hidden.extend(times.map(|(seconds, nanos)| Value::Float(timestamp(seconds, nanos))));
+    hidden.extend(times.map(|(seconds, nanos)| {
+        let nanos = i128::from(seconds).saturating_mul(1_000_000_000).saturating_add(i128::from(nanos));
+        i64::try_from(nanos).map_or_else(|_| Value::BigInt(Rc::new(nanos.into())), Value::Int)
+    }));
+    hidden.extend([meta.blksize(), meta.blocks(), meta.rdev()].map(unsigned));
+    let items = [
+        Value::Int(i64::from(meta.mode())),
+        unsigned(meta.ino()),
+        unsigned(meta.dev()),
+        unsigned(meta.nlink()),
+        Value::Int(i64::from(meta.uid())),
+        Value::Int(i64::from(meta.gid())),
+        unsigned(meta.len()),
+        accessed,
+        modified,
+        changed,
+    ];
+    super::named::stat(items, hidden)
 }
 
 pub fn list_dir(path: &str) -> R<Vec<String>> {
@@ -1972,6 +1995,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             arity(&args, 0, 0, name)?;
             Ok(Value::string(cwd()?))
         }
+        "get_terminal_size" | "uname" => system_info(name, &args, kw),
         "listdir" => {
             reject_kw(kw, name)?;
             arity(&args, 0, 1, name)?;
@@ -2069,9 +2093,24 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
     }
 }
 
-/// `shutil.get_terminal_size()`, as an object with the two attributes.
-fn terminal_size(interp: &Interp) -> Value {
-    let Value::Dict(environ) = interp.environ() else { return Value::None };
+/// The size of the terminal behind a file descriptor, as columns and lines.
+fn window_size(fd: i32) -> std::io::Result<[i64; 2]> {
+    // SAFETY: an all-zero winsize is valid, and the call writes no more than one.
+    let (status, size) = unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        (libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size), size)
+    };
+    if status == 0 { Ok([size.ws_col, size.ws_row].map(i64::from)) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// `shutil.get_terminal_size()`.
+fn terminal_size(interp: &Interp, fallback: Option<&Value>) -> R<Value> {
+    let [default_columns, default_lines] = match fallback {
+        None => [80, 24],
+        Some(Value::Tuple(items)) if let [Value::Int(columns), Value::Int(lines)] = &**items => [*columns, *lines],
+        Some(_) => return unsupported("get_terminal_size() with this fallback"),
+    };
+    let Value::Dict(environ) = interp.environ() else { return unsupported("the environment") };
     let environ = environ.borrow();
     let given = |name: &str| match environ.map.get(&super::value::StrKey(name)) {
         Some(Value::Str(text)) => text.trim().parse::<i64>().ok().filter(|size| *size > 0),
@@ -2079,22 +2118,85 @@ fn terminal_size(interp: &Interp) -> Value {
     };
     let (mut columns, mut lines) = (given("COLUMNS"), given("LINES"));
     if columns.is_none() || lines.is_none() {
-        // SAFETY: an all-zero winsize is valid, and the call writes no more than one.
-        let size = unsafe {
-            let mut size: libc::winsize = std::mem::zeroed();
-            (libc::ioctl(1, libc::TIOCGWINSZ, &raw mut size) == 0).then_some(size)
-        };
-        let known = |size: Option<u16>| size.map(i64::from).filter(|size| *size > 0);
-        columns = columns.or_else(|| known(size.map(|size| size.ws_col)));
-        lines = lines.or_else(|| known(size.map(|size| size.ws_row)));
+        let [width, height] = window_size(1).unwrap_or([0, 0]);
+        columns = columns.or_else(|| Some(width).filter(|size| *size > 0));
+        lines = lines.or_else(|| Some(height).filter(|size| *size > 0));
     }
-    let size = [("columns", columns.unwrap_or(80)), ("lines", lines.unwrap_or(24))];
-    Value::Obj(Rc::new(Obj::Namespace(size.map(|(name, size)| (name.into(), Value::Int(size))).to_vec().into())))
+    Ok(super::named::terminal_size(columns.unwrap_or(default_columns), lines.unwrap_or(default_lines)))
+}
+
+/// `os.get_terminal_size(fd)` and `os.uname()`.
+fn system_info(name: &str, args: &[Value], kw: Kw) -> R<Value> {
+    reject_kw(kw, name)?;
+    if name == "uname" {
+        arity(args, 0, 0, name)?;
+        return uname();
+    }
+    let fd = match args {
+        [] => 1,
+        [Value::Int(fd)] if let Ok(fd) = i32::try_from(*fd) => fd,
+        _ => return unsupported("get_terminal_size() with these arguments"),
+    };
+    let [columns, lines] = window_size(fd).map_err(|error| Interp::os_error_bare(&error))?;
+    Ok(super::named::terminal_size(columns, lines))
+}
+
+fn uname() -> R<Value> {
+    // SAFETY: an all-zero utsname is valid, and the call fills one in.
+    let (status, names) = unsafe {
+        let mut names: libc::utsname = std::mem::zeroed();
+        (libc::uname(&raw mut names), names)
+    };
+    if status != 0 {
+        return unsupported("uname() that fails");
+    }
+    let text = |field: &[std::ffi::c_char]| {
+        let bytes: Vec<u8> = field.iter().map(|c| c.cast_unsigned()).take_while(|c| *c != 0).collect();
+        String::from_utf8(bytes).map(Value::string).map_err(|_| Ex::Unsupported("a name that is not UTF-8".into()))
+    };
+    Ok(super::named::uname([
+        text(&names.sysname)?,
+        text(&names.nodename)?,
+        text(&names.release)?,
+        text(&names.version)?,
+        text(&names.machine)?,
+    ]))
+}
+
+/// `shutil.disk_usage(path)`.
+fn disk_usage(path: &str) -> R<Value> {
+    let Ok(name) = std::ffi::CString::new(path) else { return unsupported("a path with a null character") };
+    // SAFETY: the name ends with a null byte, and the call fills in the all-zero structure.
+    let (status, stat) = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(name.as_ptr(), &raw mut stat), stat)
+    };
+    if status != 0 {
+        return Err(Interp::os_error(&std::io::Error::last_os_error(), path));
+    }
+    let size = |blocks: u64| {
+        let bytes = i64::try_from(blocks).ok().zip(i64::try_from(stat.f_frsize).ok());
+        bytes.and_then(|(blocks, unit)| blocks.checked_mul(unit)).map(Value::Int)
+    };
+    let sizes = [Some(stat.f_blocks), stat.f_blocks.checked_sub(stat.f_bfree), Some(stat.f_bavail)];
+    let [Some(total), Some(used), Some(free)] = sizes.map(|blocks| blocks.and_then(size)) else {
+        return unsupported("the size of this file system");
+    };
+    super::named::disk_usage([total, used, free])
 }
 
 pub fn shutil_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
-        "get_terminal_size" if args.is_empty() && kw.is_empty() => Ok(terminal_size(interp)),
+        "get_terminal_size" => {
+            let fallback = args.first().cloned().or_else(|| take_kw(&mut kw, "fallback"));
+            reject_kw(kw, name)?;
+            arity(&args, 0, 1, name)?;
+            terminal_size(interp, fallback.as_ref())
+        }
+        "disk_usage" => {
+            reject_kw(kw, name)?;
+            disk_usage(&one_path(args, name)?)
+        }
         "which" => {
             reject_kw(kw, name)?;
             which(interp, one_path(args, name)?)

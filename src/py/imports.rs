@@ -71,6 +71,7 @@ pub struct Imports {
     /// The interpreter whose library is used, and its library directory once that is needed.
     cpython: Option<PathBuf>,
     library: std::cell::OnceCell<Option<PathBuf>>,
+    version: std::cell::OnceCell<Option<(Value, Value)>>,
     /// Whether there are no translations for `gettext`, once known.
     untranslated: std::cell::Cell<bool>,
     /// Whether the program has a `lazy import` of a Python file.
@@ -205,6 +206,15 @@ impl Interp {
         }
         if let Some(attribute) = &resolved.missing {
             return unsupported(format!("{attribute} is not provided natively"));
+        }
+        let version = |name: &str| matches!(name, "version_info" | "hexversion");
+        if resolved
+            .attrs
+            .iter()
+            .chain(resolved.imports.iter().filter_map(|import| import.member.as_ref()))
+            .any(|name| version(name))
+        {
+            self.version()?;
         }
         features.add(resolved);
         Ok(())
@@ -509,6 +519,12 @@ impl Interp {
         path.map_or_else(|| unsupported("sys.executable"), |path| Ok(Value::str(path)))
     }
 
+    /// `sys.version_info` and `sys.hexversion`.
+    pub fn version(&self) -> R<(Value, Value)> {
+        let version = self.imports.version.get_or_init(|| super::named::version(self.imports.library()?));
+        version.clone().ok_or_else(|| Ex::Unsupported("the version of the reference interpreter".into()))
+    }
+
     /// `sys.path`, where the program only adds to it or looks for an entry.
     pub fn search_path(&self) -> R<Value> {
         self.imports.path.clone().ok_or_else(|| Ex::Unsupported("sys.path".into()))
@@ -537,7 +553,6 @@ fn library_attr(module: &str, name: &str) -> R<Value> {
             modules.insert(super::value::Key(Value::str("__main__")), Value::Obj(Rc::new(program)));
             Value::dict(modules)
         }
-        ("shutil", "get_terminal_size") => Value::Builtin(&"shutil.get_terminal_size"),
         _ => return unsupported(format!("{module}.{name}")),
     })
 }

@@ -287,9 +287,27 @@ pub struct Module {
 impl Module {
     /// `__doc__`.
     pub fn doc(&self) -> Value {
-        match self.body.first().map(|statement| &statement.kind) {
-            Some(StmtKind::Expr(Expr::Const(doc @ Value::Str(_)))) => doc.clone(),
-            _ => Value::None,
-        }
+        docstring(&self.body).unwrap_or(Value::None)
     }
+}
+
+/// The docstring of a module or class with this body, indented as `CPython`'s compiler leaves it.
+pub fn docstring(body: &[Stmt]) -> Option<Value> {
+    let Some(StmtKind::Expr(Expr::Const(doc @ Value::Str(text)))) = body.first().map(|statement| &statement.kind)
+    else {
+        return None;
+    };
+    if !text.starts_with([' ', '\t']) && !text.contains("\n ") && !text.contains('\t') {
+        return Some(doc.clone());
+    }
+    let Ok(Value::Str(text)) = super::strings::expandtabs(text, None) else { return Some(doc.clone()) };
+    let blanks = |line: &str| line.bytes().take_while(|byte| *byte == b' ').count();
+    let lines = || text.split('\n').skip(1);
+    let margin = lines().filter(|line| blanks(line) < line.len()).map(blanks).min().unwrap_or(0);
+    let mut out = text.split('\n').next().unwrap_or_default().trim_start_matches(' ').to_string();
+    for line in lines() {
+        out.push('\n');
+        out.push_str(line.get(margin.min(blanks(line))..).unwrap_or_default());
+    }
+    Some(Value::string(out))
 }

@@ -71,11 +71,16 @@ stdlib! { interp;
         "byteorder" => Value::str("little"),
         "executable" => interp.executable()?,
         "maxsize" => Value::Int(i64::MAX),
+        "version_info" => interp.version()?.0,
+        "hexversion" => interp.version()?.1,
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
-        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link,
+        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link, get_terminal_size, uname,
     ] {
+        "stat_result" => Value::Class(super::named::stat_class()),
+        "terminal_size" => Value::Class(super::named::terminal_size_class()),
+        "uname_result" => Value::Class(super::named::uname_class()),
         "environ" => interp.environ().clone(),
         "sep" => Value::str("/"),
         "linesep" => Value::str("\n"),
@@ -117,7 +122,7 @@ stdlib! { interp;
         "TimeoutExpired" => Value::ExcType(ExcKind::TimeoutExpired),
         "SubprocessError" => Value::ExcType(ExcKind::SubprocessError),
     },
-    "shutil" => [which, copy, copy2, copyfile, move, rmtree, copytree] {
+    "shutil" => [which, copy, copy2, copyfile, move, rmtree, copytree, get_terminal_size, disk_usage] {
         "Error" => Value::ExcType(ExcKind::ShutilError),
         "SameFileError" => Value::ExcType(ExcKind::SameFileError),
     },
@@ -157,7 +162,7 @@ stdlib! { interp;
     "statistics" => [mean, fmean, median, median_low, median_high, mode, multimode] {
         "StatisticsError" => Value::ExcType(ExcKind::StatisticsError),
     },
-    "collections" => [] {
+    "collections" => [namedtuple] {
         "defaultdict" => Value::Type(TypeKind::DefaultDict),
         "Counter" => Value::Type(TypeKind::Counter),
         "OrderedDict" => Value::Type(TypeKind::OrderedDict),
@@ -194,7 +199,7 @@ stdlib! { interp;
         cast, Any, List, Dict, Tuple, Set, FrozenSet, Optional, Union, Callable, Iterable, Iterator, Sequence,
         Mapping, MutableMapping, Generator, Literal, Type, IO, TextIO, NoReturn, Final, ClassVar, Hashable, Sized,
         Collection, Container, AbstractSet, DefaultDict, Counter, OrderedDict, Deque, Pattern, Match, Never, Self,
-        TypeAlias,
+        TypeAlias, NamedTuple,
     ] {
         "TYPE_CHECKING" => Value::Bool(false),
     },
@@ -437,6 +442,9 @@ fn module_function(
             let [_, value] = exact_args(&args, func)?;
             Ok(value.clone())
         }
+        "collections" => super::named::namedtuple(interp, args, kw),
+        "typing" if func == "NamedTuple" => super::named::typed(interp, &args, &kw),
+        "namedtuple" => super::named::function(interp, func, args, kw),
         "typing" => unsupported(format!("calling typing.{func}")),
         "types" => {
             if !args.is_empty() {
@@ -548,12 +556,6 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
             Some(maxlen) => Value::Int(i64::try_from(maxlen).map_err(|_| overflow())?),
             None => Value::None,
         })),
-        Obj::Stat(s) => Ok(match name {
-            "st_size" => Some(Value::Int(s.size)),
-            "st_mtime" => Some(Value::Float(s.mtime)),
-            "st_mode" => Some(Value::Int(s.mode)),
-            _ => None,
-        }),
         Obj::Namespace(fields) => {
             if let Some((_, v)) = fields.borrow().iter().find(|(k, _)| &**k == name) {
                 return Ok(Some(v.clone()));
@@ -1704,6 +1706,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
             Value::Dict(Rc::new(RefCell::new(Dict { map: d.map.clone(), kind: d.kind.clone() })))
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
+        Value::Tuple(items) if let Some((_, fields)) = items.labels() => fields.copied(items, items.to_vec())?,
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
         _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, false)?,
         Value::Obj(object) if let Obj::Path(path) = &**object => Value::Obj(Rc::new(Obj::Path(path.clone()))),
@@ -1772,7 +1775,11 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
                     Ok(copy)
                 })
                 .collect::<R<Vec<_>>>()?;
-            if changed { Value::tuple(items) } else { v.clone() }
+            match t.labels() {
+                Some((_, fields)) => fields.copied(t, items)?,
+                None if changed => Value::tuple(items),
+                None => v.clone(),
+            }
         }
         _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, true)?,
         _ => return Ok(v.clone()),

@@ -30,6 +30,9 @@ struct Head {
 const ROOM: u32 = (1 << 30) - 1;
 const ASCII: u32 = 1 << 30;
 const OTHER: u32 = 1 << 31;
+/// For items that own something, the bit says that the room is taken by items that do not count as
+/// such: what a tuple of a class of its own has besides them.
+const HIDDEN: u32 = ASCII;
 
 /// Where the length and the items are from the start of an allocation.
 pub const LEN: usize = std::mem::offset_of!(Head, len);
@@ -151,10 +154,39 @@ impl<T> Shared<T> {
         // SAFETY: this is the last owner, so nothing uses the items or the allocation after this.
         unsafe {
             if needs_drop::<T>() {
-                std::ptr::slice_from_raw_parts_mut(self.start(), self.head().len).drop_in_place();
+                let items = self.head().len.wrapping_add(self.hidden().len());
+                std::ptr::slice_from_raw_parts_mut(self.start(), items).drop_in_place();
             }
             dealloc(self.head.as_ptr().cast(), layout);
         }
+    }
+}
+
+impl<T> Shared<T> {
+    const OWNING: () = assert!(needs_drop::<T>());
+
+    /// Items with others behind them that only `hidden` shows.
+    pub fn with_hidden(mut items: Vec<T>, hidden: Vec<T>) -> Self {
+        let () = Self::OWNING;
+        let (len, room) = (items.len(), u32::try_from(hidden.len()).unwrap_or(ROOM).min(ROOM));
+        items.extend(hidden);
+        let mut shared = Self::from(items);
+        if wide(room).checked_add(len) == Some(shared.len()) {
+            // SAFETY: the head is initialized, and this is the only owner. The room it speaks of
+            // holds the last items.
+            let head = unsafe { shared.head.as_mut() };
+            (head.len, head.spare) = (len, room | HIDDEN);
+        }
+        shared
+    }
+
+    #[inline]
+    pub const fn hidden(&self) -> &[T] {
+        if !needs_drop::<T>() || self.head().spare & HIDDEN == 0 {
+            return &[];
+        }
+        // SAFETY: the bit says that the room after the items is initialized, as `with_hidden` did.
+        unsafe { std::slice::from_raw_parts(self.start().add(self.head().len), wide(self.room())) }
     }
 }
 
@@ -451,6 +483,11 @@ mod tests {
         drop((second, array, collected));
         assert_eq!(Rc::strong_count(&item), 1);
         assert!(Shared::<Rc<i32>>::from(Vec::new()).is_empty());
+        let tagged = Shared::with_hidden(vec![item.clone()], vec![item.clone(), item.clone()]);
+        assert_eq!((tagged.len(), tagged.hidden().len(), Rc::strong_count(&item)), (1, 2, 4));
+        assert_eq!(Shared::from([item.clone()]).hidden(), []);
+        drop(tagged);
+        assert_eq!(Rc::strong_count(&item), 1);
     }
 
     #[test]

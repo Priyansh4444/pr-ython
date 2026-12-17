@@ -3,6 +3,7 @@
 use super::ast::FuncDef;
 use super::attrs::{AttrMap, Found};
 use super::library::Trace;
+use super::named::Layout;
 use super::shared::{Shared, Text};
 use indexmap::Equivalent;
 use num_traits::ToPrimitive;
@@ -156,10 +157,41 @@ pub struct ClassObj {
     pub(super) annotations: Vec<(Text, bool)>,
     /// Nearest builtin exception base, for exception subclasses.
     pub exc_base: Option<ExcKind>,
+    pub layout: Layout,
+    /// Whether instances that are tuples have operators of their own.
+    pub(super) operators: bool,
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
 }
 
 impl ClassObj {
+    pub fn new(
+        name: Text,
+        module: &'static str,
+        qualname: Option<Text>,
+        mro: Vec<Rc<Self>>,
+        dict: AttrMap,
+        layout: Layout,
+    ) -> Self {
+        Self {
+            id: super::attrs::next_class_id(),
+            type_name: intern_type_name(&name),
+            name,
+            module,
+            qualname,
+            mro,
+            dict: RefCell::new(dict),
+            init: Cell::default(),
+            specials: [const { Cell::new(("", Found::NONE)) }; 4],
+            hidden_methods: Cell::new(false),
+            instance_size: Cell::new(0),
+            annotations: Vec::new(),
+            exc_base: None,
+            layout,
+            operators: false,
+            dataclass: RefCell::new(None),
+        }
+    }
+
     pub fn is_subclass(self: &Rc<Self>, other: &Rc<Self>) -> bool {
         Rc::ptr_eq(self, other) || self.mro.iter().any(|c| Rc::ptr_eq(c, other))
     }
@@ -511,7 +543,7 @@ impl Value {
             Self::Str(_) => "str",
             Self::Bytes(_) => "bytes",
             Self::List(_) => "list",
-            Self::Tuple(_) => "tuple",
+            Self::Tuple(items) => items.class().map_or("tuple", |class| class.type_name),
             Self::Dict(d) => match d.borrow().kind {
                 DictKind::Plain => "dict",
                 DictKind::Default(_) => "collections.defaultdict",
@@ -588,7 +620,9 @@ impl Value {
             (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
             (Self::Dict(a), Self::Dict(b)) => Rc::ptr_eq(a, b),
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
-            (Self::Tuple(a), Self::Tuple(b)) => Shared::ptr_eq(a, b) || (a.is_empty() && b.is_empty()),
+            (Self::Tuple(a), Self::Tuple(b)) => {
+                Shared::ptr_eq(a, b) || (a.is_empty() && b.is_empty() && a.class().is_none() && b.class().is_none())
+            }
             (Self::Func(a), Self::Func(b)) => Rc::ptr_eq(a, b),
             (Self::FrozenSet(a), Self::FrozenSet(b)) => Rc::ptr_eq(a, b),
             (Self::Range(a), Self::Range(b)) => Rc::ptr_eq(a, b),
@@ -639,6 +673,17 @@ impl Value {
                 out.push('[');
                 repr_items(&items.borrow(), out, depth);
                 out.push(']');
+            }
+            Self::Tuple(items) if let Some((name, fields)) = items.labels() => {
+                out.push_str(name);
+                out.push('(');
+                for (index, (field, item)) in fields.names.iter().zip(items.iter()).enumerate() {
+                    repr_separator(index, out);
+                    out.push_str(field);
+                    out.push('=');
+                    item.repr_into(out, depth.saturating_add(1));
+                }
+                out.push(')');
             }
             Self::Tuple(items) => {
                 out.push('(');
