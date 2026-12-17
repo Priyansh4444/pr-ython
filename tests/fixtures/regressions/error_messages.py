@@ -200,6 +200,7 @@ attempt(
 # What these say is left to CPython, not that they fail.
 for case in (
     lambda: Path("a").exists(1),
+    lambda: Path("missing").samefile(),
     lambda: found.groups(1, 2),
     lambda: ValueError().with_traceback(),
     lambda: os.getcwd(1),

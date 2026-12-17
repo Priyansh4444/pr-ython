@@ -1147,9 +1147,10 @@ pub fn path_method(interp: &mut Interp, p: &Text, name: &str, args: Vec<Value>, 
             raised_in(stat_at(p, name == "stat"), path_call(name))
         }
         "samefile" => {
+            reject_kw(kw, name)?;
+            let [other] = exact_args(args, name)?;
             let a = fs::metadata(p.as_ref()).map_err(|e| Interp::os_error(&e, p))?;
-            exact_args::<1>(args.clone(), name)?;
-            let other = fspath(&path_with(String::new(), args)?)?;
+            let other = fspath(&path_with(String::new(), vec![other])?)?;
             let b = fs::metadata(&other).map_err(|e| Interp::os_error(&e, &other))?;
             Ok(Value::Bool(a.dev() == b.dev() && a.ino() == b.ino()))
         }
