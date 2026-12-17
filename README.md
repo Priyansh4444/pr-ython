@@ -69,7 +69,9 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
-and `typing`. `async`, generators that are sent values or closed, `sqlite3`,
+`typing`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
+reading with `zipfile` and `gzip`, and the quoting and query strings of
+`urllib.parse`. `async`, generators that are sent values or closed, `sqlite3`,
 NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations

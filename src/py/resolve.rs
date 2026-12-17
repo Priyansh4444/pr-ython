@@ -590,6 +590,9 @@ impl<'a> Resolver<'a> {
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
                     self.imports.push(Import { module: module.clone(), member: Some(attr.clone()) });
+                    if let Some(module) = super::modules::submodule(module, attr) {
+                        self.modules.push((bound.id.clone(), module));
+                    }
                     self.bind_name(bound)?;
                 }
             }
@@ -610,6 +613,20 @@ impl<'a> Resolver<'a> {
         }
         self.imports.push(Import { module: module.clone(), member: None });
         self.bind_name(bound)
+    }
+
+    /// The module that a resolved expression reads, with the name it comes from.
+    fn module_read(&self, expr: &Expr) -> Option<(Text, &'static str)> {
+        match expr {
+            Expr::Name(name) if matches!(name.var.get(), Var::Global(_)) => {
+                self.modules.iter().rev().find(|(bound, _)| *bound == name.id).cloned()
+            }
+            Expr::Attr(object, attr) => {
+                let (name, module) = self.module_read(object)?;
+                Some((name, super::modules::submodule(module, &attr.id)?))
+            }
+            _ => None,
+        }
     }
 
     fn in_function(&self) -> bool {
@@ -684,17 +701,14 @@ impl<'a> Resolver<'a> {
             Expr::Name(name) => return self.load_name(name),
             Expr::Attr(object, attr) => {
                 self.attrs.insert(attr.id.clone());
-                if let Expr::Name(name) = &**object {
-                    self.load_name(name)?;
-                    if matches!(name.var.get(), Var::Global(_))
-                        && let Some((_, module)) = self.modules.iter().rev().find(|(bound, _)| *bound == name.id)
-                        && !super::modules::has_attr(module, &attr.id)
-                        && !attr.id.starts_with("__")
-                    {
-                        self.missing.push((name.id.clone(), module, attr.id.clone()));
-                    }
-                    return Ok(());
+                self.expr(object)?;
+                if let Some((name, module)) = self.module_read(object)
+                    && !super::modules::has_attr(module, &attr.id)
+                    && !attr.id.starts_with("__")
+                {
+                    self.missing.push((name, module, attr.id.clone()));
                 }
+                return Ok(());
             }
             Expr::Walrus(name, value) => {
                 self.expr(value)?;

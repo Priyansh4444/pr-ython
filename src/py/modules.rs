@@ -208,6 +208,13 @@ stdlib! { interp;
     "tomllib" => [load, loads] {
         "TOMLDecodeError" => Value::ExcType(ExcKind::TomlDecodeError),
     },
+    "html" => [escape, unescape],
+    "urllib" => [] {
+        "parse" => Value::Module(&"urllib.parse"),
+    },
+    "urllib.parse" => [
+        quote, quote_plus, unquote, unquote_plus, unquote_to_bytes, urlencode, parse_qs, parse_qsl,
+    ],
     "zipfile" => [ZipFile, is_zipfile] {
         "BadZipFile" | "BadZipfile" | "error" => Value::ExcType(ExcKind::BadZipFile),
         "ZIP_STORED" => Value::Int(0),
@@ -231,11 +238,25 @@ pub fn import(_interp: &Interp, name: &str) -> R<Value> {
     module_static(name).map_or_else(|| unsupported(format!("import {name}")), |m| Ok(Value::Module(m)))
 }
 
+/// The module that `name` is within `module`, for the packages that have one here.
+pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
+    match (module, name) {
+        ("os", "path") => Some("os.path"),
+        ("urllib", "parse") => Some("urllib.parse"),
+        _ => None,
+    }
+}
+
+/// Whether `import name` is native. `urllib` alone has no `parse` unless another import loaded it.
+pub fn importable(name: &str) -> bool {
+    name != "urllib" && module_static(name).is_some()
+}
+
 /// `__import__(name)` returns the top-level package, as `import a.b` binds `a`.
 pub fn dynamic_import(name: &str) -> R<Value> {
     let top = name.split('.').next().unwrap_or(name);
     match (module_static(name), module_static(top)) {
-        (Some(_), Some(top)) => Ok(Value::Module(top)),
+        (Some(_), Some(top)) if importable(name) => Ok(Value::Module(top)),
         _ => unsupported(format!("import {name}")),
     }
 }
@@ -429,6 +450,8 @@ fn module_function(
         "bisect" => super::bisect::function(interp, func, &args, kw),
         "struct" => super::structs::function(interp, func, &args, kw),
         "tomllib" => super::toml::function(func, &args, kw),
+        "html" => super::html::function(interp, func, &args, kw),
+        "urllib.parse" => super::urls::function(interp, func, args, kw),
         "zipfile" => super::archive::zipfile_function(func, &args, &kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
         "zlib" => super::archive::zlib_function(func, &args, &kw),

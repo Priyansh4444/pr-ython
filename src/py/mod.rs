@@ -35,6 +35,7 @@ mod format;
 mod fs;
 mod generator;
 mod heapq;
+mod html;
 mod interp;
 mod json;
 mod lexer;
@@ -58,6 +59,7 @@ mod tempfile;
 mod timefmt;
 mod toml;
 mod traceback;
+mod urls;
 mod value;
 
 use interp::{Ex, Interp};
@@ -274,7 +276,7 @@ fn check(resolved: &resolve::Resolved, mode: &Mode) -> Result<Option<PathBuf>, S
         if module != "__future__" && search_dir.as_deref().is_some_and(|d| shadowed(d, module)) {
             return Err(format!("module {module} is shadowed by a local file"));
         }
-        if modules::module_static(module).is_none() {
+        if !modules::importable(module) && import.member.is_none() || modules::module_static(module).is_none() {
             return Err(format!("module {module} is not provided natively"));
         }
         if let Some(member) = &import.member

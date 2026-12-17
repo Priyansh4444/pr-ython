@@ -1742,10 +1742,7 @@ pub fn decode_bytes(b: &[u8], encoding: Option<Value>, errors: Option<Value>, fu
         "utf-8" | "utf8" => match std::str::from_utf8(b) {
             Ok(s) => Ok(Value::str(s)),
             Err(_) if errors == "replace" => Ok(Value::string(String::from_utf8_lossy(b).into_owned())),
-            Err(_) if errors == "ignore" => {
-                let lossy = String::from_utf8_lossy(b);
-                Ok(Value::string(lossy.replace('\u{FFFD}', "")))
-            }
+            Err(_) if errors == "ignore" => Ok(Value::string(b.utf8_chunks().map(|chunk| chunk.valid()).collect())),
             Err(e) => {
                 if errors != "strict" {
                     return unsupported("decode error handler");
