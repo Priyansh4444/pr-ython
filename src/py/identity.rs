@@ -134,6 +134,7 @@ pub fn id(value: &Value) -> R<i64> {
         Value::Instance(object) => Rc::<super::value::Instance>::downgrade(object),
         Value::Class(object) => Rc::<super::value::ClassObj>::downgrade(object),
         Value::Func(object) => Rc::<super::value::Function>::downgrade(object),
+        Value::Obj(object) if super::bytearray::of(value).is_some() => Rc::<super::objects::Obj>::downgrade(object),
         _ => return unsupported(format!("id() of a {}", value.type_name())),
     };
     let address = object.as_ptr().cast::<()>().addr();

@@ -6,6 +6,7 @@ use super::ast::{
     StmtKind, UnaryOp, Var,
 };
 use super::attrs::{AttrName, Quick};
+use super::bytearray::bytes_of;
 use super::classes::Attr;
 use super::deque::{Side, deque};
 use super::generator::{self, Generator, Resume};
@@ -127,6 +128,8 @@ pub enum Iter {
     Range(i64, i64, i64),
     Str(Text, usize),
     Bytes(Shared<u8>, usize),
+    /// A bytearray, where the loop is, and whether it goes backwards.
+    ByteArray(Rc<Obj>, usize, bool),
     /// The position to go on from, and the dict as it was at the start.
     Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
@@ -199,6 +202,7 @@ impl Iter {
                 })
             }
             Self::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
+            Self::ByteArray(object, pos, backwards) => super::bytearray::advance(object, pos, *backwards),
             Self::Enumerate(..) | Self::Zip(..) | Self::Dict(.., ViewKind::Items) => {
                 let mut items = Items::new();
                 return Some(self.next_items(&mut items)?.map(|more| more.then(|| Value::short_tuple(&mut items))));
@@ -242,6 +246,8 @@ impl Iter {
             Self::Str(text, _) if text.is_ascii() => "str_ascii_iterator",
             Self::Str(..) => "str_iterator",
             Self::Bytes(..) => "bytes_iterator",
+            Self::ByteArray(.., false) => "bytearray_iterator",
+            Self::ByteArray(.., true) => "reversed",
             Self::Dict(dict, ..) if dict.borrow().kind.is_ordered() => "odict_iterator",
             Self::Dict(.., ViewKind::Keys) => "dict_keyiterator",
             Self::Dict(.., ViewKind::Values) => "dict_valueiterator",
@@ -277,6 +283,7 @@ impl Iter {
             | Self::Range(..)
             | Self::Str(..)
             | Self::Bytes(..)
+            | Self::ByteArray(..)
             | Self::Dict(..)
             | Self::Deque(_)
             | Self::Reversed(..) => true,
@@ -2438,6 +2445,13 @@ impl Interp {
             (Value::Obj(_), BinOp::Add) if let Some(deque) = super::deque::deque(&current) => {
                 super::deque::add_to(self, deque, &rhs)?;
             }
+            (Value::Obj(_), _)
+                if let Some(bytes) = super::bytearray::of(&current)
+                    && !super::classes::is_user(&rhs)
+                    && let Some(result) = super::bytearray::inplace(op, bytes, &rhs) =>
+            {
+                result?;
+            }
             (Value::List(list), BinOp::Mul) if let Value::Int(n) = rhs => {
                 let count = usize::try_from(n.max(0)).map_err(|_| integer_overflow())?;
                 let items = repeat_items(&list.borrow(), count)?;
@@ -2881,7 +2895,9 @@ impl Interp {
     fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             // To others the slice itself is a key, if they take any.
-            Expr::Slice(..) if !matches!(obj, Value::List(_)) => unsupported("changing a slice of no list"),
+            Expr::Slice(..) if !matches!(obj, Value::List(_)) && super::bytearray::of(obj).is_none() => {
+                unsupported("changing a slice of no list")
+            }
             Expr::Slice(lo, hi, step) => {
                 self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
@@ -3840,7 +3856,7 @@ impl Interp {
             Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
             Value::Range(range) => Iter::Range(range.0, range.1, range.2),
             Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
-            _ => return super::deque::iter(value, false),
+            _ => return super::deque::iter(value, false).or_else(|| super::bytearray::iter(value, false)),
         })
     }
 
@@ -4304,7 +4320,7 @@ impl Interp {
             (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
-            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Shared::from([lhs.as_ref(), rhs.as_ref()].concat()))),
+            (Add, Bytes(a), _) if let Some(b) = bytes_of(&right) => Ok(Bytes(Shared::from([&**a, &*b].concat()))),
             (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
                 if !super::classes::is_user(other) && !matches!((op, other), (Mul, Int(_) | Bool(_))) =>
             {
@@ -4371,6 +4387,7 @@ impl Interp {
             _ if super::datetime::of(&left).is_some() || super::datetime::of(&right).is_some() => {
                 super::datetime::binop(op, &left, &right)
             }
+            _ if let Some(result) = super::bytearray::binop(op, &left, &right) => result,
             _ if super::deque::deque(&left).is_some() || super::deque::deque(&right).is_some() => {
                 super::deque::binop(self, op, &left, &right)
             }
@@ -4590,6 +4607,9 @@ impl Interp {
             _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
                 super::datetime::order(a, b, op)
             }
+            (Obj(_), _) | (_, Obj(_)) if let (Some(lhs), Some(rhs)) = (bytes_of(a), bytes_of(b)) => {
+                Ok(Some(lhs.cmp(&rhs)))
+            }
             (Obj(lhs), Obj(rhs)) => match (&**lhs, &**rhs) {
                 (super::objects::Obj::Path(lhs), super::objects::Obj::Path(rhs)) => {
                     Ok(Some(super::modules::path_parts(lhs).cmp(&super::modules::path_parts(rhs))))
@@ -4717,7 +4737,7 @@ impl Interp {
                     _ => Ok(false),
                 }
             }
-            Value::Bytes(b) => match item {
+            Value::Bytes(b) => match &super::bytearray::frozen(item) {
                 Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_ref())),
                 Value::Int(needle) => {
                     let byte = u8::try_from(*needle)
@@ -4742,6 +4762,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::ByteArray(bytes) => super::bytearray::contains(bytes, item),
                 Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),
             },
@@ -4801,6 +4822,7 @@ impl Interp {
             Value::Obj(o) => match &**o {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
+                Obj::ByteArray(bytes) => super::bytearray::get(bytes, index),
                 Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
                     Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
                     _ => Ex::Unsupported("an index of Path.parents".into()),
@@ -4889,6 +4911,7 @@ impl Interp {
                 Ok(Value::Range(Rc::new((first, end, step))))
             }
             Value::Obj(obj) => match &**obj {
+                Obj::ByteArray(bytes) => Ok(super::bytearray::slice(bytes, lo, hi, step)),
                 Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
                 _ => unsupported(format!("slicing {}", obj.type_name())),
             },
@@ -4947,6 +4970,7 @@ impl Interp {
                 Ok(())
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
+            _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::set(bytes, &index, &value),
             Value::Obj(_) => unsupported("item assignment on library object"),
             _ if matches!(index, Value::BigInt(_)) => unsupported("an index beyond 64 bits"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
@@ -4954,6 +4978,9 @@ impl Interp {
     }
 
     fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
+        if let Some(bytes) = super::bytearray::of(obj) {
+            return super::bytearray::set_slice(self, bytes, lo, hi, step, value);
+        }
         let Value::List(l) = obj else {
             return unsupported("slice assignment");
         };
@@ -4986,6 +5013,7 @@ impl Interp {
                 Ok(())
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::delete(deque, index),
+            _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::delete(bytes, index),
             Value::Obj(_) => unsupported("item deletion on library object"),
             other => Err(Self::no_deletion(other, index)),
         }
@@ -5014,6 +5042,9 @@ impl Interp {
     }
 
     fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
+        if let Some(bytes) = super::bytearray::of(obj) {
+            return super::bytearray::del_slice(bytes, lo, hi, Self::slice_step(step)?);
+        }
         let Value::List(l) = obj else {
             return unsupported("slice deletion");
         };
@@ -5796,7 +5827,13 @@ fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
-fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
+/// The places of `[lo:hi]` in a sequence of `len` items.
+pub fn slice_span(len: usize, lo: Option<i64>, hi: Option<i64>) -> R<std::ops::Range<usize>> {
+    let (start, end, _) = slice_indices(len, lo, hi, 1);
+    contiguous_slice(start, end)
+}
+
+pub fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
     let indices = slice_indices(items.len(), lo, hi, step);
     if step == 1
         && let Ok(range) = contiguous_slice(indices.0, indices.1)
@@ -5808,7 +5845,7 @@ fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i
 }
 
 /// Elements of sequences, which are mostly copied in bulk.
-trait Copies: Clone {
+pub trait Copies: Clone {
     fn copies(items: &[Self]) -> Vec<Self> {
         items.to_vec()
     }

@@ -613,6 +613,7 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
     if f.closed {
         return Err(closed_error());
     }
+    let data = if f.binary { &super::bytearray::frozen(data) } else { data };
     let (bytes, count) = match (data, f.binary) {
         (Value::Str(s), false) => (s.as_bytes(), super::builtins::char_len(s)),
         (Value::Bytes(b), true) => (b.as_ref(), b.len()),
@@ -1021,6 +1022,7 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
             let newline = args.next().or_else(|| take_kw(&mut kw, "newline"));
             reject_kw(kw, name)?;
             check_encoding(encoding)?;
+            let data = data.map(|data| if name == "write_bytes" { super::bytearray::frozen(&data) } else { data });
             let (bytes, count) = match (name, &data) {
                 ("write_text", Some(Value::Str(s))) => {
                     let bytes = match &newline {

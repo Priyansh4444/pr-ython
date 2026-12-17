@@ -46,6 +46,7 @@ pub enum Obj {
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
     Deque(RefCell<super::deque::Deque>),
+    ByteArray(super::bytearray::Buffer),
     /// The objects of `datetime` and `time`.
     Time(super::datetime::Time),
     /// `Path.parents`, as a tuple.
@@ -174,6 +175,7 @@ impl Obj {
             Self::Random(_) => "Random",
             Self::TempDir(_) => "TemporaryDirectory",
             Self::Deque(_) => "collections.deque",
+            Self::ByteArray(_) => "bytearray",
             Self::Time(time) => time.type_name(),
             Self::Parents(_) => "_PathParents",
             Self::Entry(_) => "posix.DirEntry",
@@ -184,6 +186,7 @@ impl Obj {
         match self {
             Self::DictView(_, d) => !d.borrow().map.is_empty(),
             Self::Deque(deque) => !deque.borrow().items.is_empty(),
+            Self::ByteArray(bytes) => !bytes.borrow().is_empty(),
             Self::Time(time) => time.truthy(),
             Self::Parents(items) => items.truthy(),
             _ => true,
@@ -232,6 +235,7 @@ impl Obj {
         let depth = depth.saturating_add(1);
         match self {
             Self::Deque(deque) => deque.borrow().repr_into(out, depth),
+            Self::ByteArray(bytes) => super::bytearray::repr_into(&bytes.borrow(), out),
             Self::Time(time) => out.push_str(&time.repr()),
             Self::Parents(_) => out.push_str("<PosixPath.parents>"),
             Self::Entry(entry) => entry.repr_into(out),
@@ -427,6 +431,7 @@ pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
     match (&**a, &**b) {
         (Obj::Path(x), Obj::Path(y)) => x == y,
         (Obj::Time(x), Obj::Time(y)) => x == y,
+        (Obj::ByteArray(x), Obj::ByteArray(y)) => x == y,
         (Obj::Deque(x), Obj::Deque(y)) => {
             let (x, y) = (&x.borrow().items, &y.borrow().items);
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_or_eq(x, y))

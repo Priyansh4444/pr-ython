@@ -343,12 +343,13 @@ impl Interp {
 /// Whether the one positional pattern of a builtin type applies to the object itself.
 const fn matches_itself(class: &Value) -> bool {
     use TypeKind::{
-        Bool, Bytes, Counter, DefaultDict, Dict, Float, FrozenSet, Int, List, OrderedDict, Set, Str, Tuple,
+        Bool, ByteArray, Bytes, Counter, DefaultDict, Dict, Float, FrozenSet, Int, List, OrderedDict, Set, Str, Tuple,
     };
     matches!(
         class,
         Value::Type(
-            Bool | Bytes
+            Bool | ByteArray
+                | Bytes
                 | Counter
                 | DefaultDict
                 | Dict
@@ -378,6 +379,7 @@ fn shape(value: &Value) -> R<Shape> {
             | Obj::DictView(..)
             | Obj::Stream(_)
             | Obj::Partial(..)
+            | Obj::ByteArray(_)
             | Obj::Namespace(_)
             | Obj::Time(Time::Moment(_) | Time::Date(_) | Time::Delta(_) | Time::Zone(_)) => Shape::Other,
             _ => return unsupported(format!("matching the parts of a {}", object.type_name())),

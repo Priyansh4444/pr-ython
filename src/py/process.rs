@@ -156,7 +156,7 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     let input = match input {
         None => None,
         Some(Value::Str(s)) if text => Some(s.as_bytes().to_vec()),
-        Some(Value::Bytes(b)) if !text => Some(b.to_vec()),
+        Some(input) if !text && let Some(bytes) = super::bytearray::bytes_of(&input) => Some(bytes.to_vec()),
         Some(_) => return unsupported("subprocess input type"),
     };
     Ok((

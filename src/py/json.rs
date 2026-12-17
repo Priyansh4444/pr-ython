@@ -357,7 +357,7 @@ pub fn loads(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     no_kw(&kw, "loads")?;
     match s {
         Some(Value::Str(s)) => loads_str(&s),
-        Some(Value::Bytes(b)) => match std::str::from_utf8(&b) {
+        Some(value) if let Some(b) = super::bytearray::bytes_of(&value) => match std::str::from_utf8(&b) {
             Ok(s) if !s.starts_with('\u{feff}') && !matches!(&*b, [0, _, ..] | [_, 0, ..]) => loads_str(s),
             _ => unsupported("json.loads of non-UTF-8 bytes"),
         },

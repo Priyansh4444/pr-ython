@@ -151,6 +151,7 @@ impl Mt {
 
 /// The key `CPython` derives from a seed, or `None` to seed from the operating system.
 fn seed_key(seed: &Value) -> R<Option<Vec<u32>>> {
+    let seed = &super::bytearray::frozen(seed);
     let magnitude = match seed {
         Value::None => return Ok(None),
         Value::Int(n) => n.unsigned_abs(),

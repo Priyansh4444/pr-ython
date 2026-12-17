@@ -22,6 +22,7 @@ mod attrs;
 mod bigint;
 mod bisect;
 mod builtins;
+mod bytearray;
 mod classes;
 mod counter;
 mod csv;

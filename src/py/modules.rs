@@ -549,6 +549,7 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::CsvWriter(_)
             | Obj::DictView(..)
             | Obj::Deque(_)
+            | Obj::ByteArray(_)
             | Obj::Time(_)
             | Obj::Entry(_)
     ) {
@@ -577,6 +578,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::Entry(entry) => entry.method(name, &args, kw),
         Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
+        Obj::ByteArray(bytes) => super::bytearray::method(interp, bytes, name, &args, kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
@@ -1642,6 +1644,7 @@ fn shallow_copy(v: &Value) -> R<Value> {
         }
         Value::Set(s) => Value::set(s.borrow().clone()),
         _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
+        _ if let Some(bytes) = super::bytearray::of(v) => super::bytearray::wrap(bytes.borrow().clone()),
         _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, false)?,
         Value::Obj(object) if let Obj::Path(path) = &**object => Value::Obj(Rc::new(Obj::Path(path.clone()))),
         _ if atomic(v) => v.clone(),
@@ -1658,7 +1661,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
         Value::Dict(d) => Rc::as_ptr(d).cast(),
         Value::Set(s) => Rc::as_ptr(s).cast(),
         Value::Tuple(t) => Shared::as_ptr(t).cast(),
-        Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
+        Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::ByteArray(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
         _ if atomic(v) => return Ok(v.clone()),
         _ => return unsupported("deep-copying this object"),
     };
@@ -1712,6 +1715,7 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
             if changed { Value::tuple(items) } else { v.clone() }
         }
         _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, true)?,
+        _ if let Some(bytes) = super::bytearray::of(v) => super::bytearray::wrap(bytes.borrow().clone()),
         _ => return Ok(v.clone()),
     };
     memo.insert(id, result.clone());
@@ -1724,6 +1728,7 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 fn base64_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
     let [value] = exact_args(args, name)?;
+    let value = &super::bytearray::frozen(value);
     let decode = name.ends_with("decode");
     let alphabet = if name.starts_with("urlsafe") { B64_URL } else { B64 };
     let data = match value {
@@ -1870,8 +1875,8 @@ fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
 }
 
 fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
-    let bytes = match data {
-        Value::Bytes(b) => &**b,
+    let bytes = match &super::bytearray::frozen(data) {
+        Value::Bytes(b) => b.clone(),
         Value::Str(_) => return Err(Interp::exc(ExcKind::TypeError, "Strings must be encoded before hashing")),
         other => {
             return Err(match other {
@@ -1881,10 +1886,10 @@ fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
         }
     };
     match state {
-        HashState::Md5(h) => h.update(bytes),
-        HashState::Sha1(h) => h.update(bytes),
-        HashState::Sha256(h) => h.update(bytes),
-        HashState::Sha512(h) => h.update(bytes),
+        HashState::Md5(h) => h.update(&*bytes),
+        HashState::Sha1(h) => h.update(&*bytes),
+        HashState::Sha256(h) => h.update(&*bytes),
+        HashState::Sha512(h) => h.update(&*bytes),
     }
     Ok(())
 }
