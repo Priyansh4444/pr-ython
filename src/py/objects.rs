@@ -18,7 +18,7 @@ pub enum Obj {
     Pattern(Rc<Pattern>),
     Match(MatchObj),
     Completed(Completed),
-    Stat(Stat),
+    Stat(Box<std::fs::Metadata>),
     DictView(ViewKind, Rc<RefCell<Dict>>),
     Stream(u8),
     Hash(RefCell<HashState>),
@@ -50,6 +50,8 @@ pub enum Obj {
     Time(super::datetime::Time),
     /// `Path.parents`, as a tuple.
     Parents(Value),
+    /// An `os.DirEntry`.
+    Entry(super::fs::Entry),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +130,6 @@ pub struct Completed {
     pub stderr: Value,
 }
 
-#[derive(Debug)]
-pub struct Stat {
-    pub size: i64,
-    pub mtime: f64,
-    pub mode: i64,
-}
-
 #[derive(Debug, Clone)]
 pub enum HashState {
     Md5(md5::Md5),
@@ -181,6 +176,7 @@ impl Obj {
             Self::Deque(_) => "collections.deque",
             Self::Time(time) => time.type_name(),
             Self::Parents(_) => "_PathParents",
+            Self::Entry(_) => "posix.DirEntry",
         }
     }
 
@@ -238,6 +234,7 @@ impl Obj {
             Self::Deque(deque) => deque.borrow().repr_into(out, depth),
             Self::Time(time) => out.push_str(&time.repr()),
             Self::Parents(_) => out.push_str("<PosixPath.parents>"),
+            Self::Entry(entry) => entry.repr_into(out),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");
                 str_repr(&dir.name, out);
@@ -324,7 +321,7 @@ impl Obj {
                 out.push(')');
             }
             Self::Stat(s) => {
-                let _ = write!(out, "os.stat_result(st_mode={}, st_size={})", s.mode, s.size);
+                out.push_str(&super::fs::stat_repr(s));
             }
             other => {
                 let _ = write!(out, "<{} object>", other.type_name());

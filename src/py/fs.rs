@@ -1,9 +1,13 @@
 //! pathlib, `open()`, os/os.path, shutil and glob, following `CPython` 3.15 semantics.
 
+mod posix;
+
+pub use posix::{Entry, SCAN, Scan};
+
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
-use super::objects::{FileObj, LineEnd, Obj, Stat};
+use super::objects::{FileObj, LineEnd, Obj};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Value};
 use num_traits::AsPrimitive;
@@ -62,6 +66,7 @@ pub fn fspath(v: &Value) -> R<String> {
         Value::Str(s) => Ok(s.to_string()),
         Value::Obj(o) => match &**o {
             Obj::Path(p) => Ok(p.to_string()),
+            Obj::Entry(entry) => Ok(entry.path.to_string()),
             _ => Err(not_a_path(v)),
         },
         Value::Bytes(_) => unsupported("bytes paths"),
@@ -77,13 +82,15 @@ fn not_a_path(value: &Value) -> Ex {
 /// The path argument of a function of `posix`, some of which take a file descriptor too.
 fn system_path(value: &Value, function: &str) -> R<String> {
     fspath(value).map_err(|error| match (error, value) {
-        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
+        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_))
+            if matches!(function, "stat" | "listdir" | "chmod" | "truncate" | "utime" | "scandir") =>
+        {
             Ex::Unsupported("a file descriptor as a path".into())
         }
         (Ex::Py(_), value) => {
             let kinds = match function {
-                "stat" => ", os.PathLike or integer",
-                "listdir" => ", os.PathLike, integer or None",
+                "stat" | "chmod" | "truncate" | "utime" => ", os.PathLike or integer",
+                "listdir" | "scandir" => ", os.PathLike, integer or None",
                 _ => " or os.PathLike",
             };
             let given = value.short_type_name();
@@ -1196,17 +1203,56 @@ fn path_relative_to(path: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<V
 }
 
 fn mtime(meta: &fs::Metadata) -> f64 {
-    let seconds: f64 = meta.mtime().as_();
-    let nanos: f64 = meta.mtime_nsec().as_();
-    seconds + nanos / 1e9
+    seconds(meta.mtime(), meta.mtime_nsec())
+}
+
+fn seconds(whole: i64, nanos: i64) -> f64 {
+    let (whole, nanos): (f64, f64) = (whole.as_(), nanos.as_());
+    whole + nanos / 1e9
 }
 
 pub fn stat_value(meta: &fs::Metadata) -> Value {
-    Value::Obj(Rc::new(Obj::Stat(Stat {
-        size: meta.len().cast_signed(),
-        mtime: mtime(meta),
-        mode: i64::from(meta.mode()),
-    })))
+    Value::Obj(Rc::new(Obj::Stat(Box::new(meta.clone()))))
+}
+
+pub fn stat_attr(meta: &fs::Metadata, name: &str) -> Option<Value> {
+    let exact = |seconds: i64, nanos: i64| seconds.checked_mul(1_000_000_000)?.checked_add(nanos);
+    Some(match name {
+        "st_mtime" => Value::Float(mtime(meta)),
+        "st_atime" => Value::Float(seconds(meta.atime(), meta.atime_nsec())),
+        "st_ctime" => Value::Float(seconds(meta.ctime(), meta.ctime_nsec())),
+        _ => Value::Int(match name {
+            "st_size" => meta.len().cast_signed(),
+            "st_mode" => i64::from(meta.mode()),
+            "st_uid" => i64::from(meta.uid()),
+            "st_gid" => i64::from(meta.gid()),
+            "st_ino" => i64::try_from(meta.ino()).ok()?,
+            "st_dev" => i64::try_from(meta.dev()).ok()?,
+            "st_nlink" => i64::try_from(meta.nlink()).ok()?,
+            "st_blocks" => i64::try_from(meta.blocks()).ok()?,
+            "st_mtime_ns" => exact(meta.mtime(), meta.mtime_nsec())?,
+            "st_atime_ns" => exact(meta.atime(), meta.atime_nsec())?,
+            "st_ctime_ns" => exact(meta.ctime(), meta.ctime_nsec())?,
+            _ => return None,
+        }),
+    })
+}
+
+pub fn stat_repr(meta: &fs::Metadata) -> String {
+    format!(
+        "os.stat_result(st_mode={}, st_ino={}, st_dev={}, st_nlink={}, st_uid={}, st_gid={}, st_size={}, \
+         st_atime={}, st_mtime={}, st_ctime={})",
+        meta.mode(),
+        meta.ino(),
+        meta.dev(),
+        meta.nlink(),
+        meta.uid(),
+        meta.gid(),
+        meta.len(),
+        meta.atime(),
+        meta.mtime(),
+        meta.ctime()
+    )
 }
 
 pub fn list_dir(path: &str) -> R<Vec<String>> {
@@ -1691,11 +1737,16 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),
-        "getsize" | "getmtime" => {
+        "getsize" | "getmtime" | "getatime" | "getctime" => {
             let [arg] = exact_args(args, name)?;
             let path = system_path(&arg, "stat")?;
             let meta = fs::metadata(&path).map_err(|e| Interp::os_error(&e, &path))?;
-            Ok(if name == "getsize" { Value::Int(meta.len().cast_signed()) } else { Value::Float(mtime(&meta)) })
+            Ok(match name {
+                "getsize" => Value::Int(meta.len().cast_signed()),
+                "getmtime" => Value::Float(mtime(&meta)),
+                "getatime" => Value::Float(seconds(meta.atime(), meta.atime_nsec())),
+                _ => Value::Float(seconds(meta.ctime(), meta.ctime_nsec())),
+            })
         }
         "relpath" => relpath(args),
         "samefile" => {
@@ -1711,6 +1762,17 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
         "commonpath" => {
             let [paths] = exact_args(args, name)?;
             common_path(&interp.collect_values(&paths)?)
+        }
+        "normcase" => Ok(Value::string(one_path(args, name)?)),
+        "splitdrive" => Ok(Value::tuple(vec![Value::str(""), Value::string(one_path(args, name)?)])),
+        "ismount" => Ok(Value::Bool(posix::is_mount(&one_path(args, name)?))),
+        "expandvars" => {
+            let Value::Dict(environ) = interp.environ().clone() else { return unsupported("environ") };
+            let lookup = |name: &str| match environ.borrow().map.get(&Key(Value::str(name))) {
+                Some(Value::Str(value)) => Some(value.to_string()),
+                _ => None,
+            };
+            Ok(Value::string(posix::expand_vars(&one_path(args, name)?, lookup)))
         }
         _ => unsupported(format!("os.path.{name}")),
     }
@@ -1878,7 +1940,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let path = one_path(args, name)?;
             fs_change(interp, &path, || std::env::set_current_dir(&path))
         }
-        _ => unsupported(format!("os.{name}")),
+        _ => posix::function(interp, name, &args, kw),
     }
 }
 

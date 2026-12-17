@@ -215,6 +215,11 @@ builtin_functions! {
         Err(Ex::Py(Rc::new(obj)))
     },
     "open" => super::modules::open(interp, args, kw),
+    "hash" | "id" => {
+        no_kw(&kw, name)?;
+        let ([value], _) = positional(&args, 1, name)?;
+        if name == "hash" { super::identity::hash(value) } else { super::identity::id(value) }.map(Value::Int)
+    },
 }
 
 fn descriptor(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -2208,6 +2213,12 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
+        Value::Iter(entries)
+            if name == "close" && args.is_empty() && entries.borrow().type_name() == super::fs::SCAN =>
+        {
+            *entries.borrow_mut() = Iter::Done(super::fs::SCAN);
+            Ok(Value::None)
+        }
         Value::Iter(_)
             if kw.is_empty()
                 && let Some(result) = interp.generator_method(&receiver, name, &args) =>

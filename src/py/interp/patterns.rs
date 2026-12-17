@@ -5,6 +5,7 @@ use super::{Ex, Frame, Interp, R, unsupported};
 use crate::py::ast::{Case, CmpOp, Expr, Name, Pattern};
 use crate::py::builtins::{isinstance, length};
 use crate::py::datetime::Time;
+use crate::py::identity::unhashable;
 use crate::py::objects::Obj;
 use crate::py::value::{ExcKind, Key, KeySet, TypeKind, Value, py_eq, str_repr};
 use smallvec::SmallVec;
@@ -225,8 +226,8 @@ impl Interp {
         let mut values = Parts::new();
         for key in &keys {
             if let Some(seen) = &mut seen
-                && !seen.insert(Key::new(key.clone()).map_err(|kind| {
-                    let owner = key.type_name();
+                && !seen.insert(Key::new(key.clone()).map_err(|_| {
+                    let (owner, kind) = (key.type_name(), unhashable(key).type_name());
                     Self::type_error(format!("cannot use '{owner}' as a set element (unhashable type: '{kind}')"))
                 })?)
             {

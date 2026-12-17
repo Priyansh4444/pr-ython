@@ -19,7 +19,7 @@ mod map;
 pub use key_hash::KeyState;
 pub use map::{Map, Seen};
 mod set_order;
-pub use set_order::KeySet;
+pub use set_order::{KeySet, numeric_hash};
 
 /// A Python value. The tag fills a word, so that every payload starts at the next one: copies
 /// of a value then read whole the words that were written whole (see .cargo/config.toml).

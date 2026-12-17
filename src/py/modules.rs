@@ -71,8 +71,16 @@ stdlib! { interp;
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
-        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link,
+        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link, scandir, chmod, access, truncate, utime,
+        removedirs, sched_getaffinity, sched_setaffinity, process_cpu_count, fsencode, fsdecode, urandom, isatty, umask,
+        strerror, getppid, getuid, geteuid, getgid, getegid, getpgrp, getloadavg, write, _exit,
     ] {
+        "F_OK" | "EX_OK" => Value::Int(0),
+        "X_OK" => Value::Int(1),
+        "W_OK" => Value::Int(2),
+        "R_OK" => Value::Int(4),
+        "altsep" => Value::None,
+        "error" => Value::ExcType(ExcKind::OSError),
         "environ" => interp.environ().clone(),
         "sep" => Value::str("/"),
         "linesep" => Value::str("\n"),
@@ -85,7 +93,8 @@ stdlib! { interp;
     },
     "os.path" => [
         join, exists, isfile, isdir, islink, lexists, basename, dirname, split, splitext, abspath, normpath, realpath,
-        expanduser, isabs, getsize, getmtime, relpath, samefile, commonpath,
+        expanduser, isabs, getsize, getmtime, getatime, getctime, relpath, samefile, commonpath, normcase, splitdrive,
+        ismount, expandvars,
     ] {
         "sep" => Value::str("/"),
     },
@@ -305,7 +314,7 @@ fn implemented_in_c(module: &str, func: &str) -> bool {
         "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
-        "os" => !matches!(func, "makedirs" | "walk" | "getenv"),
+        "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
         "hashlib" => !matches!(func, "new" | "file_digest"),
         "os.path" => func == "normpath",
         "csv" => matches!(func, "reader" | "writer"),
@@ -487,12 +496,8 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
             Some(maxlen) => Value::Int(i64::try_from(maxlen).map_err(|_| overflow())?),
             None => Value::None,
         })),
-        Obj::Stat(s) => Ok(match name {
-            "st_size" => Some(Value::Int(s.size)),
-            "st_mtime" => Some(Value::Float(s.mtime)),
-            "st_mode" => Some(Value::Int(s.mode)),
-            _ => None,
-        }),
+        Obj::Stat(meta) => Ok(super::fs::stat_attr(meta, name)),
+        Obj::Entry(entry) => Ok(entry.attr(name)),
         Obj::Namespace(fields) => {
             if let Some((_, v)) = fields.borrow().iter().find(|(k, _)| &**k == name) {
                 return Ok(Some(v.clone()));
@@ -545,6 +550,7 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::DictView(..)
             | Obj::Deque(_)
             | Obj::Time(_)
+            | Obj::Entry(_)
     ) {
         result
     } else {
@@ -568,6 +574,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
             super::csv::method(interp, o, name, &args, &kw)
         }
         Obj::Random(_) => super::random::method(interp, o, name, &args, kw),
+        Obj::Entry(entry) => entry.method(name, &args, kw),
         Obj::TempDir(dir) => super::tempfile::method(dir, name, &args, &kw),
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),

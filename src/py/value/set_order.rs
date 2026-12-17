@@ -85,7 +85,7 @@ impl KeySet {
 
 /// `CPython`'s 64-bit numeric hash reduces a signed significand modulo 2^61 - 1.
 /// Multiplying by a power of two rotates its bits within that modulus.
-fn numeric_hash(value: &Value) -> Option<usize> {
+pub fn numeric_hash(value: &Value) -> Option<usize> {
     const MODULUS: u128 = (1 << 61) - 1;
     let (negative, magnitude) = match value {
         Value::Bool(b) => return Some(usize::from(*b)),

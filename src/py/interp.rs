@@ -151,6 +151,8 @@ pub enum Iter {
     Regex(Box<super::re::Scan>),
     /// `Path.glob` under `**`, walking as it goes.
     Glob(Box<super::fs::GlobWalk>),
+    /// `os.scandir`.
+    Scan(Box<super::fs::Scan>),
     /// A user object implementing `__next__`.
     User(Value),
     Running,
@@ -257,6 +259,7 @@ impl Iter {
             Self::Lines(object) | Self::Csv(object) => object.type_name(),
             Self::StdinLines(..) => "_io.TextIOWrapper",
             Self::Regex(_) => "callable_iterator",
+            Self::Scan(_) => super::fs::SCAN,
             Self::User(object) => object.type_name(),
         }
     }
@@ -1973,6 +1976,7 @@ impl Interp {
         match manager {
             Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_)) => Ok(manager.clone()),
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
+            Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(manager, "__enter__")
                     && super::classes::has_special(manager, "__exit__") =>
@@ -1990,6 +1994,10 @@ impl Interp {
 
     /// Ends a `with` block on `line` that ended in `result`.
     pub(super) fn leave_manager(&mut self, manager: &Value, result: R<Flow>, line: u32) -> R<Flow> {
+        if let Value::Iter(entries) = manager {
+            *entries.borrow_mut() = Iter::Done(super::fs::SCAN);
+            return result;
+        }
         if let Value::Obj(obj) = manager {
             return match &**obj {
                 Obj::TempDir(dir) if dir.delete => {
@@ -4032,6 +4040,7 @@ impl Interp {
             Iter::Csv(obj) => super::csv::next(self, obj),
             Iter::Regex(scan) => scan.next_value(),
             Iter::Glob(walk) => walk.next_value(),
+            Iter::Scan(scan) => scan.next_value(),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
