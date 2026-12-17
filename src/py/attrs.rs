@@ -50,6 +50,8 @@ const SCANNED: usize = 16;
 /// program only looks at them for a moment.
 pub const DICT_SNAPSHOT: &str = "__dict__ for reading";
 pub const VARS_SNAPSHOT: &str = "vars for reading";
+/// `__members__` of an enumeration in the same way.
+pub const MEMBERS_SNAPSHOT: &str = "__members__ for reading";
 
 pub fn is_snapshot(name: &str) -> bool {
     matches!(name, DICT_SNAPSHOT | VARS_SNAPSHOT)

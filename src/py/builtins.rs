@@ -172,6 +172,13 @@ macro_rules! builtin_functions {
         }
 
         pub fn call_builtin($interp: &mut Interp, $name: &'static str, $args: Vec<Value>, $kw: Kw) -> R<Value> {
+            let (mut $args, mut $kw) = ($args, $kw);
+            if super::enums::mixed()
+                && matches!($name, "abs" | "round" | "divmod" | "pow" | "ord" | "chr" | "hex" | "oct" | "bin" | "open" | "exit")
+                && super::enums::unwrap_args(&mut $args, &mut $kw, false)
+            {
+                return super::enums::unwrapped(call_builtin($interp, $name, $args, $kw));
+            }
             match $name {
                 $($($function)|+ => $body,)+
                 _ if $name.starts_with("BaseException.") || $name.starts_with("object.") => {
@@ -616,6 +623,11 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                     let range = matches!(source, Value::Range(_));
                     Iter::Values(items.into_iter(), if range { "range_iterator" } else { "reversed" })
                 }
+                Value::Class(class) if let Some(info) = super::enums::of(class) => {
+                    let mut members = info.listed();
+                    members.reverse();
+                    return Ok(super::enums::iter(members));
+                }
                 Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
                     let mut items = interp.collect_values(source)?;
                     items.reverse();
@@ -741,8 +753,15 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
             Some(Value::Int(_)) => Err(Interp::exc(ExcKind::ValueError, "__len__() should return >= 0")),
             Some(Value::Bool(b)) => Ok(usize::from(b)),
             Some(other) => Err(Interp::not_an_integer(&other)),
+            None if let Some(len) = super::enums::flag_len(v) => Ok(len),
+            None if let Some(plain) = super::enums::plain(v) => length(interp, &plain),
             None => Err(Interp::type_error(format!("object of type '{}' has no len()", v.type_name()))),
         };
+    }
+    if let Value::Class(class) = v
+        && let Some(info) = super::enums::of(class)
+    {
+        return Ok(info.listed().len());
     }
     Ok(match v {
         Value::Str(s) => super::strindex::shape(s).1,
@@ -1327,6 +1346,9 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
             Ok(false)
         }
         Value::Type(TypeKind::Object) => Ok(true),
+        Value::Type(kind) if let Some(plain) = super::enums::plain(v) => {
+            Ok(builtin_type(&plain).is_some_and(|own| own == *kind))
+        }
         Value::Type(TypeKind::Int) => Ok(matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Bool(_))),
         Value::Type(TypeKind::Dict) => Ok(matches!(v, Value::Dict(_))),
         Value::Type(TypeKind::Path) => Ok(builtin_type(v) == Some(TypeKind::PosixPath)),
@@ -1352,6 +1374,9 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
     match (a, t) {
         (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
         (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
+        (Value::Class(class), Value::Type(kind)) if let Some(info) = super::enums::of(class) => {
+            Ok(info.mixin == Some(*kind))
+        }
         (Value::Class(class), Value::Type(kind)) if !matches!(class.layout, super::named::Layout::Object) => {
             Ok(*kind == TypeKind::Tuple)
         }
@@ -1402,7 +1427,14 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
     })
 }
 
-pub fn construct(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    use TypeKind::{Bytes, Date, DateTime, Float, Int, Path, PosixPath, Range, TimeDelta, TimeZone};
+    if super::enums::mixed()
+        && matches!(kind, Bytes | Date | DateTime | Float | Int | Path | PosixPath | Range | TimeDelta | TimeZone)
+        && super::enums::unwrap_args(&mut args, &mut kw, false)
+    {
+        return super::enums::unwrapped(construct(interp, kind, args, kw));
+    }
     match kind {
         TypeKind::Str => {
             if args.len() >= 2 || !kw.is_empty() {
@@ -1460,6 +1492,9 @@ pub(super) fn str_from_value(interp: &mut Interp, value: &Value) -> R<Value> {
 pub(super) fn float_from_value(value: &Value) -> R<Value> {
     match value {
         Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_) => as_float(value).map(Value::Float),
+        Value::Instance(_) if let Some(plain) = super::enums::plain(value) => {
+            super::enums::unwrapped(float_from_value(&plain))
+        }
         Value::Str(s) => parse_float(s),
         Value::Bytes(bytes) => {
             let invalid = || {
@@ -1509,6 +1544,9 @@ pub(super) fn int_from_value(value: &Value) -> R<Value> {
         Value::BigInt(_) => Ok(value.clone()),
         Value::Int(_) | Value::Bool(_) => Ok(Value::Int(as_int(value))),
         Value::Float(value) => float_to_int(value.trunc()),
+        Value::Instance(_) if let Some(plain) = super::enums::plain(value) => {
+            super::enums::unwrapped(int_from_value(&plain))
+        }
         Value::Str(s) => parse_int(s, 10),
         Value::Bytes(_) => int_from_bytes(value, 10),
         other => Err(Interp::type_error(format!(
@@ -2206,6 +2244,42 @@ pub(super) fn method_result(name: &str, result: R<Value>) -> R<Value> {
 }
 
 fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    if super::enums::mixed() {
+        return call_with_members(interp, receiver, name, args, kw);
+    }
+    call_plain(interp, receiver, name, args, kw)
+}
+
+/// `call_plain` where an argument may be a member of an enumeration that is a number or string.
+/// Containers keep it, and what else has methods takes its value.
+fn call_with_members(interp: &mut Interp, receiver: Value, name: &str, mut args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    let keeps = match &receiver {
+        Value::Str(_) => name == "format",
+        Value::Bytes(_) | Value::Int(_) | Value::Float(_) => false,
+        Value::Obj(object) => {
+            matches!(&**object, Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_))
+        }
+        Value::List(_) if matches!(name, "insert" | "pop") => {
+            super::enums::unwrap_args(args.get_mut(..1).unwrap_or_default(), &mut kw, false);
+            true
+        }
+        _ => true,
+    };
+    if !keeps {
+        if name == "join"
+            && let Some(Value::Iter(_) | Value::Class(_) | Value::Dict(_) | Value::Set(_) | Value::Obj(_)) =
+                args.first()
+        {
+            args = args.iter().map(|items| interp.collect_values(items).map(Value::list)).collect::<R<_>>()?;
+        }
+        if super::enums::unwrap_args(&mut args, &mut kw, matches!(name, "join" | "joinpath" | "writelines")) {
+            return super::enums::unwrapped(call_plain(interp, receiver, name, args, kw));
+        }
+    }
+    call_plain(interp, receiver, name, args, kw)
+}
+
+fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     match &receiver {
         Value::Str(s) => super::strings::str_method(interp, s, name, &args, kw),
         Value::Bytes(b) => super::strings::bytes_method(interp, b, name, &args, kw),

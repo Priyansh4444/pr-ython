@@ -195,6 +195,14 @@ stdlib! { interp;
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
         ),
     },
+    "enum" => [auto, unique] {
+        "Enum" => Value::Class(super::enums::base("Enum")),
+        "ReprEnum" => Value::Class(super::enums::base("ReprEnum")),
+        "IntEnum" => Value::Class(super::enums::base("IntEnum")),
+        "StrEnum" => Value::Class(super::enums::base("StrEnum")),
+        "Flag" => Value::Class(super::enums::base("Flag")),
+        "IntFlag" => Value::Class(super::enums::base("IntFlag")),
+    },
     "typing" => [
         cast, Any, List, Dict, Tuple, Set, FrozenSet, Optional, Union, Callable, Iterable, Iterator, Sequence,
         Mapping, MutableMapping, Generator, Literal, Type, IO, TextIO, NoReturn, Final, ClassVar, Hashable, Sized,
@@ -385,6 +393,27 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
     call_function_of(interp, module, name, args, kw)
 }
 
+/// The modules whose functions hand on or look at their arguments as they are, so that it matters
+/// whether one is a member of an enumeration.
+const KEEPS_ITEMS: &[&str] = &[
+    "bisect",
+    "collections",
+    "copy",
+    "dataclasses",
+    "enum",
+    "functools",
+    "heapq",
+    "itertools",
+    "json",
+    "namedtuple",
+    "operator",
+    "pprint",
+    "random",
+    "statistics",
+    "types",
+    "typing",
+];
+
 /// Calls a function of `module` by its full name.
 pub fn call_function_of(
     interp: &mut Interp,
@@ -394,7 +423,15 @@ pub fn call_function_of(
     kw: Kw,
 ) -> R<Value> {
     let Some(func) = name.get(module.len().saturating_add(1)..) else { return unsupported(name) };
-    let result = module_function(interp, module, func, name, args, kw);
+    let (mut args, mut kw) = (args, kw);
+    let result = if super::enums::mixed()
+        && !KEEPS_ITEMS.contains(&module)
+        && super::enums::unwrap_args(&mut args, &mut kw, matches!(module, "subprocess" | "shlex" | "os.path"))
+    {
+        super::enums::unwrapped(module_function(interp, module, func, name, args, kw))
+    } else {
+        module_function(interp, module, func, name, args, kw)
+    };
     if result.is_ok() || implemented_in_c(module, func) { result } else { through_library(result) }
 }
 
@@ -445,6 +482,7 @@ fn module_function(
         "collections" => super::named::namedtuple(interp, args, kw),
         "typing" if func == "NamedTuple" => super::named::typed(interp, &args, &kw),
         "namedtuple" => super::named::function(interp, func, args, kw),
+        "enum" => super::enums::function(interp, func, &args, &kw),
         "typing" => unsupported(format!("calling typing.{func}")),
         "types" => {
             if !args.is_empty() {
@@ -1691,7 +1729,7 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
 fn atomic(value: &Value) -> bool {
     match value {
         Value::Iter(_) | Value::Instance(_) | Value::Exc(_) | Value::Module(_) | Value::Method(_) | Value::Bound(_) => {
-            false
+            super::enums::is_member(value)
         }
         Value::Obj(object) => matches!(&**object, Obj::Path(_) | Obj::Pattern(_)),
         _ => true,

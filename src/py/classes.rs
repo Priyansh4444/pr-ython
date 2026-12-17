@@ -4,7 +4,7 @@
 use super::ast::{BinOp, ClassDef, CmpOp};
 use super::attrs::{AttrMap, AttrName, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
-use super::interp::{Flow, Frame, Interp, R, unsupported};
+use super::interp::{Ex, Flow, Frame, Interp, R, unsupported};
 use super::named::Layout;
 use super::objects::{Obj, ViewKind};
 use super::shared::Text;
@@ -67,16 +67,54 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     for d in &def.decorators {
         decorators.push(interp.eval(d, f)?);
     }
+    let given = def.bases.iter().map(|base| interp.eval(base, f)).collect::<R<Vec<_>>>()?;
+    if !def.keywords.is_empty() {
+        return unsupported("class keyword arguments (metaclasses)");
+    }
+    let extends_enum = |base: &Value| matches!(base, Value::Class(class) if matches!(class.layout, Layout::Enum(_)));
+    let mut value = if given.iter().any(extends_enum) {
+        super::enums::define(interp, def, f, given)?
+    } else {
+        define_object(interp, def, f, given)?
+    };
+    for d in decorators.into_iter().rev() {
+        value = interp.call(d, vec![value], Vec::new())?;
+    }
+    if let Value::Class(class) = &value
+        && class.dataclass_info().is_none()
+        && class.mro.iter().any(|base| base.dataclass_info().is_some())
+    {
+        return unsupported("inheriting the methods generated for a dataclass");
+    }
+    Ok(value)
+}
+
+/// The method resolution order of a class with these bases, without itself.
+pub fn resolution_order(bases: &[Rc<ClassObj>]) -> Option<Vec<Rc<ClassObj>>> {
+    let order = |base: &Rc<ClassObj>| std::iter::once(base).chain(&base.mro).cloned().collect();
+    let mut seqs: Vec<Vec<Rc<ClassObj>>> = bases.iter().map(order).collect();
+    seqs.push(bases.to_vec());
+    c3_merge(&seqs)
+}
+
+/// Fails for attributes of a class that change it in ways the runtime does not know.
+pub fn check_unmodeled(dict: &AttrMap) -> R<()> {
+    let found = dict.keys().find(|name| UNMODELED.contains(&&***name));
+    found.map_or(Ok(()), |name| unsupported(format!("special method {name}")))
+}
+
+/// Makes the class of a `class` statement with these bases.
+fn define_object(interp: &mut Interp, def: &Rc<ClassDef>, f: &Frame, given: Vec<Value>) -> R<Value> {
     let mut bases = Vec::new();
     let mut exc_base = None;
     let mut layout = Layout::Object;
-    for b in &def.bases {
-        match interp.eval(b, f)? {
+    for base in given {
+        match base {
             Value::Class(c) => {
                 if exc_base.is_none() {
                     exc_base = c.exc_base;
                 }
-                if let Layout::Tuple(_) = &c.layout {
+                if matches!(c.layout, Layout::Tuple(_)) {
                     if def.bases.len() > 1 || c.type_name.contains('.') {
                         return unsupported("these bases with a named tuple");
                     }
@@ -108,19 +146,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
             other => return unsupported(format!("class base of type {}", other.type_name())),
         }
     }
-    if !def.keywords.is_empty() {
-        return unsupported("class keyword arguments (metaclasses)");
-    }
-    let mut seqs: Vec<Vec<Rc<ClassObj>>> = bases
-        .iter()
-        .map(|b| {
-            let mut s = vec![b.clone()];
-            s.extend(b.mro.iter().cloned());
-            s
-        })
-        .collect();
-    seqs.push(bases.clone());
-    let Some(mro) = c3_merge(&seqs) else {
+    let Some(mro) = resolution_order(&bases) else {
         return Err(Interp::exc_inexact(
             ExcKind::TypeError,
             "Cannot create a consistent method resolution order (MRO)",
@@ -131,11 +157,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     match &layout {
         Layout::Tuple(_) if bases.is_empty() => {}
         Layout::Tuple(_) => super::named::check_specials(&dict)?,
-        Layout::Object => {
-            if let Some(name) = dict.keys().find(|name| UNMODELED.contains(&&***name)) {
-                return unsupported(format!("special method {name}"));
-            }
-        }
+        _ => check_unmodeled(&dict)?,
     }
     let tuple = matches!(layout, Layout::Tuple(_));
     let operators = tuple && (super::named::has_operators(&dict) || bases.iter().any(|base| base.operators));
@@ -148,21 +170,16 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     class.annotations.clone_from(&def.fields);
     (class.exc_base, class.operators) = (exc_base, operators);
     let class = Rc::new(class);
-    let weak = Rc::downgrade(&class);
+    own_methods(&class);
+    Ok(Value::Class(class))
+}
+
+/// Lets the functions of a new class know it.
+pub fn own_methods(class: &Rc<ClassObj>) {
+    let weak = Rc::downgrade(class);
     for value in class.dict.borrow().values() {
         set_owner(value, &weak);
     }
-    let mut value = Value::Class(class);
-    for d in decorators.into_iter().rev() {
-        value = interp.call(d, vec![value], Vec::new())?;
-    }
-    if let Value::Class(class) = &value
-        && class.dataclass_info().is_none()
-        && class.mro.iter().any(|base| base.dataclass_info().is_some())
-    {
-        return unsupported("inheriting the methods generated for a dataclass");
-    }
-    Ok(value)
 }
 
 fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrMap> {
@@ -176,6 +193,11 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
         Flow::Normal => {}
         _ => return unsupported("control flow out of a class body"),
     }
+    Ok(class_attributes(def, &frame))
+}
+
+/// The attributes that the body of a class left in its frame.
+pub fn class_attributes(def: &ClassDef, frame: &Frame) -> AttrMap {
     let mut dict = AttrMap::default();
     if let Some(doc) = super::ast::docstring(&def.body) {
         dict.insert(&intern("__doc__"), doc);
@@ -189,7 +211,7 @@ fn class_dict(interp: &mut Interp, def: &ClassDef, enclosing: &Frame) -> R<AttrM
             dict.insert(name, value);
         }
     }
-    Ok(dict)
+    dict
 }
 
 fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
@@ -214,6 +236,9 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
 pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, kw: Kw) -> R<Value> {
     if let Layout::Tuple(fields) = &class.layout {
         return super::named::instantiate(interp, class, fields, args, kw);
+    }
+    if let Layout::Enum(info) = &class.layout {
+        return super::enums::instantiate(interp, class, info, args, kw);
     }
     let init = class.lookup_cached("__init__", &class.init);
     if let Some(kind) = class.exc_base {
@@ -247,7 +272,7 @@ pub fn blank_instance(class: &Rc<ClassObj>) -> Rc<Instance> {
     Rc::new(Instance { class: class.clone(), dict })
 }
 
-fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
+pub fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
     let result = if let Value::Func(func) = init {
         interp.invoke(&func, Some(receiver.clone()), args, kw)?
     } else {
@@ -281,6 +306,10 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
             (Obj::Field(_), None) => return unsupported("the descriptor of a field"),
+            (Obj::EnumField(name), Some((_, Value::Instance(inst)))) => {
+                inst.dict.borrow().get(name).cloned().ok_or_else(|| Ex::Unsupported(format!("attribute {name}")))?
+            }
+            (Obj::EnumField(name), _) => return Err(super::enums::no_attribute(class, name.trim_matches('_'))),
             _ => attr,
         },
         _ => attr,
@@ -313,6 +342,7 @@ pub fn plain_attr(receiver: &Value, name: &AttrName) -> Option<Attr> {
         inst.class.peek(name, |attr| match attr {
             Value::Obj(obj) => match &**obj {
                 Obj::Property(Value::Func(getter), _) => Some(Attr::Getter(getter.clone(), receiver.clone())),
+                Obj::EnumField(name) => inst.dict.borrow().get(name).cloned().map(Attr::Value),
                 _ => None,
             },
             Value::Func(_) => None,
@@ -374,7 +404,7 @@ pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> 
 pub fn snapshot(object: &Value) -> R<Value> {
     let mut copy = super::value::Map::default();
     match object {
-        Value::Instance(inst) => {
+        Value::Instance(inst) if matches!(inst.class.layout, Layout::Object) => {
             let attributes = inst.dict.borrow();
             for (name, value) in attributes.keys().zip(attributes.values()) {
                 copy.insert(super::value::Key(Value::Str(name.clone())), value.clone());
@@ -410,6 +440,11 @@ fn is_property(attr: Option<&Value>) -> bool {
     matches!(attr, Some(Value::Obj(obj)) if matches!(&**obj, Obj::Property(..)))
 }
 
+/// `name` and `value` of the members of an enumeration.
+fn is_member_attr(attr: Option<&Value>) -> bool {
+    matches!(attr, Some(Value::Obj(obj)) if matches!(&**obj, Obj::EnumField(_)))
+}
+
 /// An attribute the instance itself does not have, or that its class has a property for.
 fn inherited_attr(
     interp: &mut Interp,
@@ -429,6 +464,9 @@ fn inherited_attr(
     }
     if let Some(getattr) = inst.class.lookup_special("__getattr__") {
         return interp.call(getattr, vec![receiver.clone(), Value::str(name)], Vec::new());
+    }
+    if let Some(plain) = super::enums::plain_of(inst) {
+        return super::enums::unwrapped(interp.get_attr(&plain, name));
     }
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("attribute {name}"));
@@ -452,7 +490,13 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     if let Some(attr) = class.lookup(name) {
         return bind_descriptor(attr, None, class);
     }
+    if let Some(value) = super::enums::class_attr(class, name) {
+        return Ok(value);
+    }
     if name.starts_with("__") && name.ends_with("__") {
+        return unsupported(format!("class attribute {name}"));
+    }
+    if name == "mro" || name.starts_with('_') && matches!(class.layout, Layout::Enum(_)) {
         return unsupported(format!("class attribute {name}"));
     }
     Err(Interp::exc(ExcKind::AttributeError, format!("type object '{}' has no attribute '{name}'", class.name)))
@@ -479,7 +523,7 @@ pub fn set_instance_attr(
     value: Value,
 ) -> R<()> {
     let class_attr = inst.class.lookup(name);
-    if is_property(class_attr.as_ref()) || is_special(name) {
+    if is_property(class_attr.as_ref()) || is_special(name) || is_member_attr(class_attr.as_ref()) {
         return set_unusual_attr(interp, inst, receiver, name, value, class_attr.as_ref());
     }
     if matches!(class_attr, Some(Value::Func(_))) {
@@ -493,7 +537,7 @@ pub fn set_instance_attr(
 pub fn write_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &AttrName, value: Value) -> R<()> {
     if name.special || inst.class.has_name(name) {
         let class_attr = inst.class.lookup_name(name);
-        if name.special || is_property(class_attr.as_ref()) {
+        if name.special || is_property(class_attr.as_ref()) || is_member_attr(class_attr.as_ref()) {
             return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
         }
         if matches!(class_attr, Some(Value::Func(_))) {
@@ -512,6 +556,10 @@ fn set_unusual_attr(
     value: Value,
     class_attr: Option<&Value>,
 ) -> R<()> {
+    if is_member_attr(class_attr) {
+        let error = Interp::exc(ExcKind::AttributeError, format!("<enum 'Enum'> cannot set attribute '{name}'"));
+        return super::modules::through_library(Err(error));
+    }
     if let Some(Value::Obj(obj)) = class_attr
         && let Obj::Property(_, setter) = &**obj
     {
@@ -532,6 +580,7 @@ pub fn set_class_attr(class: &Rc<ClassObj>, name: &Text, value: Value) -> R<()> 
     if is_special(name) {
         return unsupported(format!("assigning class attribute {name}"));
     }
+    super::enums::check_assignment(class, name)?;
     set_owner(&value, &Rc::downgrade(class));
     class.set(&intern(name), value);
     Ok(())
@@ -691,6 +740,11 @@ fn special_string(interp: &mut Interp, value: &Value, name: &'static str) -> R<O
 
 pub fn to_str(interp: &mut Interp, v: &Value) -> R<Option<String>> {
     let text = special_string(interp, v, "__str__")?;
+    if text.is_none()
+        && let Some(text) = super::enums::text(v)
+    {
+        return Ok(Some(text));
+    }
     if text.is_none() && matches!(v, Value::Instance(_)) {
         return repr(interp, v).map(Some);
     }
@@ -721,6 +775,8 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
         return Ok(out);
     }
     match v {
+        Value::Instance(_) if super::enums::is_member(v) => super::enums::repr(interp, v),
+        Value::Class(class) if let Some(info) = super::enums::of(class) => Ok(super::enums::class_repr(class, info)),
         Value::Instance(_) | Value::Bound(_) if interp.imports.in_library(interp.line()) => Ok(v.repr_string()),
         Value::Instance(_) => unsupported("default repr includes an address"),
         Value::Class(c) => c
@@ -759,44 +815,36 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
             out.push(')');
         }
         Value::Tuple(tuple) => repr_sequence(interp, tuple, out, depth, true)?,
-        Value::Obj(object) => match &**object {
-            Obj::Deque(deque) => {
-                let items = Vec::from(deque.borrow().items.clone());
-                out.push_str("deque(");
-                repr_sequence(interp, &items, out, depth, false)?;
-                deque.borrow().repr_end(out);
-            }
-            Obj::DictView(kind, dict) => {
-                let items: Vec<Value> = dict
-                    .borrow()
-                    .map
-                    .iter()
-                    .map(|(key, value)| match kind {
-                        ViewKind::Keys => key.0.clone(),
-                        ViewKind::Values => value.clone(),
-                        ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
-                    })
-                    .collect();
-                out.push_str(kind.name(&dict.borrow()));
-                out.push('(');
-                repr_sequence(interp, &items, out, depth, false)?;
-                out.push(')');
-            }
-            Obj::Namespace(fields) => {
-                let fields = fields.borrow().clone();
-                out.push_str("namespace(");
-                for (index, (name, value)) in fields.iter().enumerate() {
-                    repr_separator(index, out);
-                    out.push_str(name);
-                    out.push('=');
-                    repr_container(interp, value, out, depth)?;
-                }
-                out.push(')');
-            }
-            _ => out.push_str(&interp.repr(v)?),
-        },
+        Value::Obj(object) => repr_object(interp, v, object, out, depth)?,
+        Value::Set(_) | Value::FrozenSet(_) => {
+            let items = match v {
+                Value::Set(set) => super::value::set_order_checked(&set.borrow()),
+                Value::FrozenSet(set) => super::value::set_order_checked(set),
+                _ => None,
+            };
+            let Some(items) = items else { return unsupported("set display order") };
+            let frozen = matches!(v, Value::FrozenSet(_));
+            out.push_str(if frozen { "frozenset({" } else { "{" });
+            repr_items(interp, &items, out, depth)?;
+            out.push_str(if frozen { "})" } else { "}" });
+        }
         Value::Dict(dict) => {
-            let items = plain_dict_items(dict, "repr of a dict subclass holding user objects")?;
+            let kind = dict.borrow().kind.clone();
+            match &kind {
+                DictKind::Plain => {}
+                DictKind::Counter => out.push_str("Counter("),
+                DictKind::Ordered => out.push_str("OrderedDict("),
+                DictKind::Default(factory) => {
+                    out.push_str("defaultdict(");
+                    repr_container(interp, factory, out, depth)?;
+                    out.push_str(", ");
+                }
+            }
+            let items: Vec<(Value, Value)> = if matches!(kind, DictKind::Counter) {
+                dict.borrow().ranked().into_iter().map(|(key, value)| (key.0.clone(), value.clone())).collect()
+            } else {
+                dict.borrow().map.iter().map(|(key, value)| (key.0.clone(), value.clone())).collect()
+            };
             out.push('{');
             for (index, (key, value)) in items.iter().enumerate() {
                 repr_separator(index, out);
@@ -804,7 +852,7 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
                 out.push_str(": ");
                 repr_container(interp, value, out, depth)?;
             }
-            out.push('}');
+            out.push_str(if matches!(kind, DictKind::Plain) { "}" } else { "})" });
         }
         Value::Instance(_) | Value::Class(_) | Value::Bound(_) => out.push_str(&repr(interp, v)?),
         Value::Exc(e) if e.class.is_some() => out.push_str(&exception_repr(interp, v, e)?),
@@ -813,17 +861,63 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
     Ok(())
 }
 
+/// `repr_container` for an object of the library.
+fn repr_object(interp: &mut Interp, v: &Value, object: &Obj, out: &mut String, depth: usize) -> R<()> {
+    match object {
+        Obj::Deque(deque) => {
+            let items = Vec::from(deque.borrow().items.clone());
+            out.push_str("deque(");
+            repr_sequence(interp, &items, out, depth, false)?;
+            deque.borrow().repr_end(out);
+        }
+        Obj::DictView(kind, dict) => {
+            let items: Vec<Value> = dict
+                .borrow()
+                .map
+                .iter()
+                .map(|(key, value)| match kind {
+                    ViewKind::Keys => key.0.clone(),
+                    ViewKind::Values => value.clone(),
+                    ViewKind::Items => Value::tuple(vec![key.0.clone(), value.clone()]),
+                })
+                .collect();
+            out.push_str(kind.name(&dict.borrow()));
+            out.push('(');
+            repr_sequence(interp, &items, out, depth, false)?;
+            out.push(')');
+        }
+        Obj::Namespace(fields) => {
+            let fields = fields.borrow().clone();
+            out.push_str("namespace(");
+            for (index, (name, value)) in fields.iter().enumerate() {
+                repr_separator(index, out);
+                out.push_str(name);
+                out.push('=');
+                repr_container(interp, value, out, depth)?;
+            }
+            out.push(')');
+        }
+        _ => out.push_str(&interp.repr(v)?),
+    }
+    Ok(())
+}
+
 fn repr_sequence(interp: &mut Interp, items: &[Value], out: &mut String, depth: usize, tuple: bool) -> R<()> {
     let (open, close) = if tuple { ('(', ')') } else { ('[', ']') };
     out.push(open);
-    for (index, item) in items.iter().enumerate() {
-        repr_separator(index, out);
-        repr_container(interp, item, out, depth)?;
-    }
+    repr_items(interp, items, out, depth)?;
     if tuple && items.len() == 1 {
         out.push(',');
     }
     out.push(close);
+    Ok(())
+}
+
+fn repr_items(interp: &mut Interp, items: &[Value], out: &mut String, depth: usize) -> R<()> {
+    for (index, item) in items.iter().enumerate() {
+        repr_separator(index, out);
+        repr_container(interp, item, out, depth)?;
+    }
     Ok(())
 }
 
@@ -866,6 +960,7 @@ pub fn contains_user_objects(v: &Value, depth: usize) -> bool {
             matches!(&d.kind, DictKind::Default(factory) if contains_user_objects(factory, depth))
                 || d.map.iter().any(|(k, x)| contains_user_objects(&k.0, depth) || contains_user_objects(x, depth))
         }
+        Value::FrozenSet(s) => s.iter().any(|k| contains_user_objects(&k.0, depth)),
         Value::Set(s) => s.borrow().iter().any(|k| contains_user_objects(&k.0, depth)),
         Value::Obj(object) => object.any_content(|value| contains_user_objects(value, depth)),
         _ => false,
@@ -904,6 +999,9 @@ pub fn any_user(a: &Value, b: &Value) -> bool {
 }
 
 pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
+    if let Some(result) = super::enums::binop(interp, op, &a, &b)? {
+        return Ok(result);
+    }
     let (forward, reflected, symbol) = binop_names(op);
     let mut attempts = [(forward, &a, &b), (reflected, &b, &a)];
     if refines(&b, &a)
@@ -946,7 +1044,7 @@ pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {
     if joins && let Some(error) = super::interp::sequence_error(op, &a, &b) {
         return Err(error);
     }
-    Err(Interp::exc(
+    Err(Interp::exact(
         ExcKind::TypeError,
         format!("unsupported operand type(s) for {symbol}: '{}' and '{}'", a.type_name(), b.type_name()),
     ))
@@ -1020,6 +1118,9 @@ pub fn rich_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
 
 /// `a op b` with user classes involved, as the special method returned it.
 pub fn rich_compare_value(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Value> {
+    if let Some((a, b)) = super::enums::plain_pair(a, b) {
+        return super::enums::unwrapped(rich_compare_value(interp, op, &a, &b));
+    }
     if !contains_user_objects(a, 0) && !contains_user_objects(b, 0) {
         return interp.compare(op, a, b).map(Value::Bool);
     }
@@ -1075,7 +1176,7 @@ fn comparison_fallback(op: CmpOp, a: &Value, b: &Value, equal: bool) -> R<bool> 
     match op {
         CmpOp::Eq => Ok(equal),
         CmpOp::Ne => Ok(!equal),
-        _ => Err(Interp::exc(
+        _ => Err(Interp::exact(
             ExcKind::TypeError,
             format!(
                 "'{}' not supported between instances of '{}' and '{}'",
@@ -1321,6 +1422,7 @@ pub fn field(args: Vec<Value>, mut kw: Kw) -> R<Value> {
 
 pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
     match v {
+        Value::Instance(_) if super::enums::is_member(v) => Ok(v.clone()),
         Value::Instance(inst) => {
             let Some(info) = inst.class.dataclass_info() else {
                 return unsupported("deep-copying a user object in asdict");

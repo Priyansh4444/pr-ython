@@ -191,6 +191,7 @@ fn snapshot(expr: Expr) -> Expr {
     let snapshot = |object, name: &str| Expr::Attr(object, Box::new(AttrName::new(name.into())));
     match expr {
         Expr::Attr(object, name) if &*name.id == "__dict__" => snapshot(object, super::attrs::DICT_SNAPSHOT),
+        Expr::Attr(object, name) if &*name.id == "__members__" => snapshot(object, super::attrs::MEMBERS_SNAPSHOT),
         Expr::Call(function, mut args, line) => match (&*function, args.as_slice()) {
             (Expr::Name(name), [Arg::Pos(_)]) if &*name.id == "vars" => match args.pop() {
                 Some(Arg::Pos(object)) => snapshot(boxed(object), super::attrs::VARS_SNAPSHOT),
@@ -217,7 +218,12 @@ fn only_reads(function: &Expr) -> bool {
 
 fn snapshots(function: &Expr, args: Vec<Arg>) -> Vec<Arg> {
     let reads = only_reads(function);
+    // These show that `__members__` is no dict.
+    let shows = matches!(function, Expr::Attr(..))
+        || matches!(function, Expr::Name(name) if matches!(&*name.id, "print" | "repr" | "str"));
+    let members = |value: &Expr| matches!(value, Expr::Attr(_, name) if &*name.id == "__members__");
     let arg = |arg| match arg {
+        Arg::Pos(value) if shows && members(&value) => Arg::Pos(value),
         Arg::Pos(value) if reads => Arg::Pos(snapshot(value)),
         Arg::StarStar(value) => Arg::StarStar(snapshot(value)),
         other => other,

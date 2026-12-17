@@ -126,6 +126,9 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     if spec.is_empty() {
         return interp.str_value(value);
     }
+    if let Some(plain) = super::enums::formatted(interp, value)? {
+        return format_value(interp, &plain, spec);
+    }
     if let Some(time) = super::datetime::of(value) {
         return super::datetime::strftime(time, spec);
     }
@@ -470,6 +473,11 @@ fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
 }
 
 fn percent_value(interp: &mut Interp, value: &Value, spec: &Spec, ty: char) -> R<String> {
+    if !matches!(ty, 's' | 'r' | 'a')
+        && let Some(plain) = super::enums::plain(value)
+    {
+        return super::enums::unwrapped(percent_value(interp, &plain, spec, ty));
+    }
     match ty {
         's' | 'r' | 'a' => {
             let text = match ty {

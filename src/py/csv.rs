@@ -628,8 +628,14 @@ fn writerow(interp: &mut Interp, writer: &Writer, row: &Value) -> R<Value> {
     let mut fields = 0_usize;
     let mut null_field = false;
     while let Some(field) = interp.next(&iter)? {
+        let plain = super::enums::plain(&field);
+        // A string is written as it is, whatever `str` makes of it.
+        let (field, number) = match plain {
+            Some(Value::Str(text)) => (Value::Str(text), None),
+            number => (field, number),
+        };
         let quoted = match d.quoting {
-            QUOTE_NONNUMERIC => !is_number(&field)?,
+            QUOTE_NONNUMERIC => !is_number(number.as_ref().unwrap_or(&field))?,
             QUOTE_ALL => true,
             QUOTE_STRINGS => matches!(field, Value::Str(_)),
             QUOTE_NOTNULL => !matches!(field, Value::None),

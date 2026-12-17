@@ -19,6 +19,7 @@ use std::rc::Rc;
 pub enum Layout {
     Object,
     Tuple(Rc<Fields>),
+    Enum(Rc<super::enums::Enumeration>),
 }
 
 #[derive(Debug)]

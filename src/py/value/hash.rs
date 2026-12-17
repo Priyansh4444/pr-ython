@@ -2,6 +2,7 @@
 //! `CPython` gives them, since it shows in the order of a set. Those of strings differ between
 //! runs of `CPython`, so any will do, and so will any for what has an address for a hash there.
 
+use super::super::enums::{hashes_as_text, plain_of};
 use super::super::shared::wide;
 use super::{Hasher64, Key, KeyRef, StrKey, TupleKey, Value};
 use indexmap::Equivalent;
@@ -31,7 +32,7 @@ impl Query for KeyRef<'_> {
 
     #[inline]
     fn plain(&self) -> bool {
-        matches!(self.0, Value::Str(_))
+        is_text(self.0)
     }
 }
 
@@ -43,7 +44,7 @@ impl Query for Key {
 
     #[inline]
     fn plain(&self) -> bool {
-        matches!(self.0, Value::Str(_))
+        is_text(&self.0)
     }
 }
 
@@ -66,6 +67,16 @@ impl Query for TupleKey<'_> {
 
     fn plain(&self) -> bool {
         false
+    }
+}
+
+/// Whether a key is a string, which members of an enumeration can be too.
+#[inline]
+fn is_text(key: &Value) -> bool {
+    match key {
+        Value::Str(_) => true,
+        Value::Instance(object) => matches!(plain_of(object), Some(Value::Str(_))),
+        _ => false,
     }
 }
 
@@ -195,6 +206,7 @@ fn other(value: &Value) -> u64 {
         Value::Tuple(items) => tuple(items),
         Value::None => 0xfca8_6420,
         Value::Bytes(bytes) => text(bytes),
+        Value::Instance(object) if let Some(plain) = plain_of(object) => of(&plain),
         _ => hashed(|state| address(value, state)),
     }
 }
@@ -250,6 +262,8 @@ impl Order {
             Value::Str(_) | Value::Bytes(_) => self.random = true,
             Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_) | Value::None => self.fixed = true,
             Value::Tuple(items) => items.iter().for_each(|item| self.add(item)),
+            Value::Instance(object) if let Some(plain) = plain_of(object) => self.add(&plain),
+            _ if hashes_as_text(key) => self.random = true,
             _ => self.unknown = true,
         }
     }
