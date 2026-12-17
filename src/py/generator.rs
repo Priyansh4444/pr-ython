@@ -63,7 +63,7 @@ enum Around {
     Handler(usize, Rc<ExcObj>),
     With(Vec<Value>),
     /// The `finally` of a `try`, and how what came before it ended.
-    Finally(R<Flow>),
+    Finally(Box<R<Flow>>),
 }
 
 /// What became of a statement.
@@ -78,14 +78,45 @@ enum Waiting {
     /// Nothing has run yet.
     Start,
     Yield,
+    /// In a box, which keeps the code that drops the others small.
+    Held(Box<Held>),
+}
+
+enum Held {
     /// The iterator of a `yield from`.
     From(Value),
     /// What such an iterator returned or raised at its end.
     Ended(R<Value>),
-    /// As `From`, with what was sent to it.
-    Sent(Value, Value),
-    /// An exception to raise at the `yield`, or in the iterator of a `yield from`.
-    Thrown(Rc<ExcObj>, Option<Value>),
+    /// What was sent or thrown, for the iterator of a `yield from` or, if there is none, the `yield`.
+    Passed(Resume, Option<Value>),
+}
+
+impl Held {
+    fn boxed(self) -> Waiting {
+        Waiting::Held(Box::new(self))
+    }
+}
+
+impl Waiting {
+    /// Takes in what is sent or thrown.
+    #[cold]
+    fn receive(&mut self, how: Resume) -> R<()> {
+        let held = match std::mem::replace(self, Self::Start) {
+            Self::Held(held) => Some(*held),
+            Self::Start if let Resume::Throw(exc) = how => return Err(Ex::Py(exc)),
+            Self::Start => None,
+            Self::Yield => Some(Held::Ended(Ok(Value::None))),
+        };
+        *self = match (how, held) {
+            (Resume::Send(sent), Some(Held::Ended(_))) => Held::Ended(Ok(sent)).boxed(),
+            (Resume::Send(Value::None), Some(Held::From(source))) => Held::From(source).boxed(),
+            (how, Some(Held::From(source))) => Held::Passed(how, Some(source)).boxed(),
+            (how @ Resume::Throw(_), _) => Held::Passed(how, None).boxed(),
+            (_, Some(held)) => held.boxed(),
+            (_, None) => Self::Start,
+        };
+        Ok(())
+    }
 }
 
 /// The statements of each level.
@@ -98,16 +129,15 @@ impl Generator {
     }
 
     fn set_waits(&mut self, waits: bool) {
-        let count = WAITING.with(Cell::get);
-        match (self.waits, waits) {
-            (false, true) => WAITING.with(|cell| cell.set(count.saturating_add(1))),
-            (true, false) => WAITING.with(|cell| cell.set(count.saturating_sub(1))),
-            _ => {}
+        if self.waits != waits {
+            let change = |count: usize| if waits { count.saturating_add(1) } else { count.saturating_sub(1) };
+            WAITING.with(|count| count.set(change(count.get())));
+            self.waits = waits;
         }
-        self.waits = waits;
     }
 
     /// Whether a statement around the `yield` it waits at runs code if the generator is given up.
+    #[inline(never)]
     fn would_notice(&self) -> bool {
         let mut block = Some(self.def.body.as_slice());
         self.levels.iter().zip(self.levels.iter().skip(1)).any(|(outer, level)| {
@@ -157,6 +187,7 @@ fn finally(stmt: &Stmt) -> Option<&[Stmt]> {
 
 impl Around {
     /// The block of `stmt` that this is.
+    #[inline]
     fn block<'a>(&self, stmt: &'a Stmt) -> Option<&'a [Stmt]> {
         Some(match (&stmt.kind, self) {
             (StmtKind::If(_, body, _), Self::Branch(true))
@@ -179,9 +210,13 @@ impl Around {
     }
 
     /// The exception it handles.
-    const fn handled(&self) -> Option<&Rc<ExcObj>> {
+    fn handled(&self) -> Option<&Rc<ExcObj>> {
         match self {
-            Self::Handler(_, exc) | Self::Finally(Err(Ex::Py(exc))) => Some(exc),
+            Self::Handler(_, exc) => Some(exc),
+            Self::Finally(before) => match &**before {
+                Err(Ex::Py(exc)) => Some(exc),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -211,35 +246,25 @@ impl Interp {
         if self.stack.len() >= MAX_DEPTH {
             return unsupported("recursion depth beyond the native limit");
         }
-        let waits = generator.waits;
-        generator.set_waits(false);
-        let Generator { def, frame, line, levels, waiting, .. } = generator;
         if !matches!(how, Resume::Next) {
-            let source = std::mem::replace(waiting, Waiting::Start);
-            *waiting = match (how, source) {
-                (Resume::Send(sent), Waiting::Yield) => Waiting::Ended(Ok(sent)),
-                (Resume::Send(sent), Waiting::From(source)) if !matches!(sent, Value::None) => {
-                    Waiting::Sent(source, sent)
-                }
-                (Resume::Throw(exc), Waiting::Start) => return Err(Ex::Py(exc)),
-                (Resume::Throw(exc), Waiting::From(source)) => Waiting::Thrown(exc, Some(source)),
-                (Resume::Throw(exc), _) => Waiting::Thrown(exc, None),
-                (_, waiting) => waiting,
-            };
+            generator.waiting.receive(how)?;
         }
-        self.stack.push((def.label, *line));
-        // Most of what waits for another generator only hands on its items.
-        if let Waiting::From(source) = waiting
-            && !levels.iter().any(|level| level.around.handled().is_some())
+        self.stack.push((generator.def.label, generator.line));
+        // Most of what waits for another generator only hands on its items, and goes on waiting.
+        if !generator.waits
+            && let Waiting::Held(held) = &generator.waiting
+            && let Held::From(source) = &**held
+            && !generator.levels.iter().any(|level| matches!(level.around, Around::Handler(..) | Around::Finally(_)))
         {
             let next = self.delegate(source);
             if let Ok(Some(value)) = next {
                 self.stack.pop();
-                generator.set_waits(waits);
                 return Ok(Some(value));
             }
-            *waiting = Waiting::Ended(next.map(|_| std::mem::replace(&mut self.returned, Value::None)));
+            generator.waiting = Held::Ended(next.map(|_| std::mem::replace(&mut self.returned, Value::None))).boxed();
         }
+        generator.set_waits(false);
+        let Generator { def, frame, line, levels, waiting, .. } = generator;
         let handling = self.handling.len();
         let result = self.run_generator(def, frame, levels, waiting);
         self.handling.truncate(handling);
@@ -399,7 +424,9 @@ impl Interp {
             let stmt = blocks.last().and_then(|block| block.get(outer.at));
             let Some(block) = stmt.and_then(|stmt| level.around.block(stmt)) else { return lost() };
             blocks.push(block);
-            self.handling.extend(level.around.handled().cloned());
+            if let Some(exc) = level.around.handled() {
+                self.handling.push(exc.clone());
+            }
         }
         loop {
             let (Some(level), Some(block)) = (levels.last_mut(), blocks.last()) else { return lost() };
@@ -450,55 +477,37 @@ impl Interp {
         let around = match &stmt.kind {
             StmtKind::Yield { targets, value, from } => {
                 let mut sent = Value::None;
-                let mut passed = None;
+                let mut answer = None;
                 let source = match (std::mem::replace(waiting, Waiting::Start), value) {
                     (Waiting::Yield, _) => None,
-                    (Waiting::Ended(end), _) => {
-                        sent = end?;
-                        None
-                    }
-                    (Waiting::From(source), _) => Some(source),
-                    (Waiting::Sent(source, value), _) => {
-                        passed = Some(match sends(&source) {
-                            Some(true) => Resume::Send(value),
-                            Some(false) => Resume::Next,
-                            None => return unsupported("sending to this iterator"),
-                        });
-                        Some(source)
-                    }
-                    (Waiting::Thrown(exc, source), _) => {
-                        let Some(source) = source.filter(|source| sends(source).is_some()) else {
-                            return Err(self.thrown(exc, levels));
-                        };
-                        if exc.kind == ExcKind::GeneratorExit {
-                            self.close(&source)?;
-                            return Err(self.thrown(exc, levels));
-                        }
-                        passed = Some(Resume::Throw(exc));
-                        Some(source)
-                    }
                     (Waiting::Start, None) => Some(Value::None),
                     (Waiting::Start, Some(value)) if *from => {
                         let value = self.eval(value, f)?;
                         Some(self.iter_value(&value)?)
                     }
                     (Waiting::Start, Some(value)) => Some(self.eval(value, f)?),
+                    (Waiting::Held(held), _) => match *held {
+                        Held::Ended(end) => {
+                            sent = end?;
+                            None
+                        }
+                        Held::From(source) => Some(source),
+                        Held::Passed(how, source) => {
+                            let (source, value) = self.pass_on(how, source, levels)?;
+                            answer = Some(value);
+                            Some(source)
+                        }
+                    },
                 };
                 if let Some(source) = source {
-                    let value = match passed {
-                        Some(how) => {
-                            let thrown = matches!(how, Resume::Throw(_));
-                            self.drive(&source, how).map_err(|error| match error {
-                                Ex::Py(exc) if thrown => self.thrown(exc, levels),
-                                error => error,
-                            })?
-                        }
+                    let value = match answer {
+                        Some(value) => value,
                         None if *from => self.delegate(&source)?,
                         None => Some(Value::None),
                     };
                     if let Some(value) = value {
                         let (next, value) =
-                            if *from { (Waiting::From(source), value) } else { (Waiting::Yield, source) };
+                            if *from { (Held::From(source).boxed(), value) } else { (Waiting::Yield, source) };
                         *waiting = next;
                         return Ok(Step::Left(Flow::Yield(value)));
                     }
@@ -537,6 +546,37 @@ impl Interp {
         Ok(Step::Inside)
     }
 
+    /// Hands what was sent or thrown to the iterator of a `yield from`, and gives its answer.
+    #[cold]
+    fn pass_on(&mut self, how: Resume, source: Option<Value>, levels: &[Level]) -> R<(Value, Option<Value>)> {
+        match (how, source) {
+            (Resume::Throw(exc), source) => {
+                let Some(source) = source.filter(|source| sends(source).is_some()) else {
+                    return Err(self.thrown(exc, levels));
+                };
+                if exc.kind == ExcKind::GeneratorExit {
+                    self.close(&source)?;
+                    return Err(self.thrown(exc, levels));
+                }
+                let value = self.drive(&source, Resume::Throw(exc)).map_err(|error| match error {
+                    Ex::Py(exc) => self.thrown(exc, levels),
+                    Ex::Unsupported(_) => error,
+                })?;
+                Ok((source, value))
+            }
+            (how, Some(source)) => {
+                let how = match sends(&source) {
+                    Some(true) => how,
+                    Some(false) => Resume::Next,
+                    None => return unsupported("sending to this iterator"),
+                };
+                let value = self.drive(&source, how)?;
+                Ok((source, value))
+            }
+            _ => lost(),
+        }
+    }
+
     /// An exception thrown into a generator, whose context is what the generator itself handles.
     fn thrown(&self, exc: Rc<ExcObj>, levels: &[Level]) -> Ex {
         if let Some(handled) = levels.iter().rev().find_map(|level| level.around.handled()) {
@@ -554,6 +594,7 @@ impl Interp {
     }
 
     /// The entered managers of a `with`, unless one of them suppressed an error of a later one.
+    #[inline(never)]
     fn enter_managers(
         &mut self,
         line: u32,
@@ -578,6 +619,7 @@ impl Interp {
         Ok(Some(managers))
     }
 
+    #[inline(never)]
     fn leave_managers(&mut self, managers: &[Value], result: R<Flow>, line: u32) -> R<Flow> {
         managers.iter().rev().fold(result, |result, manager| self.leave_manager(manager, result, line))
     }
@@ -612,13 +654,13 @@ impl Interp {
                 self.leave_managers(&managers, Ok(Flow::Normal), stmt.line).map(|_| Step::Done)
             }
             Some(Around::Finally(before)) => {
-                if let Err(Ex::Py(exc)) = &before {
+                if let Err(Ex::Py(exc)) = &*before {
                     self.raise_again(exc, self.stack.len().saturating_sub(1));
                 }
-                before.map(|flow| if matches!(flow, Flow::Normal) { Step::Done } else { Step::Left(flow) })
+                (*before).map(|flow| if matches!(flow, Flow::Normal) { Step::Done } else { Step::Left(flow) })
             }
             _ if finally(stmt).is_some() => {
-                push(levels, blocks, Around::Finally(Ok(Flow::Normal)), stmt)?;
+                push(levels, blocks, Around::Finally(Box::new(Ok(Flow::Normal))), stmt)?;
                 Ok(Step::Inside)
             }
             _ => Ok(Step::Done),
@@ -644,6 +686,7 @@ impl Interp {
 
     /// Leaves blocks up to the one that takes the error, `break` or `continue`. Returns what the
     /// function ends with if there is none.
+    #[inline(never)]
     fn unwind(
         &mut self,
         mut left: R<Flow>,
@@ -711,7 +754,7 @@ impl Interp {
             if let Err(Ex::Py(exc)) = &left {
                 self.handle(exc);
             }
-            return push(levels, blocks, Around::Finally(left), stmt).err().map(Err);
+            return push(levels, blocks, Around::Finally(Box::new(left)), stmt).err().map(Err);
         }
     }
 }
