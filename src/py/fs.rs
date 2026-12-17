@@ -1,5 +1,9 @@
 //! pathlib, `open()`, os/os.path, shutil and glob, following `CPython` 3.15 semantics.
 
+mod posix;
+
+pub use posix::{Entry, SCAN, Scan};
+
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
@@ -62,6 +66,7 @@ pub fn fspath(v: &Value) -> R<String> {
         Value::Str(s) => Ok(s.to_string()),
         Value::Obj(o) => match &**o {
             Obj::Path(p) => Ok(p.to_string()),
+            Obj::Entry(entry) => Ok(entry.path.to_string()),
             _ => Err(not_a_path(v)),
         },
         Value::Bytes(_) => unsupported("bytes paths"),
@@ -77,13 +82,15 @@ fn not_a_path(value: &Value) -> Ex {
 /// The path argument of a function of `posix`, some of which take a file descriptor too.
 fn system_path(value: &Value, function: &str) -> R<String> {
     fspath(value).map_err(|error| match (error, value) {
-        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_)) if matches!(function, "stat" | "listdir") => {
+        (Ex::Py(_), Value::Int(_) | Value::BigInt(_) | Value::Bool(_))
+            if matches!(function, "stat" | "listdir" | "chmod" | "truncate" | "utime" | "scandir") =>
+        {
             Ex::Unsupported("a file descriptor as a path".into())
         }
         (Ex::Py(_), value) => {
             let kinds = match function {
-                "stat" => ", os.PathLike or integer",
-                "listdir" => ", os.PathLike, integer or None",
+                "stat" | "chmod" | "truncate" | "utime" => ", os.PathLike or integer",
+                "listdir" | "scandir" => ", os.PathLike, integer or None",
                 _ => " or os.PathLike",
             };
             let given = value.short_type_name();
@@ -707,6 +714,7 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
         return unsupported("write to non-file");
     };
     let mut f = file.borrow_mut();
+    let data = if f.binary { &super::bytearray::frozen(data) } else { data };
     let (bytes, count) = match (data, f.binary) {
         (Value::Str(s), false) => (s.as_bytes(), super::builtins::char_len(s)),
         (Value::Bytes(b), true) => (b.as_ref(), b.len()),
@@ -1202,6 +1210,7 @@ fn path_io(interp: &mut Interp, path: &str, name: &str, args: Vec<Value>, mut kw
             let newline = args.next().or_else(|| take_kw(&mut kw, "newline"));
             reject_kw(kw, name)?;
             check_encoding(encoding)?;
+            let data = data.map(|data| if name == "write_bytes" { super::bytearray::frozen(&data) } else { data });
             let (bytes, count) = match (name, &data) {
                 ("write_text", Some(Value::Str(s))) => {
                     let bytes = match &newline {
@@ -1902,11 +1911,16 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
         "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),
-        "getsize" | "getmtime" => {
+        "getsize" | "getmtime" | "getatime" | "getctime" => {
             let [arg] = exact_args(args, name)?;
             let path = system_path(&arg, "stat")?;
             let meta = fs::metadata(&path).map_err(|e| Interp::os_error(&e, &path))?;
-            Ok(if name == "getsize" { Value::Int(meta.len().cast_signed()) } else { Value::Float(mtime(&meta)) })
+            Ok(match name {
+                "getsize" => Value::Int(meta.len().cast_signed()),
+                "getmtime" => Value::Float(mtime(&meta)),
+                "getatime" => Value::Float(timestamp(meta.atime(), meta.atime_nsec())),
+                _ => Value::Float(timestamp(meta.ctime(), meta.ctime_nsec())),
+            })
         }
         "relpath" => relpath(args),
         "samefile" => {
@@ -1922,6 +1936,17 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
         "commonpath" => {
             let [paths] = exact_args(args, name)?;
             common_path(&interp.collect_values(&paths)?)
+        }
+        "normcase" => Ok(Value::string(one_path(args, name)?)),
+        "splitdrive" => Ok(Value::tuple(vec![Value::str(""), Value::string(one_path(args, name)?)])),
+        "ismount" => Ok(Value::Bool(posix::is_mount(&one_path(args, name)?))),
+        "expandvars" => {
+            let Value::Dict(environ) = interp.environ().clone() else { return unsupported("environ") };
+            let lookup = |name: &str| match environ.borrow().map.get(&Key(Value::str(name))) {
+                Some(Value::Str(value)) => Some(value.to_string()),
+                _ => None,
+            };
+            Ok(Value::string(posix::expand_vars(&one_path(args, name)?, lookup)))
         }
         _ => unsupported(format!("os.path.{name}")),
     }
@@ -2090,7 +2115,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let path = one_path(args, name)?;
             fs_change(interp, &path, || std::env::set_current_dir(&path))
         }
-        _ => unsupported(format!("os.{name}")),
+        _ => posix::function(interp, name, &args, kw),
     }
 }
 

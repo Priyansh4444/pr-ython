@@ -831,7 +831,7 @@ fn all_matches<T>(pattern: &Rc<Pattern>, text: &Text, limit: usize, mut map: imp
 fn text_arg(v: &Value) -> R<Text> {
     match v {
         Value::Str(s) => Ok(s.clone()),
-        Value::Bytes(_) => unsupported("bytes regex subject"),
+        _ if super::bytearray::bytes_of(v).is_some() => unsupported("bytes regex subject"),
         other => Err(Interp::exc(
             ExcKind::TypeError,
             format!("expected string or bytes-like object, got '{}'", other.type_name()),
@@ -860,7 +860,7 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
         "escape" => {
             arity(&args, 1, 1, name)?;
             let s = args.first().ok_or_else(missing_argument)?;
-            let (Value::Str(_) | Value::Bytes(_)) = s else {
+            let (Value::Str(_) | Value::Bytes(_) | Value::Obj(_)) = s else {
                 let name = s.type_name();
                 return Err(Interp::type_error(format!("decoding to str: need a bytes-like object, {name} found")));
             };
@@ -1036,6 +1036,9 @@ fn substitute(
     let (Some(repl), Some(string)) = (repl, string) else {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
+    if super::bytearray::of(&repl).is_some() {
+        return unsupported("bytes replacement");
+    }
     if !matches!(repl, Value::Str(_) | Value::Bytes(_)) && !super::builtins::callable(&repl) {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "decoding to str: need a bytes-like object"));
     }

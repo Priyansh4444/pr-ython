@@ -116,7 +116,8 @@ impl Format {
             match item.code {
                 b'x' => {}
                 code @ (b's' | b'p') => {
-                    let Value::Bytes(bytes) = values.next().ok_or_else(missing)? else {
+                    let value = values.next().ok_or_else(missing)?;
+                    let Some(bytes) = super::bytearray::bytes_of(value) else {
                         return Err(error(format!("argument for '{}' must be a bytes object", char::from(code))));
                     };
                     let mut room = item.count;
@@ -319,9 +320,9 @@ fn half_value(bits: u16) -> f32 {
     if bits & 0x8000 == 0 { magnitude } else { -magnitude }
 }
 
-fn buffer(value: &Value) -> R<&[u8]> {
+fn buffer(value: &Value) -> R<Shared<u8>> {
     match value {
-        Value::Bytes(bytes) => Ok(bytes),
+        _ if let Some(bytes) = super::bytearray::bytes_of(value) => Ok(bytes),
         Value::Obj(_) | Value::Instance(_) => unsupported("the buffer of an object"),
         other => Err(Interp::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
     }
@@ -339,7 +340,7 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
         let format = Format::parse(format)?;
         let data = buffer(&data)?;
         let offset = offset.map_or(Ok(0), |offset| expect_int(&offset, "offset"))?;
-        return unpack_from(&format, data, offset);
+        return unpack_from(&format, &data, offset);
     }
     no_kw(&kw, name)?;
     let format = Format::parse(format)?;
@@ -353,7 +354,7 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
             if data.len() != format.size {
                 return Err(error(format!("unpack requires a buffer of {} bytes", format.size)));
             }
-            format.unpack(data)
+            format.unpack(&data)
         }
         ("iter_unpack", [data]) => {
             let data = buffer(data)?;
@@ -423,7 +424,7 @@ pub fn int_from_bytes(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Valu
     let (Some(data), None) = (data, args.get(2)) else { return unsupported("from_bytes arguments") };
     let big = big_endian(order.as_ref())?;
     let data = match &data {
-        Value::Bytes(bytes) => bytes.clone(),
+        _ if let Some(bytes) = super::bytearray::bytes_of(&data) => bytes,
         Value::List(_) | Value::Tuple(_) => {
             let Value::Bytes(bytes) =
                 super::builtins::construct(interp, super::value::TypeKind::Bytes, vec![data.clone()], Vec::new())?

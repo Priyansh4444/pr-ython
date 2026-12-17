@@ -6,9 +6,10 @@ use super::ast::{
     StmtKind, UnaryOp, Var,
 };
 use super::attrs::{AttrName, Quick};
+use super::bytearray::bytes_of;
 use super::classes::Attr;
 use super::deque::{Side, deque};
-use super::generator::Generator;
+use super::generator::{self, Generator, Resume};
 use super::library::Trace;
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
@@ -23,6 +24,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::rc::Rc;
+
+mod patterns;
 
 pub enum Ex {
     Py(Rc<ExcObj>),
@@ -125,6 +128,8 @@ pub enum Iter {
     Range(i64, i64, i64),
     Str(Text, usize),
     Bytes(Shared<u8>, usize),
+    /// A bytearray, where the loop is, and whether it goes backwards.
+    ByteArray(Rc<Obj>, usize, bool),
     /// The position to go on from, and the dict as it was at the start.
     Dict(Rc<RefCell<Dict>>, usize, Seen, ViewKind),
     Gen(Box<GenState>),
@@ -149,6 +154,8 @@ pub enum Iter {
     Regex(Box<super::re::Scan>),
     /// `Path.glob` under `**`, walking as it goes.
     Glob(Box<super::fs::GlobWalk>),
+    /// `os.scandir`.
+    Scan(Box<super::fs::Scan>),
     /// A user object implementing `__next__`.
     User(Value),
     Running,
@@ -195,6 +202,7 @@ impl Iter {
                 })
             }
             Self::Bytes(bytes, pos) => indexed_next(bytes, pos).map(|&byte| Value::Int(i64::from(byte))),
+            Self::ByteArray(object, pos, backwards) => super::bytearray::advance(object, pos, *backwards),
             Self::Enumerate(..) | Self::Zip(..) | Self::Dict(.., ViewKind::Items) => {
                 let mut items = Items::new();
                 return Some(self.next_items(&mut items)?.map(|more| more.then(|| Value::short_tuple(&mut items))));
@@ -238,6 +246,8 @@ impl Iter {
             Self::Str(text, _) if text.is_ascii() => "str_ascii_iterator",
             Self::Str(..) => "str_iterator",
             Self::Bytes(..) => "bytes_iterator",
+            Self::ByteArray(.., false) => "bytearray_iterator",
+            Self::ByteArray(.., true) => "reversed",
             Self::Dict(dict, ..) if dict.borrow().kind.is_ordered() => "odict_iterator",
             Self::Dict(.., ViewKind::Keys) => "dict_keyiterator",
             Self::Dict(.., ViewKind::Values) => "dict_valueiterator",
@@ -255,8 +265,13 @@ impl Iter {
             Self::Lines(object) | Self::Csv(object) => object.type_name(),
             Self::StdinLines(..) => "_io.TextIOWrapper",
             Self::Regex(_) => "callable_iterator",
+            Self::Scan(_) => super::fs::SCAN,
             Self::User(object) => object.type_name(),
         }
+    }
+
+    pub(super) const fn is_generator(&self) -> bool {
+        matches!(self, Self::Gen(_) | Self::Function(_) | Self::Running | Self::GenDone)
     }
 
     /// Whether `next_simple` answers, so that asking consumes nothing in vain.
@@ -268,6 +283,7 @@ impl Iter {
             | Self::Range(..)
             | Self::Str(..)
             | Self::Bytes(..)
+            | Self::ByteArray(..)
             | Self::Dict(..)
             | Self::Deque(_)
             | Self::Reversed(..) => true,
@@ -473,6 +489,14 @@ impl Cursor {
             Self::Simple(iter) => Some(iter),
             Self::Shared(Value::Iter(iter)) => Rc::get_mut(iter).map(RefCell::get_mut),
             Self::Shared(_) | Self::SplitLines(_) => None,
+        }
+    }
+
+    /// The iterator, if it is an object.
+    pub(super) const fn shared(&self) -> Option<&Value> {
+        match self {
+            Self::Shared(value) => Some(value),
+            Self::Simple(_) | Self::SplitLines(_) => None,
         }
     }
 
@@ -725,7 +749,7 @@ fn write_fd(fd: u8, data: &[u8]) -> Result<(), (usize, i32)> {
 
 /// Where the exception leaving a statement was raised.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Raised {
+pub(super) enum Raised {
     /// By an expression in it, on any of its lines.
     #[default]
     Within,
@@ -746,7 +770,7 @@ pub struct Interp {
     pub handling: Vec<Rc<ExcObj>>,
     /// What the iterator returned that ended last, for whoever asks right after that.
     pub returned: Value,
-    raised: Raised,
+    pub(super) raised: Raised,
     pub argv: Value,
     /// `os.environ`, copied from the process environment on first use.
     environ: std::cell::OnceCell<Value>,
@@ -877,6 +901,9 @@ impl Interp {
     }
 
     fn may_commit(&mut self) -> R<()> {
+        if generator::any_waits() && !self.out.committed() {
+            return unsupported("a side effect while a generator waits to clean up");
+        }
         if self.out.overflowed {
             return unsupported("native output buffer limit exceeded");
         }
@@ -1191,7 +1218,11 @@ impl Interp {
             self.start_native_code(Some(module));
         }
         self.stack.push(("<module>", 0));
-        match self.block(&module.body, &mut frame)? {
+        let result = self.block(&module.body, &mut frame);
+        if generator::any_waits() {
+            super::value::mark_unreproducible("a generator that still waits to clean up at the end");
+        }
+        match result? {
             Flow::Normal => Ok(()),
             _ => unsupported("unexpected control flow at module level"),
         }
@@ -1245,9 +1276,14 @@ impl Interp {
     /// Notes that an error leaves `stmt`.
     #[cold]
     pub(super) fn leave(&mut self, stmt: &Stmt, error: Ex) -> Ex {
+        self.leave_line(stmt.spans, error)
+    }
+
+    /// Notes that an error leaves the current line, which may be one of several that a statement spans.
+    fn leave_line(&mut self, spans: bool, error: Ex) -> Ex {
         if let Ex::Py(exc) = &error {
             self.record(exc);
-            if std::mem::take(&mut self.raised) == Raised::Within && stmt.spans {
+            if std::mem::take(&mut self.raised) == Raised::Within && spans {
                 exc.library.set(Trace::Unknown);
             }
         }
@@ -1554,9 +1590,10 @@ impl Interp {
 
     /// Records where a new exception was raised and which one was being handled then.
     pub(super) fn record(&self, exc: &Rc<ExcObj>) {
-        if exc.traceback.borrow().is_empty() {
-            exc.traceback.borrow_mut().clone_from(&self.stack);
+        if !exc.traceback.borrow().is_empty() {
+            return;
         }
+        exc.traceback.borrow_mut().clone_from(&self.stack);
         if let Some(current) = self.handling.last()
             && !Rc::ptr_eq(current, exc)
             && exc.context.borrow().is_none()
@@ -1575,7 +1612,7 @@ impl Interp {
     }
 
     /// An exception raised again: below `frames` of the current ones comes the traceback it had.
-    fn raise_again(&self, exc: &Rc<ExcObj>, frames: usize) {
+    pub(super) fn raise_again(&self, exc: &Rc<ExcObj>, frames: usize) {
         let mut traceback = exc.traceback.borrow_mut();
         if !traceback.is_empty() {
             let outer = self.stack.get(..frames).unwrap_or_default();
@@ -1664,6 +1701,10 @@ impl Interp {
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
                     LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
                 };
+            }
+            StmtKind::Match(subject, cases) => {
+                let case = self.matching_case(subject, cases, f)?.and_then(|at| cases.get(at));
+                return case.map_or(Ok(Flow::Normal), |case| self.block(&case.body, f));
             }
             StmtKind::Return(_)
             | StmtKind::Expr(_)
@@ -1882,6 +1923,19 @@ impl Interp {
     ) -> R<Flow> {
         feedback!("for {}", shape!(&iterable));
         let mut it = self.cursor(iterable)?;
+        let result = self.for_items(stmt, target, &mut it, (body, orelse), f);
+        if generator::any_waits() { self.give_up(&it, result) } else { result }
+    }
+
+    #[inline]
+    fn for_items(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        it: &mut Cursor,
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
         let mut count = 0;
         loop {
             if let Some(visit) = super::native::Visit::after(count)
@@ -1938,7 +1992,7 @@ impl Interp {
         Ok(Ex::Py(obj))
     }
 
-    fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
+    pub(super) fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
         match value {
             Value::Exc(e) => Ok(e),
             Value::ExcType(kind) => Ok(Rc::new(ExcObj::new(kind, Vec::new(), true))),
@@ -2040,79 +2094,56 @@ impl Interp {
             return self.block(body, f);
         };
         let manager = self.eval(context, f)?;
-        let entered = match &manager {
-            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_) | Obj::Archive(_)) => manager.clone(),
-            Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Value::Str(dir.name.clone()),
-            Value::Instance(_) | Value::Exc(_)
-                if super::classes::has_special(&manager, "__enter__")
-                    && super::classes::has_special(&manager, "__exit__") =>
-            {
-                return self.user_with(&manager, target.as_ref(), rest, body, f);
-            }
-            Value::Instance(_) => {
-                return Err(Self::exc_inexact(
-                    ExcKind::TypeError,
-                    format!("'{}' object does not support the context manager protocol", manager.type_name()),
-                ));
-            }
-            _ => return unsupported(format!("context manager of type {}", manager.type_name())),
-        };
-        if let Some(target) = target {
-            self.assign(target, entered, f)?;
-        }
-        let result = self.with_stmt(rest, body, f);
-        if let Value::Obj(obj) = &manager
-            && let Obj::TempDir(dir) = &**obj
-            && dir.delete
-        {
-            let cleaned = dir.cleanup();
-            return if result.is_ok() { cleaned.and(result) } else { result };
-        }
-        Self::leave_file(&manager, result)
-    }
-
-    /// Closes a file after a `with` block that ended in `result`.
-    pub(super) fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
-        if let Value::Obj(obj) = manager
-            && let Obj::Archive(archive) = &**obj
-        {
-            archive.close();
-        }
-        if let Value::Obj(obj) = manager
-            && let Obj::File(file) = &**obj
-        {
-            let path = file.borrow().path.clone();
-            if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
-                && result.is_ok()
-            {
-                return Err(Self::os_error(&error, &path));
-            }
-        }
-        result
-    }
-
-    fn user_with(
-        &mut self,
-        manager: &Value,
-        target: Option<&Expr>,
-        rest: &[(Expr, Option<Expr>)],
-        body: &[Stmt],
-        f: &mut Frame,
-    ) -> R<Flow> {
         let line = self.line();
-        let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?.unwrap_or(Value::None);
-        let result = target.map_or(Ok(()), |t| self.assign(t, entered, f)).and_then(|()| self.with_stmt(rest, body, f));
+        let entered = self.enter_manager(&manager)?;
+        let result = target.as_ref().map_or(Ok(()), |target| self.assign(target, entered, f));
+        let result = result.and_then(|()| self.with_stmt(rest, body, f));
+        self.leave_manager(&manager, result, line)
+    }
+
+    /// What a `with` statement assigns to its target.
+    pub(super) fn enter_manager(&mut self, manager: &Value) -> R<Value> {
+        match manager {
+            Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_) | Obj::Archive(_)) => Ok(manager.clone()),
+            Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
+            Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
+            Value::Instance(_) | Value::Exc(_)
+                if super::classes::has_special(manager, "__enter__")
+                    && super::classes::has_special(manager, "__exit__") =>
+            {
+                let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?;
+                Ok(entered.unwrap_or(Value::None))
+            }
+            Value::Instance(_) => Err(Self::exc_inexact(
+                ExcKind::TypeError,
+                format!("'{}' object does not support the context manager protocol", manager.type_name()),
+            )),
+            _ => unsupported(format!("context manager of type {}", manager.type_name())),
+        }
+    }
+
+    /// Ends a `with` block on `line` that ended in `result`.
+    pub(super) fn leave_manager(&mut self, manager: &Value, result: R<Flow>, line: u32) -> R<Flow> {
+        if let Value::Iter(entries) = manager {
+            *entries.borrow_mut() = Iter::Done(super::fs::SCAN);
+            return result;
+        }
+        if let Value::Obj(obj) = manager {
+            return match &**obj {
+                Obj::TempDir(dir) if dir.delete => {
+                    let cleaned = dir.cleanup();
+                    if result.is_ok() { cleaned.and(result) } else { result }
+                }
+                _ => Self::leave_file(manager, result),
+            };
+        }
         match result {
             Err(Ex::Py(exc)) => {
                 let kind = exc.class.as_ref().map_or(Value::ExcType(exc.kind), |class| Value::Class(class.clone()));
                 self.handle(&exc);
                 self.set_line(line);
-                let suppress = super::classes::call_special(
-                    self,
-                    manager,
-                    "__exit__",
-                    vec![kind, Value::Exc(exc.clone()), Value::None],
-                );
+                let details = vec![kind, Value::Exc(exc.clone()), Value::None];
+                let suppress = super::classes::call_special(self, manager, "__exit__", details);
                 self.handling.pop();
                 let suppress = suppress?.unwrap_or(Value::None);
                 if self.truthy(&suppress)? {
@@ -2129,6 +2160,26 @@ impl Interp {
                 Ok(flow)
             }
         }
+    }
+
+    /// Closes a file after a `with` block that ended in `result`.
+    fn leave_file(manager: &Value, result: R<Flow>) -> R<Flow> {
+        if let Value::Obj(obj) = manager
+            && let Obj::Archive(archive) = &**obj
+        {
+            archive.close();
+        }
+        if let Value::Obj(obj) = manager
+            && let Obj::File(file) = &**obj
+        {
+            let path = file.borrow().path.clone();
+            if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
+                && result.is_ok()
+            {
+                return Err(Self::os_error(&error, &path));
+            }
+        }
+        result
     }
 
     fn decorated_function(&mut self, def: &Rc<FuncDef>, decorators: &[Expr], f: &mut Frame) -> R<Value> {
@@ -2521,6 +2572,13 @@ impl Interp {
             }
             (Value::Obj(_), BinOp::Add) if let Some(deque) = super::deque::deque(&current) => {
                 super::deque::add_to(self, deque, &rhs)?;
+            }
+            (Value::Obj(_), _)
+                if let Some(bytes) = super::bytearray::of(&current)
+                    && !super::classes::is_user(&rhs)
+                    && let Some(result) = super::bytearray::inplace(op, bytes, &rhs) =>
+            {
+                result?;
             }
             (Value::List(list), BinOp::Mul) if let Value::Int(n) = rhs => {
                 let count = usize::try_from(n.max(0)).map_err(|_| integer_overflow())?;
@@ -3000,7 +3058,9 @@ impl Interp {
     fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             // To others the slice itself is a key, if they take any.
-            Expr::Slice(..) if !matches!(obj, Value::List(_)) => unsupported("changing a slice of no list"),
+            Expr::Slice(..) if !matches!(obj, Value::List(_)) && super::bytearray::of(obj).is_none() => {
+                unsupported("changing a slice of no list")
+            }
             Expr::Slice(lo, hi, step) => {
                 self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, None).map(Subscript::Slice)
             }
@@ -3976,7 +4036,7 @@ impl Interp {
             Value::Bytes(bytes) => Iter::Bytes(bytes.clone(), 0),
             Value::Range(range) => Iter::Range(range.0, range.1, range.2),
             Value::Dict(dict) => dict_iter(dict, ViewKind::Keys),
-            _ => return super::deque::iter(value, false),
+            _ => return super::deque::iter(value, false).or_else(|| super::bytearray::iter(value, false)),
         })
     }
 
@@ -4107,7 +4167,7 @@ impl Interp {
     fn advance(&mut self, state: &mut Iter) -> R<Option<Value>> {
         match state {
             Iter::Gen(g) => self.gen_next(g),
-            Iter::Function(generator) => self.resume(generator),
+            Iter::Function(generator) => self.resume(generator, Resume::Next),
             Iter::Zip(iters, sources) => {
                 if iters.is_empty() {
                     return Ok(None);
@@ -4184,6 +4244,7 @@ impl Interp {
             Iter::Csv(obj) => super::csv::next(self, obj),
             Iter::Regex(scan) => scan.next_value(),
             Iter::Glob(walk) => walk.next_value(),
+            Iter::Scan(scan) => scan.next_value(),
             Iter::User(obj) => match super::classes::call_special(self, obj, "__next__", Vec::new()) {
                 Ok(Some(value)) => Ok(Some(value)),
                 Ok(None) => Err(Self::type_error(format!("'{}' object is not an iterator", obj.type_name()))),
@@ -4466,7 +4527,7 @@ impl Interp {
                 super::classes::binop(self, op, left, right)
             }
             (Add, Tuple(lhs), Tuple(rhs)) => Ok(Value::tuple([lhs.as_ref(), rhs.as_ref()].concat())),
-            (Add, Bytes(lhs), Bytes(rhs)) => Ok(Bytes(Shared::from([lhs.as_ref(), rhs.as_ref()].concat()))),
+            (Add, Bytes(a), _) if let Some(b) = bytes_of(&right) => Ok(Bytes(Shared::from([&**a, &*b].concat()))),
             (Add | Mul, Str(_) | List(_) | Tuple(_) | Bytes(_), other)
                 if !super::classes::is_user(other) && !matches!((op, other), (Mul, Int(_) | Bool(_))) =>
             {
@@ -4524,6 +4585,7 @@ impl Interp {
             _ if super::datetime::of(&left).is_some() || super::datetime::of(&right).is_some() => {
                 super::datetime::binop(op, &left, &right)
             }
+            _ if let Some(result) = super::bytearray::binop(op, &left, &right) => result,
             _ if super::deque::deque(&left).is_some() || super::deque::deque(&right).is_some() => {
                 super::deque::binop(self, op, &left, &right)
             }
@@ -4737,6 +4799,9 @@ impl Interp {
             _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
                 super::datetime::order(a, b, op)
             }
+            (Obj(_), _) | (_, Obj(_)) if let (Some(lhs), Some(rhs)) = (bytes_of(a), bytes_of(b)) => {
+                Ok(Some(lhs.cmp(&rhs)))
+            }
             (Obj(lhs), Obj(rhs)) => match (&**lhs, &**rhs) {
                 (super::objects::Obj::Path(lhs), super::objects::Obj::Path(rhs)) => {
                     Ok(Some(super::modules::path_parts(lhs).cmp(&super::modules::path_parts(rhs))))
@@ -4878,7 +4943,7 @@ impl Interp {
                     _ => Ok(false),
                 }
             }
-            Value::Bytes(b) => match item {
+            Value::Bytes(b) => match &super::bytearray::frozen(item) {
                 Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_ref())),
                 Value::Int(needle) => {
                     let byte = u8::try_from(*needle)
@@ -4903,6 +4968,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::ByteArray(bytes) => super::bytearray::contains(bytes, item),
                 Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),
             },
@@ -4973,6 +5039,7 @@ impl Interp {
             Value::Obj(o) => match &**o {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
+                Obj::ByteArray(bytes) => super::bytearray::get(bytes, index),
                 Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
                     Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
                     _ => Ex::Unsupported("an index of Path.parents".into()),
@@ -5061,6 +5128,7 @@ impl Interp {
                 Ok(Value::Range(Rc::new((first, end, step))))
             }
             Value::Obj(obj) => match &**obj {
+                Obj::ByteArray(bytes) => Ok(super::bytearray::slice(bytes, lo, hi, step)),
                 Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
                 _ => unsupported(format!("slicing {}", obj.type_name())),
             },
@@ -5123,6 +5191,7 @@ impl Interp {
                 Ok(())
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
+            _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::set(bytes, &index, &value),
             Value::Obj(_) => unsupported("item assignment on library object"),
             _ if matches!(index, Value::BigInt(_)) => unsupported("an index beyond 64 bits"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
@@ -5130,6 +5199,9 @@ impl Interp {
     }
 
     fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
+        if let Some(bytes) = super::bytearray::of(obj) {
+            return super::bytearray::set_slice(self, bytes, lo, hi, step, value);
+        }
         let Value::List(l) = obj else {
             return unsupported("slice assignment");
         };
@@ -5163,6 +5235,7 @@ impl Interp {
                 Ok(())
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::delete(deque, index),
+            _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::delete(bytes, index),
             Value::Obj(_) => unsupported("item deletion on library object"),
             other => Err(Self::no_deletion(other, index)),
         }
@@ -5191,6 +5264,9 @@ impl Interp {
     }
 
     fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
+        if let Some(bytes) = super::bytearray::of(obj) {
+            return super::bytearray::del_slice(bytes, lo, hi, Self::slice_step(step)?);
+        }
         let Value::List(l) = obj else {
             return unsupported("slice deletion");
         };
@@ -5980,7 +6056,13 @@ fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
-fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
+/// The places of `[lo:hi]` in a sequence of `len` items.
+pub fn slice_span(len: usize, lo: Option<i64>, hi: Option<i64>) -> R<std::ops::Range<usize>> {
+    let (start, end, _) = slice_indices(len, lo, hi, 1);
+    contiguous_slice(start, end)
+}
+
+pub fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i64) -> Vec<T> {
     let indices = slice_indices(items.len(), lo, hi, step);
     if step == 1
         && let Ok(range) = contiguous_slice(indices.0, indices.1)
@@ -5992,7 +6074,7 @@ fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, step: i
 }
 
 /// Elements of sequences, which are mostly copied in bulk.
-trait Copies: Clone {
+pub trait Copies: Clone {
     fn copies(items: &[Self]) -> Vec<Self> {
         items.to_vec()
     }

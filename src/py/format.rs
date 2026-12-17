@@ -527,7 +527,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
     // turns off the "not all arguments converted" check.
     let mapping = match args {
         Value::Dict(_) | Value::List(_) | Value::Bytes(_) | Value::Range(_) => true,
-        Value::Obj(object) => matches!(**object, super::objects::Obj::Match(_)),
+        Value::Obj(object) => matches!(**object, super::objects::Obj::Match(_) | super::objects::Obj::ByteArray(_)),
         Value::Instance(_) => super::classes::has_special(args, "__getitem__"),
         _ => false,
     };

@@ -1926,6 +1926,15 @@ fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
             }
             count_block(body, f);
         }
+        StmtKind::Match(subject, cases) => {
+            count_expr(subject, f);
+            for case in cases {
+                // What a pattern evaluates are names, attributes and constants.
+                case.pattern.walk(&mut |part| part.name().into_iter().for_each(&mut *f));
+                case.guard.iter().for_each(|guard| count_expr(guard, f));
+                count_block(&case.body, f);
+            }
+        }
         StmtKind::Def(n, def, decorators) => {
             f(n);
             for decorator in decorators {

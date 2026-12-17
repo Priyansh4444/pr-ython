@@ -43,6 +43,7 @@ pub fn builtin_value(name: &str) -> Option<Value> {
         "frozenset" => TypeKind::FrozenSet,
         "tuple" => TypeKind::Tuple,
         "bytes" => TypeKind::Bytes,
+        "bytearray" => TypeKind::ByteArray,
         "range" => TypeKind::Range,
         "object" => TypeKind::Object,
         "Ellipsis" => return Some(Value::Ellipsis),
@@ -224,6 +225,11 @@ builtin_functions! {
         Err(Ex::Py(Rc::new(obj)))
     },
     "open" => super::modules::open(interp, args, kw),
+    "hash" | "id" => {
+        no_kw(&kw, name)?;
+        let ([value], _) = positional(&args, 1, name)?;
+        if name == "hash" { super::identity::hash(value) } else { super::identity::id(value) }.map(Value::Int)
+    },
 }
 
 fn descriptor(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -509,11 +515,13 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
                     char_len(s)
                 )))
             }
-            Value::Bytes(bytes) if let [byte] = bytes.as_ref() => Ok(Value::Int(i64::from(*byte))),
-            Value::Bytes(bytes) => Err(Interp::type_error(format!(
-                "ord() expected a character, but string of length {} found",
-                bytes.len()
-            ))),
+            _ if let Some(bytes) = super::bytearray::bytes_of(value) => match bytes.as_ref() {
+                [byte] => Ok(Value::Int(i64::from(*byte))),
+                _ => Err(Interp::type_error(format!(
+                    "ord() expected a character, but string of length {} found",
+                    bytes.len()
+                ))),
+            },
             other => {
                 Err(Interp::type_error(format!("ord() expected string of length 1, but {} found", other.type_name())))
             }
@@ -645,6 +653,7 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                     return unsupported("reversed() of an instance");
                 }
                 other => super::deque::iter(other, true)
+                    .or_else(|| super::bytearray::iter(other, true))
                     .ok_or_else(|| Interp::type_error(format!("'{}' object is not reversible", other.type_name())))?,
             }
         }
@@ -707,13 +716,7 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
 /// The next item, or else the `StopIteration` with what a generator returned.
 fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Value> {
     interp.returned = Value::None;
-    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| {
-        let args = match std::mem::replace(&mut interp.returned, Value::None) {
-            Value::None => Vec::new(),
-            value => vec![value],
-        };
-        Ex::Py(Rc::new(ExcObj::new(ExcKind::StopIteration, args, true)))
-    })
+    interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| interp.stop_iteration())
 }
 
 fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
@@ -781,6 +784,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
         Value::Obj(o) => match &**o {
             Obj::DictView(_, d) => d.borrow().map.len(),
             Obj::Deque(deque) => deque.borrow().items.len(),
+            Obj::ByteArray(bytes) => bytes.borrow().len(),
             Obj::Parents(items) => length(interp, items)?,
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
@@ -898,6 +902,9 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         return Err(Interp::type_error("sum() takes at most 2 arguments (3 given)"));
     }
     let result = tail.first().cloned().or(initial).unwrap_or(Value::Int(0));
+    if super::bytearray::of(&result).is_some() {
+        return unsupported("sum() of bytearrays");
+    }
     if matches!(result, Value::Str(_) | Value::Bytes(_)) {
         // Constructing the iterator precedes the type check and may itself raise.
         interp.item_stream(source)?;
@@ -1422,6 +1429,7 @@ fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::Range(_) => TypeKind::Range,
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::PosixPath,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
+        Value::Obj(o) if matches!(&**o, Obj::ByteArray(_)) => TypeKind::ByteArray,
         _ if let Some(time) = super::datetime::of(v) => return time.kind(),
         _ => return None,
     })
@@ -1441,10 +1449,10 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut 
                 let encoding = args.get(1).cloned().or_else(|| take_kw(&mut kw, "encoding"));
                 let errors = args.get(2).cloned().or_else(|| take_kw(&mut kw, "errors"));
                 no_kw(&kw, "str")?;
-                return match args.first() {
-                    Some(Value::Bytes(bytes)) => decode_bytes(bytes, encoding, errors, "str"),
-                    _ => unsupported("str() with encoding of non-bytes"),
+                let Some(bytes) = args.first().and_then(super::bytearray::bytes_of) else {
+                    return unsupported("str() with encoding of non-bytes");
                 };
+                return decode_bytes(&bytes, encoding, errors, "str");
             }
             args.first().map_or_else(|| Ok(Value::str("")), |v| str_from_value(interp, v))
         }
@@ -1474,6 +1482,7 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut 
         }
         TypeKind::Path | TypeKind::PosixPath => super::modules::through_library(super::modules::path_new(args, kw)),
         TypeKind::Deque => super::deque::construct(interp, args, kw),
+        TypeKind::ByteArray => super::bytearray::construct(interp, args, kw),
         TypeKind::DateTime | TypeKind::Date | TypeKind::TimeDelta | TypeKind::TimeZone => {
             super::datetime::construct(kind, args, kw)
         }
@@ -1496,12 +1505,12 @@ pub(super) fn float_from_value(value: &Value) -> R<Value> {
             super::enums::unwrapped(float_from_value(&plain))
         }
         Value::Str(s) => parse_float(s),
-        Value::Bytes(bytes) => {
+        _ if let Some(bytes) = super::bytearray::bytes_of(value) => {
             let invalid = || {
                 let message = format!("could not convert string to float: {}", value.repr_string());
                 Interp::exc(ExcKind::ValueError, message)
             };
-            match parse_float(std::str::from_utf8(bytes).map_err(|_| invalid())?) {
+            match parse_float(std::str::from_utf8(&bytes).map_err(|_| invalid())?) {
                 Err(Ex::Py(_)) => Err(invalid()),
                 result => result,
             }
@@ -1532,7 +1541,7 @@ fn construct_int(args: &[Value], mut kw: Kw) -> R<Value> {
         }
         return match value {
             Value::Str(text) => parse_int(text, base),
-            Value::Bytes(_) => int_from_bytes(value, base),
+            _ if let Some(bytes) = super::bytearray::bytes_of(value) => int_from_bytes(&bytes, base),
             _ => Err(Interp::type_error("int() can't convert non-string with explicit base")),
         };
     }
@@ -1548,7 +1557,7 @@ pub(super) fn int_from_value(value: &Value) -> R<Value> {
             super::enums::unwrapped(int_from_value(&plain))
         }
         Value::Str(s) => parse_int(s, 10),
-        Value::Bytes(_) => int_from_bytes(value, 10),
+        _ if let Some(bytes) = super::bytearray::bytes_of(value) => int_from_bytes(&bytes, 10),
         other => Err(Interp::type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{}'",
             other.type_name(),
@@ -1556,11 +1565,11 @@ pub(super) fn int_from_value(value: &Value) -> R<Value> {
     }
 }
 
-fn int_from_bytes(value: &Value, base: i64) -> R<Value> {
-    let Value::Bytes(bytes) = value else { return unsupported("int() of bytes") };
+fn int_from_bytes(bytes: &Shared<u8>, base: i64) -> R<Value> {
     let invalid = || {
-        let message = format!("invalid literal for int() with base {base}: {}", value.repr_string());
-        Interp::exc(ExcKind::ValueError, message)
+        // CPython shows at most 200 characters.
+        let shown: String = Value::Bytes(bytes.clone()).repr_string().chars().take(200).collect();
+        Interp::exc(ExcKind::ValueError, format!("invalid literal for int() with base {base}: {shown}"))
     };
     match parse_int(std::str::from_utf8(bytes).map_err(|_| invalid())?, base) {
         Err(Ex::Py(_)) => Err(invalid()),
@@ -1663,15 +1672,10 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
             let len = usize::try_from(as_int(value)).map_err(|_| Interp::exc(ExcKind::ValueError, "negative count"))?;
             Shared::zeroed(len)
         }
-        (Some(Value::Bytes(bytes)), None) => bytes.clone(),
+        (Some(value), None) if let Some(bytes) = super::bytearray::bytes_of(value) => bytes,
         (Some(value @ (Value::List(_) | Value::Tuple(_) | Value::Range(_) | Value::Iter(_))), None) => {
-            let bytes = interp.collect_values(value)?.into_iter().map(|item| match item {
-                Value::Int(n) => {
-                    u8::try_from(n).map_err(|_| Interp::exc(ExcKind::ValueError, "bytes must be in range(0, 256)"))
-                }
-                Value::Bool(b) => Ok(u8::from(b)),
-                other => Err(Interp::not_an_integer(&other)),
-            });
+            let bytes = interp.collect_values(value)?;
+            let bytes = bytes.iter().map(|item| super::bytearray::byte_value(item, "bytes"));
             Shared::from(bytes.collect::<R<Vec<_>>>()?)
         }
         _ => return unsupported("bytes() constructor form"),
@@ -2333,6 +2337,18 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
+        Value::Iter(entries)
+            if name == "close" && args.is_empty() && entries.borrow().type_name() == super::fs::SCAN =>
+        {
+            *entries.borrow_mut() = Iter::Done(super::fs::SCAN);
+            Ok(Value::None)
+        }
+        Value::Iter(_)
+            if kw.is_empty()
+                && let Some(result) = interp.generator_method(&receiver, name, &args) =>
+        {
+            result
+        }
         Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
         }
@@ -2371,6 +2387,11 @@ fn call_type_method(
         (TypeKind::Path | TypeKind::PosixPath, "home") => super::modules::path_home(interp),
         (TypeKind::Path | TypeKind::PosixPath, "cwd") => super::modules::path_cwd(),
         (TypeKind::Int, "from_bytes") => super::structs::int_from_bytes(interp, &args, kw),
+        (TypeKind::Bytes | TypeKind::ByteArray, "fromhex") => {
+            no_kw(&kw, name)?;
+            let bytes = super::strings::bytes_fromhex(&args)?;
+            Ok(if kind == TypeKind::Bytes { Value::Bytes(Shared::from(bytes)) } else { super::bytearray::wrap(bytes) })
+        }
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             if args.is_empty() || name.starts_with("__") {

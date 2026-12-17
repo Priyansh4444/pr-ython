@@ -23,6 +23,7 @@ mod attrs;
 mod bigint;
 mod bisect;
 mod builtins;
+mod bytearray;
 mod classes;
 mod colorize;
 mod counter;
@@ -38,6 +39,7 @@ mod fs;
 mod generator;
 mod heapq;
 mod html;
+mod identity;
 pub mod imports;
 mod interp;
 mod json;
@@ -143,37 +145,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 /// Attribute and method names the runtime implements on any object.
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__",
-    "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor",
-    "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length",
-    "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close",
-    "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count",
-    "create_system", "ctime", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator",
-    "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding",
-    "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft",
-    "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall",
-    "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "fromhex", "fromisoformat", "fromkeys",
-    "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict",
-    "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "home", "hour", "imag", "index", "infolist",
-    "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer",
-    "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint",
-    "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset",
-    "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "line_num", "lineno", "ljust",
-    "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "microsecond", "microseconds", "min", "minute",
-    "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open",
-    "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft",
-    "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to",
-    "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode",
-    "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip",
-    "samefile", "search", "second", "seconds", "seek", "seekable", "setdefault", "setter", "sort", "span", "split",
-    "splitlines", "st_mode", "st_mtime", "st_size", "start", "startswith", "stat", "stderr", "stdout", "stem",
-    "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase",
-    "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "timeout", "timestamp",
-    "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year",
-    "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union",
-    "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem",
-    "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines",
-    "writerow", "writerows", "year", "zfill",
+    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__", "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count", "create_system", "ctime", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft", "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall", "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "fromhex", "fromisoformat", "fromkeys", "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict", "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "home", "hour", "imag", "index", "infolist", "inode", "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "microsecond", "microseconds", "min", "minute", "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open", "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip", "samefile", "search", "second", "seconds", "seek", "seekable", "send", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_atime", "st_atime_ns", "st_blocks", "st_ctime", "st_ctime_ns", "st_dev", "st_gid", "st_ino", "st_mode", "st_mtime", "st_mtime_ns", "st_nlink", "st_size", "st_uid", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "throw", "timeout", "timestamp", "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "year", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {

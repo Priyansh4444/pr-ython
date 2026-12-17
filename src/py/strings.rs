@@ -761,6 +761,7 @@ pub fn format_method(interp: &mut Interp, mut fmt: &str, args: &[Value], kw: &Kw
 fn bytes_arg(value: &Value) -> R<&[u8]> {
     match value {
         Value::Bytes(bytes) => Ok(bytes),
+        Value::Obj(_) => unsupported("the buffer of an object"),
         other => Err(Interp::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
     }
 }
@@ -784,6 +785,64 @@ fn bytes_splitlines(b: &[u8]) -> R<Value> {
     Ok(Value::list(out))
 }
 
+const fn bytes_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c')
+}
+
+/// The methods that take one part off the bytes.
+fn bytes_parts(b: &[u8], name: &str, part: &[u8]) -> R<Value> {
+    let value = |bytes: &[u8]| Value::Bytes(Shared::from(bytes));
+    match name {
+        "removeprefix" => return Ok(value(b.strip_prefix(part).unwrap_or(b))),
+        "removesuffix" => return Ok(value(b.strip_suffix(part).unwrap_or(b))),
+        _ if part.is_empty() => return Err(Interp::exc(ExcKind::ValueError, "empty separator")),
+        _ => {}
+    }
+    let reverse = name == "rpartition";
+    let found = if reverse { memmem::rfind(b, part) } else { memmem::find(b, part) };
+    let (head, middle, tail): (&[u8], &[u8], &[u8]) = match found.and_then(|place| b.split_at_checked(place)) {
+        Some((head, rest)) => (head, part, rest.get(part.len()..).unwrap_or_default()),
+        None if reverse => (&[], &[], b),
+        None => (b, &[], &[]),
+    };
+    Ok(Value::tuple(vec![value(head), value(middle), value(tail)]))
+}
+
+/// `bytes.fromhex`: pairs of digits, with whitespace between the pairs.
+pub fn bytes_fromhex(args: &[Value]) -> R<Vec<u8>> {
+    let ([source], _) = positional(args, 1, "fromhex")?;
+    let held = super::bytearray::bytes_of(source);
+    let text = match (source, &held) {
+        (_, Some(bytes)) => &**bytes,
+        (Value::Str(text), _) if text.is_ascii() => text.as_bytes(),
+        (Value::Str(_) | Value::Obj(_) | Value::Instance(_), _) => return unsupported("bytes.fromhex() of this"),
+        _ => {
+            let given = source.type_name();
+            return Err(Interp::type_error(format!("fromhex() argument must be str or bytes-like, not {given}")));
+        }
+    };
+    let digit = |place: usize, byte: u8| {
+        char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok()).ok_or_else(|| {
+            let message = format!("non-hexadecimal number found in fromhex() arg at position {place}");
+            Interp::exc(ExcKind::ValueError, message)
+        })
+    };
+    let mut digits = text.iter().copied().enumerate();
+    let mut out = Vec::with_capacity(text.len() >> 1);
+    while let Some((place, high)) = digits.next() {
+        if bytes_space(high) {
+            continue;
+        }
+        let high = digit(place, high)?;
+        let Some((place, low)) = digits.next() else {
+            let message = "fromhex() arg must contain an even number of hexadecimal digits";
+            return Err(Interp::exc(ExcKind::ValueError, message));
+        };
+        out.push((high << 4) | digit(place, low)?);
+    }
+    Ok(out)
+}
+
 fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
     let ([p], bounds) = positional(args, 3, name)?;
     let range = search_range(bounds, || b.len())?;
@@ -792,7 +851,7 @@ fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
     if matches!(name, "startswith" | "endswith") {
         let candidates = match p {
             Value::Bytes(_) => std::slice::from_ref(p),
-            Value::Tuple(items) => items,
+            Value::Tuple(items) => &items.iter().map(super::bytearray::frozen).collect::<Vec<_>>(),
             _ => {
                 return Err(Interp::type_error(format!(
                     "{name} first arg must be bytes or a tuple of bytes, not {}",
@@ -873,6 +932,13 @@ fn byte_segments<'a>(b: &'a [u8], sep: &'a [u8]) -> impl Iterator<Item = &'a [u8
 }
 
 pub fn bytes_method(interp: &mut Interp, b: &Shared<u8>, name: &str, args: &[Value], kw: Kw) -> R<Value> {
+    let copied: Vec<_>;
+    let args = if name != "decode" && args.iter().any(|arg| super::bytearray::of(arg).is_some()) {
+        copied = args.iter().map(super::bytearray::frozen).collect();
+        &copied
+    } else {
+        args
+    };
     match name {
         "decode" => {
             let (encoding, errors) = encoding_args(args, kw, name)?;
@@ -898,8 +964,32 @@ pub fn bytes_method(interp: &mut Interp, b: &Shared<u8>, name: &str, args: &[Val
         "split" if matches!(args, [separator] if !matches!(separator, Value::None)) && kw.is_empty() => {
             bytes_segment(b, name, args)
         }
-        "strip" | "lstrip" | "rstrip" if args.is_empty() => {
-            let ws = |c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
+        "split" if matches!(args, [] | [Value::None]) && kw.is_empty() => {
+            let words = b.split(|&c| bytes_space(c)).filter(|word| !word.is_empty());
+            Ok(Value::list(words.map(|word| Value::Bytes(Shared::from(word))).collect()))
+        }
+        "partition" | "rpartition" | "removeprefix" | "removesuffix" => {
+            no_kw(&kw, name)?;
+            let ([part], _) = positional(args, 1, name)?;
+            bytes_parts(b, name, bytes_arg(part)?)
+        }
+        "isdigit" | "isalpha" | "isalnum" | "isspace" if args.is_empty() && kw.is_empty() => {
+            let test: fn(u8) -> bool = match name {
+                "isdigit" => |c| c.is_ascii_digit(),
+                "isalpha" => |c| c.is_ascii_alphabetic(),
+                "isalnum" => |c| c.is_ascii_alphanumeric(),
+                _ => bytes_space,
+            };
+            Ok(Value::Bool(!b.is_empty() && b.iter().all(|&c| test(c))))
+        }
+        "strip" | "lstrip" | "rstrip" => {
+            no_kw(&kw, name)?;
+            let set = match args {
+                [] | [Value::None] => None,
+                [set] => Some(bytes_arg(set)?),
+                _ => return unsupported("bytes.strip arguments"),
+            };
+            let ws = |c| set.map_or_else(|| bytes_space(c), |set| set.contains(&c));
             let mut bytes: &[u8] = b;
             if name != "rstrip" {
                 let start = bytes.iter().position(|&c| !ws(c)).unwrap_or(bytes.len());
@@ -919,13 +1009,13 @@ pub fn bytes_method(interp: &mut Interp, b: &Shared<u8>, name: &str, args: &[Val
                 if i > 0 {
                     out.extend_from_slice(b);
                 }
-                let Value::Bytes(item) = item else {
+                let Some(item) = super::bytearray::bytes_of(item) else {
                     return Err(Interp::type_error(format!(
                         "sequence item {i}: expected a bytes-like object, {} found",
                         item.type_name()
                     )));
                 };
-                out.extend_from_slice(item);
+                out.extend_from_slice(&item);
             }
             Ok(Value::Bytes(Shared::from(out)))
         }
