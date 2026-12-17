@@ -62,14 +62,14 @@ before the full runtime initializes. A fresh process printed a string in
 Files, imports and more complex expressions use the regular launcher.
 
 The language core (functions, closures, comprehensions, generator functions
-and expressions, exceptions, `with`, f-strings), classes (inheritance, `super()`,
+and expressions, exceptions, `with`, `match`, f-strings), classes (inheritance, `super()`,
 properties, static and class methods, operator and container protocols,
 context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
-and `typing`. `async`, generators that are sent values or closed, `sqlite3`,
+and `typing`. `async`, `complex`, `sqlite3`,
 NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
