@@ -84,6 +84,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
                         ExcKind::CalledProcessError
                             | ExcKind::TimeoutExpired
                             | ExcKind::JSONDecodeError
+                            | ExcKind::TomlDecodeError
                             | ExcKind::UnicodeDecodeError
                             | ExcKind::SystemExit
                     )

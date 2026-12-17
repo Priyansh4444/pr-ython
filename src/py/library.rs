@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub struct Frame {
     file: &'static str,
     function: &'static str,
+    /// The line before the statement, when the function has the statement more than once.
+    before: &'static str,
     /// The statement's lines, without indentation.
     statement: &'static str,
     shown: Shown,
@@ -89,7 +91,7 @@ const JSON: &str = "json/__init__.py";
 const DECODER: &str = "json/decoder.py";
 
 const fn path(function: &'static str, statement: &'static str, shown: Shown) -> Frame {
-    Frame { file: PATHLIB, function, statement, shown }
+    Frame { file: PATHLIB, function, before: "", statement, shown }
 }
 
 const IO_OPEN: Frame =
@@ -153,12 +155,14 @@ pub fn path_call(name: &str) -> Frames {
 const RUN: Frame = Frame {
     file: SUBPROCESS,
     function: "run",
+    before: "",
     statement: "with Popen(*popenargs, **kwargs) as process:",
     shown: Shown::Call("Popen("),
 };
 const POPEN: Frame = Frame {
     file: SUBPROCESS,
     function: "__init__",
+    before: "",
     statement: "self._execute_child(args, executable, preexec_fn, close_fds,
 pass_fds, cwd, env,
 startupinfo, creationflags, shell,
@@ -183,6 +187,7 @@ start_new_session, process_group)",
 const EXECUTE: Frame = Frame {
     file: SUBPROCESS,
     function: "_execute_child",
+    before: "",
     statement: "raise child_exception_type(errno_num, err_msg, err_filename)",
     shown: Shown::Statement,
 };
@@ -190,6 +195,7 @@ const EXECUTE: Frame = Frame {
 const CHECK_OUTPUT: Frame = Frame {
     file: SUBPROCESS,
     function: "check_output",
+    before: "",
     statement: "return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
 **kwargs).stdout",
     shown: Shown::Lines(
@@ -202,6 +208,7 @@ const CHECK_OUTPUT: Frame = Frame {
 const CHECK_CALL: Frame = Frame {
     file: SUBPROCESS,
     function: "check_call",
+    before: "",
     statement: "retcode = call(*popenargs, **kwargs)",
     shown: Shown::Statement,
 };
@@ -211,6 +218,7 @@ pub fn spawn(function: &str) -> Frames {
     const CALL: Frame = Frame {
         file: SUBPROCESS,
         function: "call",
+        before: "",
         statement: "with Popen(*popenargs, **kwargs) as p:",
         shown: Shown::Call("Popen("),
     };
@@ -228,6 +236,7 @@ pub fn failed(function: &str) -> Frames {
     const RAISE: Frame = Frame {
         file: SUBPROCESS,
         function: "run",
+        before: "",
         statement: "raise CalledProcessError(retcode, process.args,
 output=stdout, stderr=stderr)",
         shown: Shown::Lines(
@@ -238,6 +247,7 @@ output=stdout, stderr=stderr)",
     const RAISE_CALL: Frame = Frame {
         file: SUBPROCESS,
         function: "check_call",
+        before: "",
         statement: "raise CalledProcessError(retcode, cmd)",
         shown: Shown::Statement,
     };
@@ -252,12 +262,14 @@ output=stdout, stderr=stderr)",
 const LOADS: Frame = Frame {
     file: JSON,
     function: "loads",
+    before: "",
     statement: "return _default_decoder.decode(s)",
     shown: Shown::Call("_default_decoder.decode("),
 };
 const DECODE: Frame = Frame {
     file: DECODER,
     function: "decode",
+    before: "",
     statement: "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
     shown: Shown::Call("self.raw_decode("),
 };
@@ -267,6 +279,7 @@ pub fn json_decode(message: &str, from_file: bool) -> Trace {
     const LOAD: Frame = Frame {
         file: JSON,
         function: "load",
+        before: "",
         statement: "return loads(fp.read(),
 cls=cls, object_hook=object_hook,
 parse_float=parse_float, parse_int=parse_int,
@@ -283,18 +296,21 @@ array_hook=array_hook, **kw)",
     const EXTRA: Frame = Frame {
         file: DECODER,
         function: "decode",
+        before: "",
         statement: "raise JSONDecodeError(\"Extra data\", s, end)",
         shown: Shown::Statement,
     };
     const VALUE: Frame = Frame {
         file: DECODER,
         function: "raw_decode",
+        before: "",
         statement: "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
         shown: Shown::Statement,
     };
     const SCAN: Frame = Frame {
         file: DECODER,
         function: "raw_decode",
+        before: "",
         statement: "obj, end = self.scan_once(s, idx)",
         shown: Shown::Call("self.scan_once("),
     };
@@ -328,9 +344,38 @@ fn closing_parenthesis(text: &str) -> Option<usize> {
 }
 
 impl Frame {
-    /// The name of the function this frame is for.
-    pub const fn function(&self) -> &'static str {
-        self.function
+    /// A frame whose whole statement failed, which is shown without marks.
+    pub const fn statement(file: &'static str, function: &'static str, statement: &'static str) -> Self {
+        Self { file, function, before: "", statement, shown: Shown::Statement }
+    }
+
+    /// A frame with marks under the call that starts with `call`.
+    pub const fn call(file: &'static str, function: &'static str, statement: &'static str, call: &'static str) -> Self {
+        Self { file, function, before: "", statement, shown: Shown::Call(call) }
+    }
+
+    /// The frame of the copy of its statement that follows the line `before`.
+    pub const fn after(self, before: &'static str) -> Self {
+        Self { before, ..self }
+    }
+
+    /// A frame that is shown as `lines`.
+    pub const fn lines(
+        file: &'static str,
+        function: &'static str,
+        statement: &'static str,
+        lines: &'static str,
+    ) -> Self {
+        Self { file, function, before: "", statement, shown: Shown::Lines(lines) }
+    }
+
+    /// The name by which the function of this frame is called.
+    pub fn called(&self) -> &'static str {
+        match (self.function, self.file) {
+            ("__init__", "zipfile/__init__.py") => "ZipFile",
+            ("__init__", "gzip.py") => "GzipFile",
+            _ => self.function,
+        }
     }
 
     /// The line where the only copy of this statement in this function starts.
@@ -339,11 +384,14 @@ impl Frame {
         let statement = Vec::from_iter(self.statement.lines());
         let mut found = None;
         let mut inside = false;
+        let mut before = "";
         for (index, window) in lines.windows(statement.len()).enumerate() {
             if let Some(definition) = window.first().and_then(|line| line.strip_prefix("def ")) {
                 inside = definition.strip_prefix(self.function).is_some_and(|rest| rest.starts_with('('));
             }
-            if inside && window == statement {
+            let preceded = self.before.is_empty() || self.before == before;
+            before = window.first().copied().unwrap_or_default();
+            if inside && preceded && window == statement {
                 if found.is_some() {
                     return None;
                 }
@@ -356,14 +404,15 @@ impl Frame {
     fn write(&self, library: &Path, out: &mut String) -> Option<()> {
         let file = library.join(self.file);
         let line = self.locate(&std::fs::read_to_string(&file).ok()?)?;
+        let statement = self.statement;
         writeln!(out, "  File \"{}\", line {line}, in {}", file.to_str()?, self.function).ok()?;
         match self.shown {
-            Shown::Statement => writeln!(out, "    {}", self.statement).ok()?,
+            Shown::Statement => writeln!(out, "    {statement}").ok()?,
             Shown::Call(call) => {
-                let (before, rest) = self.statement.split_once(call)?;
+                let (before, rest) = statement.split_once(call)?;
                 let function = call.len().saturating_sub(1);
                 let arguments = closing_parenthesis(rest)?.saturating_add(2);
-                writeln!(out, "    {}", self.statement).ok()?;
+                writeln!(out, "    {statement}").ok()?;
                 writeln!(out, "    {:1$}{2:~<3$}{2:^<4$}", "", before.len(), "", function, arguments).ok()?;
             }
             Shown::Lines(lines) => {

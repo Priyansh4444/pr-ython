@@ -186,6 +186,10 @@ impl Interp {
                     }
                     return unsupported(format!("{name}.{member} is not provided natively"));
                 }
+                // It has no `parse` unless another import loaded that.
+                if name == "urllib" && import.member.is_none() {
+                    return unsupported("module urllib is not provided natively");
+                }
             } else if self.imports.named(name).is_none() {
                 match self.find(name)? {
                     Some(file) => {

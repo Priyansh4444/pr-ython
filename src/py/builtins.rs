@@ -1773,10 +1773,7 @@ pub fn decode_bytes(b: &[u8], encoding: Option<Value>, errors: Option<Value>, fu
         "utf-8" | "utf8" => match std::str::from_utf8(b) {
             Ok(s) => Ok(Value::str(s)),
             Err(_) if errors == "replace" => Ok(Value::string(String::from_utf8_lossy(b).into_owned())),
-            Err(_) if errors == "ignore" => {
-                let lossy = String::from_utf8_lossy(b);
-                Ok(Value::string(lossy.replace('\u{FFFD}', "")))
-            }
+            Err(_) if errors == "ignore" => Ok(Value::string(b.utf8_chunks().map(|chunk| chunk.valid()).collect())),
             Err(e) => {
                 if errors != "strict" {
                     return unsupported("decode error handler");
@@ -1979,11 +1976,17 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
 
 /// Attributes that are no methods, whichever object has them.
 const DATA_ATTRS: &[&str] = &[
+    "CRC",
     "anchor",
     "args",
     "closed",
     "cmd",
     "colno",
+    "comment",
+    "compress_size",
+    "compress_type",
+    "create_system",
+    "date_time",
     "day",
     "days",
     "default_factory",
@@ -1992,11 +1995,16 @@ const DATA_ATTRS: &[&str] = &[
     "encoding",
     "endpos",
     "errno",
+    "external_attr",
+    "extra",
     "fieldnames",
+    "file_size",
     "filename",
     "filename2",
+    "flag_bits",
     "flags",
     "fold",
+    "header_offset",
     "hour",
     "line_num",
     "lineno",
@@ -2010,6 +2018,7 @@ const DATA_ATTRS: &[&str] = &[
     "month",
     "msg",
     "name",
+    "orig_filename",
     "output",
     "parent",
     "parents",

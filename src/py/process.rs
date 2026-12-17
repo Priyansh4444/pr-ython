@@ -47,7 +47,7 @@ fn target(v: Option<Value>, allow_merge: bool) -> R<Target> {
         Some(Value::Int(DEVNULL)) => Target::Null,
         Some(Value::Int(STDOUT)) if allow_merge => Target::Merge,
         Some(Value::Obj(o)) => match &*o {
-            Obj::File(f) => {
+            Obj::File(f) if f.borrow().kind == super::objects::FileKind::Disk => {
                 let mut f = f.borrow_mut();
                 let path = f.path.clone();
                 let Some(writer) = f.writer.as_mut() else {

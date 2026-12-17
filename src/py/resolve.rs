@@ -101,7 +101,7 @@ impl<'a> Modules<'a> {
             Expr::Name(name) if !self.rebound.contains(&name.id) => self.imported.get(&*name.id).cloned(),
             Expr::Attr(parent, attr) => {
                 let module = self.module(parent)?;
-                (&*module == "os" && &*attr.id == "path").then(|| "os.path".into())
+                super::modules::submodule(&module, &attr.id).map(Text::from)
             }
             _ => None,
         }
@@ -670,8 +670,8 @@ impl<'a> Resolver<'a> {
             }
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
-                    let path = (&**module == "os" && &**attr == "path").then_some("os.path");
-                    self.import(module, Some(attr.clone()), bound, path)?;
+                    let bound_to = super::modules::submodule(module, attr);
+                    self.import(module, Some(attr.clone()), bound, bound_to)?;
                 }
             }
             StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),

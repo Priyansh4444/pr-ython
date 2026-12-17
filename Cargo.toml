@@ -28,6 +28,8 @@ regex-automata = { version = "0.4.18", default-features = false, features = ["st
 md-5 = "0.10.6"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+crc32fast = "1.5"
 # isle-split-match generates Cranelift's largest function, the rewrite rules, in pieces. LLVM
 # spends a sixth less work on this crate, and compiled programs run the same instructions. Of the
 # default features, `timing` is left out: it reads the clock around every pass.

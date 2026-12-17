@@ -417,6 +417,22 @@ pub fn construct(kind: TypeKind, args: Vec<Value>, kw: Kw) -> R<Value> {
     }
 }
 
+/// A date that was read from text.
+pub fn date_at(date: [i64; 3]) -> R<Value> {
+    new_date(date)
+}
+
+/// A date with a time, and how many minutes it is ahead of UTC.
+pub fn moment_at(
+    [year, month, day]: [i64; 3],
+    [hour, minute, second, micro]: [i64; 4],
+    ahead: Option<i64>,
+) -> R<Value> {
+    let micros = combine([year, month, day, hour, minute, second, micro])?;
+    let zone = ahead.map(|minutes| zone(i128::from(minutes).saturating_mul(60_000_000), None)).transpose()?;
+    Ok(wrap(Time::Moment(Moment { micros, zone, fold: false })))
+}
+
 fn new_date([year, month, day]: [i64; 3]) -> R<Value> {
     check_date(year, month, day)?;
     Ok(wrap(Time::Date(days_from(year, month, day))))
