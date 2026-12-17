@@ -176,13 +176,23 @@ class Gen:
         if source.startswith(("list", "[")) and self.r.random() < 0.3:
             self.emit(f"Z[{self.r.choice([0, 3, size // 2, size - 1])}] = {self.pick('2.5', '7', 'True', '2**70', 'None')}")
         conditions = "".join(f" if {self.condition()}" for _ in range(self.r.choice([0, 0, 1, 1, 2])))
-        body = f"{self.item()} for v in Z{conditions}"
+        item, kept = self.item(), self.r.random() < 0.15
+        if kept:
+            item = self.pick(f"(w := {item})", "(w := (w or 0) + v % 7)", "(w, w := v)[0]" if conditions else "(w := v)")
+            conditions += self.pick("", "", " if (w := v) != 3", " if w != v or v")
+        body = f"{item} for v in Z{conditions}"
         which = self.pick("[]", "[]", "sum", "sum", "min", "max", "any", "all")
         body = f"[{body}]" if which == "[]" else f"{which}({body})"
         if self.r.random() < 0.6:
             self.emit(f"def {name}(Z, a, b, k, x, y, L):")
-            self.emit(f"    return {body}")
+            if kept:
+                self.emit("    w = None")
+                self.emit(f"    q = {body}")
+                self.emit("    print(w)")
+            self.emit(f"    return {'q' if kept else body}")
             body = f"{name}(Z, a, b, k, x, y, L)"
+        elif kept:
+            self.emit("w = None")
         self.emit("for step in range(2):")
         self.emit("    try:")
         self.emit(f"        q = {body}")

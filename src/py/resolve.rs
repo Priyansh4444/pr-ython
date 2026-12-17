@@ -270,32 +270,43 @@ fn target_bindings(target: &Expr, out: &mut HashSet<Text>) {
     }
 }
 
-/// Walrus targets bind in the enclosing function scope.
+/// Walrus targets bind in the enclosing function scope, also those inside of comprehensions.
 fn walrus_bindings(expr: &Expr, out: &mut HashSet<Text>) -> Result<(), String> {
     match expr {
         Expr::Walrus(name, _) => {
             out.insert(name.id.clone());
         }
         Expr::Comp(comp) => {
-            let reject = &mut reject_walrus;
-            for part in std::iter::once(&comp.elt).chain(comp.value.iter()) {
-                reject(part)?;
+            let (mut bound, mut targets) = (HashSet::default(), HashSet::default());
+            let ifs = comp.fors.iter().flat_map(|clause| &clause.ifs);
+            ifs.chain([&comp.elt]).chain(&comp.value).try_for_each(|part| walrus_bindings(part, &mut bound))?;
+            for clause in &comp.fors {
+                reject_walrus(&clause.iter)?;
+                target_bindings(&clause.target, &mut targets);
             }
-            for (index, clause) in comp.fors.iter().enumerate() {
-                if index != 0 {
-                    reject(&clause.iter)?;
-                }
-                clause.ifs.iter().try_for_each(&mut *reject)?;
+            if !targets.is_disjoint(&bound) {
+                return Err("assignment expression cannot rebind comprehension iteration variable".into());
             }
+            out.extend(bound);
+            return Ok(());
         }
         _ => {}
     }
     visit_children(expr, &mut |child| walrus_bindings(child, out))
 }
 
+/// An iterable of a comprehension may hold no walrus, not even in a function inside of it.
 fn reject_walrus(expr: &Expr) -> Result<(), String> {
-    if matches!(expr, Expr::Walrus(..)) {
-        return Err("assignment expressions inside comprehensions are unsupported".into());
+    match expr {
+        Expr::Walrus(..) => return Err("assignment expression in a comprehension iterable expression".into()),
+        Expr::Lambda(def) => {
+            def.body.iter().try_for_each(|stmt| visit_statement(stmt, &mut reject_walrus))?;
+        }
+        Expr::Comp(comp) => {
+            let clauses = comp.fors.iter().flat_map(|clause| clause.ifs.iter().chain([&clause.iter]));
+            clauses.chain([&comp.elt]).chain(&comp.value).try_for_each(reject_walrus)?;
+        }
+        _ => {}
     }
     visit_children(expr, &mut reject_walrus)
 }
@@ -747,6 +758,11 @@ impl<'a> Resolver<'a> {
             }
             Expr::Walrus(name, value) => {
                 self.expr(value)?;
+                let outer = self.scopes.iter().rposition(|scope| scope.kind != ScopeKind::Comprehension);
+                let outer = outer.and_then(|at| self.scopes.get(at..)).unwrap_or_default();
+                if outer.len() > 1 && outer.first().is_some_and(|scope| scope.kind == ScopeKind::Class) {
+                    return Err("assignment expression within a comprehension in a class body".into());
+                }
                 return self.bind_name(name);
             }
             Expr::Lambda(def) => return self.function(def),
