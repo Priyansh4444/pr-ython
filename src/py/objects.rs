@@ -52,6 +52,8 @@ pub enum Obj {
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
     CatchWarnings(Box<super::warnings::Catch>),
+    /// What `contextlib` makes.
+    Context(Box<super::contextlib::Manager>),
     /// `warnings.WarningMessage`
     Caught(Box<super::warnings::Caught>),
     Deque(RefCell<super::deque::Deque>),
@@ -225,6 +227,7 @@ impl Obj {
             Self::Random(_) => "Random",
             Self::TempDir(_) => "TemporaryDirectory",
             Self::CatchWarnings(_) => "catch_warnings",
+            Self::Context(manager) => manager.type_name(),
             Self::Caught(_) => "WarningMessage",
             Self::Deque(_) => "collections.deque",
             Self::ByteArray(_) => "bytearray",
@@ -246,7 +249,7 @@ impl Obj {
     }
 
     pub const fn hashable(&self) -> bool {
-        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_))
+        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_) | Self::Context(_))
     }
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {

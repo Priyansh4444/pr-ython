@@ -451,6 +451,9 @@ impl Interp {
             text.push_str(source);
             text.push('\n');
         }
+        if let Some(target) = self.streams.1.clone() {
+            return super::builtins::write_to(self, Some(&target), &text);
+        }
         self.write_stderr(&text);
         Ok(())
     }

@@ -781,6 +781,8 @@ pub struct Interp {
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
     pub file: String,
     pub warnings: super::warnings::State,
+    /// What `sys.stdout` and `sys.stderr` are while they are redirected.
+    pub streams: (Option<Value>, Option<Value>),
     pub stdin_consumed: bool,
     pub stdin_buffer: Option<(String, usize)>,
     /// Run subprocesses, writes and stdin reads natively in automatic mode.
@@ -829,6 +831,7 @@ impl Interp {
             imports: super::imports::Imports::default(),
             file: String::new(),
             warnings: super::warnings::State::default(),
+            streams: (None, None),
             stdin_consumed: false,
             stdin_buffer: None,
             native: None,
@@ -2072,7 +2075,7 @@ impl Interp {
         Ok(None)
     }
 
-    fn exception_matches(exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
+    pub(super) fn exception_matches(exc: &Rc<ExcObj>, kind: &Value) -> R<bool> {
         match kind {
             Value::ExcType(k) => Ok(exc.kind.is_subclass(*k)),
             Value::Class(c) if c.exc_base.is_some() => Ok(super::classes::exception_class_matches(exc, c)),
@@ -2106,6 +2109,7 @@ impl Interp {
             Value::Obj(obj) if matches!(&**obj, Obj::File(_) | Obj::Stream(_) | Obj::Archive(_)) => Ok(manager.clone()),
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
             Value::Obj(obj) if let Obj::CatchWarnings(catch) = &**obj => self.catch_warnings(catch),
+            Value::Obj(obj) if let Obj::Context(context) = &**obj => self.enter_context(context),
             Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(manager, "__enter__")
@@ -2138,6 +2142,7 @@ impl Interp {
                     self.restore_warnings(catch);
                     result
                 }
+                Obj::Context(context) => self.leave_context(context, result, line),
                 _ => Self::leave_file(manager, result),
             };
         }
@@ -5346,6 +5351,7 @@ fn address_repr(value: &Value) -> bool {
                     | Obj::DictReader(_)
                     | Obj::DictWriter(_)
                     | Obj::Random(_)
+                    | Obj::Context(_)
             )
         }
         _ => false,
@@ -5365,7 +5371,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
             | Obj::Hash(_)
             | Obj::Partial(..)
             | Obj::ItemGetter(_)
-            | Obj::AttrGetter(_) => true,
+            | Obj::AttrGetter(_)
+            | Obj::Context(_) => true,
             object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),

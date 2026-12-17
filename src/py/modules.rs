@@ -65,8 +65,8 @@ stdlib! { interp;
         // `sys.path`, where its library entries cannot be seen.
         "path for imports" => interp.search_path()?,
         "stdin" => stream(0),
-        "stdout" => stream(1),
-        "stderr" => stream(2),
+        "stdout" => interp.sys_stream(1),
+        "stderr" => interp.sys_stream(2),
         "platform" => Value::str(if cfg!(target_os = "macos") { "darwin" } else { "linux" }),
         "byteorder" => Value::str("little"),
         "executable" => interp.executable()?,
@@ -205,6 +205,7 @@ stdlib! { interp;
         ),
     },
     "warnings" => [warn, simplefilter, filterwarnings, resetwarnings, catch_warnings],
+    "contextlib" => [contextmanager, suppress, closing, nullcontext, redirect_stdout, redirect_stderr, chdir],
     "enum" => [auto, unique] {
         "Enum" => Value::Class(super::enums::base("Enum")),
         "ReprEnum" => Value::Class(super::enums::base("ReprEnum")),
@@ -509,6 +510,7 @@ fn module_function(
         "namedtuple" => super::named::function(interp, func, args, kw),
         "enum" => super::enums::function(interp, func, &args, &kw),
         "warnings" => super::warnings::function(interp, func, &args, kw),
+        "contextlib" => super::contextlib::function(func, args, kw),
         "typing" => unsupported(format!("calling typing.{func}")),
         "types" => {
             if !args.is_empty() {
@@ -713,6 +715,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::ByteArray(bytes) => super::bytearray::method(interp, bytes, name, &args, kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
+        Obj::Context(manager) => unsupported(format!("method {name} of {}", manager.type_name())),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
 }

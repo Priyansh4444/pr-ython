@@ -26,6 +26,7 @@ mod builtins;
 mod bytearray;
 mod classes;
 mod colorize;
+mod contextlib;
 mod counter;
 mod csv;
 mod datetime;

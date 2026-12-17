@@ -305,6 +305,7 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
                 return interp.call_one(get.clone(), receiver.clone());
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
+            (Obj::Context(manager), Some((_, receiver))) if manager.is_function() => attr.bound_to(receiver),
             (Obj::Field(_), None) => return unsupported("the descriptor of a field"),
             (Obj::EnumField(name), Some((_, Value::Instance(inst)))) => {
                 inst.dict.borrow().get(name).cloned().ok_or_else(|| Ex::Unsupported(format!("attribute {name}")))?

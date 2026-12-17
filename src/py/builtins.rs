@@ -447,6 +447,7 @@ pub fn callable(value: &Value) -> bool {
             true
         }
         Value::Instance(_) => super::classes::has_special(value, "__call__"),
+        Value::Obj(obj) if let Obj::Context(manager) = &**obj => manager.is_function() || manager.is_decorator(),
         Value::Obj(obj) => matches!(
             &**obj,
             Obj::Partial(..)
@@ -719,8 +720,11 @@ fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Va
     interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| interp.stop_iteration())
 }
 
-fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
+pub fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
     match file {
+        None | Some(Value::None) if let Some(target) = interp.streams.0.clone() => {
+            write_to(interp, Some(&target), text)
+        }
         None | Some(Value::None) => interp.write_stdout(text),
         Some(Value::Obj(obj)) => match &**obj {
             Obj::Stream(1) => interp.write_stdout(text),
@@ -1919,6 +1923,7 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
         }
         Obj::StaticMethod(f) => interp.call(f.clone(), args, kw),
         Obj::Cached(f, cache, maxsize) => super::classes::cached_call(interp, f, cache, *maxsize, args, kw),
+        Obj::Context(manager) => super::contextlib::call(interp, manager, args, kw),
         Obj::DataclassDecorator(init, repr, eq, order) => {
             no_kw(&kw, "dataclass")?;
             match args.into_iter().next() {
@@ -2005,6 +2010,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                     };
                 }
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
+                Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);
