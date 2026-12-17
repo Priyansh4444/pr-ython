@@ -780,8 +780,7 @@ impl Dict {
                 if matches!(self.kind, DictKind::Counter) {
                     out.push_str("Counter(");
                     // Counter displays most_common() order, sorted stably by descending count.
-                    sorted.extend(self.map.iter());
-                    sorted.sort_by(|a, b| counter_cmp(b.1, a.1));
+                    sorted = by_count(&self.map).unwrap_or_else(|| self.map.iter().collect());
                 } else {
                     out.push_str("OrderedDict(");
                 }
@@ -813,10 +812,42 @@ impl Dict {
     }
 }
 
-fn counter_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+/// The entries of a counter by descending count, as `most_common` has them, if the counts are
+/// numbers, strings or tuples that compare.
+pub(super) fn by_count(map: &Map) -> Option<Vec<(&Key, &Value)>> {
+    let mut entries: Vec<_> = map.iter().collect();
+    let mut comparable = true;
+    entries.sort_by(|(_, a), (_, b)| {
+        let order = plain_order(b, a);
+        comparable &= order.is_some();
+        order.unwrap_or(std::cmp::Ordering::Equal)
+    });
+    comparable.then_some(entries)
+}
+
+/// How numbers, strings and tuples of those compare, if they do.
+fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        _ => std::cmp::Ordering::Equal,
+        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Tuple(a), Value::Tuple(b)) => {
+            let differ = a.iter().zip(b.iter()).find(|(a, b)| !same_or_eq(a, b));
+            differ.map_or_else(|| Some(a.len().cmp(&b.len())), |(a, b)| plain_order(a, b))
+        }
+        _ => number_order(a, b),
+    }
+}
+
+/// How two numbers compare, if they do.
+fn number_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Bool(a), _) => number_order(&Value::Int(i64::from(*a)), b),
+        (_, Value::Bool(b)) => number_order(a, &Value::Int(i64::from(*b))),
+        (Value::Int(a), _) => super::bigint::compare(&num_bigint::BigInt::from(*a), b),
+        (Value::BigInt(a), _) => super::bigint::compare(a, b),
+        (Value::Float(_), _) => number_order(b, a).map(std::cmp::Ordering::reverse),
+        _ => None,
     }
 }
 
@@ -1131,6 +1162,20 @@ pub(super) struct TupleKey<'a>(pub &'a [Value]);
 impl Equivalent<Key> for TupleKey<'_> {
     fn equivalent(&self, key: &Key) -> bool {
         matches!(&key.0, Value::Tuple(items) if seq_eq(self.0, items))
+    }
+}
+
+/// An integer as a key.
+pub(super) struct IntKey(pub i64);
+
+impl Equivalent<Key> for IntKey {
+    #[inline]
+    fn equivalent(&self, key: &Key) -> bool {
+        match &key.0 {
+            Value::Int(other) => self.0 == *other,
+            Value::Str(_) => false,
+            other => same_or_eq(&Value::Int(self.0), other),
+        }
     }
 }
 

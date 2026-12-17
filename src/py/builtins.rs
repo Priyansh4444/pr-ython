@@ -2517,24 +2517,16 @@ fn counter_method(
         }
         "most_common" => {
             arity(args, 0, 1, name)?;
-            let mut entries = Vec::with_capacity(dict.borrow().map.len());
-            for (key, value) in &dict.borrow().map {
-                let Value::Int(count) = value else {
-                    return unsupported("most_common with non-integer counts");
-                };
-                entries.push((*count, key.0.clone()));
-            }
-            entries.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+            let dict = dict.borrow();
+            let Some(entries) = super::value::by_count(&dict.map) else {
+                return unsupported("most_common with counts that are no numbers");
+            };
             let limit = match args.first() {
                 Some(Value::None) | None => entries.len(),
                 Some(value) => usize::try_from(expect_int(value, "n")?.max(0)).map_err(|_| integer_overflow())?,
             };
             Ok(Value::list(
-                entries
-                    .into_iter()
-                    .take(limit)
-                    .map(|(count, key)| Value::tuple(vec![key, Value::Int(count)]))
-                    .collect(),
+                entries.into_iter().take(limit).map(|(key, count)| Value::pair(key.0.clone(), count.clone())).collect(),
             ))
         }
         "total" => {

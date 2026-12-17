@@ -4,6 +4,7 @@ use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, 
 use super::super::objects::ViewKind;
 use super::super::shared;
 use super::super::value::Value;
+use super::analyze::stores::{Act, act};
 use super::analyze::{
     Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Scope, Seq, Session,
     Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view, enumerate_start,
@@ -18,6 +19,8 @@ use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+mod stores;
 
 pub const fn clif(ty: Ty) -> Type {
     if matches!(ty, Ty::Float) { types::F64 } else { types::I64 }
@@ -424,7 +427,10 @@ impl Emitter<'_, '_, '_> {
             StmtKind::For(_, _, body, orelse) => self.pure(body) && self.pure(orelse),
             StmtKind::Assign(targets, value) => match targets.as_slice() {
                 [Expr::Tuple(_)] => matches!(value, Expr::Tuple(_)),
-                targets => targets.iter().all(|target| matches!(target, Expr::Name(_))),
+                targets => {
+                    targets.iter().all(|target| matches!(target, Expr::Name(_)))
+                        && !matches!(act(value), Some((_, Act::Pop)))
+                }
             },
             StmtKind::AugAssign(target, ..) => matches!(target, Expr::Name(_)),
             StmtKind::Expr(value) => matches!(value, Expr::Const(_)),
@@ -784,7 +790,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn list(&self, target: &Expr) -> Res<(Ty, usize)> {
         match self.slot_of(target)? {
             (Seq::List(ty), slot) => Ok((ty, slot)),
-            (Seq::Str | Seq::Dict(..), _) => Err(Reject),
+            _ => Err(Reject),
         }
     }
 
@@ -928,6 +934,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// `x in container` or `x is None`, where `x` is a string of at most one character.
     fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Cv> {
+        if let Some(found) = self.contained(x, op, other) {
+            return found;
+        }
         let x = self.expr(x)?;
         let found = if matches!(op, CmpOp::Is | CmpOp::IsNot) {
             let (code, none) = if x.ty == Ty::Maybe { (x.v, NONE) } else { (self.int(0), 1) };
@@ -1057,6 +1066,31 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn run(&mut self, s: &Stmt) -> Res<()> {
+        if self.clean || !self.risky(s) {
+            return self.native(s);
+        }
+        self.secure(
+            |this| this.native(s),
+            |this, ()| {
+                if let StmtKind::Return(Some(value)) = &s.kind {
+                    this.callout_return(value)
+                } else {
+                    this.callout_stmt(s)
+                }
+            },
+        )
+    }
+
+    /// Returns what the interpreter makes of `value`.
+    fn callout_return(&mut self, value: &Expr) -> Res<()> {
+        super::expose(value);
+        self.callout(addr(value), RETURNED)?;
+        let tag = self.int(RETURNED);
+        self.builder.ins().store(MemFlagsData::trusted(), tag, self.ctx, field::RET_TAG);
+        self.return_from_loop()
+    }
+
+    fn native(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(Expr::Name(name), op, value) if !self.scope.callouts.contains(&addr(s)) => {
@@ -1101,13 +1135,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let none = self.constant(&Value::None)?;
                 self.ret(none)
             }
-            StmtKind::Return(Some(value)) if self.scope.callouts.contains(&addr(s)) => {
-                super::expose(value);
-                self.callout(addr(value), RETURNED)?;
-                let tag = self.int(RETURNED);
-                self.builder.ins().store(MemFlagsData::trusted(), tag, self.ctx, field::RET_TAG);
-                self.return_from_loop()
-            }
+            StmtKind::Return(Some(value)) if self.scope.callouts.contains(&addr(s)) => self.callout_return(value),
             StmtKind::Assert(..) if self.sh.world.interp.optimize => Ok(()),
             StmtKind::Assert(cond, ..) if !self.scope.callouts.contains(&addr(s)) => {
                 let c = self.cond(cond)?;
@@ -1127,9 +1155,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let v = self.expr(value)?;
                 self.ret(v)
             }
-            StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) | StmtKind::Assert(..) => {
-                self.callout_stmt(s)
-            }
+            StmtKind::Expr(call @ Expr::Call(..)) if !self.scope.callouts.contains(&addr(s)) => self.act(call),
+            StmtKind::Del(targets) if !self.scope.callouts.contains(&addr(s)) => match targets.as_slice() {
+                [Expr::Sub(dict, key)] => self.table_del(dict, key),
+                _ => Err(Reject),
+            },
+            StmtKind::Expr(_)
+            | StmtKind::AugAssign(..)
+            | StmtKind::Raise(..)
+            | StmtKind::Assert(..)
+            | StmtKind::Del(_) => self.callout_stmt(s),
             _ => Err(Reject),
         }
     }
@@ -1148,6 +1183,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.scope.callouts.contains(&addr(s)) {
             return self.callout_stmt(s);
         }
+        if let [Expr::Sub(dict, key)] = targets
+            && self.is_table(dict)
+        {
+            return self.table_set(dict, key, value);
+        }
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
             let v = self.expr(value)?;
             return targets.iter().try_for_each(|target| match target {
@@ -1162,7 +1202,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
             return self.callout_stmt(s);
         }
-        let v = self.expr(value)?;
+        let v = if let Some(popped) = self.popped(value) { popped? } else { self.expr(value)? };
         targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, v) } else { Err(Reject) })
     }
 
@@ -1170,6 +1210,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn aug_element(&mut self, s: &Stmt, (seq, at): (&Expr, &Expr), op: BinOp, value: &Expr) -> Res<()> {
         if self.scope.callouts.contains(&addr(s)) {
             return self.callout_stmt(s);
+        }
+        if self.is_table(seq) {
+            return self.aug_table((seq, at), op, value);
         }
         let (ty, slot) = self.list(seq)?;
         let i = self.index(at)?;
@@ -1343,12 +1386,29 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// A branch condition (`i8`).
     fn test(&mut self, cond: &Expr) -> Res<Cv> {
-        if self.scope.tests.contains(&addr(cond)) {
+        let callout = |this: &mut Self| {
             super::expose(cond);
-            let r = self.callout(addr(cond), 1)?;
-            return Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0));
+            let r = this.callout(addr(cond), 1)?;
+            Ok(this.builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0))
+        };
+        if self.scope.tests.contains(&addr(cond)) {
+            return callout(self);
         }
-        self.cond(cond)
+        if self.clean || !self.probes(cond) {
+            return self.cond(cond);
+        }
+        let result = self.builder.declare_var(types::I8);
+        let native = |this: &mut Self| {
+            let c = this.cond(cond)?;
+            this.builder.def_var(result, c);
+            Ok(())
+        };
+        self.secure(native, |this, ()| {
+            let c = callout(this)?;
+            this.builder.def_var(result, c);
+            Ok(())
+        })?;
+        Ok(self.builder.use_var(result))
     }
 
     // ---------------------------------------------------------------- expressions
@@ -1366,6 +1426,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn cond(&mut self, e: &Expr) -> Res<Cv> {
         match e {
+            Expr::Name(_) if let Ok((seq, slot)) = self.slot_of(e) => {
+                let size = self.size(seq, slot)?;
+                Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, size, 0))
+            }
             Expr::Compare(first, rest) => self.compare(first, rest),
             Expr::Unary(UnaryOp::Not, a) => {
                 let c = self.cond(a)?;
@@ -1520,10 +1584,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.builder.switch_to_block(done);
                 Ok(V { v: self.builder.use_var(result), ty })
             }
-            Expr::Call(callee, args, _) => self.call(callee, args),
+            Expr::Call(callee, args, _) => self.table_get(expr).unwrap_or_else(|| self.call(callee, args)),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
                 _ if matches!(self.slot_of(target), Ok((Seq::Str, _))) => self.char_at(target, at),
+                _ if self.is_table(target) => self.table_item(target, at),
                 _ => self.list_get(target, at),
             },
             _ => Err(Reject),
@@ -1848,9 +1913,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn length(&mut self, of: &Expr) -> Res<V> {
-        let v = if let Ok((_, slot)) = self.slot_of(of) {
-            self.present(slot)?;
-            self.cell(slot, |c| c.len)?
+        let v = if let Ok((seq, slot)) = self.slot_of(of) {
+            self.size(seq, slot)?
         } else {
             let x = self.expr(of)?;
             if x.ty != Ty::Char {
@@ -2156,6 +2220,7 @@ impl Emitter<'_, '_, '_> {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
+                    Seq::Items | Seq::Table(_) | Seq::Set => Err(Reject),
                 };
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),

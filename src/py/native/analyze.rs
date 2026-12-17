@@ -14,6 +14,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+pub mod stores;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Int,
@@ -118,6 +120,11 @@ pub enum Seq {
     Str,
     /// A dict with such keys and values, for loops over it.
     Dict(Elem, Elem),
+    /// A list that only gets longer, with any elements.
+    Items,
+    /// A dict that is used by key, and the type of the values if they are read.
+    Table(Option<Ty>),
+    Set,
 }
 
 impl Seq {
@@ -127,6 +134,8 @@ impl Seq {
             (Value::List(items), Self::List(ty)) => list_fits(items, ty),
             (Value::Str(s), Self::Str) => s.is_ascii(),
             (Value::Dict(_), Self::Dict(..)) => Self::of(value) == Some(self),
+            (Value::List(_), Self::Items) | (Value::Set(_), Self::Set) => true,
+            (Value::Dict(dict), Self::Table(ty)) => dict.try_borrow().is_ok_and(|dict| stores::table_fits(&dict, ty)),
             _ => false,
         }
     }
@@ -962,6 +971,13 @@ impl Typer<'_, '_> {
                 self.store(name, ty)
             }
             StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.tentative(s, |t| {
+                if t.is_table(seq) {
+                    let (elem, ty) = (t.table_item(seq, at)?, t.expr(value)?);
+                    return match (elem, ty) {
+                        (Some(a), Some(b)) if bin_ty(*op, a, b, value)? != a => Err(Reject),
+                        _ => Ok(()),
+                    };
+                }
                 let elem = t.list(seq)?;
                 let ty = t.expr(value)?.map(|ty| bin_ty(*op, elem, ty, value)).transpose()?;
                 t.element(seq, at, ty)
@@ -996,6 +1012,10 @@ impl Typer<'_, '_> {
                 self.tentative(s, |t| t.expr(value).map(drop))
             }
             StmtKind::Return(Some(value)) if !self.scope.module_level => self.returned(value),
+            StmtKind::Expr(call @ Expr::Call(..)) => self.tentative(s, |t| t.act(call)),
+            StmtKind::Del(targets) if let [Expr::Sub(dict, key)] = targets.as_slice() => {
+                self.tentative(s, |t| t.table_set(dict, key))
+            }
             StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) => self.callout(s),
             _ => Err(Reject),
         }
@@ -1052,6 +1072,12 @@ impl Typer<'_, '_> {
         }
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
             return self.tentative(s, |t| {
+                if let [Expr::Sub(dict, key)] = targets
+                    && t.is_table(dict)
+                {
+                    t.thing(value)?;
+                    return t.thing(key);
+                }
                 let ty = t.expr(value)?;
                 targets.iter().try_for_each(|target| match target {
                     Expr::Name(n) => t.store(n, ty),
@@ -1063,7 +1089,7 @@ impl Typer<'_, '_> {
         if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
             return self.callout(s);
         }
-        let ty = self.expr(value)?;
+        let ty = if let Some(popped) = self.popped(value) { Some(popped?) } else { self.expr(value)? };
         targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, ty) } else { Err(Reject) })
     }
 
@@ -1118,20 +1144,23 @@ impl Typer<'_, '_> {
     fn seq(&mut self, name: &Name) -> Res<Seq> {
         let Binding::Outer(var) = binding(&self.levels, name.var.get())? else { return Err(Reject) };
         let key = seq_key(var).ok_or(Reject)?;
-        if let Some(seq) = self.scope.seqs.get(&key) {
-            return Ok(*seq);
+        let known = self.scope.seqs.get(&key).copied();
+        if let Some(seq) = known.filter(|seq| !seq.is_loose()) {
+            return Ok(seq);
         }
-        if !self.scope.is_loop
-            || self.scope.types.contains_key(&key)
-            || self.scope.entry.contains_key(&key)
-            || self.scope.kept.contains(&key)
-        {
+        if known.is_none() && !self.free(key) {
             return Err(Reject);
         }
-        let seq = self.w.value(key).and_then(Seq::of).ok_or(Reject)?;
+        let Some(seq) = self.w.value(key).and_then(Seq::of) else { return known.ok_or(Reject) };
         self.scope.seqs.insert(key, seq);
         self.changed = true;
         Ok(seq)
+    }
+
+    /// Whether a variable means nothing to the region yet.
+    fn free(&self, key: Key) -> bool {
+        let Scope { is_loop, types, entry, kept, .. } = &self.scope;
+        *is_loop && !types.contains_key(&key) && !entry.contains_key(&key) && !kept.contains(&key)
     }
 
     /// The element type of a list subscripted by `target`.
@@ -1139,7 +1168,7 @@ impl Typer<'_, '_> {
         match target {
             Expr::Name(n) => match self.seq(n)? {
                 Seq::List(ty) => Ok(ty),
-                Seq::Str | Seq::Dict(..) => Err(Reject),
+                _ => Err(Reject),
             },
             _ => Err(Reject),
         }
@@ -1169,6 +1198,11 @@ impl Typer<'_, '_> {
 
     /// `x in container` or `x is None`, where `x` is a string of at most one character.
     fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Option<Ty>> {
+        if matches!(op, CmpOp::In | CmpOp::NotIn)
+            && let Ok(found) = self.contained(x, other)
+        {
+            return Ok(found);
+        }
         let ty = self.expr(x)?;
         if matches!(op, CmpOp::Is | CmpOp::IsNot) {
             return if matches!(other, Expr::Const(Value::None)) { Ok(ty.map(|_| Ty::Bool)) } else { Err(Reject) };
@@ -1194,8 +1228,8 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
-        match self.expr(cond) {
-            Ok(_) => Ok(()),
+        match self.cond(cond) {
+            Ok(()) => Ok(()),
             Err(Reject) if self.scope.is_loop && !binds_expr(cond) => {
                 self.session.truncate(plans);
                 self.session.guards = guards;
@@ -1205,6 +1239,19 @@ impl Typer<'_, '_> {
                 Ok(())
             }
             Err(reject) => Err(reject),
+        }
+    }
+
+    /// An expression that only has to be true or false.
+    fn cond(&mut self, e: &Expr) -> Res<()> {
+        match e {
+            Expr::Name(name) if !self.holds_text(name) && self.store_of(e).is_ok() => Ok(()),
+            Expr::Unary(UnaryOp::Not, a) => self.cond(a),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.cond(a)?;
+                self.cond(b)
+            }
+            _ => self.expr(e).map(drop),
         }
     }
 
@@ -1238,8 +1285,12 @@ impl Typer<'_, '_> {
 
     /// Leaves a variable in the interpreter's slot, for values that are no numbers.
     fn keep(&mut self, name: &Name) -> Res<()> {
-        let key = self.key(name).filter(|_| self.scope.is_loop).ok_or(Reject)?;
-        if self.scope.types.contains_key(&key)
+        self.keep_key(self.key(name).ok_or(Reject)?)
+    }
+
+    fn keep_key(&mut self, key: Key) -> Res<()> {
+        if !self.scope.is_loop
+            || self.scope.types.contains_key(&key)
             || self.scope.seqs.contains_key(&key)
             || matches!(self.w.value(key), None | Some(Value::Cell(_)))
         {
@@ -1359,7 +1410,7 @@ impl Typer<'_, '_> {
             Expr::Unary(op, operand) => self.expr(operand)?.map(|ty| unary_ty(*op, ty)).transpose()?,
             Expr::And(lhs, rhs) | Expr::Or(lhs, rhs) => join(self.expr(lhs)?, self.expr(rhs)?)?,
             Expr::IfExp(cond, then, other) => {
-                self.expr(cond)?;
+                self.cond(cond)?;
                 join(self.expr(then)?, self.expr(other)?)?
             }
             Expr::Compare(first, rest)
@@ -1383,6 +1434,9 @@ impl Typer<'_, '_> {
                 known.then_some(Ty::Bool)
             }
             Expr::Sub(target, at) => {
+                if self.is_table(target) {
+                    return self.table_item(target, at);
+                }
                 let elem = match &**target {
                     Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
                     Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
@@ -1390,6 +1444,9 @@ impl Typer<'_, '_> {
                 };
                 self.index(at)?;
                 Some(elem)
+            }
+            Expr::Call(..) if let Some(get) = stores::get(expr).filter(|(dict, ..)| self.is_table(dict)) => {
+                self.table_get(get)?
             }
             Expr::Call(callee, args, _) => self.call(callee, args)?,
             _ => return Err(Reject),
@@ -1412,7 +1469,8 @@ impl Typer<'_, '_> {
                     None => Ok(None),
                 };
             }
-            self.seq(n)?;
+            let [Arg::Pos(of)] = args else { return Err(Reject) };
+            self.store_of(of)?;
             return Ok(Some(Ty::Int));
         }
         if let Some((text, method)) = text_method(f, args) {
@@ -1512,6 +1570,7 @@ impl Typer<'_, '_> {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
                     Seq::Str => one(Ty::Char),
+                    Seq::Items | Seq::Table(_) | Seq::Set => return Err(Reject),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));
@@ -1626,6 +1685,7 @@ fn binds(s: &Stmt) -> bool {
         StmtKind::Return(Some(value)) => binds_expr(value),
         StmtKind::Raise(a, b) => [a, b].into_iter().flatten().any(binds_expr),
         StmtKind::Assert(a, b, _) => [Some(a), b.as_ref()].into_iter().flatten().any(binds_expr),
+        StmtKind::Del(targets) => targets.iter().any(|t| target_binds(t) || binds_expr(t)),
         _ => true,
     }
 }

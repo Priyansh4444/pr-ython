@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Compares random loops that fill, search and empty lists, dicts and sets with CPython. They mix
+types and fail now and then, so that native code has to leave loops halfway.
+
+fuzz_loops.py BINARY SEED COUNT"""
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+
+CPYTHON = os.environ.get("CPYTHON") or shutil.which("python3")
+NUMBERS = ["i", "i*3", "i%7", "x", "x+i", "i*0.5", "j", "y", "i-5", "x%11", "(i*7919)%101", "i//2", "i==3"]
+KEYS = [*NUMBERS, *NUMBERS, "w", "w", "c", "'k'", "None", "(i,j)", "(x%5,w)", "(i%3,'a',i%2)", "f'{i%9}'", "name", "-i", "i%5+0.0"]
+DICTS = ["d", "e", "dd", "df", "cnt", "od"]
+ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]"]
+
+
+def key(r):
+    return r.choice(KEYS)
+
+
+def number(r):
+    if r.random() < 0.25:
+        return f"{r.choice(DICTS)}.get({key(r)},{r.choice(['0', '1', '0.5', 'i', 'x'])})"
+    if r.random() < 0.08:
+        return f"{r.choice(DICTS)}[{key(r)}]"
+    if r.random() < 0.1:
+        return f"len({r.choice([*DICTS, 's', 'l', 'm', 'q'])})"
+    return r.choice(NUMBERS)
+
+
+def value(r):
+    return r.choice(ODD) if r.random() < 0.04 else number(r) if r.random() < 0.85 else key(r)
+
+
+def condition(r):
+    t = r.randrange(9)
+    if t < 3:
+        return f"{key(r)} {r.choice(['in', 'not in'])} {r.choice([*DICTS, 's', 's', 'g'])}"
+    if t == 3:
+        return r.choice([*DICTS, "s", "l", "not q", "not s", "not l"])
+    if t == 4:
+        return f"{condition(r)} {r.choice(['and', 'or'])} {condition(r)}"
+    return f"{number(r)} {r.choice(['<', '>', '==', '!=', '<='])} {number(r)}"
+
+
+def statement(r, depth, loops):
+    t = r.randrange(26)
+    d = r.choice(DICTS)
+    if t < 3:
+        return [f"{d}[{key(r)}] = {value(r)}"]
+    if t < 6:
+        return [f"{r.choice(['dd', 'cnt', 'df', 'dd', d])}[{key(r)}] {r.choice(['+=', '+=', '-=', '*='])} {number(r)}"]
+    if t < 8:
+        return [f"s.{r.choice(['add', 'add', 'discard'])}({key(r)})"]
+    if t < 10:
+        return [f"{r.choice(['l', 'l', 'm', 'q'])}.append({value(r)})"]
+    if t == 10:
+        return [f"{d}.pop({key(r)}, None)"]
+    if t == 11:
+        k = key(r)
+        return [f"if {k} in {d}: {r.choice([f'del {d}[{k}]', f'{d}.pop({k})', f'{d}[{k}] = {number(r)}'])}"]
+    if t == 12:
+        return [f"if q and len(q) > {r.randrange(4)}: {r.choice(['x = q.pop()', 'q.pop()'])}"]
+    if t == 13:
+        return [f"g[{key(r)}].append({value(r)})"]
+    if t == 14:
+        return [f"{r.choice(['e', 'od', 'h'])}.setdefault({key(r)}, []).append({value(r)})"]
+    if t == 15:
+        return [f"h[{key(r)}].add({key(r)})" if r.random() < 0.3 else f"hs[{key(r)}].add({key(r)})"]
+    if t == 16:
+        return [f"{r.choice('xy')} = {number(r)}"]
+    if t == 17:
+        return [f"x {r.choice(['+=', '-=', '='])} {number(r)}", "if x > 10**9 or x < -10**9: x = 3"]
+    if t == 18:
+        return [f"if l: l[{r.choice(['0', '-1', 'i%len(l)'])}] = {value(r)}"]
+    if t == 19:
+        return [r.choice(["l = []", "s = set()", "s = {1, 2}", f"{r.choice('de')} = {{}}", "m = l", "l = list(m)", "e = d"])]
+    if t == 20 and loops:
+        return [f"if {condition(r)}: {r.choice(['break', 'continue'])}"]
+    if t == 21:
+        return [r.choice([f"assert {condition(r)} or True", f"s.remove({key(r)})", f"del {d}[{key(r)}]"]) if r.random() < 0.3 else "pass"]
+    if t == 22 and depth < 2:
+        source = r.choice([f"range({r.randrange(1, 12)})", "l[:20]", "words[:9]", "list(d)[:9]", "m", "d", "dd.values()", "text"])
+        target = r.choice(["w", "c"]) if source in ("words[:9]", "text", "d", "list(d)[:9]") else r.choice(["j", "y", "v"])
+        return [f"for {target} in {source}:", *indent(block(r, depth + 1, True))]
+    if t >= 23 and depth < 3:
+        lines = [f"if {condition(r)}:", *indent(block(r, depth + 1, loops))]
+        if r.random() < 0.5:
+            lines += ["else:", *indent(block(r, depth + 1, loops))]
+        return lines
+    return [f"s.add({key(r)})"]
+
+
+def indent(lines):
+    return ["    " + line for line in lines]
+
+
+def block(r, depth, loops):
+    return [line for _ in range(r.randrange(1, 4)) for line in statement(r, depth, loops)]
+
+
+SETUP = """\
+x=1; y=2.5; i=0; j=0; w='a'; c='b'; v=0; name='total'; text='hello world'
+words='the cat sat on the mat and a cat ran to the hat of a man'.split()*6
+d={}; e={1: 2, 2: 3}; dd=defaultdict(int); df=defaultdict(float); cnt=Counter(); od=OrderedDict()
+g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]""".split("\n")
+SHOW = """\
+def show(*things):
+    for thing in things:
+        if isinstance(thing, set): thing = sorted(map(repr, thing))
+        elif isinstance(thing, dict) and thing and any(isinstance(v, set) for v in thing.values()): thing = {k: sorted(map(repr, v)) for k, v in thing.items()}
+        text = repr(thing)
+        print(type(thing).__name__, len(text), text[:300])""".split("\n")
+
+
+def program(seed):
+    r = random.Random(seed)
+    heads = ["for i in range(400):", "for i in range(1500):", "for w in words:", "for i, w in enumerate(words):", "for c in text*40:", "while i < 500:"]
+    body = []
+    for _ in range(r.randrange(1, 4)):
+        head = r.choice(heads)
+        lines = [line for _ in range(r.randrange(1, 6)) for line in statement(r, 0, False)]
+        if head.startswith("while"):
+            lines.insert(0, "i += 1")
+        if "i" not in head.split(" in ")[0]:
+            lines.insert(r.randrange(len(lines) + 1) if not lines[0].startswith("if") else 0, "i += 1") if all(not x.startswith((" ", "if", "for", "else")) for x in lines) else lines.insert(0, "i += 1")
+        if r.random() < 0.6:
+            lines = ["try:", *indent(lines), "except (KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error: bad.append(repr(error)[:60])"]
+        body += [head, *indent(lines)]
+    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, len(bad), bad[:5]"
+    lines = ["from collections import defaultdict, Counter, OrderedDict", *SHOW]
+    if r.random() < 0.6:
+        lines += ["def run():", *indent([*SETUP, "bad = []", *body, f"show({everything})"]), "run()"]
+        if r.random() < 0.4:
+            lines.append("run()")
+    else:
+        lines += [*SETUP, "bad = []", *body, f"show({everything})"]
+    return "\n".join(lines) + "\n"
+
+
+def run(command, path, env=None):
+    try:
+        done = subprocess.run([*command, path], capture_output=True, text=True, timeout=20, env=env, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.returncode, done.stdout, done.stderr
+
+
+def main():
+    binary, first, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    tally = Counter()
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "p.py")
+        for seed in range(first, first + count):
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(program(seed))
+            want = run([CPYTHON], path, {**os.environ, "PYTHONHASHSEED": "0"})
+            if want is None:
+                tally["slow"] += 1
+                continue
+            got = run([binary, "--native"], path)
+            if got == want:
+                tally["native"] += 1
+            elif got and "PRY006" in got[2]:
+                tally["handed off"] += 1
+                if "after side effects" in got[2]:
+                    print("STUCK", seed)
+            else:
+                tally["bad"] += 1
+                print("BAD", seed, flush=True)
+                with open(f"/tmp/fuzz_loops_{seed}.py", "w", encoding="utf-8") as file:
+                    file.write(program(seed))
+    print(dict(tally))
+
+
+main()

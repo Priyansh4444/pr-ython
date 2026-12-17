@@ -5,6 +5,7 @@
 
 mod analyze;
 mod emit;
+mod stores;
 
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
@@ -98,6 +99,11 @@ type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Find = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Emit = extern "C" fn(*mut Ctx) -> i64;
+type Help1 = extern "C" fn(*mut Ctx, i64) -> i64;
+type Help2 = extern "C" fn(*mut Ctx, i64, i64) -> i64;
+type Help3 = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
+type Help4 = extern "C" fn(*mut Ctx, i64, i64, i64, i64) -> i64;
+type Help5 = extern "C" fn(*mut Ctx, i64, i64, i64, i64, i64) -> i64;
 type Entry = unsafe extern "C" fn(*mut Ctx, *mut i64) -> i64;
 
 /// State shared between native code and its helpers.
@@ -125,6 +131,14 @@ pub struct Ctx {
     keep: Keep,
     emit: Emit,
     find: Find,
+    look: Help4,
+    lack: Help5,
+    put: Help5,
+    change: Help4,
+    append: Help3,
+    gather: Help5,
+    pop: Help2,
+    size: Help1,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -169,7 +183,15 @@ pub mod field {
     pub const KEEP: i32 = 136;
     pub const EMIT: i32 = 144;
     pub const FIND: i32 = 152;
-    pub const FIELDS: i32 = 160;
+    pub const LOOK: i32 = 160;
+    pub const LACK: i32 = 168;
+    pub const PUT: i32 = 176;
+    pub const CHANGE: i32 = 184;
+    pub const APPEND: i32 = 192;
+    pub const GATHER: i32 = 200;
+    pub const POP: i32 = 208;
+    pub const SIZE: i32 = 216;
+    pub const FIELDS: i32 = 224;
 }
 
 const _: () = {
@@ -181,7 +203,10 @@ const _: () = {
     assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
     assert!(offset_of!(Ctx, new_nan) == 120 && offset_of!(Ctx, pow) == 128);
     assert!(offset_of!(Ctx, keep) == 136 && offset_of!(Ctx, emit) == 144 && offset_of!(Ctx, find) == 152);
-    assert!(offset_of!(Ctx, fields) == 160);
+    assert!(offset_of!(Ctx, look) == 160 && offset_of!(Ctx, lack) == 168 && offset_of!(Ctx, put) == 176);
+    assert!(offset_of!(Ctx, change) == 184 && offset_of!(Ctx, append) == 192 && offset_of!(Ctx, gather) == 200);
+    assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
+    assert!(offset_of!(Ctx, fields) == 224);
 };
 
 /// The result of a comprehension as it grows.
@@ -247,6 +272,14 @@ impl Ctx {
             keep: h_keep,
             emit: h_emit,
             find: h_find,
+            look: stores::h_look,
+            lack: stores::h_lack,
+            put: stores::h_put,
+            change: stores::h_change,
+            append: stores::h_append,
+            gather: stores::h_gather,
+            pop: stores::h_pop,
+            size: stores::h_size,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -1171,6 +1204,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
             write(interp, frame, *key, from_bits(*bits, Some(*ty)));
         }
     }
+    stores::forget(ctx);
     let Ok(node) = usize::try_from(node) else { return fail(ctx, 1, "native callout") };
     let result = if kind == 0 {
         // SAFETY: `node` was exposed from a statement of the program, which outlives native code.
@@ -1270,11 +1304,11 @@ extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
 }
 
 /// The value at an address that native code read off a list, tuple or dict.
-fn kept(at: i64) -> Value {
+fn kept<'a>(at: i64) -> &'a Value {
     let at = usize::try_from(at).unwrap_or(0);
     // SAFETY: the address is that of an item in a value the context holds, which has not changed
     // since native code found the item there.
-    unsafe { &*std::ptr::with_exposed_provenance::<Value>(at) }.clone()
+    unsafe { &*std::ptr::with_exposed_provenance::<Value>(at) }
 }
 
 /// Binds a loop variable that native code does not read.
@@ -1283,7 +1317,7 @@ extern "C" fn h_keep(ctx: *mut Ctx, at: i64, global: i64, slot: i64) -> i64 {
     let (ctx, interp) = unsafe { parts(ctx) };
     // SAFETY: loop regions always carry their frame.
     let frame = unsafe { &mut *ctx.frame };
-    write(interp, frame, (global != 0, u32::try_from(slot).unwrap_or(u32::MAX)), kept(at));
+    write(interp, frame, (global != 0, u32::try_from(slot).unwrap_or(u32::MAX)), kept(at).clone());
     0
 }
 
@@ -1291,7 +1325,8 @@ extern "C" fn h_keep(ctx: *mut Ctx, at: i64, global: i64, slot: i64) -> i64 {
 extern "C" fn h_emit(ctx: *mut Ctx) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
-    let mut parts = ctx.fields.iter().map(|[tag, word]| if *tag == KEPT { kept(*word) } else { value(*tag, *word) });
+    let mut parts =
+        ctx.fields.iter().map(|[tag, word]| if *tag == KEPT { kept(*word).clone() } else { value(*tag, *word) });
     let mut next = || parts.next().unwrap_or(Value::None);
     match &mut ctx.made {
         Made::Nothing => {}
@@ -1381,11 +1416,14 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
             (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
             (Value::Str(a), Value::Str(b)) => Text::ptr_eq(a, b),
             (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
+            (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };
         if !same {
             let fits = match (current, seq) {
-                (Value::List(_), Seq::List(_)) | (Value::Dict(_), Seq::Dict(..)) => true,
+                (Value::List(_), Seq::List(_) | Seq::Items)
+                | (Value::Dict(_), Seq::Dict(..) | Seq::Table(_))
+                | (Value::Set(_), Seq::Set) => true,
                 (Value::Str(s), Seq::Str) => s.is_ascii(),
                 _ => false,
             };
@@ -1398,7 +1436,10 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
     let (out, _) = out.as_chunks_mut::<3>();
     ctx.seen.resize(ctx.held.len(), None);
     for (i, ((held, slot), seen)) in ctx.held.iter().zip(out).zip(&mut ctx.seen).enumerate() {
+        // Those go by what is held.
+        let keyed = region.seqs.get(i).is_some_and(|(_, seq)| matches!(seq, Seq::Table(_) | Seq::Set));
         let [cell, data, len] = match held {
+            Value::Dict(_) | Value::Set(_) if keyed => [1, 0, 0],
             Value::List(items) => items
                 .try_borrow_mut()
                 .map_or([0; 3], |mut list| [expose(&**items), list.as_mut_ptr().expose_provenance(), list.len()]),

@@ -3,7 +3,7 @@
 //! runs of `CPython`, so any will do, and so will any for what has an address for a hash there.
 
 use super::super::shared::wide;
-use super::{Hasher64, Key, KeyRef, StrKey, TupleKey, Value};
+use super::{Hasher64, IntKey, Key, KeyRef, StrKey, TupleKey, Value};
 use indexmap::Equivalent;
 use num_traits::{CheckedEuclid, ToPrimitive};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -44,6 +44,18 @@ impl Query for Key {
     #[inline]
     fn plain(&self) -> bool {
         matches!(self.0, Value::Str(_))
+    }
+}
+
+impl Query for IntKey {
+    #[inline]
+    fn hash(&self) -> u64 {
+        integer(self.0)
+    }
+
+    #[inline]
+    fn plain(&self) -> bool {
+        false
     }
 }
 
