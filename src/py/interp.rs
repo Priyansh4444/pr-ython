@@ -387,6 +387,25 @@ enum Lookup {
     Unknown,
 }
 
+/// Whether `CPython` compiles an expression to a constant.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Constant {
+    No,
+    Maybe,
+    Surely,
+}
+
+fn is_constant(expr: &Expr) -> Constant {
+    match expr {
+        Expr::Const(_) => Constant::Surely,
+        Expr::Tuple(items) => items.iter().map(is_constant).min().unwrap_or(Constant::Surely),
+        Expr::Unary(_, item) => is_constant(item).min(Constant::Maybe),
+        Expr::Bin(_, left, right) => is_constant(left).min(is_constant(right)).min(Constant::Maybe),
+        Expr::FStr(parts) if parts.iter().all(|part| matches!(part, FPart::Lit(_))) => Constant::Surely,
+        _ => Constant::No,
+    }
+}
+
 /// What a generator expression comes to.
 enum Generated {
     State(GenState),
@@ -1310,11 +1329,11 @@ impl Interp {
                 value => return look(value),
             },
             Var::Global(slot) => {
-                return self
-                    .globals
-                    .get(slot_index(slot))
-                    .filter(|value| !matches!(value, Value::Undef))
-                    .and_then(look);
+                let slot = slot_index(slot);
+                return match self.globals.get(slot)? {
+                    Value::Undef => look(self.builtins.get(slot)?.as_ref()?),
+                    value => look(value),
+                };
             }
             Var::Free(index) => f.closure.get(slot_index(index))?,
             Var::Unresolved => return None,
@@ -1452,13 +1471,68 @@ impl Interp {
 
     /// Replaces an item of a list at hand, taking `value`.
     fn replace_item(&self, object: &Expr, index: &Expr, value: &mut Option<Value>, f: &Frame) -> Option<()> {
+        self.peek(object, f, |object| match object {
+            Value::List(items) => {
+                let mut items = items.borrow_mut();
+                let place = item_place(self.peek_int(index, f)?, items.len())?;
+                let slot = items.get_mut(place)?;
+                *slot = value.take()?;
+                Some(())
+            }
+            Value::Dict(dict) => self.with_key(index, f, |key| {
+                dict.borrow_mut().map.set(key, value.take()?);
+                Some(())
+            }),
+            _ => None,
+        })
+    }
+
+    /// Gives `look` the value of `key` if that is an integer or a string at hand.
+    #[inline]
+    fn with_key<T>(&self, key: &Expr, f: &Frame, look: impl FnOnce(&KeyRef<'_>) -> Option<T>) -> Option<T> {
+        if matches!(key, Expr::Bin(..)) {
+            return look(&KeyRef(&Value::Int(self.peek_int(key, f)?)));
+        }
+        self.peek(key, f, |key| if matches!(key, Value::Int(_) | Value::Str(_)) { look(&KeyRef(key)) } else { None })
+    }
+
+    /// A method of a dict or set at hand that takes an integer or a string at hand, if it does
+    /// not fail. A default has to be a constant or a variable.
+    #[inline(never)]
+    fn keyed_method(&self, object: &Expr, quick: Quick, args: &[Arg], f: &Frame) -> Option<Value> {
+        let [Arg::Pos(key), rest @ ..] = args else { return None };
+        let default = match rest {
+            [] => None,
+            [Arg::Pos(default @ (Expr::Const(_) | Expr::Name(_)))] => {
+                Some(self.peek(default, f, |value| Some(value.clone()))?)
+            }
+            _ => return None,
+        };
+        self.peek(object, f, |object| match (object, quick) {
+            (Value::Dict(dict), Quick::Get) => self.with_key(key, f, |key| {
+                let dict = dict.borrow();
+                Some(dict.map.get(key).cloned().or(default).unwrap_or(Value::None))
+            }),
+            (Value::Dict(dict), Quick::Pop) => {
+                self.with_key(key, f, |key| dict.borrow_mut().map.remove(key).or(default))
+            }
+            (Value::Set(set), Quick::Add) if default.is_none() => self.with_key(key, f, |key| {
+                set.borrow_mut().insert(Key(key.0.clone()));
+                Some(Value::None)
+            }),
+            (Value::Set(set), Quick::Discard | Quick::Remove) if default.is_none() => self.with_key(key, f, |key| {
+                let found = set.borrow_mut().remove(key);
+                (found || quick == Quick::Discard).then_some(Value::None)
+            }),
+            _ => None,
+        })
+    }
+
+    /// Deletes an item of a dict at hand by a key at hand, if it is there.
+    fn delete_item(&self, object: &Expr, index: &Expr, f: &Frame) -> Option<()> {
         self.peek(object, f, |object| {
-            let Value::List(items) = object else { return None };
-            let mut items = items.borrow_mut();
-            let place = item_place(self.peek_int(index, f)?, items.len())?;
-            let slot = items.get_mut(place)?;
-            *slot = value.take()?;
-            Some(())
+            let Value::Dict(dict) = object else { return None };
+            self.with_key(index, f, |key| dict.borrow_mut().map.remove(key)).map(|_| ())
         })
     }
 
@@ -1546,6 +1620,9 @@ impl Interp {
                 self.assign(target, value, f).map(|()| Flow::Normal)
             }
             StmtKind::AugAssign(..) | StmtKind::Try { .. } if self.simple_update(stmt, f).is_some() => Ok(Flow::Normal),
+            StmtKind::Pass => Ok(Flow::Normal),
+            StmtKind::Continue => Ok(Flow::Continue),
+            StmtKind::Break => Ok(Flow::Break),
             _ => self.other_stmt(stmt, f),
         }
     }
@@ -1572,9 +1649,12 @@ impl Interp {
                     LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
                 };
             }
-            StmtKind::Break => return Ok(Flow::Break),
-            StmtKind::Continue => return Ok(Flow::Continue),
-            StmtKind::Return(_) | StmtKind::Expr(_) | StmtKind::If(..) => return self.stmt(stmt, f),
+            StmtKind::Return(_)
+            | StmtKind::Expr(_)
+            | StmtKind::If(..)
+            | StmtKind::Pass
+            | StmtKind::Break
+            | StmtKind::Continue => return self.stmt(stmt, f),
             StmtKind::Raise(exc, cause) => {
                 let error = self.raise(exc.as_ref(), cause.as_ref(), f)?;
                 self.raised = Raised::Here;
@@ -1632,11 +1712,7 @@ impl Interp {
                 }
             }
             StmtKind::Yield { .. } => return unsupported("yield outside a generator"),
-            StmtKind::Pass
-            | StmtKind::Global(_)
-            | StmtKind::Nonlocal(_)
-            | StmtKind::AnnAssign(_, None, _)
-            | StmtKind::Assert(..) => {}
+            StmtKind::Global(_) | StmtKind::Nonlocal(_) | StmtKind::AnnAssign(_, None, _) | StmtKind::Assert(..) => {}
         }
         Ok(Flow::Normal)
     }
@@ -1671,6 +1747,10 @@ impl Interp {
         f: &mut Frame,
     ) -> R<Flow> {
         let mut count = 0;
+        let local = match target {
+            Expr::Name(name) if let Var::Local(slot) = name.var.get() => Some(slot_index(slot)),
+            _ => None,
+        };
         while range_active(cur, end, step) {
             if let Some(visit) = super::native::Visit::after(count) {
                 let mut iter = Iter::Range(cur, end, step);
@@ -1686,7 +1766,11 @@ impl Interp {
             }
             count = count.saturating_add(1);
             self.set_line(stmt.line);
-            self.assign(target, Value::Int(cur), f)?;
+            if let Some(Value::Int(counter)) = local.and_then(|slot| f.slots.get_mut(slot)) {
+                *counter = cur;
+            } else {
+                self.assign(target, Value::Int(cur), f)?;
+            }
             match self.block(body, f)? {
                 Flow::Break => return Ok(Flow::Normal),
                 result @ Flow::Return(_) => return Ok(result),
@@ -1712,6 +1796,9 @@ impl Interp {
                 return Ok(LoopSource::SplitLines(text));
             }
             return self.eval_method(receiver, attr, args, *line, f).map(LoopSource::Iterable);
+        }
+        if let Expr::Set(items) = expr {
+            return Ok(LoopSource::Iterable(Value::set(self.eval_set(items, true, f)?)));
         }
         self.eval(expr, f).map(LoopSource::Iterable)
     }
@@ -2422,10 +2509,7 @@ impl Interp {
             (Value::Set(set), BinOp::BitOr | BinOp::BitAnd | BinOp::Sub | BinOp::BitXor)
                 if matches!(rhs, Value::Set(_) | Value::FrozenSet(_)) =>
             {
-                if let Value::Set(new) = self.binop(op, current.clone(), rhs)? {
-                    let result = std::mem::take(&mut *new.borrow_mut());
-                    *set.borrow_mut() = result;
-                }
+                super::sets::assign(self, set, op, &rhs)?;
             }
             (Value::Dict(dict), BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor)
                 if super::counter::is_counter(&current) =>
@@ -2469,6 +2553,7 @@ impl Interp {
                 }
                 Ok(())
             }
+            Expr::Sub(obj, index) if self.delete_item(obj, index, f).is_some() => Ok(()),
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
                 match self.eval_subscript(&obj, index, f)? {
@@ -2586,24 +2671,7 @@ impl Interp {
                 items => Ok(Value::tuple(self.eval_items(items, f)?)),
             },
             Expr::List(items) => Ok(Value::list(self.eval_items(items, f)?)),
-            Expr::Set(items) => {
-                let mut set = KeySet::default();
-                if items.iter().any(|item| matches!(item, Expr::Starred(_))) {
-                    for item in items {
-                        let starred = if let Expr::Starred(inner) = item { Some(inner) } else { None };
-                        let value = self.eval(starred.map_or(item, |inner| inner), f)?;
-                        let values = if starred.is_some() { self.collect_values(&value)? } else { vec![value] };
-                        for value in values {
-                            set.insert(Self::key(value)?);
-                        }
-                    }
-                    return Ok(Value::set(set));
-                }
-                for value in self.eval_items(items, f)? {
-                    set.insert(Self::key(value)?);
-                }
-                Ok(Value::set(set))
-            }
+            Expr::Set(items) => Ok(Value::set(self.eval_set(items, false, f)?)),
             Expr::Dict(items) => self.eval_dict(items, f),
             Expr::FStr(parts) => {
                 let mut out = FString::default();
@@ -2611,6 +2679,37 @@ impl Interp {
                 Ok(Value::str(out.as_str()))
             }
             _ => unsupported("expression"),
+        }
+    }
+
+    /// A set display. `CPython` makes a frozen set of one with constants only, which a `for`
+    /// statement goes over and anything else copies, so that it may have another order.
+    fn eval_set(&mut self, items: &[Expr], direct: bool, f: &mut Frame) -> R<KeySet> {
+        let mut set = KeySet::default();
+        for item in items {
+            if let Expr::Starred(inner) = item {
+                let value = self.eval(inner, f)?;
+                for value in self.collect_values(&value)? {
+                    set.insert(Self::key(value)?);
+                }
+            } else {
+                set.insert(Self::key(self.eval(item, f)?)?);
+            }
+        }
+        // The compiler adds the items of a longer display one by one.
+        if !(5..=30).contains(&items.len()) {
+            return Ok(set);
+        }
+        match items.iter().map(is_constant).min() {
+            Some(Constant::Surely) if super::imports::place(self.line()).0.is_none() => {
+                Ok(if direct { set } else { set.clone() })
+            }
+            Some(Constant::No) => Ok(set),
+            _ => {
+                // Compiled files keep frozen sets in an order of their own.
+                set.disorder();
+                Ok(set)
+            }
         }
     }
 
@@ -2966,6 +3065,7 @@ impl Interp {
                 (Quick::Pop, Value::List(list)) => list.borrow_mut().pop(),
                 (Quick::Pop, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Right),
                 (Quick::PopLeft, Value::Obj(_)) => deque(receiver)?.borrow_mut().take(Side::Left),
+                (Quick::Pop, Value::Set(set)) => return Some(super::sets::pop(&mut set.borrow_mut())),
                 _ => None,
             }
             .map(Ok),
@@ -2998,6 +3098,12 @@ impl Interp {
 
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        if let Some(quick) = attr.quick
+            && !args.is_empty()
+            && let Some(value) = self.keyed_method(obj, quick, args, f)
+        {
+            return Ok(value);
+        }
         if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
             return self.eval_function(&method, first, args, line, f);
         }
@@ -3482,7 +3588,10 @@ impl Interp {
     ) -> R<Generated> {
         use super::native::Builtin::{All, Any};
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
-        let source = self.loop_source(&first.iter, f)?;
+        let source = match &first.iter {
+            iter @ Expr::Set(_) => LoopSource::Iterable(self.eval(iter, f)?),
+            iter => self.loop_source(iter, f)?,
+        };
         let frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
         let mut cursor = match source {
             LoopSource::SplitLines(text) => Cursor::SplitLines(text),
@@ -3698,7 +3807,7 @@ impl Interp {
                 Ok(Value::list(out))
             }
             CompKind::Set => {
-                let mut out = KeySet::with_capacity(capacity.min(64));
+                let mut out = KeySet::default();
                 while let Some(value) = next(self, frame)? {
                     out.insert(Self::key(value)?);
                 }
@@ -4310,14 +4419,7 @@ impl Interp {
                 super::modules::path_join(&left, &right)
             }
             (BitOr | BitAnd | Sub | BitXor, Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
-                let lhs = copy_set(&left)?;
-                let rhs = copy_set(&right)?;
-                let result = match op {
-                    BitOr => lhs.union(&rhs).cloned().collect(),
-                    BitAnd => lhs.intersection(&rhs).cloned().collect(),
-                    Sub => lhs.difference(&rhs).cloned().collect(),
-                    _ => lhs.symmetric_difference(&rhs).cloned().collect(),
-                };
+                let result = super::sets::operate(op, &left, &right)?;
                 Ok(if matches!(left, FrozenSet(_)) { FrozenSet(Rc::new(result)) } else { Value::set(result) })
             }
             (Add | Sub | BitOr | BitAnd, Dict(lhs), Dict(rhs))
@@ -4561,18 +4663,15 @@ impl Interp {
                 self.order_sequence(&lhs, &rhs, op)
             }
             (Tuple(lhs), Tuple(rhs)) => self.order_sequence(lhs, rhs, op),
-            (Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => {
-                let lhs = copy_set(a)?;
-                let rhs = copy_set(b)?;
-                let subset = lhs.iter().all(|key| rhs.contains(key));
-                let superset = rhs.iter().all(|key| lhs.contains(key));
-                Ok(match op {
-                    CmpOp::Lt => (subset && lhs.len() < rhs.len()).then_some(Ordering::Less),
-                    CmpOp::Le => subset.then_some(Ordering::Less),
-                    CmpOp::Gt => (superset && lhs.len() > rhs.len()).then_some(Ordering::Greater),
-                    _ => superset.then_some(Ordering::Greater),
-                })
-            }
+            (Set(_) | FrozenSet(_), Set(_) | FrozenSet(_)) => super::sets::with(a, b, |lhs, rhs| {
+                let within = |a: &KeySet, b: &KeySet| a.iter().all(|key| b.contains(key));
+                match op {
+                    CmpOp::Lt => (lhs.len() < rhs.len() && within(lhs, rhs)).then_some(Ordering::Less),
+                    CmpOp::Le => (lhs.len() <= rhs.len() && within(lhs, rhs)).then_some(Ordering::Less),
+                    CmpOp::Gt => (lhs.len() > rhs.len() && within(rhs, lhs)).then_some(Ordering::Greater),
+                    _ => (lhs.len() >= rhs.len() && within(rhs, lhs)).then_some(Ordering::Greater),
+                }
+            }),
             _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
                 super::datetime::order(a, b, op)
             }
@@ -5657,14 +5756,6 @@ pub fn float_divmod(x: f64, y: f64) -> (f64, f64) {
 
 fn is_path(value: &Value) -> bool {
     matches!(value, Value::Obj(obj) if matches!(&**obj, Obj::Path(_)))
-}
-
-fn copy_set(value: &Value) -> R<KeySet> {
-    match value {
-        Value::Set(set) => Ok(set.borrow().clone()),
-        Value::FrozenSet(set) => Ok((**set).clone()),
-        _ => unsupported("expected set operand"),
-    }
 }
 
 fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {

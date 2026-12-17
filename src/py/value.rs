@@ -9,17 +9,15 @@ use num_traits::ToPrimitive;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
-mod key_hash;
+pub mod hash;
 mod map;
-pub use key_hash::KeyState;
 pub use map::{Map, Seen};
-mod set_order;
-pub use set_order::KeySet;
+mod set;
+pub use set::KeySet;
 
 /// A Python value. The tag fills a word, so that every payload starts at the next one: copies
 /// of a value then read whole the words that were written whole (see .cargo/config.toml).
@@ -830,30 +828,14 @@ pub fn same_or_eq(a: &Value, b: &Value) -> bool {
     a.is(b) || py_eq(a, b)
 }
 
-/// Iteration order for a set, or `None` when `CPython`'s order is deterministic but
-/// not reproducible here. Sets that hold strings have randomized order in `CPython`.
+/// Iteration order for a set, or `None` when `CPython`'s order is deterministic but not
+/// reproducible here, or when nothing can tell what it would be.
 pub fn set_order_checked(set: &KeySet) -> Option<Vec<Value>> {
-    let items: Vec<Value> = set.iter().map(|k| k.0.clone()).collect();
-    if items.len() <= 1 {
-        return Some(items);
-    }
-    // String hashes are randomized per process, so any order of strings is one CPython can
-    // print, unless the seed is pinned. Other members have fixed slots, so a mixed set does not
-    // qualify.
-    if !SEEDED.with(|seeded| *seeded) && items.iter().all(|v| matches!(v, Value::Str(_) | Value::Bytes(_))) {
-        return Some(items);
-    }
-    let small_int = |value: &Value| match value {
-        Value::Int(i) if (0..8).contains(i) => Some(*i),
-        Value::Bool(b) => Some(i64::from(*b)),
-        _ => None,
-    };
-    if items.iter().all(|value| small_int(value).is_some()) {
-        let mut sorted = items;
-        sorted.sort_by_key(small_int);
-        return Some(sorted);
-    }
-    set.numeric_order()
+    set_is_ordered(set).then(|| set.iter().map(|key| key.0.clone()).collect())
+}
+
+pub fn set_is_ordered(set: &KeySet) -> bool {
+    set.ordered(SEEDED.with(|seeded| *seeded))
 }
 
 fn set_order(set: &KeySet) -> Vec<Value> {
@@ -1098,12 +1080,6 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_key(&self.0, state);
-    }
-}
-
 pub struct KeyRef<'a>(pub &'a Value);
 
 impl Equivalent<Key> for KeyRef<'_> {
@@ -1116,12 +1092,6 @@ impl Equivalent<Key> for KeyRef<'_> {
     }
 }
 
-impl Hash for KeyRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_key(self.0, state);
-    }
-}
-
 /// The tuple of these items as a key.
 pub(super) struct TupleKey<'a>(pub &'a [Value]);
 
@@ -1131,98 +1101,10 @@ impl Equivalent<Key> for TupleKey<'_> {
     }
 }
 
-impl Hash for TupleKey<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_items(self.0, state);
-    }
-}
-
 pub(super) struct StrKey<'a>(pub &'a str);
 
 impl Equivalent<Key> for StrKey<'_> {
     fn equivalent(&self, key: &Key) -> bool {
         matches!(&key.0, Value::Str(text) if self.0 == &**text)
-    }
-}
-
-impl Hash for StrKey<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write(self.0.as_bytes());
-    }
-}
-
-#[inline]
-fn hash_key<H: Hasher>(value: &Value, state: &mut H) {
-    match key_hash::integer(value) {
-        Some(number) => state.write_i64(number),
-        None => hash_value(value, state),
-    }
-}
-
-/// Numbers next to each other go into one word, as tuples of them are common keys.
-fn hash_items<H: Hasher>(items: &[Value], state: &mut H) {
-    // Not a number that comes up in a key, as `mix` makes nothing of 0.
-    let start = 0x2d35_8dcc_aa6c_78a5 ^ u64::try_from(items.len()).unwrap_or_default();
-    let mut word = start;
-    for item in items {
-        if let Some(number) = key_hash::integer(item) {
-            word = key_hash::mix(word ^ number.cast_unsigned());
-        } else {
-            state.write_u64(std::mem::replace(&mut word, start));
-            hash_value(item, state);
-        }
-    }
-    state.write_u64(word);
-}
-
-/// Hash what may be a part of a key only: numbers as words, which `KeyHasher` mixes.
-fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
-    match value {
-        Value::Instance(i) => {
-            state.write_u8(20);
-            state.write_usize(Rc::as_ptr(i).addr());
-        }
-        Value::Class(c) => {
-            state.write_u8(21);
-            state.write_usize(Rc::as_ptr(c).addr());
-        }
-        Value::None => state.write_u8(0),
-        // Equal numbers must hash alike, including integral floats outside i64.
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) => match (key_hash::integer(value), value) {
-            (Some(number), _) => state.write_u64(number.cast_unsigned()),
-            (None, Value::Float(f)) => match <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(*f) {
-                Some(int) if key_hash::is_whole(*f) => int.hash(state),
-                _ => state.write_u64(f.to_bits()),
-            },
-            _ => {}
-        },
-        Value::BigInt(i) => i.hash(state),
-        Value::Str(s) => StrKey(s).hash(state),
-        Value::Bytes(b) => {
-            state.write_u8(2);
-            b.hash(state);
-        }
-        Value::Tuple(items) => hash_items(items, state),
-        Value::FrozenSet(items) => {
-            state.write_u8(4);
-            state.write_usize(items.len());
-        }
-        Value::Range(r) => {
-            state.write_u8(5);
-            state.write_u64(r.0.cast_unsigned());
-        }
-        Value::Obj(o) => o.hash_into(state),
-        Value::Type(t) => {
-            state.write_u8(6);
-            state.write(t.name().as_bytes());
-        }
-        Value::ExcType(k) => {
-            state.write_u8(7);
-            state.write(k.name().as_bytes());
-        }
-        Value::Module(m) | Value::Builtin(m) => state.write(m.as_bytes()),
-        Value::Func(f) => state.write_usize(Rc::as_ptr(f).addr()),
-        Value::Exc(e) => state.write_usize(Rc::as_ptr(e).addr()),
-        _ => state.write_u8(9),
     }
 }

@@ -380,14 +380,17 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
                 result.insert(Interp::key(item)?);
             }
         }
+        result.disorder();
         return Ok(Value::set(result));
     }
     let (lhs, rhs) = (keys(interp, left)?, keys(interp, right)?);
-    Ok(Value::set(match op {
-        BinOp::BitOr => lhs.union(&rhs).cloned().collect(),
-        BinOp::Sub => lhs.difference(&rhs).cloned().collect(),
-        _ => lhs.symmetric_difference(&rhs).cloned().collect(),
-    }))
+    let mut result = match op {
+        BinOp::BitOr => lhs.union(&rhs),
+        BinOp::Sub => lhs.difference(&rhs),
+        _ => lhs.symmetric_difference(&rhs),
+    };
+    result.disorder();
+    Ok(Value::set(result))
 }
 
 /// Whether two values are one object. Compiled patterns are shared by the regex cache.

@@ -2,11 +2,13 @@
 //! draws the same numbers as under `CPython`.
 
 use super::ast::BinOp;
+use super::bigint::{integer, narrow};
 use super::builtins::{Kw, length, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, as_float, unsupported};
 use super::objects::Obj;
 use super::value::{ExcKind, Value};
-use num_traits::ToPrimitive;
+use num_bigint::{BigInt, BigUint, Sign};
+use num_traits::{Signed, ToPrimitive};
 use sha2::Digest;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -128,6 +130,24 @@ impl Mt {
         }
     }
 
+    /// `getrandbits(k)` for any `k`.
+    fn wide_bits(&mut self, k: u32) -> BigInt {
+        let words = (0..k.div_ceil(32)).map(|word| self.bits(k.saturating_sub(word.saturating_mul(32)).min(32)));
+        let digits = words.map(|word| u32::try_from(word).unwrap_or_default()).collect();
+        BigInt::from(BigUint::new(digits))
+    }
+
+    /// As `below`, for any positive `n`.
+    fn wide_below(&mut self, n: &BigInt) -> Option<BigInt> {
+        let k = u32::try_from(n.bits()).ok()?;
+        loop {
+            let r = self.wide_bits(k);
+            if r < *n {
+                return Some(r);
+            }
+        }
+    }
+
     fn seeded(key: &[u32]) -> Box<Self> {
         let mut mt = Box::new(Self { state: [0; N], index: N, gauss_next: None });
         mt.init_by_array(key);
@@ -219,6 +239,15 @@ impl Source {
         Ok(())
     }
 
+    /// A number of the range with these bounds and step, unless that is empty.
+    fn large(&self, interp: &mut Interp, low: &BigInt, high: &BigInt, step: &BigInt) -> R<Value> {
+        let top = high.checked_sub(low).and_then(|width| width.checked_add(step)?.checked_sub(&step.signum()));
+        let count = top.and_then(|top| top.checked_div(step)).filter(|count| count.sign() == Sign::Plus);
+        let Some(count) = count else { return unsupported("an empty range of large integers") };
+        let chosen = self.draw(interp, |mt| mt.wide_below(&count))?;
+        narrow(chosen.and_then(|chosen| chosen.checked_mul(step)?.checked_add(low)).ok_or_else(overflow)?)
+    }
+
     fn below(&self, interp: &mut Interp, n: i64) -> R<i64> {
         let n = u64::try_from(n).map_err(|_| Ex::Unsupported("random range".into()))?;
         let r = self.draw(interp, |mt| mt.below(n))?;
@@ -307,19 +336,15 @@ fn call(interp: &mut Interp, source: &Source, name: &str, args: &[Value], mut kw
         }
         "getrandbits" => {
             no_kw(&kw, name)?;
-            let [k] = args else { return unsupported("random.getrandbits arguments") };
-            let k = index(k)?;
-            if k < 0 {
-                // The message differs between CPython versions.
-                return Err(Interp::exc_inexact(ExcKind::ValueError, "negative bit count"));
-            }
-            let k = u32::try_from(k).ok().filter(|&k| k < 64).ok_or_else(overflow)?;
-            let bits = source.draw(interp, |mt| mt.bits(k))?;
-            i64::try_from(bits).map(Value::Int).map_err(|_| overflow())
+            getrandbits(interp, source, args)
         }
         "randint" => {
             no_kw(&kw, name)?;
             let [a, b] = args else { return unsupported("random.randint arguments") };
+            if is_large(a) || is_large(b) {
+                let high = integer(b)?.checked_add(&1.into()).ok_or_else(overflow)?;
+                return source.large(interp, &integer(a)?, &high, &1.into());
+            }
             let (a, b) = (index(a)?, index(b)?);
             if b < a {
                 return Err(value_error(format!("empty range in randint({a}, {b})")));
@@ -411,11 +436,40 @@ fn normal(mt: &mut Mt) -> f64 {
     }
 }
 
+fn getrandbits(interp: &mut Interp, source: &Source, args: &[Value]) -> R<Value> {
+    let [k] = args else { return unsupported("random.getrandbits arguments") };
+    let k = index(k)?;
+    if k < 0 {
+        // The message differs between CPython versions.
+        return Err(Interp::exc_inexact(ExcKind::ValueError, "negative bit count"));
+    }
+    let k = u32::try_from(k).map_err(|_| overflow())?;
+    if k >= 64 {
+        return source.draw(interp, |mt| mt.wide_bits(k)).and_then(narrow);
+    }
+    let bits = source.draw(interp, |mt| mt.bits(k))?;
+    i64::try_from(bits).map(Value::Int).map_err(|_| overflow())
+}
+
+/// Whether a number, or the difference of it and another that is not, may take more than 64 bits.
+const fn is_large(value: &Value) -> bool {
+    matches!(value, Value::BigInt(_)) || matches!(value, Value::Int(n) if n.unsigned_abs() >= 1 << 62)
+}
+
 fn randrange(interp: &mut Interp, source: &Source, args: &[Value], mut kw: Kw) -> R<Value> {
     let [lower, upper, jump] =
         <[Option<Value>; 3]>::try_from(positional(args, &mut kw, &["start", "stop", "step"], 1, "randrange")?)
             .map_err(|_| overflow())?;
     let first = lower.unwrap_or(Value::None);
+    if [Some(&first), upper.as_ref(), jump.as_ref()].into_iter().flatten().any(is_large) {
+        let (low, high) = match &upper {
+            None | Some(Value::None) if jump.is_none() => (0.into(), integer(&first)?),
+            None => return unsupported("a step without a stop"),
+            Some(last) => (integer(&first)?, integer(last)?),
+        };
+        let step = jump.as_ref().map_or_else(|| Ok(1.into()), integer)?;
+        return source.large(interp, &low, &high, &step);
+    }
     let low = index(&first)?;
     let Some(last) = upper.filter(|v| !matches!(v, Value::None)) else {
         if jump.is_some() {

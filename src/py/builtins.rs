@@ -70,7 +70,7 @@ fn arity_error(len: usize, min: usize, max: usize, function: &str) -> Ex {
     Interp::exc_inexact(ExcKind::TypeError, format!("{function}() takes from {min} to {max} arguments ({len} given)"))
 }
 
-fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str) -> R<(&'a [Value; N], &'a [Value])> {
+pub fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str) -> R<(&'a [Value; N], &'a [Value])> {
     if args.len() <= max
         && let Some(parts) = args.split_first_chunk()
     {
@@ -1541,37 +1541,16 @@ fn construct_collection(interp: &mut Interp, kind: TypeKind, args: &[Value], kw:
             Ok(if kind == TypeKind::List { Value::list(items) } else { Value::tuple(items) })
         }
         TypeKind::Set | TypeKind::FrozenSet => {
-            let set = source.map_or_else(|| Ok(KeySet::incremental(0)), |value| collect_set(interp, value))?;
+            if kind == TypeKind::FrozenSet
+                && let Some(value @ Value::FrozenSet(_)) = source
+            {
+                return Ok(value.clone());
+            }
+            let set = source.map_or_else(|| Ok(KeySet::default()), |value| super::sets::collect(interp, value))?;
             Ok(if kind == TypeKind::Set { Value::set(set) } else { Value::FrozenSet(Rc::new(set)) })
         }
         _ => unsupported(format!("{name}() constructor")),
     }
-}
-
-fn collect_set(interp: &mut Interp, value: &Value) -> R<KeySet> {
-    if let Value::List(items) = value {
-        return set_from_slice(&items.borrow());
-    }
-    if let Value::Tuple(items) = value {
-        return set_from_slice(items);
-    }
-    let mut set = KeySet::default();
-    for item in interp.collect_unordered(value)? {
-        set.insert(Interp::key(item)?);
-    }
-    Ok(set)
-}
-
-fn set_from_slice(items: &[Value]) -> R<KeySet> {
-    let mut set = KeySet::incremental(items.len().min(1_000_000));
-    for item in items {
-        let key = match item {
-            Value::Int(n) => Key(Value::Int(*n)),
-            item => Interp::key(item.clone())?,
-        };
-        set.insert(key);
-    }
-    Ok(set)
 }
 
 fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -2219,23 +2198,15 @@ fn call_method_builtin(interp: &mut Interp, receiver: Value, name: &str, args: V
             let result = dict_method(interp, &receiver, dict, name, &args, kw);
             if counter { super::modules::through_library(result) } else { result }
         }
-        Value::Set(set) => set_method(interp, &receiver, set, name, &args, &kw),
-        Value::FrozenSet(set)
-            if matches!(
-                name,
-                "union"
-                    | "intersection"
-                    | "difference"
-                    | "symmetric_difference"
-                    | "issubset"
-                    | "issuperset"
-                    | "isdisjoint"
-                    | "copy"
-            ) =>
-        {
-            let set = RefCell::new((**set).clone());
-            Ok(match set_method(interp, &receiver, &set, name, &args, &kw)? {
-                Value::Set(set) => Value::FrozenSet(Rc::new(set.borrow().clone())),
+        Value::Set(set) => {
+            no_kw(&kw, name)?;
+            super::sets::method(interp, &receiver, set, name, &args)
+        }
+        Value::FrozenSet(_) if name == "copy" && args.is_empty() && kw.is_empty() => Ok(receiver),
+        Value::FrozenSet(set) => {
+            no_kw(&kw, name)?;
+            Ok(match super::sets::query(interp, &receiver, set, name, &args)? {
+                Value::Set(set) => Value::FrozenSet(Rc::new(set.take())),
                 other => other,
             })
         }
@@ -2425,7 +2396,7 @@ fn list_method(
     Ok(Value::None)
 }
 
-fn missing_key(key: &Value) -> Ex {
+pub fn missing_key(key: &Value) -> Ex {
     Ex::Py(Rc::new(ExcObj::new(ExcKind::KeyError, vec![key.clone()], true)))
 }
 
@@ -2561,72 +2532,4 @@ fn counter_method(
         }
         _ => no_method(interp, receiver, name),
     }
-}
-
-fn set_method(
-    interp: &mut Interp,
-    receiver: &Value,
-    set: &RefCell<KeySet>,
-    name: &str,
-    args: &[Value],
-    kw: &Kw,
-) -> R<Value> {
-    no_kw(kw, name)?;
-    match name {
-        "copy" | "clear" | "pop" => arity(args, 0, 0, name)?,
-        "symmetric_difference" => arity(args, 1, 1, name)?,
-        _ => {}
-    }
-    match name {
-        "add" | "remove" | "discard" => {
-            let ([value], _) = positional(args, 1, name)?;
-            let key = Interp::key(value.clone())?;
-            let mut set = set.borrow_mut();
-            if name == "add" {
-                set.insert(key);
-            } else if !set.untracked_mut().swap_remove(&key) && name == "remove" {
-                return Err(missing_key(value));
-            }
-        }
-        "update" | "intersection_update" | "difference_update" => {
-            let sources = args.iter().map(|arg| collect_set(interp, arg)).collect::<R<Vec<_>>>()?;
-            let mut set = set.borrow_mut();
-            let set = set.untracked_mut();
-            for other in sources {
-                match name {
-                    "update" => set.extend(other.into_keys()),
-                    "intersection_update" => set.retain(|key| other.contains(key)),
-                    _ => set.retain(|key| !other.contains(key)),
-                }
-            }
-        }
-        "union" | "intersection" | "difference" | "symmetric_difference" => {
-            let sources = args.iter().map(|arg| collect_set(interp, arg)).collect::<R<Vec<_>>>()?;
-            let mut result = set.borrow().clone();
-            for other in sources {
-                result = match name {
-                    "union" => result.union(&other).cloned().collect(),
-                    "intersection" => result.intersection(&other).cloned().collect(),
-                    "difference" => result.difference(&other).cloned().collect(),
-                    _ => result.symmetric_difference(&other).cloned().collect(),
-                };
-            }
-            return Ok(Value::set(result));
-        }
-        "issubset" | "issuperset" | "isdisjoint" => {
-            let ([source], _) = positional(args, 1, name)?;
-            let other = collect_set(interp, source)?;
-            let set = set.borrow();
-            return Ok(Value::Bool(match name {
-                "issubset" => set.iter().all(|key| other.contains(key)),
-                "issuperset" => other.iter().all(|key| set.contains(key)),
-                _ => set.iter().all(|key| !other.contains(key)),
-            }));
-        }
-        "copy" => return Ok(Value::set(set.borrow().clone())),
-        "clear" => *set.borrow_mut() = KeySet::incremental(0),
-        "pop" => return unsupported("set.pop order"),
-        _ => return no_method(interp, receiver, name),
-    }
-    Ok(Value::None)
 }

@@ -1,13 +1,9 @@
 //! The hash table of a Python dict: entries in insertion order, and an index to find them by. Most
-//! dicts are records of a few keys, which take no index: comparing the hashes of so few entries is
-//! as fast.
+//! dicts are records of a few keys, which take no index: comparing so few keys is as fast.
 
 use super::super::shared::wide;
-use super::{Key, KeyState, Value};
-use hashbrown::HashTable;
-use hashbrown::hash_table::Entry as Slot;
-use indexmap::Equivalent;
-use std::hash::{BuildHasher, Hash};
+use super::hash::{Query, Slot, narrow};
+use super::{Key, KeyRef, Value};
 
 /// Holes that are never worth closing.
 const FEW: u32 = 32;
@@ -16,7 +12,6 @@ const SMALL: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
-    hash: u64,
     /// [`Value::Undef`] in a hole, which is what a removed entry leaves behind. Others keep their
     /// position, so removing takes no longer in a large dict than in a small one.
     key: Key,
@@ -24,6 +19,7 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[inline]
     pub const fn live(&self) -> Option<(&Key, &Value)> {
         if matches!(self.key.0, Value::Undef) { None } else { Some((&self.key, &self.value)) }
     }
@@ -31,14 +27,100 @@ impl Entry {
 
 #[derive(Debug, Default)]
 pub struct Map {
-    /// The positions of the live entries.
-    table: Option<Box<HashTable<u32>>>,
+    /// Nothing while there are few entries.
+    index: Index,
     /// The last entry is live.
     entries: Vec<Entry>,
     /// Only holes come before this position.
     start: u32,
     holes: u32,
     removals: u32,
+}
+
+/// The positions of the live entries by their hashes, each in the first free slot from the one its
+/// hash leads to. Some slots are always free. It has the hashes itself, so looking for a key that
+/// is not there, adding it and growing read no entries.
+#[derive(Clone, Debug, Default)]
+struct Index {
+    slots: Box<[Slot]>,
+    /// How many more slots to use before making it larger.
+    room: u32,
+}
+
+impl Index {
+    /// An empty index with room for `count` entries.
+    fn with_room(count: usize) -> Self {
+        let size = count.saturating_mul(3).div_ceil(2).saturating_add(1).next_power_of_two().max(16);
+        Self { slots: Slot::empty(size), room: narrow(size.saturating_mul(2) / 3) }
+    }
+
+    /// The slot and position of the entry with this hash that is the `same`, or else the free slot
+    /// where its place would be.
+    #[inline]
+    fn find(&self, hash: u32, same: impl Fn(usize) -> bool) -> Result<(usize, usize), usize> {
+        let mask = self.slots.len().wrapping_sub(1);
+        let mut at = wide(hash) & mask;
+        while let Some(slot) = self.slots.get(at) {
+            if slot.hash == hash
+                && let Some(position) = slot.position()
+                && same(position)
+            {
+                return Ok((at, position));
+            }
+            if slot.at == Slot::FREE {
+                break;
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+        Err(at)
+    }
+
+    #[inline]
+    fn set(&mut self, at: usize, hash: u32, position: usize) {
+        if let Some(slot) = self.slots.get_mut(at) {
+            *slot = Slot { hash, at: narrow(position) };
+        }
+        self.room = self.room.saturating_sub(1);
+    }
+
+    /// Adds an entry that is not there yet.
+    fn add(&mut self, hash: u32, position: usize) {
+        if let Err(at) = self.find(hash, |_| false) {
+            self.set(at, hash, position);
+        }
+    }
+
+    /// A slot's entry is gone. If no search goes on behind the slot, it is free again, and so are
+    /// those before it that are only there to be passed.
+    #[inline]
+    fn forget(&mut self, at: usize) {
+        let mask = self.slots.len().wrapping_sub(1);
+        let last = self.slots.get(at.wrapping_add(1) & mask).is_some_and(|next| next.at == Slot::FREE);
+        let mut at = at;
+        while let Some(slot) = self.slots.get_mut(at) {
+            if !last {
+                return slot.vacate();
+            }
+            slot.at = Slot::FREE;
+            self.room = self.room.saturating_add(1);
+            at = at.wrapping_sub(1) & mask;
+            if self.slots.get(at).is_none_or(|slot| slot.vacant().is_none()) {
+                return;
+            }
+        }
+    }
+
+    /// Makes room for `count` entries in all, and gives the present ones the positions that `moved`
+    /// says they have now.
+    #[cold]
+    fn resize(&mut self, count: usize, moved: impl Fn(usize) -> usize) {
+        let old = std::mem::replace(self, Self::with_room(count));
+        for slot in &old.slots {
+            if let Some(position) = slot.position() {
+                self.add(slot.hash, moved(position));
+            }
+        }
+    }
 }
 
 /// What an iterator remembers of a dict, to notice when it changes.
@@ -58,51 +140,43 @@ impl Seen {
     pub const NEVER: Self = Self { len: usize::MAX, removals: 0 };
 }
 
-fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
-    KeyState::default().hash_one(key)
-}
-
-/// A position as the index has it. Entries of which there are more take 160 GiB.
-fn narrow(at: usize) -> u32 {
-    u32::try_from(at).unwrap_or_else(|_| std::process::abort())
-}
-
-fn hash_at(entries: &[Entry], at: u32) -> u64 {
-    entries.get(wide(at)).map_or(0, |entry| entry.hash)
-}
-
-/// The index of some entries, with room for more.
-fn index(entries: &[Entry], capacity: usize) -> Option<Box<HashTable<u32>>> {
-    if capacity <= SMALL {
-        return None;
+/// The index of some entries, with room for `count`.
+fn index(entries: &[Entry], count: usize) -> Index {
+    if count <= SMALL {
+        return Index::default();
     }
-    let mut table = HashTable::with_capacity(capacity);
-    for (at, entry) in (0..).zip(entries) {
-        if entry.live().is_some() {
-            table.insert_unique(entry.hash, at, |_| 0);
+    let mut index = Index::with_room(count);
+    for (at, entry) in entries.iter().enumerate() {
+        if let Some((key, _)) = entry.live() {
+            index.add(key.spot(), at);
         }
     }
-    Some(Box::new(table))
+    index
 }
 
 impl Map {
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { table: index(&[], capacity), entries: Vec::with_capacity(capacity), ..Self::default() }
+        Self { index: index(&[], capacity), entries: Vec::with_capacity(capacity), ..Self::default() }
+    }
+
+    const fn indexed(&self) -> bool {
+        !self.index.slots.is_empty()
     }
 
     pub fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
-        let entries = &self.entries;
-        match &mut self.table {
-            Some(table) => table.reserve(additional, |&at| hash_at(entries, at)),
-            None => self.table = index(entries, entries.len().saturating_add(additional)),
+        let count = self.len().saturating_add(additional);
+        if !self.indexed() {
+            self.index = index(&self.entries, count);
+        } else if additional > wide(self.index.room) {
+            self.index.resize(count, |at| at);
         }
     }
 
     pub fn shrink_to_fit(&mut self) {
-        let entries = &self.entries;
-        if let Some(table) = &mut self.table {
-            table.shrink_to_fit(|&at| hash_at(entries, at));
+        let count = self.len();
+        if self.indexed() {
+            self.index.resize(count, |at| at);
         }
         self.entries.shrink_to_fit();
     }
@@ -128,32 +202,42 @@ impl Map {
         (self.holes == 0).then_some(&self.entries)
     }
 
-    fn position<Q: Hash + Equivalent<Key> + ?Sized>(&self, hash: u64, key: &Q) -> Option<usize> {
-        let same = |entry: &Entry| entry.hash == hash && entry.live().is_some_and(|(other, _)| key.equivalent(other));
-        let Some(table) = &self.table else { return self.entries.iter().position(same) };
-        table.find(hash, |&at| self.entries.get(wide(at)).is_some_and(same)).map(|&at| wide(at))
+    /// Looks for a key among the entries of a dict without an index.
+    #[inline]
+    fn scan<Q: Query + ?Sized>(&self, key: &Q) -> Option<usize> {
+        if key.plain() {
+            return self.entries.iter().position(|entry| key.equivalent(&entry.key));
+        }
+        let hash = key.hash();
+        self.entries.iter().position(|entry| entry.key.hash() == hash && key.equivalent(&entry.key))
+    }
+
+    #[inline]
+    fn find<Q: Query + ?Sized>(&self, hash: u32, key: &Q) -> Result<(usize, usize), usize> {
+        self.index.find(hash, |at| self.entries.get(at).is_some_and(|entry| key.equivalent(&entry.key)))
     }
 
     /// The position of a key, which counts holes.
-    pub fn get_index_of<Q: Hash + Equivalent<Key> + ?Sized>(&self, key: &Q) -> Option<usize> {
-        if self.is_empty() { None } else { self.position(hash_of(key), key) }
+    #[inline]
+    pub fn get_index_of<Q: Query + ?Sized>(&self, key: &Q) -> Option<usize> {
+        if self.indexed() { self.find(key.spot(), key).ok().map(|(_, at)| at) } else { self.scan(key) }
     }
 
-    pub fn get_full<Q: Hash + Equivalent<Key> + ?Sized>(&self, key: &Q) -> Option<(usize, &Key, &Value)> {
+    pub fn get_full<Q: Query + ?Sized>(&self, key: &Q) -> Option<(usize, &Key, &Value)> {
         let at = self.get_index_of(key)?;
         self.entries.get(at).map(|entry| (at, &entry.key, &entry.value))
     }
 
-    pub fn get<Q: Hash + Equivalent<Key> + ?Sized>(&self, key: &Q) -> Option<&Value> {
+    pub fn get<Q: Query + ?Sized>(&self, key: &Q) -> Option<&Value> {
         self.get_full(key).map(|(.., value)| value)
     }
 
-    pub fn get_mut<Q: Hash + Equivalent<Key> + ?Sized>(&mut self, key: &Q) -> Option<&mut Value> {
+    pub fn get_mut<Q: Query + ?Sized>(&mut self, key: &Q) -> Option<&mut Value> {
         let at = self.get_index_of(key)?;
-        self.entries.get_mut(at).map(|entry| &mut entry.value)
+        self.value_at(at)
     }
 
-    pub fn contains_key<Q: Hash + Equivalent<Key> + ?Sized>(&self, key: &Q) -> bool {
+    pub fn contains_key<Q: Query + ?Sized>(&self, key: &Q) -> bool {
         self.get_index_of(key).is_some()
     }
 
@@ -183,105 +267,135 @@ impl Map {
         self.entries.last().and_then(Entry::live)
     }
 
-    /// The position of `key`, and whether it is new and its entry still to come.
-    fn locate(&mut self, hash: u64, key: &Key) -> (usize, bool) {
+    /// The position of `key`, or nothing after adding it to the index as the next entry.
+    #[inline]
+    fn locate<Q: Query + ?Sized>(&mut self, key: &Q) -> Option<usize> {
         let next = self.entries.len();
-        if self.table.is_none() {
-            if let Some(at) = self.position(hash, key) {
-                return (at, false);
+        if !self.indexed() {
+            if let Some(at) = self.scan(key) {
+                return Some(at);
             }
-            self.table = index(&self.entries, if next < SMALL { 0 } else { next.saturating_mul(2) });
+            if next < SMALL {
+                return None;
+            }
+            self.index = index(&self.entries, SMALL.saturating_mul(2));
         }
-        let Some(table) = &mut self.table else { return (next, true) };
-        let entries = &self.entries;
-        let same = |&at: &u32| entries.get(wide(at)).is_some_and(|e| e.hash == hash && key.equivalent(&e.key));
-        match table.entry(hash, same, |&at| hash_at(entries, at)) {
-            Slot::Occupied(slot) => (wide(*slot.get()), false),
-            Slot::Vacant(slot) => {
-                slot.insert(narrow(next));
-                (next, true)
+        let hash = key.spot();
+        match self.find(hash, key) {
+            Ok((_, at)) => return Some(at),
+            Err(slot) if self.index.room > 0 => self.index.set(slot, hash, next),
+            Err(_) => {
+                self.index.resize(self.len().saturating_mul(2), |at| at);
+                self.index.add(hash, next);
             }
         }
+        None
     }
 
     /// Sets the value of a key, and returns the one it had.
+    #[inline]
     pub fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
-        let hash = hash_of(&key);
-        let (at, new) = self.locate(hash, &key);
-        if new {
-            self.entries.push(Entry { hash, key, value });
+        let Some(at) = self.locate(&key) else {
+            self.entries.push(Entry { key, value });
             return None;
+        };
+        self.value_at(at).map(|old| std::mem::replace(old, value))
+    }
+
+    /// Sets the value of an integer or a string, which is copied if it is new.
+    #[inline]
+    pub fn set(&mut self, key: &KeyRef<'_>, value: Value) {
+        let Some(at) = self.locate(key) else {
+            return self.entries.push(Entry { key: Key(key.0.clone()), value });
+        };
+        if let Some(old) = self.value_at(at) {
+            *old = value;
         }
-        self.entries.get_mut(at).map(|entry| std::mem::replace(&mut entry.value, value))
     }
 
     /// Changes the value of `key`, after setting it to `default` if there is none.
     pub fn update<T>(&mut self, key: Key, default: Value, change: impl FnOnce(&mut Value) -> T) -> T {
-        let hash = hash_of(&key);
-        let (at, new) = self.locate(hash, &key);
+        let place = self.locate(&key);
         let mut value = default;
-        if !new && let Some(entry) = self.entries.get_mut(at) {
-            return change(&mut entry.value);
+        if let Some(value) = place.and_then(|at| self.value_at(at)) {
+            return change(value);
         }
         let result = change(&mut value);
-        self.entries.push(Entry { hash, key, value });
+        self.entries.push(Entry { key, value });
         result
     }
 
-    pub fn remove<Q: Hash + Equivalent<Key> + ?Sized>(&mut self, key: &Q) -> Option<Value> {
-        let hash = hash_of(key);
-        let at = self.position(hash, key)?;
-        self.forget(hash, at);
+    #[inline]
+    pub fn remove<Q: Query + ?Sized>(&mut self, key: &Q) -> Option<Value> {
+        let at = if self.indexed() {
+            let (slot, at) = self.find(key.spot(), key).ok()?;
+            self.index.forget(slot);
+            at
+        } else {
+            self.scan(key)?
+        };
         self.vacate(at).map(|(_, value)| value)
     }
 
     pub fn pop(&mut self) -> Option<(Key, Value)> {
         let at = self.entries.len().checked_sub(1)?;
-        let hash = self.entries.get(at)?.hash;
-        self.forget(hash, at);
+        if self.indexed() {
+            let hash = self.entries.get(at)?.key.spot();
+            if let Ok((slot, _)) = self.index.find(hash, |other| other == at) {
+                self.index.forget(slot);
+            }
+        }
         self.vacate(at)
     }
 
-    /// Removes a position from the index.
-    fn forget(&mut self, hash: u64, at: usize) {
-        if let Some(table) = &mut self.table
-            && let Ok(slot) = table.find_entry(hash, |&other| wide(other) == at)
-        {
-            slot.remove();
-        }
-    }
-
-    /// Takes an entry that the table no longer refers to.
+    /// Takes an entry that the index no longer refers to.
+    #[inline]
     fn vacate(&mut self, at: usize) -> Option<(Key, Value)> {
-        let entry = self.entries.get_mut(at)?;
-        let key = std::mem::replace(&mut entry.key, Key(Value::Undef));
-        let value = std::mem::replace(&mut entry.value, Value::None);
-        self.holes = self.holes.saturating_add(1);
         self.removals = self.removals.wrapping_add(1);
-        while self.entries.pop_if(|entry| entry.live().is_none()).is_some() {
-            self.holes = self.holes.saturating_sub(1);
+        if at.saturating_add(1) == self.entries.len() {
+            let entry = self.entries.pop()?;
+            while self.entries.pop_if(|entry| entry.live().is_none()).is_some() {
+                self.holes = self.holes.saturating_sub(1);
+            }
+            self.start = self.start.min(narrow(self.entries.len()));
+            return Some((entry.key, entry.value));
         }
-        while self.entries.get(wide(self.start)).is_some_and(|entry| entry.live().is_none()) {
-            self.start = self.start.saturating_add(1);
+        let entry = self.entries.get_mut(at)?;
+        let entry = std::mem::replace(entry, Entry { key: Key(Value::Undef), value: Value::None });
+        self.holes = self.holes.saturating_add(1);
+        if at == wide(self.start) {
+            while self.entries.get(wide(self.start)).is_some_and(|entry| entry.live().is_none()) {
+                self.start = self.start.saturating_add(1);
+            }
         }
-        self.start = self.start.min(narrow(self.entries.len()));
         if self.holes > FEW && wide(self.holes) > self.len() {
             self.close_holes();
         }
-        Some((key, value))
+        Some((entry.key, entry.value))
     }
 
+    #[cold]
     fn close_holes(&mut self) {
+        if self.indexed() {
+            let mut holes = 0u32;
+            let before = |entry: &Entry| {
+                holes = holes.saturating_add(u32::from(entry.live().is_none()));
+                holes
+            };
+            let holes: Vec<_> = self.entries.iter().map(before).collect();
+            let count = self.len().saturating_mul(2);
+            self.index.resize(count, |at| at.saturating_sub(holes.get(at).map_or(0, |count| wide(*count))));
+        }
         self.entries.retain(|entry| entry.live().is_some());
         (self.start, self.holes) = (0, 0);
-        self.table = index(&self.entries, self.entries.len().saturating_mul(2));
     }
 
     /// Keeps the entries whose value passes `keep`.
     pub fn retain(&mut self, keep: impl Fn(&Value) -> bool) {
         self.entries.retain(|entry| entry.live().is_some_and(|(_, value)| keep(value)));
         self.removals = self.removals.wrapping_add(1);
-        self.close_holes();
+        (self.start, self.holes) = (0, 0);
+        self.index = index(&self.entries, self.entries.len().saturating_mul(2));
     }
 
     pub fn clear(&mut self) {
@@ -304,7 +418,8 @@ impl Map {
 /// A copy has no holes, as in `CPython`.
 impl Clone for Map {
     fn clone(&self) -> Self {
-        let mut copy = Self { table: self.table.clone(), entries: self.entries.clone(), ..Self::default() };
+        let mut copy =
+            Self { index: self.index.clone(), entries: self.entries.clone(), holes: self.holes, ..Self::default() };
         if self.holes > 0 {
             copy.close_holes();
         }

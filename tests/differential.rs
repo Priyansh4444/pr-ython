@@ -690,8 +690,8 @@ fn unreproducible_results_fall_back_to_cpython() {
         assert_same(code, &expected, &fixture.output(true, false, &["-c", code]));
         assert_delegates(code, &fixture.output(true, true, &["-c", code]));
     }
-    // CPython's order for these differs between runs, so only the hand-off is checked.
-    for code in ["print({2, 'a', 1})", "print({1.5, 'b', 3})", "print(sorted({2, 'a'}, key=str), {2, 'a'})"] {
+    // CPython's order for these depends on addresses, so only the hand-off is checked.
+    for code in ["print({len, 1})", "print({1.5, print, 3})", "print(sorted({str, 2}, key=str), {str, 2})"] {
         assert_delegates(code, &fixture.output(true, true, &["-c", code]));
     }
 }

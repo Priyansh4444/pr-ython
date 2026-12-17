@@ -198,7 +198,7 @@ pub struct Found {
     place: Option<(u32, u32)>,
 }
 
-/// The methods of lists, deques and sets that programs call most.
+/// The methods of lists, deques, dicts and sets that programs call most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quick {
     Append,
@@ -206,6 +206,9 @@ pub enum Quick {
     Add,
     Pop,
     PopLeft,
+    Get,
+    Discard,
+    Remove,
 }
 
 impl Quick {
@@ -216,6 +219,9 @@ impl Quick {
             "add" => Self::Add,
             "pop" => Self::Pop,
             "popleft" => Self::PopLeft,
+            "get" => Self::Get,
+            "discard" => Self::Discard,
+            "remove" => Self::Remove,
             _ => return None,
         })
     }
