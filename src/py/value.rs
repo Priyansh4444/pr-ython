@@ -163,6 +163,8 @@ pub struct ClassObj {
     /// Whether instances that are tuples have operators of their own.
     pub(super) operators: bool,
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
+    /// For a class whose metaclass is `ABCMeta`, the names of its abstract methods.
+    pub abstracts: Option<Vec<Text>>,
 }
 
 impl ClassObj {
@@ -191,6 +193,7 @@ impl ClassObj {
             layout,
             operators: false,
             dataclass: RefCell::new(None),
+            abstracts: None,
         }
     }
 

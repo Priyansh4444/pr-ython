@@ -176,6 +176,7 @@ stdlib! { interp;
         "Counter" => Value::Type(TypeKind::Counter),
         "OrderedDict" => Value::Type(TypeKind::OrderedDict),
         "deque" => Value::Type(TypeKind::Deque),
+        "abc" => Value::Module(&"collections.abc"),
     },
     "heapq" => [heappush, heappop, heapify, heappushpop, heapreplace, nlargest, nsmallest],
     "bisect" => [bisect, bisect_left, bisect_right, insort, insort_left, insort_right],
@@ -205,6 +206,36 @@ stdlib! { interp;
         ),
     },
     "warnings" => [warn, simplefilter, filterwarnings, resetwarnings, catch_warnings],
+    "abc" => [abstractmethod, ABCMeta] {
+        "ABC" => Value::Class(super::abc::base()),
+    },
+    "collections.abc" => [] {
+        "Hashable" => super::abcs::class("Hashable"),
+        "Awaitable" => super::abcs::class("Awaitable"),
+        "Coroutine" => super::abcs::class("Coroutine"),
+        "AsyncIterable" => super::abcs::class("AsyncIterable"),
+        "AsyncIterator" => super::abcs::class("AsyncIterator"),
+        "AsyncGenerator" => super::abcs::class("AsyncGenerator"),
+        "Iterable" => super::abcs::class("Iterable"),
+        "Iterator" => super::abcs::class("Iterator"),
+        "Reversible" => super::abcs::class("Reversible"),
+        "Generator" => super::abcs::class("Generator"),
+        "Sized" => super::abcs::class("Sized"),
+        "Container" => super::abcs::class("Container"),
+        "Collection" => super::abcs::class("Collection"),
+        "Buffer" => super::abcs::class("Buffer"),
+        "Callable" => super::abcs::class("Callable"),
+        "Set" => super::abcs::class("Set"),
+        "MutableSet" => super::abcs::class("MutableSet"),
+        "Mapping" => super::abcs::class("Mapping"),
+        "MappingView" => super::abcs::class("MappingView"),
+        "KeysView" => super::abcs::class("KeysView"),
+        "ItemsView" => super::abcs::class("ItemsView"),
+        "ValuesView" => super::abcs::class("ValuesView"),
+        "MutableMapping" => super::abcs::class("MutableMapping"),
+        "Sequence" => super::abcs::class("Sequence"),
+        "MutableSequence" => super::abcs::class("MutableSequence"),
+    },
     "contextlib" => [contextmanager, suppress, closing, nullcontext, redirect_stdout, redirect_stderr, chdir],
     "enum" => [auto, unique] {
         "Enum" => Value::Class(super::enums::base("Enum")),
@@ -285,6 +316,7 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
     match (module, name) {
         ("os", "path") => Some("os.path"),
         ("urllib", "parse") => Some("urllib.parse"),
+        ("collections", "abc") => Some("collections.abc"),
         _ => None,
     }
 }
@@ -511,6 +543,8 @@ fn module_function(
         "enum" => super::enums::function(interp, func, &args, &kw),
         "warnings" => super::warnings::function(interp, func, &args, kw),
         "contextlib" => super::contextlib::function(func, args, kw),
+        "abc" => super::abc::function(func, args, &kw),
+        "collections.abc" => super::abcs::function(func, &args, &kw),
         "typing" => unsupported(format!("calling typing.{func}")),
         "types" => {
             if !args.is_empty() {

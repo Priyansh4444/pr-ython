@@ -1368,6 +1368,7 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
             Ok(own == Some(*kind) || (*kind, own) == (TypeKind::Date, Some(TypeKind::DateTime)))
         }
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
+        Value::Class(c) if c.module == "collections.abc" => super::abcs::isinstance(v, c),
         Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
         _ => unsupported("isinstance with a non-builtin class"),
     }
@@ -1383,6 +1384,7 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         return Ok(false);
     }
     match (a, t) {
+        (_, Value::Class(abc)) if abc.module == "collections.abc" => super::abcs::issubclass(a, abc),
         (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
         (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
         (Value::Class(class), Value::Type(kind)) if let Some(info) = super::enums::of(class) => {
@@ -1412,7 +1414,7 @@ pub fn type_of(v: &Value) -> R<Value> {
     }
 }
 
-fn builtin_type(v: &Value) -> Option<TypeKind> {
+pub(super) fn builtin_type(v: &Value) -> Option<TypeKind> {
     Some(match v {
         Value::Int(_) | Value::BigInt(_) => TypeKind::Int,
         Value::Bool(_) => TypeKind::Bool,
