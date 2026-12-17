@@ -1155,7 +1155,13 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let v = self.expr(value)?;
                 self.ret(v)
             }
-            StmtKind::Expr(call @ Expr::Call(..)) if !self.scope.callouts.contains(&addr(s)) => self.act(call),
+            StmtKind::Expr(call @ Expr::Call(..)) if !self.scope.callouts.contains(&addr(s)) => {
+                if act(call).is_some() {
+                    self.act(call)
+                } else {
+                    self.expr(call).map(drop)
+                }
+            }
             StmtKind::Del(targets) if !self.scope.callouts.contains(&addr(s)) => match targets.as_slice() {
                 [Expr::Sub(dict, key)] => self.table_del(dict, key),
                 _ => Err(Reject),

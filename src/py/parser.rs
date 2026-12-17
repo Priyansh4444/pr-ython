@@ -533,7 +533,9 @@ impl Parser {
         if self.eat_op("->") {
             self.test()?;
         }
-        (def.body, def.generator, def.notices) = self.body(true)?;
+        let body;
+        (body, def.generator, def.notices) = self.body(true)?;
+        def.set_body(body);
         if def.generator {
             // The native tier leaves it alone, as if compiling it had failed.
             def.native_calls.set(u32::MAX);
@@ -928,6 +930,7 @@ impl Parser {
             body: Vec::new(),
             generator: false,
             notices: false,
+            returns_item: false,
             scope: ScopeInfo::default(),
             native_calls: std::cell::Cell::new(0),
         };
@@ -1044,7 +1047,7 @@ impl Parser {
             let mut def = self.params(":", Text::from("<lambda>"), true)?;
             self.expect_op(":")?;
             let (line, spans) = self.logical_line();
-            def.body = vec![Stmt::new(line, spans, StmtKind::Return(Some(self.test()?)))];
+            def.set_body(vec![Stmt::new(line, spans, StmtKind::Return(Some(self.test()?)))]);
             return Ok(Expr::Lambda(Rc::new(def)));
         }
         let expr = self.or_test()?;

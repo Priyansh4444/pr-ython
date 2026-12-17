@@ -1012,7 +1012,16 @@ impl Typer<'_, '_> {
                 self.tentative(s, |t| t.expr(value).map(drop))
             }
             StmtKind::Return(Some(value)) if !self.scope.module_level => self.returned(value),
-            StmtKind::Expr(call @ Expr::Call(..)) => self.tentative(s, |t| t.act(call)),
+            StmtKind::Expr(call @ Expr::Call(callee, ..)) => self.tentative(s, |t| {
+                if stores::act(call).is_some() {
+                    t.act(call)
+                } else if matches!(&**callee, Expr::Name(_)) {
+                    // A call of a function for its effects, its result dropped.
+                    t.expr(call).map(drop)
+                } else {
+                    Err(Reject)
+                }
+            }),
             StmtKind::Del(targets) if let [Expr::Sub(dict, key)] = targets.as_slice() => {
                 self.tentative(s, |t| t.table_set(dict, key))
             }

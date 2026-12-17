@@ -835,14 +835,27 @@ impl Dict {
 /// The entries of a counter by descending count, as `most_common` has them, if the counts are
 /// numbers, strings or tuples that compare.
 pub(super) fn by_count(map: &Map) -> Option<Vec<(&Key, &Value)>> {
-    let mut entries: Vec<_> = map.iter().collect();
-    let mut comparable = true;
-    entries.sort_by(|(_, a), (_, b)| {
-        let order = plain_order(b, a);
-        comparable &= order.is_some();
-        order.unwrap_or(std::cmp::Ordering::Equal)
-    });
-    comparable.then_some(entries)
+    let entries: Vec<_> = map.iter().collect();
+    // Descending, and stable as `sorted(..., reverse=True)` is.
+    merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))
+}
+
+/// Sorts stably by an order that may not hold between some items; then there is no answer.
+fn merge_sort<T: Copy>(items: Vec<T>, order: &impl Fn(&T, &T) -> Option<std::cmp::Ordering>) -> Option<Vec<T>> {
+    if items.len() < 2 {
+        return Some(items);
+    }
+    let mut left = items;
+    let right = left.split_off(left.len() / 2);
+    let (left, right) = (merge_sort(left, order)?, merge_sort(right, order)?);
+    let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
+    let (mut a, mut b) = (left.into_iter().peekable(), right.into_iter().peekable());
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        let next = if order(y, x)?.is_lt() { b.next() } else { a.next() };
+        out.extend(next);
+    }
+    out.extend(a.chain(b));
+    Some(out)
 }
 
 /// How numbers, strings and tuples of those compare, if they do.

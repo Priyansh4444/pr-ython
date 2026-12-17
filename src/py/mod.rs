@@ -45,6 +45,7 @@ mod interp;
 mod json;
 mod lexer;
 mod library;
+mod methods;
 mod modules;
 mod named;
 mod native;

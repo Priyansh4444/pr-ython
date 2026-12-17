@@ -149,6 +149,8 @@ pub struct FuncDef {
     pub generator: bool,
     /// Whether a statement in it may notice that the generator is given up at a `yield` inside.
     pub notices: bool,
+    /// Whether the body is only `return something[...]`, which `call_one` may have a shortcut for.
+    pub returns_item: bool,
     pub scope: ScopeInfo,
     /// The native tier's progress towards compiling it, or `u32::MAX` once that failed: functions
     /// are nearly always called with one signature, so one failure stops the attempts.
@@ -156,6 +158,13 @@ pub struct FuncDef {
 }
 
 impl FuncDef {
+    /// Gives it its body.
+    pub fn set_body(&mut self, body: Vec<Stmt>) {
+        self.returns_item =
+            matches!(body.as_slice(), [stmt] if matches!(&stmt.kind, StmtKind::Return(Some(Expr::Sub(..)))));
+        self.body = body;
+    }
+
     /// Whether it has a `*args` or `**kwargs` parameter.
     pub const fn collects(&self) -> bool {
         self.vararg.is_some() || self.kwarg.is_some()

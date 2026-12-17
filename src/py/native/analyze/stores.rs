@@ -26,6 +26,15 @@ pub enum Act<'a> {
 }
 
 /// What a call does, and to which variable.
+/// Whether evaluating `e` cannot raise an exception.
+fn harmless(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Name(_) => true,
+        Expr::Tuple(parts) => parts.iter().all(harmless),
+        _ => false,
+    }
+}
+
 pub fn act(call: &Expr) -> Option<(&Expr, Act<'_>)> {
     let Expr::Call(f, args, _) = call else { return None };
     let Expr::Attr(object, method) = &**f else { return None };
@@ -232,7 +241,8 @@ impl Typer<'_, '_> {
             (Act::Discard(key) | Act::Remove(key), Seq::Dict(..) | Seq::Table(_)) if method(call) == Some("pop") => {
                 self.thing(key)
             }
-            (Act::Gather { key, item, .. }, Seq::Dict(..) | Seq::Table(_)) => {
+            // The item comes after the list it goes into is found, so it must not fail first.
+            (Act::Gather { key, item, .. }, Seq::Dict(..) | Seq::Table(_)) if harmless(item) => {
                 self.thing(key)?;
                 self.thing(item)
             }

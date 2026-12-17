@@ -3239,6 +3239,13 @@ impl Interp {
         {
             return result;
         }
+        // A missing method raises before arguments that could raise or act otherwise.
+        if !args.iter().all(|arg| matches!(arg, Arg::Pos(Expr::Const(_) | Expr::Name(_))))
+            && super::methods::lacks(&receiver, name)
+        {
+            let message = format!("'{}' object has no attribute '{name}'", receiver.type_name());
+            return Err(Self::exc_inexact(ExcKind::AttributeError, message));
+        }
         if let Value::Str(text) = &receiver {
             let mut pos = SmallVec::<[Value; 2]>::new();
             if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
@@ -3291,7 +3298,7 @@ impl Interp {
     fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Expr::Name(name) = func
             && let Some(func) = self.peek_name(name, f, |callee| match callee {
-                Value::Func(func) if args.len() != 1 || !returns_item(&func.def) => Some(func.clone()),
+                Value::Func(func) if args.len() != 1 || !func.def.returns_item => Some(func.clone()),
                 _ => None,
             })
         {
@@ -3309,7 +3316,7 @@ impl Interp {
         }
         let callee = self.eval(func, f)?;
         match &callee {
-            Value::Func(func) if args.len() != 1 || !returns_item(&func.def) => {
+            Value::Func(func) if args.len() != 1 || !func.def.returns_item => {
                 return self.eval_function(func, None, args, line, f);
             }
             Value::Bound(_) | Value::Class(_) => return self.eval_callee(callee, args, line, f),
@@ -3569,7 +3576,7 @@ impl Interp {
         match callee {
             Value::Func(func) => {
                 if self.stack.len() < MAX_DEPTH
-                    && returns_item(&func.def)
+                    && func.def.returns_item
                     && let [param] = func.def.params.as_slice()
                     && func.def.positional == 1
                     && let [stmt] = func.def.body.as_slice()
@@ -5577,11 +5584,6 @@ fn fits_otherwise(func: &Function, args: &[Arg], bound: usize) -> bool {
     }
     let mut rest = func.defaults.iter().enumerate().skip(positional);
     rest.all(|(index, default)| default.is_some() || named & (1 << index) != 0)
-}
-
-/// Whether the function is only `return something[...]`, which `call_one` may have a shortcut for.
-const fn returns_item(def: &FuncDef) -> bool {
-    matches!(def.body.as_slice(), [stmt] if matches!(&stmt.kind, StmtKind::Return(Some(Expr::Sub(..)))))
 }
 
 fn write_slot(slot: &mut Value, value: Value) {
