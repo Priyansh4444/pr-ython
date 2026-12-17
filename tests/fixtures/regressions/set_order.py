@@ -76,3 +76,11 @@ listed, popped = list(words), []
 while words:
     popped.append(words.pop())
 print(popped == listed, len(popped))
+
+
+class Shown:
+    def __repr__(self):
+        return "shown"
+
+
+print([Shown(), set(), frozenset(), {1}])

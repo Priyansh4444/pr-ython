@@ -816,6 +816,8 @@ pub fn repr_container(interp: &mut Interp, v: &Value, out: &mut String, depth: u
         }
         Value::Tuple(tuple) => repr_sequence(interp, tuple, out, depth, true)?,
         Value::Obj(object) => repr_object(interp, v, object, out, depth)?,
+        Value::Set(set) if set.borrow().is_empty() => out.push_str("set()"),
+        Value::FrozenSet(set) if set.is_empty() => out.push_str("frozenset()"),
         Value::Set(_) | Value::FrozenSet(_) => {
             let items = match v {
                 Value::Set(set) => super::value::set_order_checked(&set.borrow()),
