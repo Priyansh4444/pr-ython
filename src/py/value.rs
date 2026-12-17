@@ -558,6 +558,7 @@ impl Value {
             Self::Method(method) => super::modules::type_of_method(&method.0, &method.1),
             Self::Bound(_) => "method",
             Self::Module(_) => "module",
+            Self::Class(class) if matches!(class.layout, Layout::Enum(_)) => "EnumType",
             Self::Type(_) | Self::ExcType(_) | Self::Class(_) => "type",
             Self::Exc(e) => e.short_name(),
             // One that cannot be borrowed is running.
@@ -779,8 +780,7 @@ impl Dict {
             DictKind::Counter | DictKind::Ordered => {
                 if matches!(self.kind, DictKind::Counter) {
                     out.push_str("Counter(");
-                    // Counter displays most_common() order, sorted stably by descending count.
-                    sorted = by_count(&self.map).unwrap_or_else(|| self.map.iter().collect());
+                    sorted = self.ranked();
                 } else {
                     out.push_str("OrderedDict(");
                 }
@@ -800,6 +800,11 @@ impl Dict {
         if !matches!(self.kind, DictKind::Plain) {
             out.push(')');
         }
+    }
+
+    /// The entries of a counter as it shows: by descending count, and stably so.
+    pub fn ranked(&self) -> Vec<(&Key, &Value)> {
+        by_count(&self.map).unwrap_or_else(|| self.map.iter().collect())
     }
 
     fn repr_entries<'a>(entries: impl Iterator<Item = (&'a Key, &'a Value)>, out: &mut String, depth: usize) {
@@ -1072,6 +1077,9 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         // Functions of one object, which `CPython` compares by identity.
         (Value::Method(x), Value::Method(y)) => x.1 == y.1 && x.0.is(&y.0),
         (Value::Bound(x), Value::Bound(y)) => x.0.is(&y.0) && x.1.is(&y.1),
+        (Value::Instance(_), _) | (_, Value::Instance(_)) if let Some((a, b)) = super::enums::plain_pair(a, b) => {
+            py_eq(&a, &b)
+        }
         (Value::Instance(_), _) | (_, Value::Instance(_)) => {
             let alike = matches!((a, b), (Value::Instance(a), Value::Instance(b)) if Rc::ptr_eq(&a.class, &b.class));
             if defines_eq(a) || !alike && defines_eq(b) {
@@ -1183,6 +1191,10 @@ pub(super) struct StrKey<'a>(pub &'a str);
 
 impl Equivalent<Key> for StrKey<'_> {
     fn equivalent(&self, key: &Key) -> bool {
-        matches!(&key.0, Value::Str(text) if self.0 == &**text)
+        match &key.0 {
+            Value::Str(text) => self.0 == &**text,
+            Value::Instance(inst) => matches!(super::enums::plain_of(inst), Some(Value::Str(text)) if self.0 == &*text),
+            _ => false,
+        }
     }
 }

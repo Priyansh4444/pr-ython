@@ -412,7 +412,7 @@ fn first_clause(comp: &Comp) -> Result<&super::ast::CompFor, String> {
 /// Whether a library function of this name makes classes, whose attributes the program names in
 /// strings.
 fn makes_classes(name: &str) -> bool {
-    matches!(name, "namedtuple" | "NamedTuple")
+    matches!(name, "namedtuple" | "NamedTuple" | "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
 }
 
 fn slot_index(len: usize) -> Result<u32, String> {

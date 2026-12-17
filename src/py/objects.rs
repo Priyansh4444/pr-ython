@@ -32,6 +32,8 @@ pub enum Obj {
     ClassMethod(Value),
     /// What a class based on a named tuple has under the name of an item, with the item's index.
     Field(usize),
+    /// What `Enum` has for `name` and `value`, with the attribute of a member that they read.
+    EnumField(Text),
     /// getter, setter
     Property(Value, Option<Value>),
     /// owner class, receiver
@@ -204,6 +206,7 @@ impl Obj {
             Self::StaticMethod(_) => "staticmethod",
             Self::ClassMethod(_) => "classmethod",
             Self::Field(_) => "_collections._tuplegetter",
+            Self::EnumField(_) => "enum.property",
             Self::Property(..) => "property",
             Self::Super(..) => "super",
             Self::Cached(..) => "functools._lru_cache_wrapper",

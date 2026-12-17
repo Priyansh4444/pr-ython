@@ -947,11 +947,23 @@ impl Interp {
     // -------------------------------------------------------------- errors
 
     pub fn exc(kind: ExcKind, message: impl Into<String>) -> Ex {
+        Self::doubtful(kind).unwrap_or_else(|| Self::exact(kind, message))
+    }
+
+    /// What a type error becomes where it may be about a member of an enumeration that is a
+    /// number or string, which not every function knows.
+    fn doubtful(kind: ExcKind) -> Option<Ex> {
+        (kind == ExcKind::TypeError && super::enums::mixed())
+            .then(|| Ex::Unsupported("a type error where enum members can be numbers or strings".into()))
+    }
+
+    /// `exc` for a message that is certain even where members of enumerations can be numbers or strings.
+    pub fn exact(kind: ExcKind, message: impl Into<String>) -> Ex {
         py_error(kind, vec![Value::string(message.into())], true)
     }
 
     pub fn exc_inexact(kind: ExcKind, message: impl Into<String>) -> Ex {
-        py_error(kind, vec![Value::string(message.into())], false)
+        Self::doubtful(kind).unwrap_or_else(|| py_error(kind, vec![Value::string(message.into())], false))
     }
 
     /// The error for a value used where only an integer will do. One that does have an integer
@@ -962,6 +974,10 @@ impl Interp {
             Value::Instance(_) => Ex::Unsupported("__index__ on an instance".into()),
             _ => Self::type_error(format!("'{}' object cannot be interpreted as an integer", value.type_name())),
         }
+    }
+
+    pub fn key_error(key: Value) -> Ex {
+        py_error(ExcKind::KeyError, vec![key], true)
     }
 
     pub fn type_error(message: impl Into<String>) -> Ex {
@@ -2646,6 +2662,9 @@ impl Interp {
                 if super::classes::has_special(value, "__len__") {
                     return Ok(super::builtins::length(self, value)? > 0);
                 }
+                if let Some(truth) = super::enums::truth(value) {
+                    return Ok(truth);
+                }
                 Ok(true)
             }
             other => Ok(other.truthy()),
@@ -2853,6 +2872,14 @@ impl Interp {
                 super::counter::unary(op == Neg, &dict)
             }
             (op, other) => {
+                if op == Invert
+                    && let Some(result) = super::enums::inverted(self, &other)?
+                {
+                    return Ok(result);
+                }
+                if let Some(plain) = super::enums::plain(&other) {
+                    return self.unary(op, plain);
+                }
                 let symbol = match op {
                     Neg => "-",
                     Pos => "+",
@@ -2993,7 +3020,8 @@ impl Interp {
         let mut part = |expr: Option<&Expr>, seen: usize| match expr.map(|e| self.eval(e, f)).transpose()? {
             None | Some(Value::None) => Ok(None),
             Some(value) => {
-                int_like(&value).map(Some).ok_or_else(|| self.invalid_slice(&value, [hi, step], seen, f, sliced))
+                let bound = int_like(&value).or_else(|| int_like(&super::enums::plain(&value)?));
+                bound.map(Some).ok_or_else(|| self.invalid_slice(&value, [hi, step], seen, f, sliced))
             }
         };
         Ok((part(lo, 0)?, part(hi, 1)?, part(step, 2)?))
@@ -3153,6 +3181,9 @@ impl Interp {
                     }
                 }
                 return self.invocation(line, |this| {
+                    if super::enums::mixed() {
+                        return super::builtins::call_method(this, receiver.clone(), name, pos.to_vec(), Vec::new());
+                    }
                     let result = super::strings::str_method(this, text, name, &pos, Vec::new());
                     super::builtins::method_result(name, result)
                 });
@@ -3315,6 +3346,7 @@ impl Interp {
             }
             Value::Class(class)
                 if class.exc_base.is_none()
+                    && !matches!(class.layout, super::named::Layout::Enum(_))
                     && let Some(Value::Func(init)) = class.lookup_cached("__init__", &class.init)
                     && fits(&init, args, 1) =>
             {
@@ -3998,6 +4030,9 @@ impl Interp {
                 _ => return unsupported(format!("iterating {}", obj.type_name())),
             },
             Value::Instance(_) => return self.user_iter(value),
+            Value::Class(class) if let Some(info) = super::enums::of(class) => {
+                return Ok(super::enums::iter(info.listed()));
+            }
             other => return Err(Self::type_error(format!("'{}' object is not iterable", other.type_name()))),
         };
         Ok(Self::make_iter(iter))
@@ -4014,6 +4049,8 @@ impl Interp {
                 Err(Self::type_error(format!("iter() returned non-iterator of type '{}'", other.type_name())))
             }
             None if super::classes::has_special(value, "__getitem__") => unsupported("iteration through __getitem__"),
+            None if let Some(members) = super::enums::flags_in(value) => Ok(super::enums::iter(members)),
+            None if let Some(plain) = super::enums::plain(value) => self.iter_value(&plain),
             None => Err(Self::type_error(format!("'{}' object is not iterable", value.type_name()))),
         }
     }
@@ -4313,7 +4350,13 @@ impl Interp {
             Value::Tuple(items) if items.class().is_some() => {
                 super::classes::to_str(self, value)?.map_or_else(|| self.repr(value), Ok)
             }
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_) | Value::Module(_) => self.repr(value),
+            Value::List(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::Set(_)
+            | Value::FrozenSet(_)
+            | Value::Bytes(_)
+            | Value::Module(_) => self.repr(value),
             Value::Obj(object) if object.any_content(|_| true) => self.repr(value),
             other if address_repr(other) => unsupported("str() of an object with an address"),
             _ => Ok(value.str_string()),
@@ -4344,7 +4387,7 @@ impl Interp {
             other if address_repr(other) => unsupported("repr() of an object with an address"),
             Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
             Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
-            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Obj(_) => {
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Obj(_) => {
                 if contains_opaque(value, 0) {
                     return unsupported("repr() of a container with opaque objects");
                 }
@@ -4582,11 +4625,8 @@ impl Interp {
         if matches!(a, Value::Obj(_)) || matches!(b, Value::Obj(_)) {
             return Ex::Unsupported(format!("operator {symbol} on library objects"));
         }
-        Self::type_error(format!(
-            "unsupported operand type(s) for {symbol}: '{}' and '{}'",
-            a.type_name(),
-            b.type_name()
-        ))
+        let message = format!("unsupported operand type(s) for {symbol}: '{}' and '{}'", a.type_name(), b.type_name());
+        Self::exact(ExcKind::TypeError, message)
     }
 
     /// A comparison chain's value: it stops at the first false link and evaluates to it.
@@ -4713,11 +4753,14 @@ impl Interp {
                     CmpOp::Gt => ">",
                     _ => ">=",
                 };
-                Err(Self::type_error(format!(
-                    "'{symbol}' not supported between instances of '{}' and '{}'",
-                    a.type_name(),
-                    b.type_name()
-                )))
+                Err(Self::exact(
+                    ExcKind::TypeError,
+                    format!(
+                        "'{symbol}' not supported between instances of '{}' and '{}'",
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                ))
             }
         }
     }
@@ -4744,6 +4787,12 @@ impl Interp {
             if let Some(r) = super::classes::call_special(self, container, "__contains__", [item.clone()])? {
                 return self.truthy(&r);
             }
+            if let Some(found) = super::enums::flag_holds(container, item) {
+                return found;
+            }
+            if let Some(plain) = super::enums::plain(container) {
+                return self.contains(&plain, item);
+            }
             if !super::classes::has_special(container, "__iter__")
                 && !super::classes::has_special(container, "__getitem__")
             {
@@ -4766,7 +4815,12 @@ impl Interp {
             }
             return Ok(false);
         }
-        let found = self.contains_builtin(container, item)?;
+        if let Value::Class(class) = container
+            && let Some(info) = super::enums::of(class)
+        {
+            return super::enums::holds(self, class, info, item);
+        }
+        let found = self.contains_builtin(container, &super::enums::resolved(item))?;
         if take_user_eq() {
             return unsupported("membership test calling a user __eq__");
         }
@@ -4865,13 +4919,24 @@ impl Interp {
     pub fn get_item(&mut self, obj: &Value, index: &Value) -> R<Value> {
         feedback!("subscript {} {}", shape!(obj), shape!(index));
         if let Value::Instance(_) = obj {
+            if let Some(plain) = super::enums::plain(obj) {
+                return super::enums::unwrapped(self.get_item(&plain, index));
+            }
             return super::classes::call_special(self, obj, "__getitem__", [index.clone()])?
                 .ok_or_else(|| Self::type_error(format!("'{}' object is not subscriptable", obj.type_name())));
         }
-        if let Value::Class(_) = obj {
+        if let Value::Class(class) = obj {
+            if let Some(info) = super::enums::of(class) {
+                return super::enums::named(info, index);
+            }
             return unsupported("class subscription");
         }
         match obj {
+            Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Bytes(_) | Value::Range(_)
+                if let Some(plain) = super::enums::plain(index) =>
+            {
+                self.get_item(obj, &plain)
+            }
             Value::List(list) => Self::sequence_item(&list.borrow(), index, "list").cloned(),
             Value::Tuple(tuple) => Self::sequence_item(tuple, index, "tuple").cloned(),
             Value::Str(text) => {
@@ -5002,6 +5067,9 @@ impl Interp {
             // The slice itself is the key.
             Value::Dict(_) => unsupported("a slice as a key"),
             Value::Instance(_) if super::classes::has_special(obj, "__getitem__") => unsupported("a slice as a key"),
+            Value::Instance(_) if let Some(plain) = super::enums::plain(obj) => {
+                Self::get_slice(&plain, lo, hi, Some(step))
+            }
             other => Err(Self::not_subscriptable(other)),
         }
     }
@@ -5039,6 +5107,7 @@ impl Interp {
             };
         }
         match obj {
+            Value::List(_) if let Some(plain) = super::enums::plain(&index) => self.set_item(obj, plain, value),
             Value::List(list) => {
                 let mut list = list.borrow_mut();
                 let pos = Self::list_assignment_index(&index, list.len())?;
@@ -5078,6 +5147,7 @@ impl Interp {
 
     fn del_item(obj: &Value, index: &Value) -> R<()> {
         match obj {
+            Value::List(_) if let Some(plain) = super::enums::plain(index) => Self::del_item(obj, &plain),
             Value::List(list) => {
                 let mut list = list.borrow_mut();
                 let pos = Self::list_assignment_index(index, list.len())?;
@@ -5263,9 +5333,10 @@ fn not_iterable(value: &Value) -> bool {
         | Value::Module(_)
         | Value::Type(_)
         | Value::ExcType(_)
-        | Value::Exc(_)
-        | Value::Class(_) => true,
+        | Value::Exc(_) => true,
+        Value::Class(class) => super::enums::of(class).is_none(),
         Value::Obj(object) => matches!(**object, Obj::Match(_)),
+        Value::Instance(_) if super::enums::is_member(value) => false,
         Value::Instance(_) => !["__iter__", "__getitem__"].iter().any(|name| super::classes::has_special(value, name)),
         _ => false,
     }

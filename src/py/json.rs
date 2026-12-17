@@ -535,6 +535,7 @@ impl Encoder<'_> {
                     self.collection(id, Entries::Object(&dict.borrow().map), level)?;
                 }
             }
+            other if let Some(plain) = super::enums::plain(other) => self.value(&plain, level)?,
             other if !literal(other, self.opts.allow_nan, &mut self.out)? => self.custom(other, level)?,
             _ => {}
         }
@@ -566,7 +567,7 @@ impl Encoder<'_> {
         } else {
             value.type_name().rsplit('.').next().unwrap_or("object")
         };
-        Err(Interp::exc(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable")))
+        Err(Interp::exact(ExcKind::TypeError, format!("Object of type {type_name} is not JSON serializable")))
     }
 
     fn collection(&mut self, id: *const (), entries: Entries<'_>, level: usize) -> R<()> {
@@ -661,6 +662,9 @@ impl Encoder<'_> {
     fn key<'a>(&self, key: &'a Value) -> R<Option<Cow<'a, str>>> {
         if let Value::Str(text) = key {
             return Ok(Some(Cow::Borrowed(text)));
+        }
+        if let Some(plain) = super::enums::plain(key) {
+            return Ok(self.key(&plain)?.map(|text| Cow::Owned(text.into_owned())));
         }
         let mut text = String::new();
         if literal(key, self.opts.allow_nan, &mut text)? {

@@ -30,6 +30,7 @@ mod csv;
 mod datetime;
 mod deque;
 mod difflib;
+mod enums;
 #[cfg(feature = "feedback")]
 mod feedback;
 mod format;
