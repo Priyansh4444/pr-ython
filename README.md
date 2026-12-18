@@ -69,7 +69,7 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
-`typing`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
+`typing`, `enum`, `warnings`, `contextlib`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
 reading with `zipfile` and `gzip`, and the quoting and query strings of
 `urllib.parse`. `async`, `complex`, `sqlite3`,
 NumPy and pandas, among others, run in CPython.

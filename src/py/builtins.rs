@@ -403,11 +403,11 @@ fn print(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         write_to(interp, file.as_ref(), rest)?;
     }
     if flush.is_some_and(|value| value.truthy()) {
-        interp.flush(if matches!(file.as_ref(), Some(Value::Obj(obj)) if matches!(**obj, Obj::Stream(2))) {
-            2
-        } else {
-            1
-        })?;
+        let file = file.filter(|file| !matches!(file, Value::None)).unwrap_or_else(|| interp.sys_stream(1));
+        match &file {
+            Value::Obj(obj) if let Obj::Stream(fd) = &**obj => interp.flush(*fd)?,
+            _ => drop(call_method(interp, file, "flush", Vec::new(), Vec::new())?),
+        }
     }
     Ok(Value::None)
 }
@@ -447,6 +447,7 @@ pub fn callable(value: &Value) -> bool {
             true
         }
         Value::Instance(_) => super::classes::has_special(value, "__call__"),
+        Value::Obj(obj) if let Obj::Context(manager) = &**obj => manager.function().is_some() || manager.is_decorator(),
         Value::Obj(obj) => matches!(
             &**obj,
             Obj::Partial(..)
@@ -719,8 +720,11 @@ fn advance(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R<Va
     interp.next(source)?.or_else(|| default.cloned()).ok_or_else(|| interp.stop_iteration())
 }
 
-fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
+pub fn write_to(interp: &mut Interp, file: Option<&Value>, text: &str) -> R<()> {
     match file {
+        None | Some(Value::None) if let Some(target) = interp.streams.0.clone() => {
+            write_to(interp, Some(&target), text)
+        }
         None | Some(Value::None) => interp.write_stdout(text),
         Some(Value::Obj(obj)) => match &**obj {
             Obj::Stream(1) => interp.write_stdout(text),
@@ -1364,6 +1368,7 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
             Ok(own == Some(*kind) || (*kind, own) == (TypeKind::Date, Some(TypeKind::DateTime)))
         }
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
+        Value::Class(c) if c.module == "collections.abc" => super::abcs::isinstance(v, c),
         Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
         _ => unsupported("isinstance with a non-builtin class"),
     }
@@ -1379,6 +1384,7 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         return Ok(false);
     }
     match (a, t) {
+        (_, Value::Class(abc)) if abc.module == "collections.abc" => super::abcs::issubclass(a, abc),
         (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
         (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
         (Value::Class(class), Value::Type(kind)) if let Some(info) = super::enums::of(class) => {
@@ -1408,7 +1414,7 @@ pub fn type_of(v: &Value) -> R<Value> {
     }
 }
 
-fn builtin_type(v: &Value) -> Option<TypeKind> {
+pub(super) fn builtin_type(v: &Value) -> Option<TypeKind> {
     Some(match v {
         Value::Int(_) | Value::BigInt(_) => TypeKind::Int,
         Value::Bool(_) => TypeKind::Bool,
@@ -1919,6 +1925,7 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
         }
         Obj::StaticMethod(f) => interp.call(f.clone(), args, kw),
         Obj::Cached(f, cache, maxsize) => super::classes::cached_call(interp, f, cache, *maxsize, args, kw),
+        Obj::Context(manager) => super::contextlib::call(interp, manager, args, kw),
         Obj::DataclassDecorator(init, repr, eq, order) => {
             no_kw(&kw, "dataclass")?;
             match args.into_iter().next() {
@@ -2005,6 +2012,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                     };
                 }
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
+                Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);

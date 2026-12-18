@@ -68,14 +68,19 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
         decorators.push(interp.eval(d, f)?);
     }
     let given = def.bases.iter().map(|base| interp.eval(base, f)).collect::<R<Vec<_>>>()?;
-    if !def.keywords.is_empty() {
-        return unsupported("class keyword arguments (metaclasses)");
+    let mut keywords = Vec::with_capacity(def.keywords.len());
+    for (name, value) in &def.keywords {
+        keywords.push((name.clone(), interp.eval(value, f)?));
     }
+    let abstract_base = super::abc::metaclass(&given, &keywords)?;
     let extends_enum = |base: &Value| matches!(base, Value::Class(class) if matches!(class.layout, Layout::Enum(_)));
     let mut value = if given.iter().any(extends_enum) {
+        if abstract_base {
+            return unsupported("an enum with the metaclass ABCMeta");
+        }
         super::enums::define(interp, def, f, given)?
     } else {
-        define_object(interp, def, f, given)?
+        define_object(interp, def, f, given, abstract_base)?
     };
     for d in decorators.into_iter().rev() {
         value = interp.call(d, vec![value], Vec::new())?;
@@ -104,13 +109,20 @@ pub fn check_unmodeled(dict: &AttrMap) -> R<()> {
 }
 
 /// Makes the class of a `class` statement with these bases.
-fn define_object(interp: &mut Interp, def: &Rc<ClassDef>, f: &Frame, given: Vec<Value>) -> R<Value> {
+fn define_object(
+    interp: &mut Interp,
+    def: &Rc<ClassDef>,
+    f: &Frame,
+    given: Vec<Value>,
+    abstract_base: bool,
+) -> R<Value> {
     let mut bases = Vec::new();
     let mut exc_base = None;
     let mut layout = Layout::Object;
     for base in given {
         match base {
             Value::Class(c) => {
+                super::abcs::check_base(&c)?;
                 if exc_base.is_none() {
                     exc_base = c.exc_base;
                 }
@@ -168,6 +180,9 @@ fn define_object(interp: &mut Interp, def: &Rc<ClassDef>, f: &Frame, given: Vec<
         ClassObj::new(def.name.clone(), interp.module_name(interp.line()), qualname, mro, dict, layout)
     };
     class.annotations.clone_from(&def.fields);
+    if abstract_base {
+        super::abc::set_abstracts(&mut class, &bases);
+    }
     (class.exc_base, class.operators) = (exc_base, operators);
     let class = Rc::new(class);
     own_methods(&class);
@@ -219,6 +234,11 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
         Value::Func(func) => *func.owner.borrow_mut() = Some(owner.clone()),
         Value::Obj(o) => match &**o {
             Obj::StaticMethod(v) | Obj::ClassMethod(v) | Obj::Cached(v, ..) => set_owner(v, owner),
+            Obj::Context(manager) => {
+                if let Some(function) = manager.function() {
+                    set_owner(function, owner);
+                }
+            }
             Obj::Property(get, set) => {
                 set_owner(get, owner);
                 if let Some(s) = set {
@@ -253,6 +273,7 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
         }
         return Ok(receiver);
     }
+    super::abc::check_instantiable(class)?;
     let instance = blank_instance(class);
     let receiver = Value::Instance(instance.clone());
     if let Some(init) = init {
@@ -297,7 +318,11 @@ pub fn init_returned(result: &Value) -> R<()> {
 pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, class: &Rc<ClassObj>) -> R<Value> {
     Ok(match (&attr, receiver) {
         (Value::Func(_), Some((_, receiver))) => attr.bound_to(receiver),
-        (Value::Builtin(name), Some((_, receiver))) if name.starts_with("namedtuple.") => attr.bound_to(receiver),
+        (Value::Builtin(name), Some((_, receiver)))
+            if name.starts_with("namedtuple.") || name.starts_with("collections.abc.") =>
+        {
+            attr.bound_to(receiver)
+        }
         (Value::Obj(obj), receiver) => match (&**obj, receiver) {
             (Obj::StaticMethod(f), _) => f.clone(),
             (Obj::ClassMethod(f), _) => f.clone().bound_to(&Value::Class(class.clone())),
@@ -305,6 +330,7 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
                 return interp.call_one(get.clone(), receiver.clone());
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
+            (Obj::Context(manager), Some((_, receiver))) if manager.function().is_some() => attr.bound_to(receiver),
             (Obj::Field(_), None) => return unsupported("the descriptor of a field"),
             (Obj::EnumField(name), Some((_, Value::Instance(inst)))) => {
                 inst.dict.borrow().get(name).cloned().ok_or_else(|| Ex::Unsupported(format!("attribute {name}")))?
@@ -492,6 +518,9 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     }
     if let Some(value) = super::enums::class_attr(class, name) {
         return Ok(value);
+    }
+    if class.abstracts.is_some() && super::abc::of_metaclass(name) {
+        return unsupported(format!("ABCMeta.{name}"));
     }
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("class attribute {name}"));

@@ -285,7 +285,7 @@ impl Interp {
     }
 
     /// Goes on with the generator `source`. At its end, `self.returned` is what it returned.
-    fn drive(&mut self, source: &Value, how: Resume) -> R<Option<Value>> {
+    pub(super) fn drive(&mut self, source: &Value, how: Resume) -> R<Option<Value>> {
         let Value::Iter(cell) = source else { return lost() };
         self.returned = Value::None;
         let mut state = {
@@ -315,7 +315,7 @@ impl Interp {
     }
 
     /// `generator.close()`.
-    fn close(&mut self, source: &Value) -> R<Value> {
+    pub(super) fn close(&mut self, source: &Value) -> R<Value> {
         let exit = Rc::new(ExcObj::new(ExcKind::GeneratorExit, Vec::new(), true));
         exit.library.set(Trace::Unknown);
         match self.drive(source, Resume::Throw(exit)) {
