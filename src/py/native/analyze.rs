@@ -185,6 +185,8 @@ pub enum Shape {
     Chars,
     /// The items of a list or tuple.
     Items(Item<Elem>),
+    /// The items of a list from its end.
+    Reversed(Item<Elem>),
     /// The entries of a dict.
     Dict(ViewKind, Item<Elem>),
     Enumerate(Box<Self>),
@@ -203,6 +205,10 @@ impl Shape {
             Iter::List(items, at) => {
                 let items = items.try_borrow().ok()?;
                 item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items)
+            }
+            Iter::Reversed(items, left) => {
+                let items = items.try_borrow().ok()?;
+                item_of(target, (items.get(left.checked_sub(1)?)?, items.first()?)).map(Self::Reversed)
             }
             Iter::Tuple(items, at) => item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items),
             Iter::Dict(dict, at, seen, kind) => {
@@ -259,7 +265,7 @@ impl Shape {
             Self::While => return None,
             Self::Range(_) => Item::One(Elem::Num(Ty::Int)),
             Self::Chars => Item::One(Elem::Num(Ty::Char)),
-            Self::Items(item) | Self::Dict(_, item) => item.clone(),
+            Self::Items(item) | Self::Reversed(item) | Self::Dict(_, item) => item.clone(),
             Self::Enumerate(inner) => Item::Many(vec![Item::One(Elem::Num(Ty::Int)), inner.item()?]),
             Self::Zip(inner, _) => Item::Many(inner.iter().map(Self::item).collect::<Option<_>>()?),
         })
@@ -269,7 +275,7 @@ impl Shape {
     pub fn slots(&self) -> usize {
         match self {
             Self::While | Self::Range(_) => 0,
-            Self::Chars | Self::Items(_) | Self::Dict(..) => 1,
+            Self::Chars | Self::Items(_) | Self::Reversed(_) | Self::Dict(..) => 1,
             Self::Enumerate(inner) => inner.slots(),
             Self::Zip(inner, _) => inner.iter().map(Self::slots).sum(),
         }

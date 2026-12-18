@@ -2,9 +2,10 @@
 //! tells it where the key and the item are.
 
 use super::super::super::ast::{BinOp, CmpOp, Expr, Stmt, StmtKind};
+use super::super::super::value::Value;
 use super::super::analyze::stores::{Act, act, get};
 use super::super::analyze::{Binding, Elem, FIELDS, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit};
-use super::super::stores::{FOUND, SLOT, TUPLE, change};
+use super::super::stores::{FOUND, SLOT, TUPLE, change, lack};
 use super::super::{KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -22,6 +23,22 @@ fn plain(e: &Expr) -> bool {
         Expr::Const(_) | Expr::Name(_) => true,
         Expr::Bin(_, a, b) => plain(a) && plain(b),
         Expr::Unary(_, a) => plain(a),
+        _ => false,
+    }
+}
+
+/// Whether evaluating `e` can neither fail nor see what a dict holds, so that nobody can tell
+/// whether the missing key of `dict[key] op= e` was put in before or after it.
+fn unseen(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Name(_) => true,
+        Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, a, b) => {
+            unseen(a) && unseen(b)
+        }
+        Expr::Bin(BinOp::Div | BinOp::FloorDiv | BinOp::Mod, a, b) => {
+            unseen(a) && matches!(&**b, Expr::Const(Value::Int(by)) if *by != 0)
+        }
+        Expr::Unary(_, a) => unseen(a),
         _ => false,
     }
 }
@@ -110,7 +127,7 @@ impl Emitter<'_, '_, '_> {
                 Shape::Dict(..) => true,
                 Shape::Enumerate(inner) => walks(inner),
                 Shape::Zip(inner, _) => inner.iter().any(walks),
-                Shape::While | Shape::Range(_) | Shape::Chars | Shape::Items(_) => false,
+                Shape::While | Shape::Range(_) | Shape::Chars | Shape::Items(_) | Shape::Reversed(_) => false,
             }
         }
         walks(&self.scope.shape) || self.seqs.iter().any(|(_, seq)| matches!(seq, Seq::Dict(..)))
@@ -169,14 +186,14 @@ impl Emitter<'_, '_, '_> {
         }
     }
 
-    /// The value for a key; `changes` is [`super::super::stores::h_lack`]'s.
-    fn item(&mut self, (slot, ty): (usize, Ty), key: &Thing, changes: i64) -> Res<(V, Cv)> {
+    /// The value for a key; `how` is of [`lack`].
+    fn item(&mut self, (slot, ty): (usize, Ty), key: &Thing, how: i64) -> Res<(V, Cv)> {
         self.found((slot, key, ty), |this| {
             let (kind, word) = this.place(key, 0)?;
-            let args = [this.slot(slot)?, kind, word, this.int(tag(ty)), this.int(changes)];
+            let args = [this.slot(slot)?, kind, word, this.int(tag(ty)), this.int(how)];
             let bits = this.helper(field::LACK, &args)?;
             this.check();
-            if changes == 0 && this.walks_dicts() {
+            if how & lack::LATER == 0 && this.walks_dicts() {
                 this.refresh_seqs()?;
             }
             Ok(bits)
@@ -260,7 +277,9 @@ impl Emitter<'_, '_, '_> {
     pub(super) fn aug_table(&mut self, (dict, key): (&Expr, &Expr), op: BinOp, value: &Expr) -> Res<()> {
         let (slot, ty) = self.table(dict)?;
         let key = self.thing(key)?;
-        let (old, at) = self.item((slot, ty), &key, if self.floats(value) { 1 } else { 2 })?;
+        let later = if unseen(value) { lack::LATER } else { 0 };
+        let floats = if self.floats(value) { lack::FLOATS } else { 0 };
+        let (old, at) = self.item((slot, ty), &key, later | floats)?;
         let b = self.expr(value)?;
         let v = self.binop(op, old, b, value)?;
         if v.ty != ty {

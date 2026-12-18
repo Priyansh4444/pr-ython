@@ -768,6 +768,7 @@ fn remaining(iter: &Iter) -> usize {
         Iter::Range(cur, end, step) => usize::try_from(range_len(*cur, *end, *step)).unwrap_or(usize::MAX),
         Iter::List(items, at) => items.try_borrow().map_or(0, |items| items.len().saturating_sub(*at)),
         Iter::Tuple(items, at) => items.len().saturating_sub(*at),
+        Iter::Reversed(_, left) => *left,
         Iter::Str(text, at) => text.len().saturating_sub(*at),
         Iter::Dict(_, at, seen, _) => seen.len.saturating_sub(*at),
         Iter::Enumerate(iter, _) => inner(iter),
@@ -786,7 +787,7 @@ fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Valu
     };
     match iter {
         Iter::Range(cur, end, step) => state.extend([*cur, *end, *step]),
-        Iter::List(items, at) => {
+        Iter::List(items, at) | Iter::Reversed(items, at) => {
             state.push(word(*at));
             held.push(Value::List(Rc::clone(items)));
         }
@@ -817,7 +818,7 @@ fn resume(iter: &mut Iter, state: &mut dyn Iterator<Item = i64>) {
     let index = |word| usize::try_from(word).unwrap_or(usize::MAX);
     match iter {
         Iter::Range(cur, ..) => (*cur, _, _) = (next(), next(), next()),
-        Iter::List(_, at) | Iter::Tuple(_, at) | Iter::Str(_, at) => *at = index(next()),
+        Iter::List(_, at) | Iter::Reversed(_, at) | Iter::Tuple(_, at) | Iter::Str(_, at) => *at = index(next()),
         Iter::Dict(_, at, ..) => (*at, _) = (index(next()), next()),
         Iter::Enumerate(Value::Iter(iter), count) => {
             *count = next();

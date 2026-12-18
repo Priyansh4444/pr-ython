@@ -39,6 +39,8 @@ struct Range {
 enum Source {
     Range(Range, Variable),
     Entries(Entries),
+    /// The items of the list in a sequence slot from its end, and how many are left.
+    Reversed(usize, Variable, Item<Elem>),
     /// The characters of the ASCII string in a sequence slot, and which is next.
     Chars(usize, Variable),
     /// The number of the next item, and the items.
@@ -304,6 +306,10 @@ impl Emitter<'_, '_, '_> {
                 let (_, at) = word(self, true)?;
                 let entries = Self::items(next_slot(slot), at, item.clone());
                 Source::Entries(entries)
+            }
+            Shape::Reversed(item) => {
+                let (_, left) = word(self, true)?;
+                Source::Reversed(next_slot(slot), left, item.clone())
             }
             Shape::Dict(view, item) => {
                 let ((_, at), (_, count)) = (word(self, true)?, word(self, false)?);
@@ -2387,6 +2393,20 @@ impl Emitter<'_, '_, '_> {
                         parts.collect::<Res<_>>().map(Item::Many)
                     }
                 }
+            }
+            Source::Reversed(slot, left, item) => {
+                let (left_now, data, len) =
+                    (self.builder.use_var(*left), self.cell(*slot, |c| c.data)?, self.cell(*slot, |c| c.len)?);
+                let active = self.builder.ins().icmp_imm_s(IntCC::NotEqual, left_now, 0);
+                self.go_on(active, done);
+                let i = self.builder.ins().iadd_imm_s(left_now, -1);
+                // The list got shorter: the interpreter ends the iterator for good.
+                let gone = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, len);
+                self.unless(gone, bail, 4)?;
+                moves.push((*left, i));
+                let offset = self.builder.ins().imul_imm_s(i, layout::SIZE);
+                let at = self.builder.ins().iadd(data, offset);
+                self.loaded(at, 0, item, (true, bail))
             }
             Source::Chars(slot, at) => {
                 let (i, data, len) =

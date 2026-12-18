@@ -157,9 +157,16 @@ pub extern "C" fn h_look(ctx: *mut Ctx, slot: i64, tag: i64, key: i64, ty: i64) 
     }
 }
 
-/// What a dict has for a missing key, as `ty`: zero, or an error. `changes` says that the value of
-/// the key is set next, and to a float if `ty` is that.
-pub extern "C" fn h_lack(ctx: *mut Ctx, slot: i64, tag: i64, key: i64, ty: i64, changes: i64) -> i64 {
+/// What is done with the value that a dict has for a missing key.
+pub mod lack {
+    /// It is put in soon, and nothing looks at the dict before that.
+    pub const LATER: i64 = 1;
+    /// A float is added to it, so that it does not matter if it is the integer.
+    pub const FLOATS: i64 = 2;
+}
+
+/// What a dict has for a missing key, as `ty`: zero, or an error. `how` is of [`lack`].
+pub extern "C" fn h_lack(ctx: *mut Ctx, slot: i64, tag: i64, key: i64, ty: i64, how: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
     let Some(key) = make(ctx, interp, tag, key) else { return give_up(ctx) };
@@ -175,21 +182,19 @@ pub extern "C" fn h_lack(ctx: *mut Ctx, slot: i64, tag: i64, key: i64, ty: i64, 
         DictKind::Default(_) => (None, true),
     };
     let wanted = untag(ty);
-    match zero {
-        Some(zero) if Ty::of(&zero) == wanted => {
-            let bits = to_bits(&zero).0;
-            if sets && changes == 0 {
-                dict.map.insert(DictKey(key), zero);
-            }
-            bits
-        }
-        // It only gets added to a float.
-        Some(Value::Int(0)) if changes != 0 && wanted == Some(Ty::Float) => 0,
-        _ => {
-            drop(dict);
-            give_up(ctx)
-        }
+    let zero = zero.filter(|zero| {
+        let ty = Ty::of(zero);
+        ty == wanted || ty == Some(Ty::Int) && wanted == Some(Ty::Float) && how & lack::FLOATS != 0
+    });
+    let Some(zero) = zero else {
+        drop(dict);
+        return give_up(ctx);
+    };
+    if sets && how & lack::LATER == 0 {
+        dict.map.insert(DictKey(key), zero);
     }
+    // All of them are zero bits.
+    0
 }
 
 /// What a type makes of no arguments, if that is a number.

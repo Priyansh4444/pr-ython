@@ -128,3 +128,50 @@ class Cache:
 
 cache = Cache(100)
 print(sum(cache.get(i * i % 257) for i in range(20000)), cache.hits, list(cache.held)[:5])
+
+
+# Loops over a list from its end, which may change meanwhile.
+def backwards(items, n, change):
+    seen = []
+    it = reversed(items)
+    for k in it:
+        seen.append(k)
+        if len(seen) == n:
+            change(items)
+    items.extend([9] * 10)
+    return len(seen), seen[:2], seen[-2:], next(it, "end"), len(items)
+
+
+def nothing(items):
+    pass
+
+
+def clear(items):
+    items.clear()
+
+
+def halve(items):
+    del items[len(items) // 2 :]
+
+
+def lengthen(items):
+    items.extend(range(50))
+
+
+def mixed(items):
+    items[5] = "text"
+
+
+for change in (nothing, clear, halve, lengthen, mixed):
+    print(backwards(list(range(3000)), 1000, change), backwards([(i, str(i)) for i in range(3000)], 2500, change))
+d = {i: i for i in range(3000)}
+for k in reversed(list(d)):
+    if k % 3:
+        del d[k]
+print(len(d), list(d)[:3])
+total = 0
+for i, (a, b) in enumerate(reversed([(i, i * 0.5) for i in range(3000)])):
+    total += i * a - b
+for a, b in zip(reversed(list(range(2000))), range(1500)):
+    total += a ^ b
+print(total)

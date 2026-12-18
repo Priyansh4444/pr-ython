@@ -6,6 +6,7 @@ fuzz_loops.py BINARY SEED COUNT"""
 
 import os
 import random
+import resource
 import shutil
 import subprocess
 import sys
@@ -104,7 +105,7 @@ def statement(r, depth, loops):
     if t == 21:
         return [r.choice([f"assert {condition(r)} or True", f"s.remove({key(r)})", f"del {d}[{key(r)}]"]) if r.random() < 0.3 else "pass"]
     if t == 22 and depth < 2:
-        source = r.choice([f"range({r.randrange(1, 12)})", "l[:20]", "words[:9]", "list(d)[:9]", "m", "d", "dd.values()", "text"])
+        source = r.choice([f"range({r.randrange(1, 12)})", "l[:20]", "words[:9]", "list(d)[:9]", "reversed(l[:20])", "reversed(m)", "reversed(q)", "m", "d", "dd.values()", "text"])
         target = r.choice(["w", "c"]) if source in ("words[:9]", "text", "d", "list(d)[:9]") else r.choice(["j", "y", "v"])
         return [f"for {target} in {source}:", *indent(block(r, depth + 1, True))]
     if t >= 23 and depth < 3:
@@ -147,7 +148,7 @@ def show(*things):
 
 def program(seed):
     r = random.Random(seed)
-    heads = ["for i in range(400):", "for i in range(1500):", "for w in words:", "for i, w in enumerate(words):", "for c in text*40:", "while i < 500:"]
+    heads = ["for i in range(400):", "for i in range(1500):", "for w in words:", "for i, w in enumerate(words):", "for c in text*40:", "for i in reversed(range(900)):", "for i in reversed(list(range(900))):", "for w in reversed(words):", "while i < 500:"]
     body = []
     for _ in range(r.randrange(1, 4)):
         head = r.choice(heads)
@@ -170,10 +171,19 @@ def program(seed):
     return "\n".join(lines) + "\n"
 
 
+def bound():
+    """Some programs never stop adding to a list."""
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+
+
 def run(command, path, env=None):
     try:
-        done = subprocess.run([*command, path], capture_output=True, text=True, timeout=20, env=env, check=False)
+        done = subprocess.run(
+            [*command, path], capture_output=True, text=True, timeout=20, env=env, check=False, preexec_fn=bound
+        )
     except subprocess.TimeoutExpired:
+        return None
+    if "MemoryError" in done.stderr:
         return None
     return done.returncode, done.stdout, done.stderr
 
