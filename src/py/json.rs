@@ -162,7 +162,7 @@ impl<'a> Decoder<'a> {
         if integral.len() == end.len() {
             token.parse::<i64>().map_or_else(|_| super::bigint::parse(token, 10, false), |n| Ok(Value::Int(n)))
         } else {
-            token.parse::<f64>().map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
+            fast_float2::parse::<f64, _>(token).map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
         }
     }
 
@@ -417,31 +417,45 @@ pub fn options(interp: &mut Interp, kw: &mut Kw) -> R<Options> {
 
 pub fn encode_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        let escape = match c {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            '\u{8}' => "\\b",
-            '\u{c}' => "\\f",
-            '\0'..='\u{1f}' => "",
-            c if ensure_ascii && c > '\u{7e}' => "",
-            _ => continue,
-        };
-        out.push_str(s.get(start..i).unwrap_or_default());
-        if escape.is_empty() {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                let _ = write!(out, "\\u{unit:04x}");
+    let bytes = s.as_bytes();
+    let needs_escape = |b: u8| b < 0x20 || b == b'"' || b == b'\\' || (ensure_ascii && b > 0x7e);
+    if let Some(first) = bytes.iter().position(|&b| needs_escape(b)) {
+        let mut start = 0_usize;
+        let mut i = first;
+        while let Some(&b) = bytes.get(i) {
+            if !needs_escape(b) {
+                i = i.saturating_add(1);
+                continue;
             }
-        } else {
+            out.push_str(s.get(start..i).unwrap_or_default());
+            let escape = match b {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                _ => {
+                    let Some(c) = s.get(i..).and_then(|tail| tail.chars().next()) else {
+                        break;
+                    };
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        let _ = write!(out, "\\u{unit:04x}");
+                    }
+                    i = i.saturating_add(c.len_utf8());
+                    start = i;
+                    continue;
+                }
+            };
             out.push_str(escape);
+            i = i.saturating_add(1);
+            start = i;
         }
-        start = i.saturating_add(c.len_utf8());
+        out.push_str(s.get(start..).unwrap_or_default());
+    } else {
+        out.push_str(s);
     }
-    out.push_str(s.get(start..).unwrap_or_default());
     out.push('"');
 }
 
@@ -450,7 +464,7 @@ fn literal(value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
         Value::None => out.push_str("null"),
         Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Value::Int(value) => {
-            let _ = write!(out, "{value}");
+            out.push_str(itoa::Buffer::new().format(*value));
         }
         Value::BigInt(value) => {
             let _ = write!(out, "{value}");
