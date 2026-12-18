@@ -9,7 +9,7 @@ use super::super::value::{
     Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TupleKey, TypeKind, Value,
 };
 use super::analyze::{FIELDS, Ty};
-use super::{Ctx, KEPT, changed, kept, parts, read, to_bits, untag, value, word};
+use super::{Ctx, KEPT, changed, kept, parts, read, to_bits, untag, value, word, write};
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -428,6 +428,17 @@ pub extern "C" fn h_size(ctx: *mut Ctx, slot: i64) -> i64 {
         _ => None,
     };
     size.map_or_else(|| give_up(ctx), word)
+}
+
+/// Assigns a variable that stays in the interpreter's slot, whose word is that of [`SLOT`].
+pub extern "C" fn h_store(ctx: *mut Ctx, tag: i64, value: i64, to: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let Some(value) = make(ctx, interp, tag, value) else { return give_up(ctx) };
+    // SAFETY: loop regions always carry their frame.
+    let frame = unsafe { &mut *ctx.frame };
+    write(interp, frame, (to & 1 != 0, u32::try_from(to >> 1).unwrap_or(u32::MAX)), value);
+    0
 }
 
 /// Nothing is left of an error that the interpreter deals with after all.

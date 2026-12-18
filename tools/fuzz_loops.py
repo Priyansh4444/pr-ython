@@ -51,6 +51,24 @@ def attribute(r):
     return [r.choice(["l.append(o.at)", "l.append(o.tag)", "s.add(o.tag)", "cnt[o.tag] += 1", "d[o.tag, i%5] = u.at", "x = o.a", "y = u.b"])]
 
 
+def assignment(r):
+    """Of what is no number, or of a number that only the interpreter can work out."""
+    a, b = r.sample(["x", "y", "j", "v", "t", "n", "a", "b"], 2)
+    one = r.choice([key(r), key(r), f"({number(r)}, {key(r)})", "o.at", "t", "n", "a", "name", "[i]", "str(i)", "dd"])
+    two = r.choice(["p", "(p, i)", f"({key(r)}, {number(r)})", f"{b}, {a}", "i, p", "t, n", "divmod(i, 7)", "u.a, u.b"])
+    call = r.choice(["len(str(i))", "int('7')", "twice(i)", "twice(x)", "twice(w)", "odd(i)", "odd(x)", "max(i, 3)", "min(l or q or [1], key=str)"])
+    t = r.randrange(10)
+    if t < 3:
+        return [f"{a} = {one}"]
+    if t < 6:
+        return [f"{a}, {b} = {two}"]
+    if t < 8:
+        return [f"{a} = {call}"]
+    if t == 8:
+        return [r.choice([f"{a} = {b} = {one}", f"{a}: int = {call}", f"{a}, o.b = {two}", f"({a}, {b}), o.tag = p, w"])]
+    return [r.choice(["m[0], m[-1] = m[-1], m[0]", "if len(l) > 1: l[0], l[1] = l[1], l[0]", "p = (i, w)", "if i % 50 == 7: p = (w, 0.5)"])]
+
+
 def value(r):
     return r.choice(ODD) if r.random() < 0.04 else number(r) if r.random() < 0.85 else key(r)
 
@@ -69,6 +87,8 @@ def condition(r):
 def statement(r, depth, loops):
     if r.random() < 0.2:
         return attribute(r)
+    if r.random() < 0.15:
+        return assignment(r)
     t = r.randrange(26)
     d = r.choice(DICTS)
     if t < 3:
@@ -129,7 +149,8 @@ u=P(3, 0.5); u.at=u; u.tag='u'; o=P(1, 2); o.at=u; o.tag='o'
 x=1; y=2.5; i=0; j=0; w='a'; c='b'; v=0; name='total'; text='hello world'
 words='the cat sat on the mat and a cat ran to the hat of a man'.split()*6
 d={}; e={1: 2, 2: 3}; dd=defaultdict(int); df=defaultdict(float); cnt=Counter(); od=OrderedDict()
-g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]""".split("\n")
+g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]
+t=None; n=0; a=1; b='z'; p=(3, 'three')""".split("\n")
 SHOW = """\
 class P:
     def __init__(self, a, b): self.a, self.b, self.at, self.tag = a, b, self, 'p'
@@ -138,6 +159,8 @@ class P:
     def twice(self): return self.a * 2
     @twice.setter
     def twice(self, value): self.a = value
+def twice(x): return x * 2
+def odd(x): return x if x % 5 else None
 def show(*things):
     for thing in things:
         if isinstance(thing, set): thing = sorted(map(repr, thing))
@@ -160,7 +183,7 @@ def program(seed):
         if r.random() < 0.6:
             lines = ["try:", *indent(lines), "except (KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error: bad.append(repr(error)[:60])"]
         body += [head, *indent(lines)]
-    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, o, u, len(bad), bad[:5]"
+    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, o, u, t, n, a, b, p, len(bad), bad[:5]"
     lines = ["from collections import defaultdict, Counter, OrderedDict", *SHOW]
     if r.random() < 0.6:
         lines += ["def run():", *indent([*SETUP, "bad = []", *body, f"show({everything})"]), "run()"]

@@ -142,6 +142,7 @@ pub struct Ctx {
     size: Help1,
     attr: Help4,
     assign: Help3,
+    store: Help3,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -196,7 +197,8 @@ pub mod field {
     pub const SIZE: i32 = 216;
     pub const ATTR: i32 = 224;
     pub const ASSIGN: i32 = 232;
-    pub const FIELDS: i32 = 240;
+    pub const STORE: i32 = 240;
+    pub const FIELDS: i32 = 248;
 }
 
 const _: () = {
@@ -211,7 +213,8 @@ const _: () = {
     assert!(offset_of!(Ctx, look) == 160 && offset_of!(Ctx, lack) == 168 && offset_of!(Ctx, put) == 176);
     assert!(offset_of!(Ctx, change) == 184 && offset_of!(Ctx, append) == 192 && offset_of!(Ctx, gather) == 200);
     assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
-    assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, fields) == 240);
+    assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
+    assert!(offset_of!(Ctx, fields) == 248);
 };
 
 /// The result of a comprehension as it grows.
@@ -287,6 +290,7 @@ impl Ctx {
             size: stores::h_size,
             attr: objects::h_attr,
             assign: objects::h_assign,
+            store: stores::h_store,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -419,6 +423,9 @@ pub const KEPT: i64 = 3;
 
 /// The tag of a returned value that the interpreter evaluated, and the kind of the callout for it.
 pub const RETURNED: i64 = 6;
+
+/// The kind of the callout for a statement that assigns variables of the region.
+pub const REREAD: i64 = 2;
 
 const fn untag(tag: i64) -> Option<Ty> {
     match tag {
@@ -1192,7 +1199,7 @@ extern "C" fn h_call1(ctx: *mut Ctx, callee: i64, ta: i64, a: i64, tr: i64) -> i
     ctx.finish(result, tr)
 }
 
-/// Runs a statement (`kind` 0), a test (1) or the expression of a `return` ([`RETURNED`]) in the
+/// Runs a statement (`kind` 0 or [`REREAD`]), a test (1) or the expression of a `return` ([`RETURNED`]) in the
 /// interpreter.
 extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> i64 {
     // SAFETY: called only from native code with its live context.
@@ -1214,7 +1221,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
     }
     stores::forget(ctx);
     let Ok(node) = usize::try_from(node) else { return fail(ctx, 1, "native callout") };
-    let result = if kind == 0 {
+    let result = if matches!(kind, 0 | REREAD) {
         // SAFETY: `node` was exposed from a statement of the program, which outlives native code.
         let stmt = unsafe { &*std::ptr::with_exposed_provenance::<Stmt>(node) };
         interp.stmt(stmt, frame).map(|_| 0)
@@ -1246,7 +1253,7 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
     if !region.guards.iter().all(|g| g.holds(&interp.globals)) {
         return fail(ctx, 3, "native global binding changed");
     }
-    if region.module_level {
+    if region.module_level || kind == REREAD {
         for ((key, ty), pair) in region.vars.iter().zip(pairs) {
             let value = read(&interp.globals, frame, *key);
             if matches!(value, Value::Undef) {

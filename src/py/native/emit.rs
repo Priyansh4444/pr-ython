@@ -11,7 +11,7 @@ use super::analyze::{
     fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method, unary_ty, view_item,
     visit,
 };
-use super::{CMPS, KEPT, OPS, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
+use super::{CMPS, KEPT, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -435,7 +435,8 @@ impl Emitter<'_, '_, '_> {
             StmtKind::Assign(targets, value) => match targets.as_slice() {
                 [Expr::Tuple(_)] => matches!(value, Expr::Tuple(_)),
                 targets => {
-                    targets.iter().all(|target| matches!(target, Expr::Name(_)))
+                    let ours = |name: &Name| self.key(name).is_some_and(|key| self.slots.contains_key(&key));
+                    targets.iter().all(|target| matches!(target, Expr::Name(name) if ours(name)))
                         && !matches!(act(value), Some((_, Act::Pop)))
                 }
             },
@@ -737,10 +738,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
-    /// Reads region variables back from the shared array (entry, and after callouts at module level).
-    fn reload(&mut self, entry: bool) {
+    /// Reads region variables back from the shared array: on entry, after callouts that assign any,
+    /// and after all of them at module level.
+    fn reload(&mut self, always: bool) {
         let Mode::Loop { vars, order, module_level, .. } = &self.mode else { return };
-        if !entry && !*module_level {
+        if !always && !*module_level {
             return;
         }
         let (vars, order) = (*vars, order.clone());
@@ -1110,6 +1112,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             StmtKind::AugAssign(target @ Expr::Attr(..), op, value) if !self.scope.callouts.contains(&addr(s)) => {
                 self.aug_attribute(target, *op, value)
             }
+            StmtKind::AnnAssign(_, Some(_), _) if self.scope.callouts.contains(&addr(s)) => self.callout_stmt(s),
             StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
                 let v = self.expr(value)?;
                 self.store(name, v)
@@ -1186,6 +1189,14 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        if self.scope.callouts.contains(&addr(s)) {
+            return self.callout_stmt(s);
+        }
+        if let [Expr::Name(name)] = targets
+            && let Some(key) = self.key(name).filter(|key| self.scope.kept.contains(key))
+        {
+            return if self.relied_on(key) { self.callout_stmt(s) } else { self.keep(key, value) };
+        }
         if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
             && names.len() == values.len()
         {
@@ -1195,9 +1206,6 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.store(name, v)?;
             }
             return Ok(());
-        }
-        if self.scope.callouts.contains(&addr(s)) {
-            return self.callout_stmt(s);
         }
         if let [Expr::Sub(dict, key)] = targets
             && self.is_table(dict)
@@ -1383,7 +1391,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let Mode::Loop { vars, .. } = self.mode else { return Err(Reject) };
         self.spill();
         let node = i64::try_from(at).map_err(|_| Reject)?;
-        let (node, kind) = (self.int(node), self.int(kind_of));
+        let rereads = kind_of == 0 && self.scope.rereads.contains(&at);
+        if rereads && !self.resumes {
+            return Err(Reject);
+        }
+        let (node, kind) = (self.int(node), self.int(if rereads { REREAD } else { kind_of }));
         let r = self.helper(field::CALLOUT, &[node, kind, vars])?;
         self.commit();
         if kind_of == 0 && self.resumes {
@@ -1393,7 +1405,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         self.catch();
         self.err = self.last;
-        self.reload(false);
+        self.reload(rereads);
         self.refresh_seqs()?;
         Ok(r)
     }

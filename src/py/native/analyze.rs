@@ -344,6 +344,13 @@ pub enum Guard {
 }
 
 impl Guard {
+    /// The global it is about.
+    pub const fn slot(&self) -> u32 {
+        match self {
+            Self::Func(slot, _) | Self::Undef(slot) | Self::Module(slot, _) => *slot,
+        }
+    }
+
     pub fn holds(&self, globals: &[Value]) -> bool {
         let (slot, ok): (u32, fn(&Value, &Self) -> bool) = match self {
             Self::Func(slot, _) => {
@@ -791,6 +798,8 @@ pub struct Scope {
     pub seqs: HashMap<Key, Seq>,
     /// Statements that store into sequences or rebind them, run by the interpreter.
     pub callouts: HashSet<usize>,
+    /// Those of them that assign variables of the region, which have to keep their types.
+    pub rereads: HashSet<usize>,
     /// What the root goes over.
     pub shape: Shape,
     /// The names of sequences that nested `for` loops go over. Each loop holds its own in a slot.
@@ -998,9 +1007,15 @@ impl Typer<'_, '_> {
                     _ => Ok(()),
                 }
             }),
-            StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
-                let ty = self.expr(value)?;
-                self.store(name, ty)
+            StmtKind::AnnAssign(target @ Expr::Name(name), Some(value), _) => {
+                if self.scope.callouts.contains(&addr(s)) {
+                    return Ok(());
+                }
+                let typed = self.attempt(|t| {
+                    let ty = t.expr(value)?;
+                    t.store(name, ty)
+                });
+                typed.or_else(|Reject| self.rebind(s, std::slice::from_ref(target), value))
             }
             StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
                 self.test(cond)?;
@@ -1067,25 +1082,18 @@ impl Typer<'_, '_> {
     }
 
     fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
-        if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
-            && names.len() == values.len()
-        {
-            let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
-            for (name, ty) in names.iter().zip(tys) {
-                let Expr::Name(name) = name else { return Err(Reject) };
-                self.store(name, ty)?;
-            }
-            return Ok(());
-        }
         let names = || targets.iter().filter_map(|t| if let Expr::Name(name) = t { Some(name) } else { None });
         if names().count() == targets.len()
             && (names().all(|name| self.keeps(name)) || matches!(value, Expr::Name(name) if self.keeps(name)))
+            && names().all(|name| self.keep(name).is_ok())
         {
-            names().try_for_each(|name| self.keep(name))?;
             if binds_expr(value) {
                 return Err(Reject);
             }
-            self.changed |= self.scope.callouts.insert(addr(s));
+            let simple = matches!(targets, [_]) && !self.scope.callouts.contains(&addr(s));
+            if !simple || self.attempt(|t| t.thing(value)).is_err() {
+                self.changed |= self.scope.callouts.insert(addr(s));
+            }
             return Ok(());
         }
         if self.rebinds_seqs(targets)? {
@@ -1093,6 +1101,9 @@ impl Typer<'_, '_> {
                 return Err(Reject);
             }
             self.changed |= self.scope.callouts.insert(addr(s));
+            return Ok(());
+        }
+        if self.scope.callouts.contains(&addr(s)) {
             return Ok(());
         }
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
@@ -1114,11 +1125,53 @@ impl Typer<'_, '_> {
         if let [target @ Expr::Attr(..)] = targets {
             return self.tentative(s, |t| t.set_attribute(target, value));
         }
-        if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
-            return self.callout(s);
+        self.attempt(|t| t.assign_names(targets, value)).or_else(|Reject| self.rebind(s, targets, value))
+    }
+
+    /// An assignment of numbers to variables.
+    fn assign_names(&mut self, targets: &[Expr], value: &Expr) -> Res<()> {
+        if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
+            && names.len() == values.len()
+        {
+            let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
+            return names.iter().zip(tys).try_for_each(|(name, ty)| self.assign_name(name, ty));
+        }
+        if !targets.iter().all(|target| matches!(target, Expr::Name(_))) {
+            return Err(Reject);
         }
         let ty = if let Some(popped) = self.popped(value) { Some(popped?) } else { self.expr(value)? };
-        targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, ty) } else { Err(Reject) })
+        targets.iter().try_for_each(|target| self.assign_name(target, ty))
+    }
+
+    fn assign_name(&mut self, target: &Expr, ty: Option<Ty>) -> Res<()> {
+        if let Expr::Name(name) = target { self.store(name, ty) } else { Err(Reject) }
+    }
+
+    /// Leaves an assignment to the interpreter. A variable that is a number now has to stay one of
+    /// its type; what is anything else stays in the interpreter's slot.
+    fn rebind(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        if !self.scope.is_loop || binds_expr(value) || targets.iter().any(binds_expr) {
+            return Err(Reject);
+        }
+        let mut names = Vec::new();
+        targets.iter().for_each(|target| target_names(target, &mut |name| names.push(name)));
+        for name in names {
+            let key = self.key(name).ok_or(Reject)?;
+            if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) {
+                continue;
+            }
+            let held = self.w.value(key).ok_or(Reject)?;
+            let number = Ty::of(held).filter(|ty| !ty.text());
+            let sequence = number.is_none() && Seq::of(held).is_some();
+            if let Some(ty) = self.scope.types.get(&key).copied().or(number) {
+                self.store(name, Some(ty))?;
+                self.scope.rereads.insert(addr(s));
+            } else if !sequence || self.strict {
+                self.keep_key(key)?;
+            }
+        }
+        self.changed |= self.scope.callouts.insert(addr(s));
+        Ok(())
     }
 
     fn callout(&self, s: &Stmt) -> Res<()> {
@@ -1131,19 +1184,27 @@ impl Typer<'_, '_> {
         if self.scope.callouts.contains(&key) {
             return Ok(());
         }
-        let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
-        match pass(self) {
+        match self.attempt(pass) {
             Ok(()) => Ok(()),
             Err(Reject) if self.scope.is_loop && !binds(s) => {
-                self.session.truncate(plans);
-                self.session.guards = guards;
-                self.unseed(seeded);
                 self.scope.callouts.insert(key);
                 self.changed = true;
                 Ok(())
             }
             Err(reject) => Err(reject),
         }
+    }
+
+    /// Runs `pass`. The region depends on nothing that one which fails came across.
+    fn attempt(&mut self, pass: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
+        let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
+        let result = pass(self);
+        if result.is_err() {
+            self.session.truncate(plans);
+            self.session.guards = guards;
+            self.unseed(seeded);
+        }
+        result
     }
 
     /// Whether an assignment only rebinds sequence variables (the interpreter runs it). Those that

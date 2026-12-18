@@ -2324,6 +2324,17 @@ impl Interp {
             let frame = std::mem::replace(frame, Frame::empty());
             return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));
         }
+        // Many a function only returns something.
+        if let [stmt] = def.body.as_slice()
+            && let StmtKind::Return(Some(value)) = &stmt.kind
+            && !self.out.overflowed
+        {
+            self.stack.push((def.label, stmt.line));
+            let result = self.eval(value, frame);
+            let result = result.map_err(|error| self.leave(stmt, error));
+            self.stack.pop();
+            return result;
+        }
         self.stack.push((def.label, 0));
         let result = self.block(&def.body, frame);
         self.stack.pop();
@@ -3474,8 +3485,13 @@ impl Interp {
         f: &mut Frame,
     ) -> R<Value> {
         let def = &func.def;
-        let mut frame = Self::call_frame(func);
+        // Made where it stays: a call costs little more than this.
+        let mut frame = Frame::new(func.closure.clone());
         let slots = &mut frame.slots;
+        let needed = slot_index(def.scope.slots.get());
+        if needed > slots.inline_size() {
+            slots.reserve(needed);
+        }
         let free = receiver.is_none();
         if let Some(receiver) = receiver {
             slots.push(receiver);

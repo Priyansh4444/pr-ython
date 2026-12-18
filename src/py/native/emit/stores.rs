@@ -4,7 +4,9 @@
 use super::super::super::ast::{BinOp, CmpOp, Expr, Stmt, StmtKind};
 use super::super::super::value::Value;
 use super::super::analyze::stores::{Act, act, get};
-use super::super::analyze::{Binding, Elem, FIELDS, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit};
+use super::super::analyze::{
+    Binding, Elem, FIELDS, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
+};
 use super::super::stores::{FOUND, SLOT, TUPLE, change, lack};
 use super::super::{KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
@@ -447,10 +449,30 @@ impl Emitter<'_, '_, '_> {
                 self.probes(value) || targets.iter().any(|target| self.probes(target))
             }
             StmtKind::Assign(targets, _) if let [Expr::Attr(..)] = targets.as_slice() => true,
+            StmtKind::Assign(targets, _) if let [Expr::Name(name)] = targets.as_slice() => {
+                self.key(name).is_some_and(|key| self.scope.kept.contains(&key) && !self.relied_on(key))
+            }
             StmtKind::AugAssign(target @ Expr::Sub(..), _, value) => self.probes(target) || self.probes(value),
             StmtKind::AugAssign(Expr::Attr(..), ..) | StmtKind::Del(_) => true,
             _ => false,
         }
+    }
+
+    /// Whether compiled code relies on what a variable is.
+    pub(super) fn relied_on(&self, (global, slot): Key) -> bool {
+        global && self.sh.session.guards.iter().any(|guard| guard.slot() == slot)
+    }
+
+    /// `name = value` for a variable that stays in the interpreter's slot.
+    pub(super) fn keep(&mut self, (global, slot): Key, value: &Expr) -> Res<()> {
+        let value = self.thing(value)?;
+        let (kind, word) = self.place(&value, 0)?;
+        let to = i64::from(slot).saturating_mul(2).saturating_add(i64::from(global));
+        let to = self.int(to);
+        self.helper(field::STORE, &[kind, word, to])?;
+        self.check();
+        self.commit();
+        Ok(())
     }
 
     /// Emits `native`. Where that cannot go on, the interpreter does all of it, with `callout`.
