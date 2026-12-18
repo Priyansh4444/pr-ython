@@ -66,11 +66,10 @@ fn update(interp: &mut Interp, set: &RefCell<KeySet>, source: &Value) -> R<()> {
         Value::Dict(dict) if matches!(dict.borrow().kind, DictKind::Plain) => {
             set.borrow_mut().merge_dict(&dict.borrow().map);
         }
-        _ => {
-            for item in interp.collect_values(source)? {
-                set.borrow_mut().insert(Interp::key(item)?);
-            }
-        }
+        _ => interp.each_value(source, |_, item| {
+            set.borrow_mut().insert(Interp::key(item)?);
+            Ok(())
+        })?,
     }
     Ok(())
 }
@@ -82,8 +81,11 @@ fn subtract(interp: &mut Interp, set: &RefCell<KeySet>, source: &Value) -> R<()>
         Value::Set(other) => set.borrow_mut().subtract(&other.borrow()),
         Value::FrozenSet(other) => set.borrow_mut().subtract(other),
         _ => {
-            let keys = interp.collect_values(source)?.into_iter().map(Interp::key).collect::<R<Vec<_>>>()?;
-            set.borrow_mut().discard_all(keys.iter());
+            interp.each_value(source, |_, item| {
+                set.borrow_mut().remove(&Interp::key(item)?);
+                Ok(())
+            })?;
+            set.borrow_mut().discard_all(std::iter::empty());
         }
     }
     Ok(())

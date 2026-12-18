@@ -2582,8 +2582,7 @@ impl Interp {
         }
         match (&current, op) {
             (Value::List(list), BinOp::Add) => {
-                let items = self.collect_values(&rhs)?;
-                list.borrow_mut().extend(items);
+                self.extend_list(list, &rhs)?;
             }
             (Value::Obj(_), BinOp::Add) if let Some(deque) = super::deque::deque(&current) => {
                 super::deque::add_to(self, deque, &rhs)?;
@@ -4304,6 +4303,31 @@ impl Interp {
             return Ok(None);
         }
         Ok(Some(values))
+    }
+
+    /// Hands on the values of an iterable. Those that code of the program may make come one by
+    /// one, so that it sees what became of the ones before, and an error leaves them in place.
+    pub fn each_value(&mut self, value: &Value, mut add: impl FnMut(&mut Self, Value) -> R<()>) -> R<()> {
+        if !matches!(value, Value::Iter(_) | Value::Instance(_)) {
+            return self.collect_values(value)?.into_iter().try_for_each(|item| add(self, item));
+        }
+        let mut stream = self.item_stream(value)?;
+        while let Some(item) = stream.next(self)? {
+            add(self, item)?;
+        }
+        Ok(())
+    }
+
+    pub fn extend_list(&mut self, list: &RefCell<Vec<Value>>, source: &Value) -> R<()> {
+        if matches!(source, Value::Iter(_) | Value::Instance(_)) {
+            return self.each_value(source, |_, item| {
+                list.borrow_mut().push(item);
+                Ok(())
+            });
+        }
+        let items = self.collect_values(source)?;
+        list.borrow_mut().extend(items);
+        Ok(())
     }
 
     /// Collect an iterable into a vector.

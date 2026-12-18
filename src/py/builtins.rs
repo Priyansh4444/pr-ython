@@ -1899,7 +1899,10 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
             }
         }
         other => {
-            for item in interp.collect_values(other)? {
+            if super::abcs::is_mapping(other) {
+                return unsupported("a Counter of this mapping");
+            }
+            interp.each_value(other, |interp, item| {
                 let key = Interp::key(item)?;
                 d.borrow_mut().map.update(key, Value::Int(0), |count| {
                     *count = match count {
@@ -1909,8 +1912,8 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
                         _ => interp.binop(BinOp::Add, count.clone(), Value::Int(sign))?,
                     };
                     Ok(())
-                })?;
-            }
+                })
+            })?;
         }
     }
     Ok(())
@@ -2490,8 +2493,7 @@ fn list_method(
         }
         "extend" => {
             let ([source], _) = positional(&args, 1, name)?;
-            let items = interp.collect_values(source)?;
-            list.borrow_mut().extend(items);
+            interp.extend_list(list, source)?;
         }
         "insert" => {
             let [index, value] = owned_args(args, name)?;
