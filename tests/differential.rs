@@ -508,7 +508,11 @@ fn library_sources_run_natively() {
             let expected = fixture.command(false, false).env(name, value).args(args).output().unwrap();
             assert!(expected.status.success(), "{path:?}: {expected:?}");
             let mut command = fixture.command(true, false);
-            let native = command.env(name, value).arg("--native").args(args).output().unwrap();
+            // Only CPython knows its `sys.executable` on macOS.
+            if !(cfg!(target_os = "macos") && path.ends_with("launcher.py")) {
+                command.arg("--native");
+            }
+            let native = command.env(name, value).args(args).output().unwrap();
             assert_same(&format!("{} with {name}={value}", path.display()), &expected, &native);
         }
     }

@@ -40,6 +40,10 @@ macro_rules! stdlib {
         }
 
         pub fn has_attr(module: &str, name: &str) -> bool {
+            // Builds for macOS differ in which of the paths to them they report.
+            if cfg!(target_os = "macos") && (module, name) == ("sys", "executable") {
+                return false;
+            }
             function_name(module, name).is_some() || match module {
                 $($($module => matches!(name, $($($attr)|+)|+),)?)+
                 _ => false,

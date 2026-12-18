@@ -590,7 +590,8 @@ impl Interp {
 
     /// `sys.executable`: the interpreter that would run the program otherwise.
     pub fn executable(&self) -> R<Value> {
-        let path = self.imports.cpython.as_deref().and_then(Path::to_str).filter(|path| path.starts_with('/'));
+        let path = self.imports.cpython.as_deref().and_then(Path::to_str);
+        let path = path.filter(|path| path.starts_with('/') && !cfg!(target_os = "macos"));
         path.map_or_else(|| unsupported("sys.executable"), |path| Ok(Value::str(path)))
     }
 
