@@ -981,8 +981,9 @@ impl Typer<'_, '_> {
     }
 
     fn function(&mut self, def: &FuncDef) -> Res<()> {
-        self.block(&def.body)?;
-        if self.strict && (self.scope.ret.is_none() || !returns(&def.body)) {
+        let body = def.body.parsed().ok_or(Reject)?;
+        self.block(body)?;
+        if self.strict && (self.scope.ret.is_none() || !returns(body)) {
             return Err(Reject);
         }
         Ok(())

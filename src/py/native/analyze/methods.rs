@@ -111,6 +111,7 @@ impl Typer<'_, '_> {
         if self.samples.len() >= DEEPEST || self.samples.iter().any(|known| known.def == addr(&**def)) {
             return Err(Reject);
         }
+        let body = def.body.parsed().ok_or(Reject)?;
         let (mut items, mut values) = (Vec::new(), Vec::new());
         let bound = usize::from(receiver.is_some());
         if let Some(receiver) = receiver {
@@ -130,7 +131,7 @@ impl Typer<'_, '_> {
         }
         self.samples.push(Samples { level: self.levels.len(), def: addr(&**def), values });
         self.levels.push((items, Rc::new([])));
-        let made = self.steps(&def.body, dropped);
+        let made = self.steps(body, dropped);
         self.levels.pop();
         self.samples.pop();
         made

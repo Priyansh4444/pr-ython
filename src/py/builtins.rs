@@ -2177,8 +2177,8 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     match name {
         "__name__" => Ok(Value::Str(function.def.name.clone())),
         "__module__" => {
-            let Some(statement) = function.def.body.first() else { return unsupported("the module of a lambda") };
-            Ok(Value::str(interp.module_name(statement.line)))
+            let Some(line) = function.def.body.line() else { return unsupported("the module of a lambda") };
+            Ok(Value::str(interp.module_name(line)))
         }
         "__qualname__" => function
             .owner

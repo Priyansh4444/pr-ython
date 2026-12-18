@@ -6,12 +6,11 @@
 //! of all modules share one table of globals, each module with its own range, and line numbers
 //! carry the module they are in.
 
-use super::ast::Module;
+use super::ast::{FuncDef, Module};
 use super::interp::{Ex, Frame, Interp, R, unsupported};
-use super::resolve::Resolved;
+use super::resolve::{Resolved, Slots};
 use super::shared::Text;
 use super::value::{ClassObj, ExcKind, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -41,6 +40,10 @@ pub fn place(line: u32) -> (Option<usize>, u32) {
     (module, line & ((1 << LINE_BITS) - 1))
 }
 
+fn index_of(slot: u32) -> usize {
+    usize::try_from(slot).unwrap_or(usize::MAX)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Loaded,
@@ -56,7 +59,7 @@ pub struct Imported {
     pub source: String,
     body: Rc<Module>,
     /// Where its variables are in the table of globals.
-    names: HashMap<Text, usize>,
+    names: Slots,
     first: usize,
     state: State,
     stamp: (u64, Option<SystemTime>),
@@ -324,21 +327,20 @@ impl Interp {
         {
             return unsupported(format!("module {external} is not provided natively"));
         }
-        let module = super::parser::parse_module_at(&source, first_line | 1)
+        let module = super::parser::parse_module_at(&source, first_line | 1, library)
             .map_err(|(line, reason)| failed(format!("line {}: {reason}", place(line).1)))?;
         if !super::lexer::take_warnings().is_empty() {
             return Err(failed("a warning that depends on the bytecode cache".into()));
         }
         let first = self.globals.len();
-        let resolved = super::resolve::resolve_at(&module, first).map_err(failed)?;
-        let names = resolved.globals.iter().cloned().zip(first..).collect();
+        let mut resolved = super::resolve::resolve_at(&module, first, library).map_err(failed)?;
         self.add_globals(&resolved.globals);
         self.imports.modules.push(Imported {
             name: Box::leak(Box::new(&*Box::leak(Box::<str>::from(name)))),
             file,
             source,
             body: Rc::new(module),
-            names,
+            names: std::mem::take(&mut resolved.slots),
             first,
             state: State::Loaded,
             stamp,
@@ -362,6 +364,23 @@ impl Interp {
             self.start_native_code(None);
         }
         Ok(index)
+    }
+
+    /// Parses the body of a function of `CPython`'s library, for its first call.
+    #[cold]
+    pub fn parse_body(&mut self, def: &FuncDef) -> R<()> {
+        let Some(later) = def.body.later() else { return Ok(()) };
+        let module = place(later.line).0.and_then(|index| self.imports.modules.get_mut(index));
+        let Some(module) = module else { return unsupported("a function without a module") };
+        let failed = |reason: String| Ex::Unsupported(format!("{}() of the library: {reason}", def.name));
+        let body = super::parser::parse_body(&module.source, later).map_err(|(_, reason)| failed(reason))?;
+        if !super::lexer::take_warnings().is_empty() {
+            return Err(failed("a warning that depends on the bytecode cache".into()));
+        }
+        def.body.fill(body);
+        let added = super::resolve::resolve_body(def, &mut module.names, self.globals.len()).map_err(failed)?;
+        self.add_globals(&added);
+        Ok(())
     }
 
     fn add_native_code(&mut self, index: usize) {
@@ -428,11 +447,11 @@ impl Interp {
         self.run_imported(index)?;
         for name in names {
             let slot = self.imports.get(index).and_then(|module| module.names.get(*name));
-            let Some(Value::Class(class)) = slot.and_then(|slot| self.globals.get_mut(*slot)) else {
+            let Some(Value::Class(class)) = slot.and_then(|slot| self.globals.get_mut(index_of(*slot))) else {
                 return unsupported(format!("the source of collections.abc.{name}"));
             };
             let completed = complete(name, class);
-            if let Some(global) = slot.and_then(|slot| self.globals.get_mut(*slot)) {
+            if let Some(global) = slot.and_then(|slot| self.globals.get_mut(index_of(*slot))) {
                 *global = completed;
             }
         }
@@ -498,7 +517,7 @@ impl Interp {
             [("__name__", Value::str(module.name)), ("__file__", Value::str(&module.file)), ("__doc__", body.doc())]
         {
             if let Some(slot) = module.names.get(name)
-                && let Some(global) = self.globals.get_mut(*slot)
+                && let Some(global) = self.globals.get_mut(index_of(*slot))
             {
                 *global = value;
             }
@@ -512,8 +531,10 @@ impl Interp {
             Err(error) => {
                 // The next import starts over, with a module that has no variables yet.
                 self.set_state(index, State::Loaded);
-                let slots =
-                    self.imports.get(index).map_or_else(Vec::new, |module| module.names.values().copied().collect());
+                let slots = self
+                    .imports
+                    .get(index)
+                    .map_or_else(Vec::new, |module| module.names.values().copied().map(index_of).collect());
                 for slot in slots {
                     if let Some(global) = self.globals.get_mut(slot) {
                         *global = Value::Undef;
@@ -540,7 +561,7 @@ impl Interp {
                 unsupported(format!("{module}.{name}"))
             };
         };
-        match module.names.get(name).and_then(|slot| self.globals.get(*slot)) {
+        match module.names.get(name).and_then(|slot| self.globals.get(index_of(*slot))) {
             Some(Value::Undef) | None if name.starts_with("__") || **module.name == *MIXINS => {
                 unsupported(format!("{}.{name}", module.name))
             }

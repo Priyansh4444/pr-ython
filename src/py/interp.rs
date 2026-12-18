@@ -1590,6 +1590,13 @@ impl Interp {
                 let found = set.borrow_mut().remove(key);
                 (found || quick == Quick::Discard).then_some(Value::None)
             }),
+            (Value::Str(text), Quick::StartsWith | Quick::EndsWith) if default.is_none() => {
+                self.peek(key, f, |part| match part {
+                    Value::Str(part) if quick == Quick::StartsWith => Some(Value::Bool(text.starts_with(&**part))),
+                    Value::Str(part) => Some(Value::Bool(text.ends_with(&**part))),
+                    _ => None,
+                })
+            }
             _ => None,
         })
     }
@@ -2328,6 +2335,12 @@ impl Interp {
         if self.stack.len() >= MAX_DEPTH {
             return unsupported("recursion depth beyond the native limit");
         }
+        let body = if let Some(body) = def.body.parsed() {
+            body
+        } else {
+            self.parse_body(def)?;
+            &*def.body
+        };
         if def.scope.calls_super.get() {
             frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
@@ -2337,7 +2350,7 @@ impl Interp {
             return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));
         }
         // Many a function only returns something.
-        if let [stmt] = def.body.as_slice()
+        if let [stmt] = body
             && let StmtKind::Return(Some(value)) = &stmt.kind
             && !self.out.overflowed
         {
@@ -2348,7 +2361,7 @@ impl Interp {
             return result;
         }
         self.stack.push((def.label, 0));
-        let result = self.block(&def.body, frame);
+        let result = self.block(body, frame);
         self.stack.pop();
         match result? {
             Flow::Return(value) => Ok(value),
@@ -3239,11 +3252,14 @@ impl Interp {
 
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
-        if let Some(quick) = attr.quick
-            && !args.is_empty()
-            && let Some(value) = self.keyed_method(obj, quick, args, f)
-        {
-            return Ok(value);
+        if let Some(quick) = attr.quick {
+            let value = match args {
+                [] => self.peek(obj, f, |object| text_method(object, quick)),
+                _ => self.keyed_method(obj, quick, args, f),
+            };
+            if let Some(value) = value {
+                return Ok(value);
+            }
         }
         if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
             return self.eval_function(&method, first, args, line, f);
@@ -3617,7 +3633,7 @@ impl Interp {
                     && func.def.returns_item
                     && let [param] = func.def.params.as_slice()
                     && func.def.positional == 1
-                    && let [stmt] = func.def.body.as_slice()
+                    && let [stmt] = &*func.def.body
                     && let StmtKind::Return(Some(Expr::Sub(obj, key))) = &stmt.kind
                     && let (Expr::Name(name), Expr::Const(Value::Str(key))) = (&**obj, &**key)
                     && name.var.get() == param.name.var.get()
@@ -5553,6 +5569,19 @@ fn dict_field<'a>(map: &'a Map, key: &StrKey<'_>, name: &Name) -> Option<&'a Val
     let (index, _, value) = map.get_full(key)?;
     name.dict_index.set(index);
     Some(value)
+}
+
+/// A method of a string that takes no arguments, for the cases that need no more than its bytes.
+fn text_method(object: &Value, quick: Quick) -> Option<Value> {
+    let Value::Str(text) = object else { return None };
+    match quick {
+        Quick::Lower | Quick::Upper if text.is_ascii() => super::strings::ascii_case(text, quick == Quick::Upper),
+        Quick::Strip => {
+            let inner = super::strings::trim(text, "strip", super::builtins::py_isspace);
+            Some(if inner.len() == text.len() { object.clone() } else { Value::str(inner) })
+        }
+        _ => None,
+    }
 }
 
 #[inline]

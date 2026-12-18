@@ -71,7 +71,10 @@ context managers, exception subclasses), decorators, `dataclasses`, plus `json`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
 reading with `zipfile` and `gzip`, and the quoting and query strings of
-`urllib.parse`. `async`, `complex`, `sqlite3`,
+`urllib.parse`. `argparse` and the rest of `textwrap` run from the source in the
+installed CPython's library, of which a function is parsed when the program
+first calls it. Imports of the project's own Python files run natively as well,
+beside the script or in directories it adds to `sys.path`. `async`, `complex`, `sqlite3`,
 NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
@@ -108,10 +111,12 @@ or `None`, which makes scanners compile: `ch == "x"`, `ch in "([{"`,
 `ch.isdigit()`, `ord(ch)` and `quote = None` are operations on an integer. The
 same goes for loops over `enumerate`, `zip`, tuples and dicts and their
 `items()`, `keys()` and `values()`, which bind their targets without making a
-tuple per item, and comprehensions over them. Statements outside that subset,
-such as `d[k] = v`, `print(...)`, `lst.append(x)`, `cur = [0] * n`, `return a,
-b` or `raise`, stay in the loop and run in the interpreter as callouts, so one
-dict insert does not stop a loop from compiling. When a compiled loop meets an
+tuple per item, and comprehensions over them. Finding, adding and removing items
+of dicts, sets and lists is one call from the compiled loop, and so are reading
+and setting attributes of objects; small functions and methods become part of
+the loop that calls them. Statements outside that subset, such as `print(...)`,
+`cur = [0] * n` or `raise`, stay in the loop and run in the interpreter as
+callouts, so one of them does not stop a loop from compiling. When a compiled loop meets an
 item of another type or an int past 64 bits, the interpreter goes on from that
 statement. Only in a nested loop that has already had effects does the program
 hand off to CPython, as any other unsupported case does.

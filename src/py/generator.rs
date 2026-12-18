@@ -139,7 +139,7 @@ impl Generator {
     /// Whether a statement around the `yield` it waits at runs code if the generator is given up.
     #[inline(never)]
     fn would_notice(&self) -> bool {
-        let mut block = Some(self.def.body.as_slice());
+        let mut block = Some(&*self.def.body);
         self.levels.iter().zip(self.levels.iter().skip(1)).any(|(outer, level)| {
             let stmt = block.and_then(|block| block.get(outer.at));
             block = stmt.and_then(|stmt| level.around.block(stmt));

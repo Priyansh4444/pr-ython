@@ -305,22 +305,29 @@ fn join_strings(separator: &str, items: &[Value]) -> R<Value> {
     Ok(Value::string(out))
 }
 
+/// Short ASCII text in upper or lower case.
+pub(super) fn ascii_case(s: &str, upper: bool) -> Option<Value> {
+    let mut room = [0u8; 128];
+    let out = room.get_mut(..s.len())?;
+    out.copy_from_slice(s.as_bytes());
+    if upper {
+        out.make_ascii_uppercase();
+    } else {
+        out.make_ascii_lowercase();
+    }
+    // SAFETY: the conversion only changes ASCII letters.
+    Some(Value::str(unsafe { std::str::from_utf8_unchecked(out) }))
+}
+
 pub(super) fn case_convert(s: &str, name: &str) -> R<Value> {
     if matches!(name, "casefold" | "title" | "capitalize") && !s.is_ascii() {
         return unsupported(format!("{name} of non-ASCII text"));
     }
     if matches!(name, "lower" | "casefold" | "upper")
         && s.is_ascii()
-        && let Some(out) = [0u8; 128].get_mut(..s.len())
+        && let Some(value) = ascii_case(s, name == "upper")
     {
-        out.copy_from_slice(s.as_bytes());
-        if name == "upper" {
-            out.make_ascii_uppercase();
-        } else {
-            out.make_ascii_lowercase();
-        }
-        // The conversion only changes ASCII letters.
-        return Ok(Value::str(unsafe { std::str::from_utf8_unchecked(out) }));
+        return Ok(value);
     }
     let out = match name {
         "lower" | "casefold" => s.to_lowercase(),

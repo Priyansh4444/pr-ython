@@ -4,6 +4,7 @@
 
 use super::super::builtins::missing_key;
 use super::super::interp::{Ex, Frame, Interp, Items, plain_compare};
+use super::super::shared::Shared;
 use super::super::value::hash::Query;
 use super::super::value::{
     Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TupleKey, TypeKind, Value,
@@ -65,10 +66,17 @@ fn tuple(ctx: &Ctx, interp: &Interp, word: i64) -> Option<Items> {
 
 /// Like [`fetch`], but of any tag.
 pub fn make(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Value> {
-    if tag == TUPLE {
-        return tuple(ctx, interp, word).map(|mut items| Value::short_tuple(&mut items));
+    if tag != TUPLE {
+        return fetch(ctx, interp, tag, word).map(Cow::into_owned);
     }
-    fetch(ctx, interp, tag, word).map(Cow::into_owned)
+    let at = usize::try_from(word).ok()?;
+    let (count, first) = (at.checked_div(FIELDS)?, at.checked_rem(FIELDS)?);
+    let part = |[tag, word]: &[i64; 2]| fetch(ctx, interp, *tag, *word).map(Cow::into_owned);
+    match ctx.fields.get(first..)?.get(..count)? {
+        [a, b] => Some(Value::pair(part(a)?, part(b)?)),
+        [a, b, c] => Some(Value::Tuple(Shared::from([part(a)?, part(b)?, part(c)?]))),
+        _ => tuple(ctx, interp, word).map(|mut items| Value::short_tuple(&mut items)),
+    }
 }
 
 /// Whether hashing and comparing a value runs no code of the program's.

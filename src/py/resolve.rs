@@ -9,10 +9,14 @@ use super::shared::Text;
 use super::value::{Hasher64, Value};
 
 type HashMap<K, V> = std::collections::HashMap<K, V, Hasher64>;
+/// The places of a module's variables in the table of globals.
+pub type Slots = HashMap<Text, u32>;
 type HashSet<T> = std::collections::HashSet<T, Hasher64>;
 
 pub struct Resolved {
     pub globals: Vec<Text>,
+    /// Where each of them is.
+    pub slots: Slots,
     pub imports: Vec<Import>,
     pub attrs: HashSet<Text>,
     /// Attribute names the program itself defines (assigned attributes, class members).
@@ -124,6 +128,7 @@ struct Bindings {
     nonlocals: HashSet<Text>,
 }
 
+#[derive(Default)]
 struct Resolver<'a> {
     scopes: Vec<Scope<'a>>,
     globals: HashMap<Text, u32>,
@@ -141,6 +146,9 @@ struct Resolver<'a> {
     resources: Resources,
     logs: Logs,
     bases: Vec<Text>,
+    /// Whether only the names matter, and not what else the code does: nothing is checked of a
+    /// library module.
+    names_only: bool,
 }
 
 /// Which names can only be modules, and the attributes read from names.
@@ -214,30 +222,18 @@ impl<'a> Modules<'a> {
 }
 
 pub fn resolve(module: &Module) -> Result<Resolved, String> {
-    resolve_at(module, 0)
+    resolve_at(module, 0, false)
 }
 
-/// Resolves a module whose variables start at `first` in the table of globals.
-pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
-    let module_bound = Bindings::collect(&module.body)?.names;
+/// Resolves a module whose variables start at `first` in the table of globals. Of `CPython`'s
+/// library, only the names and the imports are looked at.
+pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolved, String> {
     let module_names = ["__name__", "__file__", "__doc__"];
     let mut resolver = Resolver {
-        scopes: Vec::new(),
-        globals: HashMap::default(),
-        global_order: Vec::new(),
         first_global: first,
-        module_bound,
-        imports: Vec::new(),
-        attrs: HashSet::default(),
-        user_attrs: HashSet::default(),
-        has_classes: false,
-        has_jit_sites: false,
-        loads: Vec::new(),
-        loop_depth: 0,
-        modules: Modules::default(),
-        resources: Resources::default(),
-        logs: Logs::default(),
-        bases: Vec::new(),
+        module_bound: Bindings::collect(&module.body)?.names,
+        names_only: library,
+        ..Resolver::default()
     };
     for name in module_names.map(Text::from) {
         resolver.global(&name)?;
@@ -255,6 +251,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         missing: resolver.modules.missing(),
         from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),
+        slots: resolver.globals,
         globals: resolver.global_order,
         imports: resolver.imports,
         attrs: resolver.attrs,
@@ -266,6 +263,17 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         logs: Logs { used: logs, ..resolver.logs },
         bases: resolver.bases,
     })
+}
+
+/// Resolves a function of the module with these variables that has got its body now. Variables it adds to
+/// them start at `first`, and are in the result.
+pub fn resolve_body(def: &FuncDef, slots: &mut Slots, first: usize) -> Result<Vec<Text>, String> {
+    let mut resolver =
+        Resolver { globals: std::mem::take(slots), first_global: first, names_only: true, ..Resolver::default() };
+    let result = resolver.function_body(def);
+    let added = resolver.global_order;
+    *slots = resolver.globals;
+    result.map(|()| added)
 }
 
 /// The name of a variable or an attribute.
@@ -643,7 +651,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn bind_name(&mut self, name: &Name) -> Result<(), String> {
-        if !self.modules.rebound.contains(&name.id) {
+        if !self.names_only && !self.modules.rebound.contains(&name.id) {
             self.modules.rebound.insert(name.id.clone());
         }
         self.resolve_name(name)
@@ -657,6 +665,7 @@ impl<'a> Resolver<'a> {
     fn load_name(&mut self, name: &Name) -> Result<(), String> {
         self.resolve_name(name)?;
         match name.var.get() {
+            Var::Global(_) if self.names_only => {}
             Var::Global(_) => self.loads.push(name.id.clone()),
             Var::Local(slot) if self.scopes.last().is_some_and(|scope| scope.kind == ScopeKind::Class) => {
                 let Var::Global(global) = self.global(&name.id)? else { return Ok(()) };
@@ -677,7 +686,9 @@ impl<'a> Resolver<'a> {
         kind: ScopeKind,
     ) -> Result<(), String> {
         let Bindings { names: bound, globals, nonlocals } = bindings;
-        self.modules.rebound.extend(names.iter().cloned());
+        if !self.names_only {
+            self.modules.rebound.extend(names.iter().cloned());
+        }
         let mut remaining: Vec<_> = bound.into_iter().filter(|name| !names.contains(name)).collect();
         remaining.sort();
         names.extend(remaining);
@@ -737,6 +748,10 @@ impl<'a> Resolver<'a> {
     fn function(&mut self, def: &'a FuncDef) -> Result<(), String> {
         self.has_jit_sites = true;
         visit_defaults(def, &mut |expr| self.expr(expr))?;
+        self.function_body(def)
+    }
+
+    fn function_body(&mut self, def: &'a FuncDef) -> Result<(), String> {
         let params = || def.params.iter().map(|param| &param.name).chain(def.vararg.iter()).chain(def.kwarg.iter());
         let names = params().map(|name| name.id.clone()).collect();
         self.push_scope(&def.scope, names, Bindings::collect(&def.body)?, ScopeKind::Function)?;
@@ -948,6 +963,7 @@ impl<'a> Resolver<'a> {
                 Ok(())
             }
             Expr::Starred(inner) => self.target(inner),
+            Expr::Attr(obj, _) if self.names_only => self.expr(obj),
             Expr::Attr(obj, attr) => {
                 self.modules.changed.push(obj);
                 self.attrs.insert(attr.id.clone());
@@ -962,16 +978,23 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
+    /// Counts what is opened and logged.
+    fn note(&mut self, expr: &Expr) {
         if opens(expr) {
             self.resources.opened = self.resources.opened.saturating_add(1);
         }
         if let Expr::Call(_, args, _) = expr {
             self.logs.call(args);
         }
+    }
+
+    fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
+        if !self.names_only {
+            self.note(expr);
+        }
         match expr {
             Expr::Name(name) => return self.load_name(name),
-            Expr::Attr(object, attr) => {
+            Expr::Attr(object, attr) if !self.names_only => {
                 self.modules.calls_vars |= &*attr.id == super::attrs::VARS_SNAPSHOT;
                 self.logs.attribute(object, &attr.id);
                 self.attrs.insert(attr.id.clone());

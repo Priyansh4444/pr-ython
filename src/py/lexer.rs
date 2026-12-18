@@ -1,5 +1,6 @@
 //! Tokenize Python source, including indentation, implicit line joining and string prefixes.
 
+use super::ast::Later;
 use super::attrs::intern;
 use super::shared::Text;
 use std::cell::RefCell;
@@ -16,6 +17,8 @@ pub enum Tok {
     Newline,
     Indent,
     Dedent,
+    /// The line break and the block of a function that is parsed when it is called.
+    Later(Later),
     Eof,
 }
 
@@ -142,6 +145,10 @@ fn stray_underscore(digits: &str) -> bool {
     digits.starts_with('_') || digits.ends_with('_') || digits.contains("__")
 }
 
+const fn in_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
 pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
     tokenize_at(source, 1)
 }
@@ -149,6 +156,14 @@ pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
 /// The tokens of a source whose lines count from `line`.
 pub fn tokenize_at(source: &str, line: u32) -> LexResult<Vec<Token>> {
     let mut lexer = Lexer { line, ..Lexer::new(source) };
+    lexer.run(|_, _| {})?;
+    Ok(lexer.tokens)
+}
+
+/// The tokens of a module of `CPython`'s library, without the bodies of most functions that are
+/// not in others.
+pub fn tokenize_library(source: &str, line: u32) -> LexResult<Vec<Token>> {
+    let mut lexer = Lexer { line, length: source.len(), ..Lexer::new(source) };
     lexer.run(|_, _| {})?;
     Ok(lexer.tokens)
 }
@@ -186,6 +201,10 @@ struct Lexer<'a> {
     depth: usize,
     /// How much was left to read where the last token starts.
     start: usize,
+    /// The length of the source if bodies of functions can be left out, or 0.
+    length: usize,
+    /// How far the function is indented whose body is not left out.
+    whole: Option<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -197,6 +216,8 @@ impl<'a> Lexer<'a> {
             indents: vec![0],
             depth: 0,
             start: 0,
+            length: 0,
+            whole: None,
         }
     }
 
@@ -228,8 +249,19 @@ impl<'a> Lexer<'a> {
         self.line = self.line.saturating_add(1);
     }
 
+    /// Goes to the end of the line.
+    fn pass_comment(&mut self) {
+        self.take(self.rest.find('\n').unwrap_or(self.rest.len()));
+    }
+
+    /// Takes the bytes that `keep` is true for, which no part of a longer character may be alone.
+    fn take_bytes(&mut self, keep: impl Fn(u8) -> bool) -> &'a str {
+        let count = self.rest.bytes().position(|byte| !keep(byte)).unwrap_or(self.rest.len());
+        self.take(count)
+    }
+
     fn skip_line(&mut self) {
-        self.take_while(|c| c != '\n');
+        self.pass_comment();
         if !self.take(1).is_empty() {
             self.newline();
         }
@@ -237,11 +269,12 @@ impl<'a> Lexer<'a> {
 
     fn run(&mut self, mut observe: impl FnMut(usize, usize)) -> LexResult<()> {
         let mut at_line_start = true;
+        let mut first = 0;
         loop {
             if at_line_start && self.depth == 0 {
                 at_line_start = false;
                 match self.indentation()? {
-                    Some(true) => {}
+                    Some(true) => first = self.tokens.len(),
                     Some(false) => {
                         at_line_start = true;
                         continue;
@@ -257,9 +290,7 @@ impl<'a> Lexer<'a> {
                 ' ' | '\t' | '\x0c' | '\r' => {
                     self.take(1);
                 }
-                '#' => {
-                    self.take_while(|c| c != '\n');
-                }
+                '#' => self.pass_comment(),
                 '\\' => {
                     let skip = if self.peek(1) == b'\r' { 2 } else { 1 };
                     if self.rest.as_bytes().get(skip) != Some(&b'\n') {
@@ -271,6 +302,7 @@ impl<'a> Lexer<'a> {
                         return self.err("unexpected end after line continuation");
                     }
                 }
+                '\n' if self.length != 0 && self.depth == 0 && self.skip_body(first) => at_line_start = true,
                 '\n' => {
                     if self.depth == 0 {
                         self.push(Tok::Newline);
@@ -292,7 +324,7 @@ impl<'a> Lexer<'a> {
         if self.depth != 0 {
             return self.err("unexpected EOF in multi-line statement");
         }
-        if !matches!(self.tokens.last().map(|t| &t.tok), None | Some(Tok::Newline | Tok::Dedent)) {
+        if !matches!(self.tokens.last().map(|t| &t.tok), None | Some(Tok::Newline | Tok::Dedent | Tok::Later(_))) {
             self.push(Tok::Newline);
         }
         while self.indents.len() > 1 {
@@ -303,14 +335,120 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// Leaves out the block after the line that ends here, if that begins with the token `first` and
+    /// defines a function that can wait for its body.
+    fn skip_body(&mut self, first: usize) -> bool {
+        let header = self.tokens.get(first..).unwrap_or_default();
+        let [Token { tok: Tok::Name(word), .. }, .., Token { tok: Tok::Op(":"), .. }] = header else { return false };
+        let column = self.indents.last().copied().unwrap_or(0);
+        if &**word != "def" || self.whole.is_some_and(|whole| column > whole) {
+            return false;
+        }
+        let (rest, line) = (self.rest, self.line);
+        self.take(1);
+        self.newline();
+        let (start, first_line) = (self.length.saturating_sub(self.rest.len()), self.line);
+        if self.pass_block(column).is_none() {
+            (self.rest, self.line) = (rest, line);
+            self.whole = Some(column);
+            return false;
+        }
+        self.whole = None;
+        let range = start..self.length.saturating_sub(self.rest.len());
+        let tok = Tok::Later(Later { range, line: first_line });
+        self.tokens.push(Token { tok, line, keyword: false });
+        true
+    }
+
+    /// Goes to the next line that is indented no further than `column`. `None` if something in the
+    /// block has to be known before the function is called, or is not understood.
+    fn pass_block(&mut self, column: usize) -> Option<()> {
+        let mut empty = true;
+        loop {
+            let indent = self.rest.bytes().take_while(|byte| *byte == b' ').count();
+            match self.rest.as_bytes().get(indent) {
+                None => break,
+                Some(b'\n' | b'#') => {
+                    self.skip_line();
+                    continue;
+                }
+                Some(b'\r' | b'\t' | b'\x0c' | b'\\') => return None,
+                Some(_) if indent <= column => break,
+                Some(_) => {}
+            }
+            self.take(indent);
+            self.pass_line()?;
+            empty = false;
+        }
+        (!empty).then_some(())
+    }
+
+    /// Goes past a logical line.
+    fn pass_line(&mut self) -> Option<()> {
+        let mut depth = 0usize;
+        loop {
+            let byte = self.rest.bytes().next();
+            match byte {
+                None => return (depth == 0).then_some(()),
+                Some(b'\n') => {
+                    self.take(1);
+                    self.newline();
+                    if depth == 0 {
+                        return Some(());
+                    }
+                }
+                Some(b'#') => self.pass_comment(),
+                Some(b'\\') => {
+                    if self.peek(1) != b'\n' {
+                        return None;
+                    }
+                    self.take(2);
+                    self.newline();
+                }
+                Some(b'(' | b'[' | b'{') => {
+                    self.take(1);
+                    depth = depth.checked_add(1)?;
+                }
+                Some(b')' | b']' | b'}') => {
+                    self.take(1);
+                    depth = depth.checked_sub(1)?;
+                }
+                Some(b'"' | b'\'') => self.pass_string(false)?,
+                Some(byte) if in_word(byte) => {
+                    let word = self.take_bytes(in_word);
+                    if matches!(self.peek(0), b'"' | b'\'') {
+                        self.pass_string(word.contains(['f', 'F', 't', 'T']))?;
+                    } else if matches!(
+                        word,
+                        "yield" | "import" | "global" | "nonlocal" | "async" | "await" | "__class__"
+                    ) {
+                        return None;
+                    }
+                }
+                Some(_) => {
+                    self.take(1);
+                }
+            }
+        }
+    }
+
+    fn pass_string(&mut self, format: bool) -> Option<()> {
+        let quote = self.peek(0);
+        let len = if self.peek(1) == quote && self.peek(2) == quote { 3 } else { 1 };
+        self.take(len);
+        self.string_body(quote, len, format).ok()?;
+        self.take(len);
+        Some(())
+    }
+
     /// Emit INDENT/DEDENT tokens. `Some(false)` means the line was blank, `None` means EOF.
     fn indentation(&mut self) -> LexResult<Option<bool>> {
         let mut column = 0usize;
-        let text = self.take_while(|c| matches!(c, ' ' | '\t' | '\x0c'));
-        for c in text.chars() {
-            column = match c {
-                ' ' => column.saturating_add(1),
-                '\t' => column.saturating_add(8) & !7,
+        let text = self.take_bytes(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'));
+        for byte in text.bytes() {
+            column = match byte {
+                b' ' => column.saturating_add(1),
+                b'\t' => column.saturating_add(8) & !7,
                 _ => 0,
             };
         }
@@ -340,7 +478,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn word(&mut self) -> LexResult<()> {
-        let word = self.take_while(|c| c.is_alphanumeric() || c == '_');
+        // All bytes of a character that is not ASCII count here.
+        let text = self.rest;
+        let mut word = self.take_bytes(in_word);
+        if !word.is_ascii() {
+            self.rest = text;
+            word = self.take_while(|c| c.is_alphanumeric() || c == '_');
+        }
         // CPython treats this as a compile-time constant and rejects bindings
         // even in unreachable code. Defer before any statement can run.
         if word == "__debug__" {
@@ -474,12 +618,12 @@ impl<'a> Lexer<'a> {
     fn string_body(&mut self, quote: u8, quote_len: usize, format: bool) -> LexResult<()> {
         let mut braces = 0usize;
         loop {
-            let plain = |&byte: &u8| match byte {
+            let plain = |byte: u8| match byte {
                 b'\\' | b'\n' => false,
                 b'{' | b'}' | b'"' | b'\'' if format => false,
                 _ => byte != quote,
             };
-            self.take(self.rest.bytes().take_while(plain).count());
+            self.take_bytes(plain);
             if self.rest.is_empty() {
                 return self.err("unterminated string literal");
             }
@@ -619,4 +763,43 @@ pub fn unescape(body: &str, bytes: bool, mut line: u32) -> Result<String, String
         out.push(simple);
     }
     Ok(out)
+}
+
+/// Bodies of functions that are read later have the tokens they have in the whole source.
+#[test]
+fn bodies_left_out_have_the_same_tokens() -> Result<(), Box<dyn std::error::Error>> {
+    let find = "import os; print(os.path.dirname(os.__file__))";
+    let output = std::process::Command::new("python3").args(["-c", find]).output()?;
+    let (mut files, mut bodies) = (0, 0);
+    for entry in std::fs::read_dir(String::from_utf8(output.stdout)?.trim())? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "py") {
+            continue;
+        }
+        let source = crate::read_source(&path)?;
+        let whole = tokenize_at(&source, 7);
+        let mut joined = Vec::new();
+        let parts = tokenize_library(&source, 7);
+        for token in parts.unwrap_or_default() {
+            let Tok::Later(later) = &token.tok else {
+                joined.push((token.tok, token.line));
+                continue;
+            };
+            joined.push((Tok::Newline, token.line));
+            let body = source.get(later.range.clone()).ok_or("a place outside the source")?;
+            let Ok(body) = tokenize_at(body, later.line) else { break };
+            joined.extend(body.into_iter().filter(|token| token.tok != Tok::Eof).map(|token| (token.tok, token.line)));
+            bodies += 1;
+        }
+        let Ok(whole) = whole else { continue };
+        // The end of a block is on the line after it, or on that of the next statement.
+        let mut pairs = whole.iter().zip(&joined);
+        let differ = pairs.position(|(a, (tok, line))| a.tok != *tok || a.line != *line && *tok != Tok::Dedent);
+        if whole.len() != joined.len() || differ.is_some() {
+            let line = differ.and_then(|at| whole.get(at)).map(|token| token.line);
+            return Err(format!("{}: line {line:?}", path.display()).into());
+        }
+        files += 1;
+    }
+    if files < 100 || bodies < 1000 { Err(format!("only {bodies} bodies in {files} files").into()) } else { Ok(()) }
 }

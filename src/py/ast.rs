@@ -3,7 +3,8 @@
 use super::attrs::AttrName;
 use super::shared::Text;
 use super::value::Value;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,66 @@ pub struct Param {
     pub default: Option<Expr>,
 }
 
+/// Where the body of a function is in the source of its module, and its first line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Later {
+    pub range: Range<usize>,
+    pub line: u32,
+}
+
+/// The statements of a function. There seem to be none in one of `CPython`'s library before the
+/// first call, which parses them.
+#[derive(Debug, Default)]
+pub struct Body {
+    statements: OnceCell<Vec<Stmt>>,
+    later: Option<Later>,
+}
+
+impl From<Vec<Stmt>> for Body {
+    fn from(statements: Vec<Stmt>) -> Self {
+        Self { statements: OnceCell::from(statements), later: None }
+    }
+}
+
+impl From<Later> for Body {
+    fn from(later: Later) -> Self {
+        Self { statements: OnceCell::new(), later: Some(later) }
+    }
+}
+
+impl Deref for Body {
+    type Target = [Stmt];
+
+    #[inline]
+    fn deref(&self) -> &[Stmt] {
+        self.statements.get().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Body {
+    /// The statements, if they are parsed.
+    #[inline]
+    pub fn parsed(&self) -> Option<&[Stmt]> {
+        self.statements.get().map(Vec::as_slice)
+    }
+
+    /// Where the statements are that are not parsed yet.
+    pub fn later(&self) -> Option<&Later> {
+        self.later.as_ref().filter(|_| self.statements.get().is_none())
+    }
+
+    /// Gives it the statements that it did not have yet.
+    pub fn fill(&self, statements: Vec<Stmt>) {
+        // It has them already if parsing them called it, which nothing does.
+        let _ = self.statements.set(statements);
+    }
+
+    /// A line of it, other than in a lambda that is not called yet.
+    pub fn line(&self) -> Option<u32> {
+        self.first().map(|stmt| stmt.line).or_else(|| self.later().map(|later| later.line))
+    }
+}
+
 #[derive(Debug)]
 pub struct FuncDef {
     pub name: Text,
@@ -146,7 +207,7 @@ pub struct FuncDef {
     /// Number of leading params that can be passed positionally.
     pub positional: usize,
     pub kwarg: Option<Name>,
-    pub body: Vec<Stmt>,
+    pub body: Body,
     /// Whether it yields, so that calls only make a generator.
     pub generator: bool,
     /// Whether a statement in it may notice that the generator is given up at a `yield` inside.
@@ -164,7 +225,7 @@ impl FuncDef {
     pub fn set_body(&mut self, body: Vec<Stmt>) {
         self.returns_item =
             matches!(body.as_slice(), [stmt] if matches!(&stmt.kind, StmtKind::Return(Some(Expr::Sub(..)))));
-        self.body = body;
+        self.body = body.into();
     }
 
     /// Whether it has a `*args` or `**kwargs` parameter.

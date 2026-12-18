@@ -2,11 +2,11 @@
 //! Anything outside the subset is a parse error, which routes the program to `CPython`.
 
 use super::ast::{
-    Arg, BinOp, ClassDef, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Module, Name, Param,
-    ScopeInfo, Stmt, StmtKind, UnaryOp,
+    Arg, BinOp, Body, ClassDef, CmpOp, Comp, CompFor, CompKind, ExceptClause, Expr, FPart, FuncDef, Later, Module,
+    Name, Param, ScopeInfo, Stmt, StmtKind, UnaryOp,
 };
 use super::attrs::AttrName;
-use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, tokenize_at, unescape};
+use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, tokenize_at, tokenize_library, unescape};
 use super::shared::{Shared, Text};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
@@ -33,12 +33,13 @@ const AUG_OPS: [(&str, BinOp); 12] = [
 ];
 
 pub fn parse_module(source: &str) -> ParseResult<Module> {
-    parse_module_at(source, 1)
+    parse_module_at(source, 1, false)
 }
 
-/// Parses a source whose lines count from `line`.
-pub fn parse_module_at(source: &str, line: u32) -> ParseResult<Module> {
-    let mut parser = Parser::new(tokenize_at(source, line)?);
+/// Parses a source whose lines count from `line`. Of `CPython`'s library, most functions get their
+/// bodies later.
+pub fn parse_module_at(source: &str, line: u32, library: bool) -> ParseResult<Module> {
+    let mut parser = Parser::new(if library { tokenize_library(source, line)? } else { tokenize_at(source, line)? });
     let mut body = Vec::new();
     while !parser.at(&Tok::Eof) {
         if !parser.eat(&Tok::Newline) {
@@ -46,6 +47,15 @@ pub fn parse_module_at(source: &str, line: u32) -> ParseResult<Module> {
         }
     }
     Ok(Module { body })
+}
+
+/// The statements that a function was left without, given the source of its module.
+pub fn parse_body(source: &str, later: &Later) -> ParseResult<Vec<Stmt>> {
+    let source = source.get(later.range.clone()).ok_or_else(|| (later.line, "no such place".to_string()))?;
+    let mut parser = Parser::new(tokenize_at(source, later.line)?);
+    parser.in_function = true;
+    let body = parser.indented()?;
+    if parser.yields || !parser.at(&Tok::Eof) { parser.err("not the body of a function") } else { Ok(body) }
 }
 
 /// How many of the tokens can begin a program, or the expression in a replacement field.
@@ -282,7 +292,7 @@ impl Parser {
     fn logical_line(&self) -> (u32, bool) {
         let line = self.line();
         let rest = self.tokens.get(self.pos..).unwrap_or_default();
-        let end = rest.iter().find(|token| token.tok == Tok::Newline).unwrap_or(&self.end);
+        let end = rest.iter().find(|token| matches!(token.tok, Tok::Newline)).unwrap_or(&self.end);
         (line, end.line != line)
     }
 
@@ -302,8 +312,9 @@ impl Parser {
         Err((self.line(), message.into()))
     }
 
+    /// Whether the next token is of the kind of `tok`, which has no value.
     fn at(&self, tok: &Tok) -> bool {
-        self.tok() == tok
+        std::mem::discriminant(self.tok()) == std::mem::discriminant(tok)
     }
 
     const fn consume_if(&mut self, matched: bool) -> bool {
@@ -533,6 +544,12 @@ impl Parser {
         if self.eat_op("->") {
             self.test()?;
         }
+        if let Tok::Later(later) = &self.token_at(1).tok {
+            def.body = Body::from(later.clone());
+            self.expect_op(":")?;
+            self.advance(1);
+            return Ok(StmtKind::Def(Name::new(name), Rc::new(def), decorators));
+        }
         let body;
         (body, def.generator, def.notices) = self.body(true)?;
         def.set_body(body);
@@ -642,6 +659,12 @@ impl Parser {
             self.simple_statements(&mut body)?;
             return Ok(body);
         }
+        self.indented()
+    }
+
+    /// The statements after the line that a block belongs to.
+    fn indented(&mut self) -> ParseResult<Vec<Stmt>> {
+        let mut body = Vec::new();
         if !self.eat(&Tok::Indent) {
             return self.err("expected an indented block");
         }
@@ -927,7 +950,7 @@ impl Parser {
             vararg: None,
             positional: 0,
             kwarg: None,
-            body: Vec::new(),
+            body: Body::default(),
             generator: false,
             notices: false,
             returns_item: false,
@@ -1689,4 +1712,28 @@ fn parse_field(cur: &mut Cursor, raw: bool) -> Result<FPart, String> {
         conversion = Some('r');
     }
     Ok(FPart::Field { expr, conversion, spec, debug })
+}
+
+/// What runs from `CPython`'s source can be parsed, function by function.
+#[test]
+fn library_functions_can_be_parsed() -> Result<(), Box<dyn std::error::Error>> {
+    let find = "import os; print(os.path.dirname(os.__file__))";
+    let output = std::process::Command::new("python3").args(["-c", find]).output()?;
+    let directory = String::from_utf8(output.stdout)?;
+    for name in ["argparse", "textwrap"] {
+        let source = crate::read_source(std::path::Path::new(&format!("{}/{name}.py", directory.trim())))?;
+        let failed = |(line, reason): (u32, String)| format!("{name}.py:{line}: {reason}");
+        parse_module_at(&source, 1, true).map_err(failed)?;
+        let mut bodies = 0;
+        for token in tokenize_library(&source, 1).map_err(failed)? {
+            if let Tok::Later(later) = &token.tok {
+                parse_body(&source, later).map_err(failed)?;
+                bodies += 1;
+            }
+        }
+        if bodies < 10 {
+            return Err(format!("only {bodies} functions of {name} are parsed later").into());
+        }
+    }
+    Ok(())
 }
