@@ -174,6 +174,8 @@ fn scalar_launch_respects_interpreter_selection() {
         assert_eq!(command().env(key, "1").output().unwrap().stdout, b"delegated\n", "{key}");
     }
     assert_eq!(command().env("PR_YTHON_CPYTHON", &reference).output().unwrap().stdout, b"delegated\n");
+    // Native runs write no bytecode, so Docker's usual setting keeps them native.
+    assert_eq!(command().env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap().stdout, b"17\n");
     fs::write(fixture.0.join("env/pyvenv.cfg"), "").unwrap();
     assert_eq!(command().output().unwrap().stdout, b"delegated\n");
 }
@@ -318,9 +320,15 @@ fn native_environment_checks_exact_names_and_raw_python_prefixes() {
         assert!(matches!(out.status.code(), Some(126 | 127)), "{key:?} {out:?}");
         assert!(out.stdout.is_empty() && out.stderr.starts_with(b"error[PRY001]"), "{key:?} {out:?}");
     }
-    for key in
-        [b"PYTHO".as_slice(), b"XPYTHON", b"PR_YTHON_DISABLED", b"CONDA_PREFIX_1", b"VIRTUAL_ENV_PROMPT", b"X\xff"]
-    {
+    for key in [
+        b"PYTHO".as_slice(),
+        b"XPYTHON",
+        b"PR_YTHON_DISABLED",
+        b"CONDA_PREFIX_1",
+        b"VIRTUAL_ENV_PROMPT",
+        b"X\xff",
+        b"PYTHONDONTWRITEBYTECODE",
+    ] {
         let out = run(key, b"\xff=PYTHONPATH=foo");
         assert!(out.status.success() && out.stderr.is_empty(), "{key:?} {out:?}");
         assert_eq!(out.stdout, b"17\n");

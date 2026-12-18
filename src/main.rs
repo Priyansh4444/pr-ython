@@ -342,7 +342,8 @@ fn check_files(interpreter: &Interpreter<'_>, paths: &[OsString]) -> u8 {
 }
 
 fn disables_native(name: &[u8]) -> bool {
-    name.starts_with(b"PYTHON")
+    // A native run writes no bytecode, and a fallback passes the variable on.
+    (name.starts_with(b"PYTHON") && name != b"PYTHONDONTWRITEBYTECODE")
         || matches!(
             name,
             b"PR_YTHON_DISABLE" | b"PR_YTHON_CPYTHON" | b"FASTPYTHON_DISABLE" | b"VIRTUAL_ENV" | b"CONDA_PREFIX"
