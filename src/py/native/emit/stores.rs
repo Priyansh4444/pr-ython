@@ -47,7 +47,7 @@ fn unseen(e: &Expr) -> bool {
 }
 
 impl Emitter<'_, '_, '_> {
-    fn field_at(i: usize, word: usize) -> Res<i32> {
+    pub(super) fn field_at(i: usize, word: usize) -> Res<i32> {
         Ok(field::FIELDS.saturating_add(Self::offset(i.saturating_mul(2).saturating_add(word))?))
     }
 
@@ -66,6 +66,11 @@ impl Emitter<'_, '_, '_> {
     }
 
     pub(super) fn thing(&mut self, e: &Expr) -> Res<Thing> {
+        if let Expr::Name(name) = e
+            && self.is_line(name)
+        {
+            return Err(Reject);
+        }
         match e {
             Expr::Tuple(parts) if !parts.is_empty() => {
                 parts.iter().map(|part| self.part(part)).collect::<Res<_>>().map(Thing::Parts)
@@ -76,6 +81,11 @@ impl Emitter<'_, '_, '_> {
 
     /// What something becomes, which can be a new list.
     pub(super) fn value(&mut self, e: &Expr) -> Res<Thing> {
+        if let Expr::Name(name) = e
+            && self.is_line(name)
+        {
+            return Err(Reject);
+        }
         match e {
             Expr::List(parts) => parts.iter().map(|part| self.part(part)).collect::<Res<_>>().map(Thing::List),
             _ => self.thing(e),
@@ -89,6 +99,7 @@ impl Emitter<'_, '_, '_> {
                 let at = self.int(i64::try_from(expose(value)).map_err(|_| Reject)?);
                 return Ok(address(self, at));
             }
+            Expr::Name(name) if self.is_line(name) => return Err(Reject),
             Expr::Name(name) => match binding(&self.levels, name.var.get())? {
                 Binding::Item(Loaded::At(at)) => return Ok(address(self, at)),
                 Binding::Outer(var) if self.key_of(var).is_none_or(|key| !self.slots.contains_key(&key)) => {
@@ -136,7 +147,9 @@ impl Emitter<'_, '_, '_> {
                 Shape::Dict(..) => true,
                 Shape::Enumerate(inner) => walks(inner),
                 Shape::Zip(inner, _) => inner.iter().any(walks),
-                Shape::While | Shape::Range(_) | Shape::Chars | Shape::Items(_) | Shape::Reversed(_) => false,
+                Shape::While | Shape::Range(_) | Shape::Chars | Shape::Lines | Shape::Items(_) | Shape::Reversed(_) => {
+                    false
+                }
             }
         }
         walks(&self.scope.shape) || self.seqs.iter().any(|(_, seq)| matches!(seq, Seq::Dict(..)))

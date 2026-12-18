@@ -148,6 +148,8 @@ pub struct Ctx {
     address: Help2,
     unpack: Help3,
     same: Help5,
+    /// The next line of a string, or the last line written back into a frame slot.
+    span: Help4,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -207,7 +209,8 @@ pub mod field {
     pub const ADDRESS: i32 = 256;
     pub const UNPACK: i32 = 264;
     pub const SAME: i32 = 272;
-    pub const FIELDS: i32 = 280;
+    pub const SPAN: i32 = 280;
+    pub const FIELDS: i32 = 288;
 }
 
 const _: () = {
@@ -224,7 +227,8 @@ const _: () = {
     assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
-    assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, fields) == 280);
+    assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
+    assert!(offset_of!(Ctx, fields) == 288);
 };
 
 /// The result of a comprehension as it grows.
@@ -305,6 +309,7 @@ impl Ctx {
             address: objects::h_address,
             unpack: stores::h_unpack,
             same: stores::h_same,
+            span: h_span,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -764,6 +769,11 @@ pub enum Visit {
     Long,
 }
 
+/// The compiler has already turned this statement down.
+pub const fn abandoned(stmt: &Stmt) -> bool {
+    stmt.heat.get() == REJECTED
+}
+
 impl Visit {
     /// The visit, if any, after `count` interpreted iterations.
     pub const fn after(count: u32) -> Option<Self> {
@@ -780,6 +790,14 @@ fn word(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// How many `splitlines` lines remain from `at`, counting a trailing `\n` as ending the last one.
+fn line_count(text: &Text, at: usize) -> usize {
+    let Some(rest) = text.get(at..) else { return 0 };
+    let breaks = memchr::memchr_iter(b'\n', rest.as_bytes()).count();
+    let tail = usize::from(!rest.is_empty() && !rest.ends_with('\n'));
+    breaks.saturating_add(tail)
+}
+
 /// How many items `iter` has left, or 0 if native code does not go over such iterators.
 fn remaining(iter: &Iter) -> usize {
     let inner = |iter: &Value| match iter {
@@ -792,6 +810,7 @@ fn remaining(iter: &Iter) -> usize {
         Iter::Tuple(items, at) => items.len().saturating_sub(*at),
         Iter::Reversed(_, left) => *left,
         Iter::Str(text, at) => text.len().saturating_sub(*at),
+        Iter::TextLines(text, at) => line_count(text, *at),
         Iter::Dict(_, at, seen, _) => seen.len.saturating_sub(*at),
         Iter::Enumerate(iter, _) => inner(iter),
         Iter::Zip(iters, _) => iters.iter().map(inner).min().unwrap_or(0),
@@ -827,7 +846,7 @@ fn place(iter: &Iter, state: &mut SmallVec<[i64; 16]>, held: &mut SmallVec<[Valu
             state.push(word(*at));
             held.push(Value::Tuple(Shared::clone(items)));
         }
-        Iter::Str(text, at) => {
+        Iter::Str(text, at) | Iter::TextLines(text, at) => {
             state.push(word(*at));
             held.push(Value::Str(Text::clone(text)));
         }
@@ -850,7 +869,9 @@ fn resume(iter: &mut Iter, state: &mut dyn Iterator<Item = i64>) {
     let index = |word| usize::try_from(word).unwrap_or(usize::MAX);
     match iter {
         Iter::Range(cur, ..) => (*cur, _, _) = (next(), next(), next()),
-        Iter::List(_, at) | Iter::Reversed(_, at) | Iter::Tuple(_, at) | Iter::Str(_, at) => *at = index(next()),
+        Iter::List(_, at) | Iter::Reversed(_, at) | Iter::Tuple(_, at) | Iter::Str(_, at) | Iter::TextLines(_, at) => {
+            *at = index(next());
+        }
         Iter::Dict(_, at, ..) => (*at, _) = (index(next()), next()),
         Iter::Enumerate(Value::Iter(iter), count) => {
             *count = next();
@@ -1404,6 +1425,115 @@ fn position(at: i64, len: usize) -> Option<usize> {
 
 fn changed() -> Ex {
     Ex::Unsupported("native sequence changed".into())
+}
+
+/// The next line of a string, a copy of one line into a frame slot, or a test of that line.
+///
+/// Mode 0 reads the line at `c` in the `b` bytes at `a` and returns the next offset, -1 at the
+/// end, or -2 when the break is one the interpreter has to take. The line's byte length and its
+/// length in characters land in the first two fields.
+/// Mode 1 copies the line packed into `b` out of sequence slot `a` into frame slot `c`.
+/// Modes 2 to 5 test that line against the string in the third field: a prefix, a suffix, a
+/// substring, or the whole line. They return 1, 0, or -2.
+extern "C" fn h_span(ctx: *mut Ctx, a: i64, b: i64, c: i64, mode: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    match mode {
+        0 => next_span(ctx, a, b, c),
+        1 => publish_span(ctx, interp, a, b, c),
+        2..=5 => line_test(ctx, a, b, c, mode),
+        _ => -2,
+    }
+}
+
+fn next_span(ctx: &mut Ctx, data: i64, len: i64, at: i64) -> i64 {
+    let (Some(text), Ok(at)) = (exposed_str(data, len), usize::try_from(at)) else { return -2 };
+    match super::strings::line_step(text, at) {
+        Some(super::strings::LineStep::Line { line, next, chars }) => {
+            let (Ok(next), Ok(bytes), Ok(chars)) =
+                (i64::try_from(next), i64::try_from(line.len()), i64::try_from(chars))
+            else {
+                return -2;
+            };
+            if let Some(word) = ctx.fields.first_mut().and_then(|field| field.get_mut(1)) {
+                *word = bytes;
+            }
+            if let Some(word) = ctx.fields.get_mut(1).and_then(|field| field.get_mut(1)) {
+                *word = chars;
+            }
+            next
+        }
+        Some(super::strings::LineStep::Other) => -2,
+        None => -1,
+    }
+}
+
+fn publish_span(ctx: &Ctx, interp: &mut Interp, slot: i64, packed: i64, dest: i64) -> i64 {
+    let (Some(text), Some((start, bytes)), Some(key)) = (held_text(ctx, slot), unpack_span(packed), frame_key(dest))
+    else {
+        return -2;
+    };
+    let Some(line) = text.get(start..start.saturating_add(bytes)) else { return -2 };
+    let value = Value::str(line);
+    // SAFETY: a loop region always carries the frame it was entered with.
+    let frame = unsafe { &mut *ctx.frame };
+    write(interp, frame, key, value);
+    0
+}
+
+fn line_test(ctx: &Ctx, data: i64, start: i64, bytes: i64, mode: i64) -> i64 {
+    let Some(at) = data.checked_add(start) else { return -2 };
+    let (Some(line), Some(needle)) = (exposed_str(at, bytes), field_str(ctx, 2)) else {
+        return -2;
+    };
+    let found = match mode {
+        2 => line.starts_with(needle),
+        3 => line.ends_with(needle),
+        4 => line.contains(needle),
+        _ => line == needle,
+    };
+    i64::from(found)
+}
+
+fn held_text(ctx: &Ctx, slot: i64) -> Option<Text> {
+    let index = usize::try_from(slot).ok()?;
+    match ctx.held.get(index)? {
+        Value::Str(text) => Some(Text::clone(text)),
+        _ => None,
+    }
+}
+
+fn unpack_span(packed: i64) -> Option<(usize, usize)> {
+    let packed = u64::try_from(packed).ok()?;
+    let bytes = usize::try_from(packed & 0xffff_ffff).ok()?;
+    let start = usize::try_from(packed >> 32).ok()?;
+    Some((start, bytes))
+}
+
+fn frame_key(dest: i64) -> Option<Key> {
+    let raw = u64::try_from(dest).ok()?;
+    Some((raw & 1 == 1, u32::try_from(raw >> 1).ok()?))
+}
+
+/// The string of `len` bytes at `data`. Empty is `""` even when `data` is not an address.
+///
+/// The bytes are a string the caller is already holding, so this does not check UTF-8 again.
+/// Checking the whole text on every line made a long `splitlines` loop scan it once per line.
+fn exposed_str(data: i64, len: i64) -> Option<&'static str> {
+    let len = usize::try_from(len).ok()?;
+    if len == 0 {
+        return Some("");
+    }
+    let data = usize::try_from(data).ok()?;
+    // SAFETY: `data`/`len` address a `Text` (or a char-aligned piece of one) held for this call,
+    // so the bytes are valid UTF-8 and live as long as the returned reference is used.
+    let bytes = unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(data), len) };
+    Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+}
+
+fn field_str(ctx: &Ctx, index: usize) -> Option<&'static str> {
+    let [data, len] = ctx.fields.get(index).copied()?;
+    exposed_str(data, len)
 }
 
 /// Whether the `len` bytes of an ASCII string at `data` have the character `code`, or it is
