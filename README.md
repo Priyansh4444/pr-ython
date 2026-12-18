@@ -74,7 +74,9 @@ reading with `zipfile` and `gzip`, and the quoting and query strings of
 `urllib.parse`. `argparse` and the rest of `textwrap` run from the source in the
 installed CPython's library, of which a function is parsed when the program
 first calls it. Imports of the project's own Python files run natively as well,
-beside the script or in directories it adds to `sys.path`. `async`, `complex`, `sqlite3`,
+beside the script or in directories it adds to `sys.path`, with packages, their
+submodules and relative imports. Directories without an `__init__.py` and
+`from module import *` still go to CPython. `async`, `complex`, `sqlite3`,
 NumPy and pandas, among others, run in CPython.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
@@ -90,6 +92,7 @@ covers 1,000 synthetic scripts. The default differential test requires all
 including stdout, stderr and exit status. This includes scripts that raise
 exceptions. For supported single-frame file errors, pr-ython parses the
 failed line again to highlight the expression without executing it twice.
+The same goes for each line of a project's modules that a traceback shows.
 Ambiguous tracebacks can still require CPython.
 
 ### Machine code for hot loops
