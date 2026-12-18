@@ -403,11 +403,11 @@ fn print(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         write_to(interp, file.as_ref(), rest)?;
     }
     if flush.is_some_and(|value| value.truthy()) {
-        interp.flush(if matches!(file.as_ref(), Some(Value::Obj(obj)) if matches!(**obj, Obj::Stream(2))) {
-            2
-        } else {
-            1
-        })?;
+        let file = file.filter(|file| !matches!(file, Value::None)).unwrap_or_else(|| interp.sys_stream(1));
+        match &file {
+            Value::Obj(obj) if let Obj::Stream(fd) = &**obj => interp.flush(*fd)?,
+            _ => drop(call_method(interp, file, "flush", Vec::new(), Vec::new())?),
+        }
     }
     Ok(Value::None)
 }
@@ -447,7 +447,7 @@ pub fn callable(value: &Value) -> bool {
             true
         }
         Value::Instance(_) => super::classes::has_special(value, "__call__"),
-        Value::Obj(obj) if let Obj::Context(manager) = &**obj => manager.is_function() || manager.is_decorator(),
+        Value::Obj(obj) if let Obj::Context(manager) = &**obj => manager.function().is_some() || manager.is_decorator(),
         Value::Obj(obj) => matches!(
             &**obj,
             Obj::Partial(..)

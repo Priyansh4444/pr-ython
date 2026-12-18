@@ -110,3 +110,41 @@ total = 0
 for i in range(5000):
     total += Override().three()
 print(total)
+
+
+import functools
+from contextlib import contextmanager
+
+
+def passing(function):
+    @functools.wraps(function)
+    def wrapper(*args):
+        return function(*args)
+    return wrapper
+
+
+class Wrapped(ABC):
+    @passing
+    @abstractmethod
+    def one(self): ...
+    @functools.lru_cache
+    @abstractmethod
+    def two(self): ...
+    @contextmanager
+    @abstractmethod
+    def three(self):
+        yield
+
+
+def attempts(count):
+    failed = 0
+    for _ in range(count):
+        try:
+            Wrapped()
+        except TypeError as error:
+            message = str(error)
+            failed += 1
+    return failed, message
+
+
+print(attempts(3000))

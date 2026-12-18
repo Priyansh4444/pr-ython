@@ -47,12 +47,17 @@ pub fn function(name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {
 /// Whether a class attribute has `__isabstractmethod__` set.
 fn is_abstract(value: &Value) -> bool {
     match value {
+        // `wraps` copies the mark along with the other attributes.
         Value::Func(function) => {
-            MARKED.with_borrow(|marked| marked.iter().any(|marked| std::ptr::eq(marked.as_ptr(), Rc::as_ptr(function))))
+            MARKED.with_borrow(|marked| marked.iter().any(|known| std::ptr::eq(known.as_ptr(), Rc::as_ptr(function))))
+                || function.wrapped.borrow().as_ref().is_some_and(is_abstract)
         }
         Value::Builtin(name) => **name == super::abcs::ABSTRACT,
         Value::Obj(obj) => match &**obj {
-            Obj::StaticMethod(function) | Obj::ClassMethod(function) => is_abstract(function),
+            Obj::StaticMethod(function) | Obj::ClassMethod(function) | Obj::Cached(function, ..) => {
+                is_abstract(function)
+            }
+            Obj::Context(manager) => manager.function().is_some_and(is_abstract),
             Obj::Property(get, set) => is_abstract(get) || set.as_ref().is_some_and(is_abstract),
             _ => false,
         },
@@ -99,4 +104,9 @@ pub fn check_instantiable(class: &ClassObj) -> R<()> {
         class.name
     );
     Err(Interp::exc(ExcKind::TypeError, message))
+}
+
+/// Whether classes with the metaclass `ABCMeta` get an attribute of this name from it.
+pub fn of_metaclass(name: &str) -> bool {
+    matches!(name, "register" | "_abc_impl" | "_dump_registry" | "_abc_registry_clear" | "_abc_caches_clear")
 }

@@ -234,6 +234,11 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
         Value::Func(func) => *func.owner.borrow_mut() = Some(owner.clone()),
         Value::Obj(o) => match &**o {
             Obj::StaticMethod(v) | Obj::ClassMethod(v) | Obj::Cached(v, ..) => set_owner(v, owner),
+            Obj::Context(manager) => {
+                if let Some(function) = manager.function() {
+                    set_owner(function, owner);
+                }
+            }
             Obj::Property(get, set) => {
                 set_owner(get, owner);
                 if let Some(s) = set {
@@ -325,7 +330,7 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
                 return interp.call_one(get.clone(), receiver.clone());
             }
             (Obj::Cached(..), Some((_, receiver))) => attr.bound_to(receiver),
-            (Obj::Context(manager), Some((_, receiver))) if manager.is_function() => attr.bound_to(receiver),
+            (Obj::Context(manager), Some((_, receiver))) if manager.function().is_some() => attr.bound_to(receiver),
             (Obj::Field(_), None) => return unsupported("the descriptor of a field"),
             (Obj::EnumField(name), Some((_, Value::Instance(inst)))) => {
                 inst.dict.borrow().get(name).cloned().ok_or_else(|| Ex::Unsupported(format!("attribute {name}")))?
@@ -513,6 +518,9 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     }
     if let Some(value) = super::enums::class_attr(class, name) {
         return Ok(value);
+    }
+    if class.abstracts.is_some() && super::abc::of_metaclass(name) {
+        return unsupported(format!("ABCMeta.{name}"));
     }
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("class attribute {name}"));

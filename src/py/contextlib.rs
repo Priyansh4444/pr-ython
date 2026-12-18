@@ -25,8 +25,12 @@ pub enum Manager {
 }
 
 impl Manager {
-    pub const fn is_function(&self) -> bool {
-        matches!(self, Self::Factory(_))
+    /// The generator function, if this is what `contextmanager` made of one.
+    pub const fn function(&self) -> Option<&Value> {
+        match self {
+            Self::Factory(function) => Some(function),
+            _ => None,
+        }
     }
 
     /// Whether it is a `ContextDecorator`.

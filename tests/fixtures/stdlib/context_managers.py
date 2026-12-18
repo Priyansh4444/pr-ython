@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import warnings
 from contextlib import contextmanager, suppress, closing, nullcontext, redirect_stdout, redirect_stderr
@@ -189,3 +190,27 @@ print(caught.getvalue().split(": ", 1)[1])
 with redirect_stdout(io.StringIO()) as first, redirect_stdout(io.StringIO()) as second:
     print("inner")
 print(repr(first.getvalue()), repr(second.getvalue()))
+
+
+class Sub(Holder):
+    @contextmanager
+    def session(self, name):
+        with super().session(name + "!") as same:
+            yield same.events
+    @classmethod
+    @contextmanager
+    def of_class(cls):
+        yield cls.__name__
+    @staticmethod
+    @contextmanager
+    def of_none(value):
+        yield value
+
+
+with Sub().session("sub") as events, Sub.of_class() as name, Sub.of_none(4) as four:
+    print(events, name, four)
+print(events)
+print("before the child")
+with redirect_stdout(io.StringIO()):
+    print("flushes the target alone", flush=True)
+subprocess.run(["/bin/echo", "child"])
