@@ -344,8 +344,8 @@ fn run_inner(request: Request) -> Outcome {
         Err(Ex::Py(exc)) if exc.kind == ExcKind::SystemExit => system_exit(&mut interp, &exc),
         Err(Ex::Py(exc)) => {
             let library = request.cpython.as_deref().and_then(library::directory);
-            let program = Program { file: &file, source: &request.source, library: library.as_deref(), marker: None };
-            if !report_exception(&mut interp, &exc, &request.mode, program) {
+            let program = Program { file: &file, source: &request.source, library: library.as_deref() };
+            if !report_exception(&mut interp, &exc, &request.mode, &program) {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             }
             1
@@ -407,22 +407,51 @@ struct Program<'a> {
     source: &'a str,
     /// `CPython`'s library, when its frames can be shown.
     library: Option<&'a Path>,
-    marker: Option<String>,
+}
+
+/// The marker under the source line of each frame of an exception, or `None` where pr-ython does
+/// not know it. Standard input has no source lines.
+fn frame_markers(interp: &Interp, exc: &ExcObj, program: &Program<'_>) -> Vec<Option<String>> {
+    let frames = exc.traceback.borrow();
+    let below = frames.iter().skip(1).map(|(function, _)| Some(&**function)).chain([None]);
+    let marker = |((_, line), below): (&(&str, u32), Option<&str>)| {
+        let (module, line) = imports::place(*line);
+        match module.and_then(|index| interp.imports.get(index)) {
+            Some(module) => traceback::frame_marker(&module.source, line, below, exc),
+            None if program.file == "<stdin>" => Some(String::new()),
+            None => traceback::frame_marker(program.source, line, below, exc),
+        }
+    };
+    frames.iter().zip(below).map(marker).collect()
+}
+
+/// Whether all source lines of an exception, its cause and its context get the marker that
+/// `CPython` shows.
+fn marked(interp: &Interp, exc: &Rc<ExcObj>, program: &Program<'_>) -> bool {
+    let (mut seen, mut next) = (Vec::new(), Some(exc.clone()));
+    while let Some(exc) = next.filter(|exc| !seen.contains(&Rc::as_ptr(exc))) {
+        if frame_markers(interp, &exc, program).iter().any(Option::is_none) {
+            return false;
+        }
+        seen.push(Rc::as_ptr(&exc));
+        let cause = exc.cause.borrow().clone();
+        next = cause.or_else(|| exc.context.borrow().clone().filter(|_| !exc.suppress_context.get()));
+    }
+    true
 }
 
 /// Standard input has no source lines. Other programs need the failing expression's exact range.
-fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, mut program: Program<'_>) -> bool {
-    if !matches!(mode, Mode::Stdin) {
-        program.marker = traceback::file_marker(program.source, exc);
-    }
-    let reproducible = (matches!(mode, Mode::Stdin) || program.marker.is_some())
-        && !colored_traceback()
-        && exc.reproducible_traceback(program.library);
+fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, program: &Program<'_>) -> bool {
+    let exact = match mode {
+        Mode::Stdin => marked(interp, exc, program),
+        _ => traceback::file_marker(program.source, exc).is_some(),
+    };
+    let reproducible = exact && !colored_traceback() && exc.reproducible_traceback(program.library);
     if !interp.out.committed() && !reproducible {
         return false;
     }
     let mut text = String::new();
-    format_exception(interp, &mut text, exc, &program, &mut Vec::new());
+    format_exception(interp, &mut text, exc, program, &mut Vec::new());
     interp.write_stderr(&text);
     true
 }
@@ -447,13 +476,18 @@ fn format_exception(
         format_exception(interp, out, context, program, seen);
         out.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
     }
-    let Program { file, source, library, marker } = program;
+    let Program { file, source, library } = program;
+    let markers = frame_markers(interp, exc, program);
+    let mut markers = markers.iter();
     let frames = exc.traceback.borrow();
     if !frames.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
         // A frame the same as the one above is shown three times, then counted.
         for group in frames.chunk_by(|above, below| above == below) {
-            for (function, line) in group.iter().take(3) {
+            for (at, ((function, line), marker)) in group.iter().zip(&mut markers).enumerate() {
+                if at >= 3 {
+                    continue;
+                }
                 let (module, line) = imports::place(*line);
                 let module = module.and_then(|index| interp.imports.get(index));
                 let (file, source) = module.map_or((*file, *source), |module| (&module.file, &module.source));

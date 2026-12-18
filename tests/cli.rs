@@ -687,6 +687,44 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
     }
 }
 
+/// The source lines of a module have markers, even where the program has no source lines.
+#[test]
+fn tracebacks_through_project_modules_match_cpython() {
+    let fixture = Fixture::new();
+    let (dir, empty) = (fixture.0.join("project"), fixture.0.join("empty"));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&empty).unwrap();
+    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/helpmod.py");
+    fs::copy(module, dir.join("helpmod.py")).unwrap();
+    let native = [
+        "outer(0)",
+        "nested(0)",
+        "alone(0)",
+        "multi(0)",
+        "opened('/nope')",
+        "looped(1)",
+        "boxed('x')",
+        "raises(3)",
+        "checks(2)",
+        "chained(0)",
+        "comp([0])",
+        "Box(1).run('b')",
+        "Box(1).run(5)",
+    ];
+    let handed_off = ["read('/nope')", "recurse(6)", "keyed([0])", "unpacked([1])", "attribute(3)", "gen([0])"];
+    for call in native.iter().chain(&handed_off) {
+        let program = format!("import helpmod\nhelpmod.{call}\n");
+        let run = |command: &mut Command| run_with_input(command.arg("-").current_dir(&dir), program.as_bytes());
+        let expected = run(&mut clean_command("python3"));
+        assert_eq!(expected.status.code(), Some(1), "{call}");
+        assert_same(&expected, &run(&mut clean_command(BIN)));
+        if native.contains(call) {
+            // No CPython on PATH: the traceback must come from pr-ython itself.
+            assert_same(&expected, &run(clean_command(BIN).env("PATH", &empty)));
+        }
+    }
+}
+
 /// Runs `code` from standard input, and as `prog.py`, in a new directory with some files.
 fn run_among_files(interpreter: &str, args: &[&str], code: &str) -> (std::process::ExitStatus, Vec<u8>, String) {
     let fixture = Fixture::new();

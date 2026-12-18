@@ -40,11 +40,63 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
     {
         return None;
     }
-    let text = super::source_line(source, *line)?.trim();
+    raised(&shown(source, *line)?, exc)
+}
+
+/// The same for any frame of a traceback, given the function whose frame is below it, or `None`
+/// for the one that raised the exception.
+pub fn frame_marker(source: &str, line: u32, below: Option<&str>, exc: &ExcObj) -> Option<String> {
+    let text = shown(source, line)?;
+    let Some(below) = below else {
+        return if exc.exact { raises_own(&text, exc).or_else(|| raised(&text, exc)) } else { None };
+    };
+    let line = parse_line(&text)?;
+    if below == "<module>" {
+        let import = matches!(line.statements.as_slice(), [StmtKind::Import(..) | StmtKind::ImportFrom(..)]);
+        return import.then(String::new);
+    }
+    render(&text, &line, calling_site(&text, &line, below)?)
+}
+
+/// A source line as a traceback shows it, if its columns are those of the terminal.
+fn shown(source: &str, line: u32) -> Option<String> {
+    let text = super::source_line(source, line)?.trim();
     // Byte columns equal terminal columns for printable ASCII.
-    if !text.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+    text.bytes().all(|b| b.is_ascii_graphic() || b == b' ').then(|| text.to_string())
+}
+
+/// The only call on a line that can have run `function`.
+fn calling_site<'a>(text: &str, line: &'a Line, function: &str) -> Option<&'a Site> {
+    if function.starts_with('<') || line.formats.iter().any(|format| format.contains('{')) {
         return None;
     }
+    if function == "__init__" {
+        // Nothing but creating the object can have done it.
+        return match line.sites.as_slice() {
+            [call] if text.get(call.operator.clone()) == Some("(") => Some(call),
+            _ => None,
+        };
+    }
+    let mut mentions = line.names.iter().filter(|(name, _)| **name == *function);
+    let (Some((_, name)), None) = (mentions.next(), mentions.next()) else { return None };
+    line.sites.iter().find(|site| {
+        text.get(site.operator.clone()) == Some("(")
+            && text.get(name.end..site.operator.start).is_some_and(|between| between.trim().is_empty())
+    })
+}
+
+/// The marker, which is none, of a line that raises an exception of a class of the program's, or
+/// one that has a cause.
+fn raises_own(text: &str, exc: &ExcObj) -> Option<String> {
+    let identifier = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let text = text.rsplit_once(" from ").filter(|(_, cause)| identifier(cause)).map_or(text, |(text, _)| text);
+    let line = parse_line(text)?;
+    let raise = matches!(line.statements.as_slice(), [StmtKind::Raise(Some(_), None)]);
+    (raise && raises_itself(text, &line, exc)).then(String::new)
+}
+
+/// The marker under what raised `exc` in this line.
+fn raised(text: &str, exc: &ExcObj) -> Option<String> {
     let line = parse_line(text)?;
     let frames = exc.library.get().frames()?;
     if !frames.is_empty() || exc.attr("filename").is_some_and(|name| !matches!(name, Value::None)) {
@@ -65,6 +117,7 @@ pub fn file_marker(source: &str, exc: &ExcObj) -> Option<String> {
         matches!(
             statement,
             StmtKind::Expr(_)
+                | StmtKind::Return(Some(_))
                 | StmtKind::Assign(..)
                 | StmtKind::AugAssign(..)
                 | StmtKind::Import(..)
@@ -175,7 +228,7 @@ fn assertion(text: &str, line: &Line) -> Option<String> {
 /// Whether `raise Kind(...)` itself raised `exc`, rather than something in the arguments.
 fn raises_itself(text: &str, line: &Line, exc: &ExcObj) -> bool {
     let Some(raised) = text.strip_prefix("raise ") else { return false };
-    let name = exc.kind.name();
+    let name = exc.class.as_ref().map_or_else(|| exc.kind.name(), |class| &*class.name);
     let quiet = |format: &String| !format.contains(['(', '[', ':', '!', '/', '%', '.']);
     match line.sites.as_slice() {
         [] => raised == name,
@@ -200,12 +253,15 @@ fn render(text: &str, line: &Line, site: &Site) -> Option<String> {
         }
         marker.push_str(&"^".repeat(end.checked_sub(start)?));
     } else {
-        // `name = call()` is shown without a marker, when nothing inside the call failed.
+        // `name = call()` and `return name()` are shown without a marker, when nothing inside the
+        // call failed.
         let value = line.first.checked_sub(1).and_then(|last| line.sites.get(last));
-        if let Some(StmtKind::Assign(targets, Expr::Call(..))) = line.statements.first()
-            && matches!(targets.as_slice(), [Expr::Name(_)])
-            && value.is_some_and(|value| value.expression == site.expression)
-        {
+        let whole = match line.statements.first() {
+            Some(StmtKind::Assign(targets, Expr::Call(..))) => matches!(targets.as_slice(), [Expr::Name(_)]),
+            Some(StmtKind::Return(Some(Expr::Call(function, ..)))) => matches!(&**function, Expr::Name(_)),
+            _ => false,
+        };
+        if whole && value.is_some_and(|value| value.expression == site.expression) {
             return Some(String::new());
         }
         let right = if matches!(op, "[" | "(") { end } else { site.operator.end };
