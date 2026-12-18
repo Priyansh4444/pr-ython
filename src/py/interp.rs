@@ -5794,7 +5794,14 @@ fn row_field<'a>(expr: &'a Expr, target: &Name) -> Option<(StrKey<'a>, &'a Name)
 struct SplitItem<'a> {
     sep: &'a str,
     reverse: bool,
+    /// `None` splits on every separator. A negative maxsplit is unlimited in Python, and
+    /// converting it to `usize` fails, so that case is `None` as well.
+    maxsplit: Option<usize>,
     index: &'a Value,
+}
+
+fn list_index_error() -> Ex {
+    Interp::exc(ExcKind::IndexError, "list index out of range")
 }
 
 impl<'a> SplitItem<'a> {
@@ -5803,8 +5810,14 @@ impl<'a> SplitItem<'a> {
         let Expr::Call(method, args, _) = obj else { return None };
         let Expr::Attr(receiver, name) = &**method else { return None };
         let Expr::Name(receiver) = &**receiver else { return None };
-        let [Arg::Pos(Expr::Const(Value::Str(sep))), Arg::Pos(Expr::Const(Value::Int(1)))] = args.as_slice() else {
-            return None;
+        // Only constants: evaluating a separator or limit could have a side effect.
+        // An empty separator is a ValueError, left to the ordinary call.
+        let (sep, maxsplit) = match args.as_slice() {
+            [Arg::Pos(Expr::Const(Value::Str(sep)))] => (sep, None),
+            [Arg::Pos(Expr::Const(Value::Str(sep))), Arg::Pos(Expr::Const(Value::Int(n)))] => {
+                (sep, usize::try_from(*n).ok())
+            }
+            _ => return None,
         };
         if sep.is_empty() {
             return None;
@@ -5814,15 +5827,79 @@ impl<'a> SplitItem<'a> {
             "rsplit" => true,
             _ => return None,
         };
-        Some((receiver, Self { sep, reverse, index }))
+        Some((receiver, Self { sep, reverse, maxsplit, index }))
     }
 
     fn select<'b>(&self, text: &'b str) -> R<&'b str> {
-        let pair = if self.reverse { text.rsplit_once(self.sep) } else { text.split_once(self.sep) };
-        pair.map_or_else(
-            || Interp::sequence_item(&[text], self.index, "list").copied(),
-            |parts| Interp::sequence_item(&<[&str; 2]>::from(parts), self.index, "list").copied(),
-        )
+        // The one-separator form already had a measured path. Keep it, including a
+        // negative index, instead of gathering pieces it never needed.
+        if self.maxsplit == Some(1) {
+            let pair = if self.reverse { text.rsplit_once(self.sep) } else { text.split_once(self.sep) };
+            return pair.map_or_else(
+                || Interp::sequence_item(&[text], self.index, "list").copied(),
+                |parts| Interp::sequence_item(&<[&str; 2]>::from(parts), self.index, "list").copied(),
+            );
+        }
+        let Value::Int(index) = *self.index else {
+            return Err(list_index_error());
+        };
+        if !self.reverse && index >= 0 {
+            return self.forward_field(text, index);
+        }
+        self.listed(text)
+    }
+
+    /// `text.split(sep, maxsplit)[index]` for a non-negative index. Walks only as far
+    /// as that field, so the pieces the subscript drops are never allocated.
+    fn forward_field<'b>(&self, text: &'b str, index: i64) -> R<&'b str> {
+        let Ok(at) = usize::try_from(index) else {
+            return Err(list_index_error());
+        };
+        if self.maxsplit.is_some_and(|limit| at > limit) {
+            return Err(list_index_error());
+        }
+        let mut rest = text;
+        for _ in 0..at {
+            let Some((_, tail)) = rest.split_once(self.sep) else {
+                return Err(list_index_error());
+            };
+            rest = tail;
+        }
+        // Once maxsplit cuts are done, the remainder is one field, separators and all.
+        let part = if self.maxsplit == Some(at) {
+            rest
+        } else {
+            rest.split_once(self.sep).map_or(rest, |(head, _)| head)
+        };
+        Ok(part)
+    }
+
+    /// Reverse splits, and negative indexes, need the piece list. The entries are
+    /// borrows of `text`, not new strings; only the selected field is copied.
+    fn listed<'b>(&self, text: &'b str) -> R<&'b str> {
+        let limit = self.maxsplit.unwrap_or(usize::MAX);
+        let mut parts: SmallVec<[&str; 8]> = SmallVec::new();
+        let mut rest = text;
+        if self.reverse {
+            let mut tails: SmallVec<[&str; 8]> = SmallVec::new();
+            while tails.len() < limit {
+                let Some((head, tail)) = rest.rsplit_once(self.sep) else { break };
+                tails.push(tail);
+                rest = head;
+            }
+            parts.push(rest);
+            while let Some(part) = tails.pop() {
+                parts.push(part);
+            }
+        } else {
+            while parts.len() < limit {
+                let Some((head, tail)) = rest.split_once(self.sep) else { break };
+                parts.push(head);
+                rest = tail;
+            }
+            parts.push(rest);
+        }
+        Interp::sequence_item(parts.as_slice(), self.index, "list").copied()
     }
 }
 
