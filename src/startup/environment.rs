@@ -5,7 +5,9 @@ use crate::{File, stat};
 pub fn eligible<'a>(launcher: &[u8], env: impl Iterator<Item = &'a [u8]>, buf: &mut [u8]) -> bool {
     let mut path = None;
     for entry in env {
-        if (entry.starts_with(b"PYTHON") && !entry.starts_with(b"PYTHONDONTWRITEBYTECODE="))
+        if (entry.starts_with(b"PYTHON")
+            && !entry.starts_with(b"PYTHONDONTWRITEBYTECODE=")
+            && !entry.starts_with(b"PYTHONUNBUFFERED="))
             || entry.starts_with(b"FASTPYTHON")
             || entry.starts_with(b"PR_YTHON")
             || entry.starts_with(b"VIRTUAL_ENV=")

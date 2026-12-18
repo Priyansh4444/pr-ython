@@ -145,8 +145,10 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
     {
         // All imports recognized by warm::imports contain this token. Bound the
         // negative check so large scripts still take the normal switch probe.
+        // A warm CPython started with its own settings, so it takes no PYTHON variable.
         if (request.source.len() > 4096 || memchr::memmem::find(request.source.as_bytes(), b"import ").is_some())
             && warm::enabled()
+            && !env::vars_os().any(|(name, _)| name.as_bytes().starts_with(b"PYTHON"))
         {
             imports = warm::imports(&request.source);
         }
@@ -342,8 +344,9 @@ fn check_files(interpreter: &Interpreter<'_>, paths: &[OsString]) -> u8 {
 }
 
 fn disables_native(name: &[u8]) -> bool {
-    // A native run writes no bytecode, and a fallback passes the variable on.
-    (name.starts_with(b"PYTHON") && name != b"PYTHONDONTWRITEBYTECODE")
+    // A native run writes no bytecode and can write output unbuffered, and a fallback to
+    // CPython passes either variable on.
+    (name.starts_with(b"PYTHON") && !matches!(name, b"PYTHONDONTWRITEBYTECODE" | b"PYTHONUNBUFFERED"))
         || matches!(
             name,
             b"PR_YTHON_DISABLE" | b"PR_YTHON_CPYTHON" | b"FASTPYTHON_DISABLE" | b"VIRTUAL_ENV" | b"CONDA_PREFIX"

@@ -542,6 +542,8 @@ pub struct Output {
     log_size: usize,
     stdout: Stream,
     stderr: Stream,
+    /// `PYTHONUNBUFFERED`: every write reaches its stream at once, as `-u` makes `CPython` do.
+    unbuffered: bool,
     /// The error that ended stdout.
     pub failed_stdout: Option<i32>,
     pub failed_stderr: bool,
@@ -592,6 +594,7 @@ impl Output {
             log_size: 0,
             stdout: Stream::new(unsafe { libc::isatty(1) } == 1),
             stderr: Stream::new(true),
+            unbuffered: std::env::var_os("PYTHONUNBUFFERED").is_some_and(|value| !value.is_empty()),
             failed_stdout: None,
             failed_stderr: false,
             unreported: None,
@@ -610,6 +613,13 @@ impl Output {
 
     /// `sys.stdout.write(text)`, or `sys.stderr`'s.
     pub fn text(&mut self, fd: u8, text: &[u8]) {
+        if self.unbuffered {
+            // A write-through `TextIOWrapper` over an unbuffered `FileIO`: one system call per
+            // write, so the two streams interleave in program order.
+            self.stream(fd).data.extend_from_slice(text);
+            self.flush(fd);
+            return;
+        }
         if text.len() >= TEXT_CHUNK {
             self.pass_chunk(fd);
         }
