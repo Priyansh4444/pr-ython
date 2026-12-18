@@ -7,7 +7,7 @@ use super::super::interp::{Ex, Frame, Interp, Items, plain_compare};
 use super::super::shared::Shared;
 use super::super::value::hash::Query;
 use super::super::value::{
-    Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TupleKey, TypeKind, Value,
+    Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TextKey, TupleKey, TypeKind, Value,
 };
 use super::analyze::{FIELDS, Ty};
 use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, read, to_bits, untag, value, word, write};
@@ -40,8 +40,9 @@ pub mod change {
     pub const TAKE: i64 = 4;
 }
 
-/// The value that a tag and a word stand for, or `None` if it takes the interpreter to handle.
-pub fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'static, Value>> {
+/// What the interpreter holds under a tag and a word, if that is where the value is.
+#[inline]
+fn lent(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<&'static Value> {
     let found: &Value = match tag {
         KEPT => kept(word),
         SLOT => {
@@ -49,14 +50,22 @@ pub fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'sta
             let frame: &Frame = unsafe { &*ctx.frame };
             read(&interp.globals, frame, (word & 1 != 0, u32::try_from(word >> 1).ok()?))
         }
-        _ => return Some(Cow::Owned(value(tag, word))),
+        _ => return None,
     };
-    if matches!(found, Value::Undef | Value::Cell(_)) {
-        return None;
-    }
     // SAFETY: neither the frame, the globals nor a value native code goes over change before the
     // helper is done with it.
-    Some(Cow::Borrowed(unsafe { &*std::ptr::from_ref(found) }))
+    Some(unsafe { &*std::ptr::from_ref(found) })
+}
+
+/// The value that a tag and a word stand for, or `None` if it takes the interpreter to handle.
+#[inline]
+pub fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'static, Value>> {
+    match lent(ctx, interp, tag, word) {
+        Some(Value::Undef | Value::Cell(_)) => None,
+        Some(found) => Some(Cow::Borrowed(found)),
+        None if matches!(tag, KEPT | SLOT) => None,
+        None => Some(Cow::Owned(value(tag, word))),
+    }
 }
 
 /// The parts of a tuple or list.
@@ -106,6 +115,16 @@ fn with_key<T: Task>(ctx: &Ctx, interp: &Interp, tag: i64, word: i64, task: T) -
     if tag == INT {
         return Some(task.run(&IntKey(word), || DictKey(Value::Int(word))));
     }
+    if let Some(Value::Str(text)) = lent(ctx, interp, tag, word) {
+        return Some(task.run(&TextKey(text), || DictKey(Value::Str(text.clone()))));
+    }
+    with_other_key(ctx, interp, tag, word, task)
+}
+
+/// Keys that are neither numbers nor strings have a function of their own, so that those do not
+/// pay for its stack frame.
+#[inline(never)]
+fn with_other_key<T: Task>(ctx: &Ctx, interp: &Interp, tag: i64, word: i64, task: T) -> Option<T::Out> {
     if tag == TUPLE {
         let mut items = tuple(ctx, interp, word)?;
         if !items.iter().all(simple) {

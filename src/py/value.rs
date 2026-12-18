@@ -1223,6 +1223,20 @@ impl Equivalent<Key> for KeyRef<'_> {
     }
 }
 
+/// A string as a key.
+pub(super) struct TextKey<'a>(pub &'a Text);
+
+impl Equivalent<Key> for TextKey<'_> {
+    #[inline]
+    fn equivalent(&self, key: &Key) -> bool {
+        match &key.0 {
+            Value::Str(other) => self.0 == other,
+            Value::Int(_) => false,
+            other => same_or_eq(&Value::Str(self.0.clone()), other),
+        }
+    }
+}
+
 /// The tuple of these items as a key.
 pub(super) struct TupleKey<'a>(pub &'a [Value]);
 

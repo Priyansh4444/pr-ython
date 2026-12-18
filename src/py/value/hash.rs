@@ -4,7 +4,7 @@
 
 use super::super::enums::{hashes_as_text, plain_of};
 use super::super::shared::wide;
-use super::{Hasher64, IntKey, Key, KeyRef, StrKey, TupleKey, Value};
+use super::{Hasher64, IntKey, Key, KeyRef, StrKey, TextKey, TupleKey, Value};
 use indexmap::Equivalent;
 use num_traits::{CheckedEuclid, ToPrimitive};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -61,6 +61,18 @@ impl Query for IntKey {
 }
 
 impl Query for StrKey<'_> {
+    #[inline]
+    fn hash(&self) -> u64 {
+        text(self.0.as_bytes())
+    }
+
+    #[inline]
+    fn plain(&self) -> bool {
+        true
+    }
+}
+
+impl Query for TextKey<'_> {
     #[inline]
     fn hash(&self) -> u64 {
         text(self.0.as_bytes())
