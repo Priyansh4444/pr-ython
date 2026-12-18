@@ -1213,6 +1213,7 @@ impl Eq for Key {}
 pub struct KeyRef<'a>(pub &'a Value);
 
 impl Equivalent<Key> for KeyRef<'_> {
+    #[inline]
     fn equivalent(&self, key: &Key) -> bool {
         match (self.0, &key.0) {
             (Value::Str(a), Value::Str(b)) => a == b,

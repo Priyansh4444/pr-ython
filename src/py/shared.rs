@@ -319,6 +319,7 @@ impl<T: fmt::Debug> fmt::Debug for Shared<T> {
 pub struct Text(Shared<u8>);
 
 impl Text {
+    #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
     }
@@ -426,7 +427,7 @@ impl Borrow<str> for Text {
 impl PartialEq for Text {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.ptr_eq(other) || **self == **other
     }
 }
 

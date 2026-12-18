@@ -109,16 +109,13 @@ impl KeySet {
         let mut rows = Rows::new(hash, self.slots.len());
         while let Some(row) = self.slots.get(rows.row()) {
             for (at, slot) in (rows.start..).zip(row) {
-                if slot.hash == short
-                    && let Some(position) = slot.position()
-                    && self.entries.get(position).is_some_and(|other| key.equivalent(other))
-                {
-                    return Ok((at, position));
-                }
-                if slot.at == Slot::FREE {
+                if let Some(position) = slot.position() {
+                    if slot.hash == short && self.entries.get(position).is_some_and(|other| key.equivalent(other)) {
+                        return Ok((at, position));
+                    }
+                } else if slot.at == Slot::FREE {
                     return Err(vacant.unwrap_or(at));
-                }
-                if self.holes > 0 && slot.vacant().is_some() {
+                } else {
                     vacant = Some(at);
                 }
             }
@@ -136,25 +133,48 @@ impl KeySet {
     #[inline]
     pub fn insert(&mut self, key: Key) -> bool {
         let hash = key.hash();
+        let Err(at) = self.place(hash, &key) else { return false };
+        self.put(at, hash, key);
+        true
+    }
+
+    /// Like [`Self::insert`], with the key itself made only if it is new.
+    #[inline]
+    pub fn add<Q: Query + ?Sized>(&mut self, key: &Q, own: impl FnOnce() -> Key) -> bool {
+        let hash = key.hash();
+        let Err(at) = self.place(hash, key) else { return false };
+        self.put(at, hash, own());
+        true
+    }
+
+    /// Like [`Self::find`], in a set that may have no table yet.
+    #[inline]
+    fn place<Q: Query + ?Sized>(&mut self, hash: u64, key: &Q) -> Result<(usize, usize), usize> {
         if self.slots.is_empty() {
             self.slots = Slot::empty(SMALLEST);
         }
-        let Err(at) = self.find(hash, &key) else { return false };
+        self.find(hash, key)
+    }
+
+    /// Puts a new key where [`Self::find`] says it belongs.
+    #[inline]
+    fn put(&mut self, at: usize, hash: u64, key: Key) {
         self.wide |= hash >> 32 != 0;
         self.order.add(&key.0);
-        let Some(slot) = self.slots.get_mut(at) else { return false };
-        if let Some(entry) = slot.vacant().and_then(|position| self.entries.get_mut(position)) {
+        let Some(slot) = self.slots.get_mut(at) else { return };
+        if let Some(position) = slot.vacant()
+            && let Some(entry) = self.entries.get_mut(position)
+        {
             *entry = key;
-            *slot = Slot { hash: folded(hash), at: slot.vacant().map_or(Slot::FREE, narrow) };
+            *slot = Slot { hash: folded(hash), at: narrow(position) };
             self.holes = self.holes.saturating_sub(1);
-            return true;
+            return;
         }
         *slot = Slot { hash: folded(hash), at: narrow(self.entries.len()) };
         self.entries.push(key);
         if self.full(0) {
             self.grow();
         }
-        true
     }
 
     /// Whether `more` members are too many for the table.

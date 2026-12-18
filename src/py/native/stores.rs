@@ -13,6 +13,7 @@ use super::analyze::{FIELDS, Ty};
 use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, read, to_bits, untag, value, word, write};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// The tag of a value in one of the interpreter's slots: twice the number of the slot, and one
 /// more if it is a global.
@@ -282,7 +283,7 @@ impl Task for Change<'_> {
 
     fn run<Q: Query + ?Sized>(self, key: &Q, own: impl FnOnce() -> DictKey) -> Self::Out {
         Some(match (self.0, self.1) {
-            (Value::Set(set), change::ADD) => set.try_borrow_mut().ok()?.insert(own()),
+            (Value::Set(set), change::ADD) => set.try_borrow_mut().ok()?.add(key, own),
             (Value::Set(set), _) => set.try_borrow_mut().ok()?.remove(key),
             (Value::Dict(dict), change::DISCARD | change::REMOVE) => {
                 // The value goes once the dict is free again.
@@ -464,22 +465,30 @@ pub extern "C" fn h_unpack(ctx: *mut Ctx, tag: i64, value: i64, count: i64) -> i
     let (ctx, interp) = unsafe { parts(ctx) };
     let done = match make_parts(ctx, interp, tag, value) {
         Some(Parts::Made(items)) => spread(ctx, interp, &items, count),
-        Some(Parts::Held(Value::Tuple(items))) => spread(ctx, interp, &items, count),
-        Some(Parts::Held(Value::List(items))) => {
-            items.try_borrow().ok().and_then(|items| spread(ctx, interp, &items, count))
-        }
-        _ => None,
+        Some(Parts::Tuple(items)) => spread(ctx, interp, &items, count),
+        Some(Parts::List(items)) => items.try_borrow().ok().and_then(|items| spread(ctx, interp, &items, count)),
+        None => None,
     };
     if done.is_some() { 0 } else { give_up(ctx) }
 }
 
+/// What is taken apart, kept while its parts replace the variable it may come from.
 enum Parts {
     Made(Items),
-    Held(Value),
+    Tuple(Shared<Value>),
+    List(Rc<RefCell<Vec<Value>>>),
 }
 
+#[inline]
 fn make_parts(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Parts> {
-    if tag == TUPLE { tuple(ctx, interp, word).map(Parts::Made) } else { make(ctx, interp, tag, word).map(Parts::Held) }
+    if matches!(tag, TUPLE | LIST) {
+        return tuple(ctx, interp, word).map(Parts::Made);
+    }
+    match &*fetch(ctx, interp, tag, word)? {
+        Value::Tuple(items) => Some(Parts::Tuple(items.clone())),
+        Value::List(items) => Some(Parts::List(items.clone())),
+        _ => None,
+    }
 }
 
 /// Gives each of `items` to what is there for it, if all fit.
