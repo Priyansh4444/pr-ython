@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod objects;
 pub mod stores;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -794,6 +795,8 @@ pub struct Scope {
     pub emits: bool,
     /// Set while emitting: native code may have to give up where the interpreter cannot go on.
     pub stuck: Cell<bool>,
+    /// Attributes read or set natively, and what they were when the region was compiled.
+    pub attrs: HashMap<usize, Elem>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
 }
@@ -982,6 +985,13 @@ impl Typer<'_, '_> {
                 let ty = t.expr(value)?.map(|ty| bin_ty(*op, elem, ty, value)).transpose()?;
                 t.element(seq, at, ty)
             }),
+            StmtKind::AugAssign(target @ Expr::Attr(..), op, value) => self.tentative(s, |t| {
+                let old = t.number(target)?;
+                match t.expr(value)? {
+                    Some(ty) if bin_ty(*op, old, ty, value)? != old => Err(Reject),
+                    _ => Ok(()),
+                }
+            }),
             StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
                 let ty = self.expr(value)?;
                 self.store(name, ty)
@@ -1094,6 +1104,9 @@ impl Typer<'_, '_> {
                     _ => Err(Reject),
                 })
             });
+        }
+        if let [target @ Expr::Attr(..)] = targets {
+            return self.tentative(s, |t| t.set_attribute(target, value));
         }
         if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
             return self.callout(s);
@@ -1458,6 +1471,7 @@ impl Typer<'_, '_> {
                 self.table_get(get)?
             }
             Expr::Call(callee, args, _) => self.call(callee, args)?,
+            Expr::Attr(..) => Some(self.number(expr)?),
             _ => return Err(Reject),
         };
         self.known(ty)

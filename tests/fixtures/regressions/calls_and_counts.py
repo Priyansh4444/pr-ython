@@ -53,4 +53,8 @@ for i in range(3000):
     c[i % 50] += i
 print(c)
 print(Counter({"a": 3, "b": 1, "c": 3, "d": (1, 2)}))
+lists = Counter()
+for i in range(400):
+    lists[i % 7] = [i]
+print(lists, Counter(a=[1, "x"], b=[1], c=[1, "y"]), Counter(a=None, b=2, c="z"))
 print(Counter({"a": 2.5, "b": 1, "c": True, "d": 2}).most_common())

@@ -213,6 +213,7 @@ impl Typer<'_, '_> {
         match e {
             Expr::Const(_) => Ok(()),
             Expr::Name(name) => self.name_part(name),
+            Expr::Attr(..) => self.attribute(e).map(drop),
             _ => self.expr(e).map(drop),
         }
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compares random loops that fill, search and empty lists, dicts and sets with CPython. They mix
-types and fail now and then, so that native code has to leave loops halfway.
+"""Compares random loops that fill, search and empty lists, dicts and sets, and read and set the attributes
+of objects, with CPython. They mix types and fail now and then, so that native code has to leave loops halfway.
 
 fuzz_loops.py BINARY SEED COUNT"""
 
@@ -16,6 +16,7 @@ CPYTHON = os.environ.get("CPYTHON") or shutil.which("python3")
 NUMBERS = ["i", "i*3", "i%7", "x", "x+i", "i*0.5", "j", "y", "i-5", "x%11", "(i*7919)%101", "i//2", "i==3"]
 KEYS = [*NUMBERS, *NUMBERS, "w", "w", "c", "'k'", "None", "(i,j)", "(x%5,w)", "(i%3,'a',i%2)", "f'{i%9}'", "name", "-i", "i%5+0.0"]
 DICTS = ["d", "e", "dd", "df", "cnt", "od"]
+ATTRS = ["o.a", "o.b", "u.a", "u.b", "o.at.a", "o.at.b", "o.twice"]
 ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]"]
 
 
@@ -30,7 +31,23 @@ def number(r):
         return f"{r.choice(DICTS)}[{key(r)}]"
     if r.random() < 0.1:
         return f"len({r.choice([*DICTS, 's', 'l', 'm', 'q'])})"
+    if r.random() < 0.15:
+        return r.choice(ATTRS)
     return r.choice(NUMBERS)
+
+
+def attribute(r):
+    t = r.randrange(12)
+    target = r.choice(ATTRS[:-1]) if r.random() < 0.95 else "o.twice"
+    if t < 5:
+        return [f"{target} = {value(r)}"]
+    if t < 9:
+        return [f"{target} {r.choice(['+=', '-=', '+='])} {number(r)}"]
+    if t == 9:
+        return [r.choice(["o.at = u", "o.at = o", "u = o", "o = u", "o = P(i, x)", "u = P(0.5, i)", "o.new = i", "u.at = o.at"])]
+    if t == 10:
+        return [r.choice(["del o.a", "o = None", "o.tag = w", "u.tag = o.tag", "v = o.at"]) if r.random() < 0.3 else "o.tag = name"]
+    return [r.choice(["l.append(o.at)", "l.append(o.tag)", "s.add(o.tag)", "cnt[o.tag] += 1", "d[o.tag, i%5] = u.at", "x = o.a", "y = u.b"])]
 
 
 def value(r):
@@ -49,6 +66,8 @@ def condition(r):
 
 
 def statement(r, depth, loops):
+    if r.random() < 0.2:
+        return attribute(r)
     t = r.randrange(26)
     d = r.choice(DICTS)
     if t < 3:
@@ -105,11 +124,19 @@ def block(r, depth, loops):
 
 
 SETUP = """\
+u=P(3, 0.5); u.at=u; u.tag='u'; o=P(1, 2); o.at=u; o.tag='o'
 x=1; y=2.5; i=0; j=0; w='a'; c='b'; v=0; name='total'; text='hello world'
 words='the cat sat on the mat and a cat ran to the hat of a man'.split()*6
 d={}; e={1: 2, 2: 3}; dd=defaultdict(int); df=defaultdict(float); cnt=Counter(); od=OrderedDict()
 g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]""".split("\n")
 SHOW = """\
+class P:
+    def __init__(self, a, b): self.a, self.b, self.at, self.tag = a, b, self, 'p'
+    def __repr__(self): return f'P({self.a!r}, {self.b!r})'
+    @property
+    def twice(self): return self.a * 2
+    @twice.setter
+    def twice(self, value): self.a = value
 def show(*things):
     for thing in things:
         if isinstance(thing, set): thing = sorted(map(repr, thing))
@@ -132,7 +159,7 @@ def program(seed):
         if r.random() < 0.6:
             lines = ["try:", *indent(lines), "except (KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error: bad.append(repr(error)[:60])"]
         body += [head, *indent(lines)]
-    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, len(bad), bad[:5]"
+    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, o, u, len(bad), bad[:5]"
     lines = ["from collections import defaultdict, Counter, OrderedDict", *SHOW]
     if r.random() < 0.6:
         lines += ["def run():", *indent([*SETUP, "bad = []", *body, f"show({everything})"]), "run()"]

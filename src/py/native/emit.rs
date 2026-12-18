@@ -20,6 +20,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod objects;
 mod stores;
 
 pub const fn clif(ty: Ty) -> Type {
@@ -1100,6 +1101,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.store(name, v)
             }
             StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.aug_element(s, (seq, at), *op, value),
+            StmtKind::AugAssign(target @ Expr::Attr(..), op, value) if !self.scope.callouts.contains(&addr(s)) => {
+                self.aug_attribute(target, *op, value)
+            }
             StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
                 let v = self.expr(value)?;
                 self.store(name, v)
@@ -1204,6 +1208,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Expr::Sub(seq, at) => self.list_set(seq, at, v),
                 _ => Err(Reject),
             });
+        }
+        if let [target @ Expr::Attr(..)] = targets {
+            return self.set_attribute(target, value);
         }
         if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
             return self.callout_stmt(s);
@@ -1549,6 +1556,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let value = self.expr(operand)?;
                 self.unary(*op, value)
             }
+            Expr::Attr(..) => self.number(expr),
             Expr::Compare(..) => {
                 let test = self.cond(expr)?;
                 Ok(V { v: self.builder.ins().uextend(types::I64, test), ty: Ty::Bool })

@@ -282,12 +282,14 @@ impl Instance {
         if self.class.has_name(name) { None } else { look(self.dict.borrow().get_hinted(name)?) }
     }
 
-    /// Assigns an attribute that the class has nothing of the same name for, taking `value`.
+    /// Assigns an attribute that the class has nothing of the same name for, taking `value`. The
+    /// instance may have been found through an attribute of its own, which is still being read.
     pub fn write(&self, name: &AttrName, value: &mut Option<Value>) -> Option<()> {
         if name.special || self.class.has_name(name) {
             return None;
         }
-        self.dict.borrow_mut().insert_hinted(name, value.take()?);
+        let mut attributes = self.dict.try_borrow_mut().ok()?;
+        attributes.insert_hinted(name, value.take()?);
         Some(())
     }
 

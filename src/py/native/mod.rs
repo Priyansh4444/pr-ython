@@ -5,6 +5,7 @@
 
 mod analyze;
 mod emit;
+mod objects;
 mod stores;
 
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
@@ -139,6 +140,8 @@ pub struct Ctx {
     gather: Help5,
     pop: Help2,
     size: Help1,
+    attr: Help4,
+    assign: Help3,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -191,7 +194,9 @@ pub mod field {
     pub const GATHER: i32 = 200;
     pub const POP: i32 = 208;
     pub const SIZE: i32 = 216;
-    pub const FIELDS: i32 = 224;
+    pub const ATTR: i32 = 224;
+    pub const ASSIGN: i32 = 232;
+    pub const FIELDS: i32 = 240;
 }
 
 const _: () = {
@@ -206,7 +211,7 @@ const _: () = {
     assert!(offset_of!(Ctx, look) == 160 && offset_of!(Ctx, lack) == 168 && offset_of!(Ctx, put) == 176);
     assert!(offset_of!(Ctx, change) == 184 && offset_of!(Ctx, append) == 192 && offset_of!(Ctx, gather) == 200);
     assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
-    assert!(offset_of!(Ctx, fields) == 224);
+    assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, fields) == 240);
 };
 
 /// The result of a comprehension as it grows.
@@ -280,6 +285,8 @@ impl Ctx {
             gather: stores::h_gather,
             pop: stores::h_pop,
             size: stores::h_size,
+            attr: objects::h_attr,
+            assign: objects::h_assign,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),

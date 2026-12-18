@@ -822,7 +822,12 @@ impl Dict {
 
     /// The entries of a counter as it shows: by descending count, and stably so.
     pub fn ranked(&self) -> Vec<(&Key, &Value)> {
-        by_count(&self.map).unwrap_or_else(|| self.map.iter().collect())
+        by_count(&self.map).unwrap_or_else(|| {
+            if !never_sorts(self.map.values()) {
+                mark_unreproducible("counter display order");
+            }
+            self.map.iter().collect()
+        })
     }
 
     fn repr_entries<'a>(entries: impl Iterator<Item = (&'a Key, &'a Value)>, out: &mut String, depth: usize) {
@@ -836,11 +841,27 @@ impl Dict {
 }
 
 /// The entries of a counter by descending count, as `most_common` has them, if the counts are
-/// numbers, strings or tuples that compare.
+/// numbers, strings, or tuples or lists of those, that compare.
 pub(super) fn by_count(map: &Map) -> Option<Vec<(&Key, &Value)>> {
     let entries: Vec<_> = map.iter().collect();
     // Descending, and stable as `sorted(..., reverse=True)` is.
     merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))
+}
+
+/// Whether sorting these values certainly fails: some are of kinds that do not compare, and any
+/// sort comes to compare two of different kinds. Then `CPython` shows a counter as it is.
+fn never_sorts<'a>(values: impl Iterator<Item = &'a Value>) -> bool {
+    let kinds: Option<Vec<u8>> = values
+        .map(|value| match value {
+            Value::None => Some(0),
+            Value::Str(_) => Some(1),
+            Value::Int(_) | Value::Bool(_) | Value::BigInt(_) | Value::Float(_) => Some(2),
+            Value::Tuple(items) if items.class().is_none() => Some(3),
+            Value::List(_) => Some(4),
+            _ => None,
+        })
+        .collect();
+    kinds.is_some_and(|kinds| kinds.first().is_some_and(|first| *first == 0 || kinds.iter().any(|kind| kind != first)))
 }
 
 /// Sorts stably by an order that may not hold between some items; then there is no answer.
@@ -861,14 +882,16 @@ fn merge_sort<T: Copy>(items: Vec<T>, order: &impl Fn(&T, &T) -> Option<std::cmp
     Some(out)
 }
 
-/// How numbers, strings and tuples of those compare, if they do.
+/// How numbers, strings, and tuples and lists of those compare, if they do.
 fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let items = |a: &[Value], b: &[Value]| {
+        let differ = a.iter().zip(b).find(|(a, b)| !same_or_eq(a, b));
+        differ.map_or_else(|| Some(a.len().cmp(&b.len())), |(a, b)| plain_order(a, b))
+    };
     match (a, b) {
         (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-        (Value::Tuple(a), Value::Tuple(b)) => {
-            let differ = a.iter().zip(b.iter()).find(|(a, b)| !same_or_eq(a, b));
-            differ.map_or_else(|| Some(a.len().cmp(&b.len())), |(a, b)| plain_order(a, b))
-        }
+        (Value::Tuple(a), Value::Tuple(b)) => items(a, b),
+        (Value::List(a), Value::List(b)) => items(&a.borrow(), &b.borrow()),
         _ => number_order(a, b),
     }
 }

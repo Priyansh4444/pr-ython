@@ -11,7 +11,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
 
 /// A key or an item, as tags and words: one, or those of a tuple's parts.
-enum Thing {
+pub(super) enum Thing {
     One((Cv, Cv)),
     Parts(Vec<(Cv, Cv)>),
 }
@@ -27,14 +27,14 @@ fn plain(e: &Expr) -> bool {
 }
 
 /// Where in the context's fields the parts of a tuple to store go. Those of a key come first.
-const ITEM: usize = FIELDS / 2;
+pub(super) const ITEM: usize = FIELDS / 2;
 
 impl Emitter<'_, '_, '_> {
     fn field_at(i: usize, word: usize) -> Res<i32> {
         Ok(field::FIELDS.saturating_add(Self::offset(i.saturating_mul(2).saturating_add(word))?))
     }
 
-    fn set_field(&mut self, i: usize, part: (Cv, Cv)) -> Res<()> {
+    pub(super) fn set_field(&mut self, i: usize, part: (Cv, Cv)) -> Res<()> {
         for (n, value) in <[Cv; 2]>::from(part).into_iter().enumerate() {
             let at = Self::field_at(i, n)?;
             self.builder.ins().store(MemFlagsData::trusted(), value, self.ctx, at);
@@ -48,7 +48,7 @@ impl Emitter<'_, '_, '_> {
         Ok(self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, at))
     }
 
-    fn thing(&mut self, e: &Expr) -> Res<Thing> {
+    pub(super) fn thing(&mut self, e: &Expr) -> Res<Thing> {
         match e {
             Expr::Tuple(parts) if !parts.is_empty() => {
                 parts.iter().map(|part| self.part(part)).collect::<Res<_>>().map(Thing::Parts)
@@ -57,7 +57,7 @@ impl Emitter<'_, '_, '_> {
         }
     }
 
-    fn part(&mut self, e: &Expr) -> Res<(Cv, Cv)> {
+    pub(super) fn part(&mut self, e: &Expr) -> Res<(Cv, Cv)> {
         let address = |this: &mut Self, at: Cv| (this.int(KEPT), at);
         match e {
             Expr::Const(value) if const_ty(value).is_err() => {
@@ -73,6 +73,7 @@ impl Emitter<'_, '_, '_> {
                 }
                 _ => {}
             },
+            Expr::Attr(..) if self.attribute(e) == Some(Elem::Any) => return self.value_of(e),
             _ => {}
         }
         let v = self.expr(e)?;
@@ -81,7 +82,7 @@ impl Emitter<'_, '_, '_> {
 
     /// Gets a thing ready for the next helper, with the parts of a tuple in the fields from
     /// `first` on.
-    fn place(&mut self, thing: &Thing, first: usize) -> Res<(Cv, Cv)> {
+    pub(super) fn place(&mut self, thing: &Thing, first: usize) -> Res<(Cv, Cv)> {
         let parts = match thing {
             Thing::One(part) => return Ok(*part),
             Thing::Parts(parts) => parts,
@@ -409,6 +410,7 @@ impl Emitter<'_, '_, '_> {
                 Expr::Compare(_, rest) => {
                     rest.iter().any(|(op, other)| matches!(op, CmpOp::In | CmpOp::NotIn) && table(other))
                 }
+                Expr::Attr(..) => self.attribute(e).is_some(),
                 _ => get(e).is_some(),
             };
         });
@@ -425,8 +427,9 @@ impl Emitter<'_, '_, '_> {
             StmtKind::Assign(targets, value) if let [Expr::Sub(..)] = targets.as_slice() => {
                 self.probes(value) || targets.iter().any(|target| self.probes(target))
             }
+            StmtKind::Assign(targets, _) if let [Expr::Attr(..)] = targets.as_slice() => true,
             StmtKind::AugAssign(target @ Expr::Sub(..), _, value) => self.probes(target) || self.probes(value),
-            StmtKind::Del(_) => true,
+            StmtKind::AugAssign(Expr::Attr(..), ..) | StmtKind::Del(_) => true,
             _ => false,
         }
     }

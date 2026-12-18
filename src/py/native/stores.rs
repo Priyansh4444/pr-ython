@@ -37,7 +37,7 @@ pub mod change {
 }
 
 /// The value that a tag and a word stand for, or `None` if it takes the interpreter to handle.
-fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'static, Value>> {
+pub fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'static, Value>> {
     let found: &Value = match tag {
         KEPT => kept(word),
         SLOT => {
@@ -64,7 +64,7 @@ fn tuple(ctx: &Ctx, interp: &Interp, word: i64) -> Option<Items> {
 }
 
 /// Like [`fetch`], but of any tag.
-fn make(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Value> {
+pub fn make(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Value> {
     if tag == TUPLE {
         return tuple(ctx, interp, word).map(|mut items| Value::short_tuple(&mut items));
     }
@@ -128,7 +128,7 @@ fn number(value: &Value) -> Option<(Ty, i64)> {
     Ty::of(value).map(|ty| (ty, to_bits(value).0))
 }
 
-fn give_up(ctx: &mut Ctx) -> i64 {
+pub fn give_up(ctx: &mut Ctx) -> i64 {
     ctx.set_error(changed())
 }
 
