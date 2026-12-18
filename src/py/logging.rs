@@ -353,6 +353,7 @@ impl Interp {
         let module = base.rsplit_once('.').map_or(&*base, |(stem, _)| stem).to_string();
         let args = match args.as_slice() {
             [Value::Dict(dict)] if !dict.borrow().map.is_empty() => args.into_iter().next().unwrap_or(Value::None),
+            [value] if super::abcs::is_mapping(value) => return unsupported("logging with this mapping"),
             _ => Value::tuple(args),
         };
         let mut record = Record::new(&logger.name, level, msg, args)?;

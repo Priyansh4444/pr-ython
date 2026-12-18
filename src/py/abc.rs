@@ -34,6 +34,10 @@ pub fn function(name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
     match (name, <[Value; 1]>::try_from(args)) {
         ("abstractmethod", Ok([Value::Func(function)])) => {
+            // Something may have copied its attributes already, without the mark.
+            if Rc::strong_count(&function) > 1 {
+                return unsupported("abstractmethod of a function that is also used elsewhere");
+            }
             MARKED.with_borrow_mut(|marked| {
                 marked.retain(|function| function.strong_count() != 0);
                 marked.push(Rc::downgrade(&function));

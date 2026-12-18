@@ -3,11 +3,11 @@
 
 use super::attrs::{AttrMap, intern};
 use super::builtins::Kw;
-use super::interp::{Iter, R, unsupported};
+use super::interp::{Interp, Iter, R, unsupported};
 use super::named::Layout;
 use super::objects::{Obj, ViewKind};
 use super::value::{ClassObj, TypeKind, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// What a class of `collections.abc` is.
@@ -67,7 +67,25 @@ const SPECS: &[Spec] = &[
         "reverse", "extend", "pop", "remove", "__iadd__"], &[]),
 ];
 
-/// The classes a program may derive its own from: those with no methods to give but `__iter__`.
+/// The classes whose methods come from `CPython`'s source once a program derives from one.
+pub const MIXINS: &[&str] = &[
+    "Set",
+    "MutableSet",
+    "Mapping",
+    "MappingView",
+    "KeysView",
+    "ItemsView",
+    "ValuesView",
+    "MutableMapping",
+    "Sequence",
+    "MutableSequence",
+];
+
+/// What stands before their source, in its first line.
+const PRELUDE: &str = "import sys; from abc import abstractmethod; \
+                       from collections.abc import Collection, Iterable, Reversible, Sized";
+
+/// The classes a program may derive its own from that have no methods to give but `__iter__`.
 const BASES: &[&str] = &[
     "Hashable",
     "Awaitable",
@@ -89,6 +107,8 @@ const MIXIN: &str = "collections.abc.mixin";
 
 thread_local! {
     static CLASSES: RefCell<Vec<Rc<ClassObj>>> = const { RefCell::new(Vec::new()) };
+    /// Whether the classes have the methods of `MIXINS`, or are about to.
+    static COMPLETE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The class of `collections.abc` with this name.
@@ -133,11 +153,73 @@ pub fn function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
 }
 
 /// Fails for a class a program may not derive its own from natively.
-pub fn check_base(base: &ClassObj) -> R<()> {
-    if base.module == "collections.abc" && !BASES.contains(&&*base.name) {
+pub fn check_base(interp: &mut Interp, base: &ClassObj) -> R<()> {
+    if base.module != "collections.abc" || BASES.contains(&&*base.name) {
+        return Ok(());
+    }
+    if !MIXINS.contains(&&*base.name) {
         return unsupported(format!("subclassing collections.abc.{}", base.name));
     }
-    Ok(())
+    if COMPLETE.replace(true) {
+        return Ok(());
+    }
+    interp.run_mixins(MIXINS, |name, source| {
+        let class = abstract_class(name);
+        class.complete(source.dict.borrow().keys().cloned().zip(source.dict.borrow().values().cloned()));
+        super::classes::own_methods(&class);
+        Value::Class(class)
+    })
+}
+
+/// The part of the source of `collections.abc` that defines `MIXINS`, each line where it is there.
+pub fn mixin_source(source: &str) -> String {
+    let mut out = PRELUDE.to_string();
+    let mut inside = false;
+    for line in source.lines().skip(1) {
+        out.push('\n');
+        if !line.is_empty() && !line.starts_with(' ') {
+            let name = line.strip_prefix("class ").and_then(|class| class.split_once('('));
+            inside = name.is_some_and(|(name, _)| MIXINS.contains(&name));
+        }
+        // Not what only concerns the type objects of C.
+        let shown = ["    __slots__ = ", "    __abc_tpflags__ = ", "    __class_getitem__ = "];
+        if inside && !shown.iter().any(|start| line.starts_with(start)) {
+            // A list is as unlike all else as an `object()`.
+            out.push_str(line.strip_suffix(" = object()").unwrap_or(line));
+            if line.ends_with(" = object()") {
+                out.push_str(" = []");
+            }
+        }
+    }
+    out
+}
+
+/// Whether the value is a class of the library that takes any types in brackets.
+pub fn is_generic(class: &Value) -> bool {
+    match class {
+        Value::Type(kind) => {
+            use TypeKind::{DefaultDict, Deque, Dict, FrozenSet, List, OrderedDict, Set, Tuple};
+            matches!(kind, List | Tuple | Dict | Set | FrozenSet | DefaultDict | OrderedDict | Deque)
+        }
+        Value::Class(class) => {
+            class.module == "collections.abc" && !matches!(&*class.name, "Hashable" | "Sized" | "Buffer" | "Callable")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the patterns of a `match` statement see a mapping or sequence in instances of the class.
+pub fn matches_parts(class: &ClassObj) -> bool {
+    derives(class, &["Mapping", "Sequence"])
+}
+
+/// Whether this is an instance of a class of the program that is a `Mapping`.
+pub fn is_mapping(value: &Value) -> bool {
+    matches!(value, Value::Instance(instance) if derives(&instance.class, &["Mapping"]))
+}
+
+fn derives(class: &ClassObj, names: &[&str]) -> bool {
+    class.mro.iter().any(|base| base.module == "collections.abc" && names.contains(&&*base.name))
 }
 
 /// Whether the class has the methods that make it a subclass of `abc` without inheriting.

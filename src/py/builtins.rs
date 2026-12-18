@@ -301,6 +301,11 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
         }
     };
     let attr = attribute_name(attr)?;
+    match super::methods::has(target, &attr) {
+        Some(known) if !getattr => return Ok(Value::Bool(known)),
+        Some(false) if let Some(default) = default => return Ok(default.clone()),
+        _ => {}
+    }
     let found = if &*attr == "__name__" {
         name_of(interp, target)
     } else if !matches!(target, Value::Tuple(items) if items.class().is_some())
@@ -615,11 +620,22 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
     Ok(Value::Bool(!want))
 }
 
+/// `reversed` of an object whose class says what that is, or that there is no such thing.
+fn reversed_by_class(interp: &mut Interp, source: &Value) -> R<Value> {
+    if super::classes::user_class(source).is_some_and(|class| matches!(class.lookup("__reversed__"), Some(Value::None)))
+    {
+        return Err(Interp::type_error(format!("'{}' object is not reversible", source.type_name())));
+    }
+    let result = super::classes::call_special(interp, source, "__reversed__", [])?;
+    result.map_or_else(|| unsupported("reversed() of this object"), Ok)
+}
+
 fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let iterator = match name {
         "reversed" => {
             let ([source], _) = positional(&args, 1, name)?;
             match source {
+                _ if super::classes::has_special(source, "__reversed__") => return reversed_by_class(interp, source),
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
                 Value::Dict(dict) => {
                     let keys = Vec::from_iter(dict.borrow().map.keys().rev().map(|key| key.0.clone()));
@@ -648,9 +664,7 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                     };
                     Iter::Values(items.into_iter(), name)
                 }
-                Value::Instance(_)
-                    if ["__reversed__", "__getitem__"].iter().any(|name| super::classes::has_special(source, name)) =>
-                {
+                Value::Instance(_) if super::classes::has_special(source, "__getitem__") => {
                     return unsupported("reversed() of an instance");
                 }
                 other => super::deque::iter(other, true)
@@ -1647,22 +1661,24 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
     };
     let mut map = Map::default();
     if let Some(init) = args.next() {
-        map.extend(new_items(interp, &kind, &init)?);
+        add_items(interp, &kind, &init, &mut |key, value| {
+            map.insert(key, value);
+        })?;
     }
     map.extend(keyword_items(kw));
     Ok(dict(map, kind))
 }
 
-/// The items of `source` for a dict of this kind.
-fn new_items(interp: &mut Interp, kind: &DictKind, source: &Value) -> R<Vec<(Key, Value)>> {
+/// Hands on the items of `source` for a dict of this kind.
+fn add_items(interp: &mut Interp, kind: &DictKind, source: &Value, add: &mut dyn FnMut(Key, Value)) -> R<()> {
     if !matches!(kind, DictKind::Ordered) {
-        return interp.mapping_items(source);
+        return interp.each_mapping_item(source, add);
     }
     // The C code of OrderedDict words errors in other ways, and asks for an attribute `items`.
     if let Value::Instance(_) = source {
         return unsupported("OrderedDict of an instance");
     }
-    interp.mapping_items(source).map_err(|error| match error {
+    interp.each_mapping_item(source, add).map_err(|error| match error {
         Ex::Py(error) if error.class.is_none() => Interp::exc_inexact(error.kind, error.text()),
         error => error,
     })
@@ -2640,8 +2656,10 @@ fn dict_method(
             arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
                 let kind = dict.borrow().kind.clone();
-                let pairs = new_items(interp, &kind, source)?;
-                dict.borrow_mut().map.extend(pairs);
+                // Each is there before the next is made, and stays when that fails.
+                add_items(interp, &kind, source, &mut |key, value| {
+                    dict.borrow_mut().map.insert(key, value);
+                })?;
             }
             dict.borrow_mut().map.extend(keyword_items(kw));
             Ok(Value::None)

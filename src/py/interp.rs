@@ -2561,6 +2561,12 @@ impl Interp {
     }
 
     fn inplace(&mut self, op: BinOp, current: Value, rhs: Value) -> R<Value> {
+        if super::classes::is_user(&current)
+            && let Some(result) = super::classes::call_special(self, &current, inplace_method(op), [rhs.clone()])?
+            && !super::classes::is_not_implemented(&result)
+        {
+            return Ok(result);
+        }
         if let Value::List(_) = current
             && matches!(op, BinOp::Add | BinOp::Mul)
             && super::classes::is_user(&rhs)
@@ -2653,7 +2659,7 @@ impl Interp {
             Expr::Sub(obj, index) => {
                 let obj = self.eval(obj, f)?;
                 match self.eval_subscript(&obj, index, f)? {
-                    Subscript::Index(index) => Self::del_item(&obj, &index),
+                    Subscript::Index(index) => self.del_item(&obj, &index),
                     Subscript::Slice((lo, hi, step)) => Self::del_slice(&obj, lo, hi, step),
                 }
             }
@@ -2979,7 +2985,7 @@ impl Interp {
             } else {
                 let other = self.eval(value, f)?;
                 let message = || format!("'{}' object is not a mapping", other.full_type_name());
-                map.extend(Self::unpacked_mapping(&other, message)?);
+                map.extend(self.unpacked_mapping(&other, message)?);
             }
         }
         Ok(Value::dict(map))
@@ -3561,7 +3567,7 @@ impl Interp {
                 Arg::StarStar(e) => {
                     let v = self.eval(e, f)?;
                     let message = || format!("Value after ** must be a mapping, not {}", v.full_type_name());
-                    for (k, v) in Self::unpacked_mapping(&v, message)? {
+                    for (k, v) in self.unpacked_mapping(&v, message)? {
                         match k.0 {
                             Value::Str(s) if kw.iter().any(|(name, _)| *name == s) => {
                                 let message = format!("got multiple values for keyword argument '{s}'");
@@ -4375,42 +4381,70 @@ impl Interp {
     }
 
     /// The entries of `**value`, which must be a mapping.
-    fn unpacked_mapping(value: &Value, message: impl Fn() -> String) -> R<Vec<(Key, Value)>> {
+    fn unpacked_mapping(&mut self, value: &Value, message: impl Fn() -> String) -> R<Vec<(Key, Value)>> {
         match value {
             Value::Dict(dict) => {
                 Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
             }
+            Value::Instance(_) if super::classes::has_special(value, "keys") => self.mapping_items(value),
             Value::Instance(_) => unsupported("** of a user mapping"),
             _ if is_mapping_class(value) => unsupported("** of a class with a method keys"),
             _ => Err(Self::type_error(message())),
         }
     }
 
+    /// Hands on the items of an object with a method `keys`.
+    fn items_by_keys(&mut self, mapping: &Value, add: &mut dyn FnMut(Key, Value)) -> R<()> {
+        let keys = super::builtins::call_method(self, mapping.clone(), "keys", Vec::new(), Vec::new())?;
+        let iterable = match &keys {
+            Value::Instance(_) => super::classes::has_special(&keys, "__iter__"),
+            Value::Obj(object) => matches!(**object, Obj::DictView(..)),
+            _ => matches!(keys, Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::Iter(_)),
+        };
+        if !iterable {
+            return unsupported("what this method keys returns");
+        }
+        for key in self.collect_values(&keys)? {
+            let value = self.get_item(mapping, &key)?;
+            add(Self::key(key)?, value);
+        }
+        Ok(())
+    }
+
     pub fn mapping_items(&mut self, value: &Value) -> R<Vec<(Key, Value)>> {
         if let Value::Dict(dict) = value {
             return Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect());
         }
+        let mut items = Vec::new();
+        self.each_mapping_item(value, &mut |key, value| items.push((key, value)))?;
+        Ok(items)
+    }
+
+    /// Hands on the items of a mapping, or of an iterable of pairs, one by one as they come.
+    pub fn each_mapping_item(&mut self, value: &Value, add: &mut dyn FnMut(Key, Value)) -> R<()> {
+        if let Value::Dict(_) = value {
+            self.mapping_items(value)?.into_iter().for_each(|(key, value)| add(key, value));
+            return Ok(());
+        }
         if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
-            return unsupported("a user mapping");
+            return self.items_by_keys(value, add);
         }
         if is_mapping_class(value) {
             return unsupported("a class with a method keys as a mapping");
         }
-        self.collect_values(value)?
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let items = super::strings::iterable_of(self, &item, "object is not iterable")?;
-                let [key, value] = <[Value; 2]>::try_from(items).map_err(|items| {
-                    let message = format!(
-                        "dictionary update sequence element #{index} has length {}; 2 is required",
-                        items.len()
-                    );
-                    Self::exc(ExcKind::ValueError, message)
-                })?;
-                Ok((Self::key(key)?, value))
-            })
-            .collect()
+        let mut stream = self.item_stream(value)?;
+        let mut index = 0usize;
+        while let Some(item) = stream.next(self)? {
+            let items = super::strings::iterable_of(self, &item, "object is not iterable")?;
+            let [key, value] = <[Value; 2]>::try_from(items).map_err(|items| {
+                let message =
+                    format!("dictionary update sequence element #{index} has length {}; 2 is required", items.len());
+                Self::exc(ExcKind::ValueError, message)
+            })?;
+            add(Self::key(key)?, value);
+            index = index.saturating_add(1);
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------- conversions
@@ -5166,6 +5200,7 @@ impl Interp {
             return match super::classes::call_special(self, obj, "__setitem__", [index, value])? {
                 Some(_) => Ok(()),
                 None if large => unsupported("an index beyond 64 bits"),
+                None if super::classes::has_special(obj, "__delitem__") => unsupported("a class without __setitem__"),
                 None => Err(Self::type_error(format!("'{}' object does not support item assignment", obj.type_name()))),
             };
         }
@@ -5212,9 +5247,9 @@ impl Interp {
         Ok(())
     }
 
-    fn del_item(obj: &Value, index: &Value) -> R<()> {
+    fn del_item(&mut self, obj: &Value, index: &Value) -> R<()> {
         match obj {
-            Value::List(_) if let Some(plain) = super::enums::plain(index) => Self::del_item(obj, &plain),
+            Value::List(_) if let Some(plain) = super::enums::plain(index) => self.del_item(obj, &plain),
             Value::List(list) => {
                 let mut list = list.borrow_mut();
                 let pos = Self::list_assignment_index(index, list.len())?;
@@ -5232,6 +5267,10 @@ impl Interp {
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::delete(deque, index),
             _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::delete(bytes, index),
             Value::Obj(_) => unsupported("item deletion on library object"),
+            other if super::classes::has_special(other, "__delitem__") => {
+                super::classes::call_special(self, other, "__delitem__", [index.clone()]).map(|_| ())
+            }
+            other if super::classes::has_special(other, "__setitem__") => unsupported("a class without __delitem__"),
             other => Err(Self::no_deletion(other, index)),
         }
     }
@@ -5990,6 +6029,24 @@ pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
 }
 
 /// `x op= y` fails with the augmented operator in the message: "for +=:", "for **=:".
+const fn inplace_method(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "__iadd__",
+        BinOp::Sub => "__isub__",
+        BinOp::Mul => "__imul__",
+        BinOp::Div => "__itruediv__",
+        BinOp::FloorDiv => "__ifloordiv__",
+        BinOp::Mod => "__imod__",
+        BinOp::Pow => "__ipow__",
+        BinOp::MatMul => "__imatmul__",
+        BinOp::BitOr => "__ior__",
+        BinOp::BitAnd => "__iand__",
+        BinOp::BitXor => "__ixor__",
+        BinOp::LShift => "__ilshift__",
+        BinOp::RShift => "__irshift__",
+    }
+}
+
 fn inplace_error(error: Ex, op: BinOp) -> Ex {
     let Ex::Py(exc) = &error else { return error };
     let prefix = format!("unsupported operand type(s) for {}: ", binop_symbol(op));

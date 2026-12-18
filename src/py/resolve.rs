@@ -31,6 +31,8 @@ pub struct Resolved {
     pub extends_path: bool,
     pub resources: Resources,
     pub logs: Logs,
+    /// The names of the classes that its own derive from.
+    pub bases: Vec<Text>,
 }
 
 /// Whether a `ResourceWarning` can show, which a file has that is left open.
@@ -138,6 +140,7 @@ struct Resolver<'a> {
     modules: Modules<'a>,
     resources: Resources,
     logs: Logs,
+    bases: Vec<Text>,
 }
 
 /// Which names can only be modules, and the attributes read from names.
@@ -234,6 +237,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         modules: Modules::default(),
         resources: Resources::default(),
         logs: Logs::default(),
+        bases: Vec::new(),
     };
     for name in module_names.map(Text::from) {
         resolver.global(&name)?;
@@ -260,6 +264,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         unbound,
         resources: resolver.resources,
         logs: Logs { used: logs, ..resolver.logs },
+        bases: resolver.bases,
     })
 }
 
@@ -819,6 +824,8 @@ impl<'a> Resolver<'a> {
                     self.expr(d)?;
                 }
                 self.logs.class(&def.bases);
+                let generic = |base: &'a Expr| if let Expr::Sub(object, _) = base { object } else { base };
+                self.bases.extend(def.bases.iter().map(generic).filter_map(last_name).map(Text::from));
                 self.class(def)?;
                 self.bind_name(name)?;
             }

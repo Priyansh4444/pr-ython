@@ -10,7 +10,7 @@ use super::ast::Module;
 use super::interp::{Ex, Frame, Interp, R, unsupported};
 use super::resolve::Resolved;
 use super::shared::Text;
-use super::value::{ExcKind, Value};
+use super::value::{ClassObj, ExcKind, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,6 +22,9 @@ pub const SEARCH_PATH: &str = "path for imports";
 
 /// Modules that run from the source in `CPython`'s own library.
 const LIBRARY: &[&str] = &["argparse", "textwrap"];
+
+/// The module that `CPython` has in `_collections_abc.py`, of which some classes come from there.
+const MIXINS: &str = "collections.abc";
 
 /// Whether `name` runs from the source in `CPython`'s library.
 pub fn is_library_file(name: &str) -> bool {
@@ -210,6 +213,15 @@ impl Interp {
                 }
             }
         }
+        let collections = |import: &super::resolve::Import| {
+            &*import.module == MIXINS || &*import.module == "collections" && import.member.is_none()
+        };
+        // Better now than when the class is made, which may be after an effect.
+        if resolved.bases.iter().any(|base| super::abcs::MIXINS.contains(&&**base))
+            && resolved.imports.iter().any(collections)
+        {
+            self.load_source(MIXINS, features)?;
+        }
         for name in &resolved.from_source {
             self.load_source(name, features)?;
         }
@@ -262,6 +274,10 @@ impl Interp {
 
     /// The file of the project that `import name` would run now.
     fn find(&self, name: &str) -> R<Option<String>> {
+        if name == MIXINS {
+            let file = self.imports.library().map(|library| library.join("_collections_abc.py"));
+            return Ok(file.and_then(|file| file.into_os_string().into_string().ok()));
+        }
         if name.contains('.') {
             return Ok(None);
         }
@@ -298,6 +314,7 @@ impl Interp {
         let library = self.imports.library().is_some_and(|library| Path::new(&file).starts_with(library));
         let failed = |reason: String| Ex::Unsupported(format!("module {name}: {reason}"));
         let source = crate::read_source(Path::new(&file)).map_err(|error| failed(error.to_string()))?;
+        let source = if name == MIXINS { super::abcs::mixin_source(&source) } else { source };
         if source.lines().count() >= 1 << LINE_BITS {
             return unsupported("a module of that many lines");
         }
@@ -404,6 +421,24 @@ impl Interp {
         Ok(Value::Module(module))
     }
 
+    /// Runs the source of these classes of `collections.abc`, and replaces each by what `complete`
+    /// makes of it.
+    pub fn run_mixins(&mut self, names: &[&str], complete: impl Fn(&str, &ClassObj) -> Value) -> R<()> {
+        let index = self.imports.named(MIXINS).map_or_else(|| self.load_now(MIXINS), Ok)?;
+        self.run_imported(index)?;
+        for name in names {
+            let slot = self.imports.get(index).and_then(|module| module.names.get(*name));
+            let Some(Value::Class(class)) = slot.and_then(|slot| self.globals.get_mut(*slot)) else {
+                return unsupported(format!("the source of collections.abc.{name}"));
+            };
+            let completed = complete(name, class);
+            if let Some(global) = slot.and_then(|slot| self.globals.get_mut(*slot)) {
+                *global = completed;
+            }
+        }
+        Ok(())
+    }
+
     /// `lazy import name` of a Python file, which runs when the program first uses it.
     pub fn import_lazily(&mut self, name: &str) -> R<Option<Value>> {
         if super::modules::module_static(name).is_some() {
@@ -506,7 +541,9 @@ impl Interp {
             };
         };
         match module.names.get(name).and_then(|slot| self.globals.get(*slot)) {
-            Some(Value::Undef) | None if name.starts_with("__") => unsupported(format!("{}.{name}", module.name)),
+            Some(Value::Undef) | None if name.starts_with("__") || **module.name == *MIXINS => {
+                unsupported(format!("{}.{name}", module.name))
+            }
             Some(Value::Undef) | None if module.state != State::Done => {
                 unsupported(format!("an attribute of the partially initialized module {}", module.name))
             }

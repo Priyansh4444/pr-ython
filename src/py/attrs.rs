@@ -391,6 +391,15 @@ impl ClassObj {
         }
     }
 
+    /// Adds to a class that has neither instances nor classes derived from it yet.
+    pub fn complete(&self, attributes: impl IntoIterator<Item = (Text, Value)>) {
+        let mut dict = self.dict.borrow_mut();
+        for (name, value) in attributes {
+            dict.insert(&name, value);
+        }
+        SHAPES.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn remove(&self, name: &str) {
         // A method of a base may come into view.
         LATE_METHODS.store(true, Ordering::Relaxed);
