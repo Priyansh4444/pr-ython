@@ -52,6 +52,8 @@ pub enum Obj {
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
     CatchWarnings(Box<super::warnings::Catch>),
+    /// A logger, handler or formatter of `logging`.
+    Logging(Box<super::logging::Object>),
     /// What `contextlib` makes.
     Context(Box<super::contextlib::Manager>),
     /// `warnings.WarningMessage`
@@ -228,6 +230,7 @@ impl Obj {
             Self::TempDir(_) => "TemporaryDirectory",
             Self::CatchWarnings(_) => "catch_warnings",
             Self::Context(manager) => manager.type_name(),
+            Self::Logging(object) => object.type_name(),
             Self::Caught(_) => "WarningMessage",
             Self::Deque(_) => "collections.deque",
             Self::ByteArray(_) => "bytearray",
@@ -249,7 +252,7 @@ impl Obj {
     }
 
     pub const fn hashable(&self) -> bool {
-        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_) | Self::Context(_))
+        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_) | Self::Context(_) | Self::Logging(_))
     }
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
@@ -301,6 +304,7 @@ impl Obj {
                 out.push('>');
             }
             Self::Member(member) => member.repr_into(out),
+            Self::Logging(object) => object.repr_into(out),
             Self::CatchWarnings(catch) => out.push_str(catch.text()),
             Self::Caught(caught) => {
                 let _ = write!(out, "<WarningMessage {}>", caught.text());

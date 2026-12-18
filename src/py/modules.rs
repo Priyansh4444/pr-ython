@@ -236,6 +236,19 @@ stdlib! { interp;
         "Sequence" => super::abcs::class("Sequence"),
         "MutableSequence" => super::abcs::class("MutableSequence"),
     },
+    "logging" => [
+        getLogger, basicConfig, debug, info, warning, error, critical, fatal, log, disable, getLevelName, addLevelName,
+        shutdown, StreamHandler, FileHandler, NullHandler, Formatter, Logger, Handler, LogRecord,
+    ] {
+        "CRITICAL" | "FATAL" => Value::Int(50),
+        "ERROR" => Value::Int(40),
+        "WARNING" | "WARN" => Value::Int(30),
+        "INFO" => Value::Int(20),
+        "DEBUG" => Value::Int(10),
+        "NOTSET" => Value::Int(0),
+        "BASIC_FORMAT" => Value::str(super::logging::BASIC_FORMAT),
+        "root" => super::logging::root(),
+    },
     "contextlib" => [contextmanager, suppress, closing, nullcontext, redirect_stdout, redirect_stderr, chdir],
     "enum" => [auto, unique] {
         "Enum" => Value::Class(super::enums::base("Enum")),
@@ -442,6 +455,7 @@ pub fn call_module_function(interp: &mut Interp, name: &'static str, args: Vec<V
 const KEEPS_ITEMS: &[&str] = &[
     "bisect",
     "collections",
+    "contextlib",
     "copy",
     "dataclasses",
     "enum",
@@ -449,6 +463,7 @@ const KEEPS_ITEMS: &[&str] = &[
     "heapq",
     "itertools",
     "json",
+    "logging",
     "namedtuple",
     "operator",
     "pprint",
@@ -543,6 +558,7 @@ fn module_function(
         "enum" => super::enums::function(interp, func, &args, &kw),
         "warnings" => super::warnings::function(interp, func, &args, kw),
         "contextlib" => super::contextlib::function(func, args, kw),
+        "logging" => super::logging::function(interp, func, args, kw),
         "abc" => super::abc::function(func, args, &kw),
         "collections.abc" => super::abcs::function(func, &args, &kw),
         "typing" => unsupported(format!("calling typing.{func}")),
@@ -749,6 +765,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::ByteArray(bytes) => super::bytearray::method(interp, bytes, name, &args, kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
+        Obj::Logging(_) => super::logging::method(interp, &Value::Obj(o.clone()), name, args, kw),
         Obj::Context(manager) => unsupported(format!("method {name} of {}", manager.type_name())),
         _ => super::builtins::no_method(interp, &Value::Obj(o.clone()), name),
     }
@@ -844,7 +861,7 @@ pub fn clock_ns(clock: libc::clockid_t) -> R<i64> {
     ts.tv_sec.checked_mul(1_000_000_000).and_then(|ns| ns.checked_add(ts.tv_nsec)).ok_or_else(overflow)
 }
 
-fn ns_to_seconds(ns: i64) -> f64 {
+pub fn ns_to_seconds(ns: i64) -> f64 {
     if ns.wrapping_rem(1_000_000_000) == 0 {
         ns.wrapping_div(1_000_000_000).as_()
     } else {

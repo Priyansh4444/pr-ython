@@ -197,9 +197,9 @@ impl Catch {
 
 /// Where a warning is about.
 #[derive(Clone, Debug)]
-struct Place {
-    file: Text,
-    line: i64,
+pub struct Place {
+    pub file: Text,
+    pub line: i64,
     module: &'static str,
     /// The module's number, 0 for the program.
     index: usize,
@@ -312,7 +312,7 @@ impl Interp {
         Ok(self.place(*line))
     }
 
-    fn place(&self, line: u32) -> Place {
+    pub fn place(&self, line: u32) -> Place {
         let (index, number) = super::imports::place(line);
         let module = index.and_then(|index| self.imports.get(index));
         Place {

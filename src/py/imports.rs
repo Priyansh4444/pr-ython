@@ -80,6 +80,7 @@ pub struct Imports {
     extends: bool,
     /// Of all modules.
     pub resources: super::resolve::Resources,
+    logs: super::resolve::Logs,
     /// Whether a module has code worth compiling.
     pub jit_sites: bool,
 }
@@ -180,8 +181,11 @@ impl Interp {
             let name = &*import.module;
             if super::modules::module_static(name).is_some() {
                 self.unshadowed(name)?;
-                if name == "warnings" {
+                if matches!(name, "warnings" | "logging") && self.warnings.library_calls.is_none() {
                     self.warnings.library_calls = Some(Vec::new());
+                }
+                if name == "logging" {
+                    super::logging::start()?;
                 }
                 if let Some(member) = &import.member
                     && !super::modules::has_attr(name, member)
@@ -225,6 +229,10 @@ impl Interp {
         self.imports.resources.add(resolved.resources);
         if self.imports.resources.can_show() {
             return unsupported("files that may stay open where a ResourceWarning shows");
+        }
+        self.imports.logs.add(resolved.logs);
+        if self.imports.logs.unsupported() {
+            return unsupported("logging with tracebacks, filters or classes of the program's own");
         }
         Ok(())
     }

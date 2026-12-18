@@ -2013,6 +2013,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 }
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
                 Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
+                Obj::Logging(object) => return super::logging::attr(obj, object, name),
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);
@@ -2116,7 +2117,7 @@ const DATA_ATTRS: &[&str] = &[
     "year",
 ];
 
-fn bound_method(obj: &Value, name: &str) -> Value {
+pub fn bound_method(obj: &Value, name: &str) -> Value {
     Value::Method(Rc::new((obj.clone(), Text::from(name))))
 }
 
@@ -2193,6 +2194,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
                 }
                 Ok(())
             }
+            Obj::Logging(object) => super::logging::set_attr(object, name, &value),
             _ => unsupported("attribute assignment on library objects"),
         },
         Value::None
@@ -2271,7 +2273,10 @@ fn call_with_members(interp: &mut Interp, receiver: Value, name: &str, mut args:
         Value::Str(_) => name == "format",
         Value::Bytes(_) | Value::Int(_) | Value::Float(_) => false,
         Value::Obj(object) => {
-            matches!(&**object, Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_))
+            matches!(
+                &**object,
+                Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_) | Obj::Logging(_)
+            )
         }
         Value::List(_) if matches!(name, "insert" | "pop") => {
             super::enums::unwrap_args(args.get_mut(..1).unwrap_or_default(), &mut kw, false);

@@ -958,7 +958,7 @@ impl Interp {
     }
 
     /// Raises the error of a write to stdout that failed since the last call.
-    fn check_stdout(&mut self) -> R<()> {
+    pub fn check_stdout(&mut self) -> R<()> {
         self.out.unreported.take().map_or(Ok(()), |errno| Err(Self::stdout_error(errno)))
     }
 
