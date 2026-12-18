@@ -1192,6 +1192,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        if let Some(key) = self.fresh_list(s) {
+            return self.keep(key, value);
+        }
         if self.scope.callouts.contains(&addr(s)) {
             return self.callout_stmt(s);
         }

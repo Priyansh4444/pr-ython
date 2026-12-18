@@ -18,7 +18,7 @@ NUMBERS = ["i", "i*3", "i%7", "x", "x+i", "i*0.5", "j", "y", "i-5", "x%11", "(i*
 KEYS = [*NUMBERS, *NUMBERS, "w", "w", "c", "'k'", "None", "(i,j)", "(x%5,w)", "(i%3,'a',i%2)", "f'{i%9}'", "name", "-i", "i%5+0.0"]
 DICTS = ["d", "e", "dd", "df", "cnt", "od"]
 ATTRS = ["o.a", "o.b", "u.a", "u.b", "o.at.a", "o.at.b", "o.twice"]
-ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]"]
+ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]", "[]", "[x, w]", "[i, 'a', x]", "[name, j]", "[i%3, 2.5, None]", "[o, w]"]
 
 
 OBJECTS = ["o", "u", "o", "u", "o.at", "u.at"]
@@ -83,7 +83,7 @@ def attribute(r):
 def assignment(r):
     """Of what is no number, or of a number that only the interpreter can work out."""
     a, b = r.sample(["x", "y", "j", "v", "t", "n", "a", "b"], 2)
-    one = r.choice([key(r), key(r), f"({number(r)}, {key(r)})", "o.at", "t", "n", "a", "name", "[i]", "str(i)", "dd"])
+    one = r.choice([key(r), key(r), f"({number(r)}, {key(r)})", "o.at", "t", "n", "a", "name", "[i]", "[]", "[x, w]", "[t, n]", "[i, 'a', i%7]", "str(i)", "dd"])
     two = r.choice(["p", "(p, i)", f"({key(r)}, {number(r)})", f"{b}, {a}", "i, p", "t, n", "divmod(i, 7)", "u.a, u.b"])
     call = r.choice(["len(str(i))", "int('7')", "twice(i)", "twice(x)", "twice(w)", "odd(i)", "odd(x)", "max(i, 3)", "min(l or q or [1], key=str)"])
     t = r.randrange(10)
@@ -152,7 +152,7 @@ def statement(r, depth, loops):
     if t == 18:
         return [f"if l: l[{r.choice(['0', '-1', 'i%len(l)'])}] = {value(r)}"]
     if t == 19:
-        return [r.choice(["l = []", "s = set()", "s = {1, 2}", f"{r.choice('de')} = {{}}", "m = l", "l = list(m)", "e = d"])]
+        return [r.choice(["l = []", "l = [i, x]", "m = [w]", "q = [x, i, 2]", "l = [q, l]", "s = set()", "s = {1, 2}", f"{r.choice('de')} = {{}}", "m = l", "l = list(m)", "e = d"])]
     if t == 20 and loops:
         return [f"if {condition(r)}: {r.choice(['break', 'continue'])}"]
     if t == 21:

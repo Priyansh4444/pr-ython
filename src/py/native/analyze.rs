@@ -1115,7 +1115,7 @@ impl Typer<'_, '_> {
                 return Err(Reject);
             }
             let simple = matches!(targets, [_]) && !self.scope.callouts.contains(&addr(s));
-            if !simple || self.attempt(|t| t.thing(value)).is_err() {
+            if !simple || self.attempt(|t| t.item(value)).is_err() {
                 self.changed |= self.scope.callouts.insert(addr(s));
             }
             return Ok(());
@@ -1136,7 +1136,7 @@ impl Typer<'_, '_> {
                 if let [Expr::Sub(dict, key)] = targets
                     && t.is_table(dict)
                 {
-                    t.thing(value)?;
+                    t.item(value)?;
                     return t.thing(key);
                 }
                 let ty = t.expr(value)?;
@@ -1201,7 +1201,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         let native = match targets {
-            [Expr::Name(name)] => self.keeps(name) && self.attempt(|t| t.thing(value)).is_ok(),
+            [Expr::Name(name)] => self.keeps(name) && self.attempt(|t| t.item(value)).is_ok(),
             [Expr::Tuple(names)] => self.unpacks(names, value),
             _ => false,
         };

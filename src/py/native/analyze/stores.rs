@@ -31,7 +31,7 @@ pub enum Act<'a> {
 fn harmless(e: &Expr) -> bool {
     match e {
         Expr::Const(_) | Expr::Name(_) => true,
-        Expr::Tuple(parts) => parts.iter().all(harmless),
+        Expr::Tuple(parts) | Expr::List(parts) => parts.iter().all(harmless),
         _ => false,
     }
 }
@@ -199,7 +199,17 @@ impl Typer<'_, '_> {
         }
     }
 
-    /// A key or an item to store: anything that native code can tell the helpers where to find.
+    /// What a variable, an attribute or an item becomes: a [`Self::thing`], or a short list of them.
+    pub(super) fn item(&mut self, e: &Expr) -> Res<()> {
+        match e {
+            Expr::List(parts) if parts.len() < FIELDS.saturating_div(2) => {
+                parts.iter().try_for_each(|part| self.part(part))
+            }
+            _ => self.thing(e),
+        }
+    }
+
+    /// A key: anything that native code can tell the helpers where to find.
     pub(super) fn thing(&mut self, e: &Expr) -> Res<()> {
         match e {
             Expr::Tuple(parts) if (1..FIELDS.saturating_div(2)).contains(&parts.len()) => {
@@ -237,7 +247,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         match (act, self.store_of(object)?) {
-            (Act::Append(item), Seq::Items | Seq::List(_)) => self.thing(item),
+            (Act::Append(item), Seq::Items | Seq::List(_)) => self.item(item),
             (Act::Add(key) | Act::Discard(key) | Act::Remove(key), Seq::Set) => match method(call) {
                 Some("pop") => Err(Reject),
                 _ => self.thing(key),
@@ -249,7 +259,7 @@ impl Typer<'_, '_> {
             // The item comes after the list it goes into is found, so it must not fail first.
             (Act::Gather { key, item, .. }, Seq::Dict(..) | Seq::Table(_)) if harmless(item) => {
                 self.thing(key)?;
-                self.thing(item)
+                self.item(item)
             }
             _ => Err(Reject),
         }

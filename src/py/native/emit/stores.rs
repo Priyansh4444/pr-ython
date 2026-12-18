@@ -7,16 +7,17 @@ use super::super::analyze::stores::{Act, act, get};
 use super::super::analyze::{
     Binding, Elem, FIELDS, ITEM, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
 };
-use super::super::stores::{FOUND, SLOT, TUPLE, change, lack};
+use super::super::stores::{FOUND, LIST, SLOT, TUPLE, change, lack};
 use super::super::{CMPS, KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
 
-/// A key or an item, as tags and words: one, or those of a tuple's parts.
+/// A key or an item, as tags and words: one, or those of the parts of a tuple or list.
 pub(super) enum Thing {
     One((Cv, Cv)),
     Parts(Vec<(Cv, Cv)>),
+    List(Vec<(Cv, Cv)>),
 }
 
 /// Whether evaluating `e` leaves every dict as it is.
@@ -73,6 +74,14 @@ impl Emitter<'_, '_, '_> {
         }
     }
 
+    /// What something becomes, which can be a new list.
+    pub(super) fn value(&mut self, e: &Expr) -> Res<Thing> {
+        match e {
+            Expr::List(parts) => parts.iter().map(|part| self.part(part)).collect::<Res<_>>().map(Thing::List),
+            _ => self.thing(e),
+        }
+    }
+
     pub(super) fn part(&mut self, e: &Expr) -> Res<(Cv, Cv)> {
         let address = |this: &mut Self, at: Cv| (this.int(KEPT), at);
         match e {
@@ -96,18 +105,19 @@ impl Emitter<'_, '_, '_> {
         Ok((self.int(tag(v.ty)), self.bits(v)))
     }
 
-    /// Gets a thing ready for the next helper, with the parts of a tuple in the fields from
+    /// Gets a thing ready for the next helper, with the parts of a tuple or list in the fields from
     /// `first` on.
     pub(super) fn place(&mut self, thing: &Thing, first: usize) -> Res<(Cv, Cv)> {
-        let parts = match thing {
+        let (kind, parts) = match thing {
             Thing::One(part) => return Ok(*part),
-            Thing::Parts(parts) => parts,
+            Thing::Parts(parts) => (TUPLE, parts),
+            Thing::List(parts) => (LIST, parts),
         };
         for (i, part) in (first..).zip(parts) {
             self.set_field(i, *part)?;
         }
         let word = parts.len().saturating_mul(FIELDS).saturating_add(first);
-        Ok((self.int(TUPLE), self.int(i64::try_from(word).map_err(|_| Reject)?)))
+        Ok((self.int(kind), self.int(i64::try_from(word).map_err(|_| Reject)?)))
     }
 
     fn slot(&mut self, slot: usize) -> Res<Cv> {
@@ -254,7 +264,7 @@ impl Emitter<'_, '_, '_> {
     /// `dict[key] = value`.
     pub(super) fn table_set(&mut self, dict: &Expr, key: &Expr, value: &Expr) -> Res<()> {
         let (_, slot) = self.slot_of(dict)?;
-        let value = self.thing(value)?;
+        let value = self.value(value)?;
         let key = self.thing(key)?;
         self.put(slot, None, &key, &value)
     }
@@ -320,7 +330,7 @@ impl Emitter<'_, '_, '_> {
         let (seq, slot) = self.slot_of(object)?;
         match act {
             Act::Append(item) => {
-                let item = self.thing(item)?;
+                let item = self.value(item)?;
                 let (kind, word) = self.place(&item, 0)?;
                 let args = [self.slot(slot)?, kind, word];
                 let data = self.helper(field::APPEND, &args)?;
@@ -334,7 +344,7 @@ impl Emitter<'_, '_, '_> {
             Act::Discard(key) => self.change(slot, key, change::DISCARD),
             Act::Remove(key) => self.change(slot, key, change::REMOVE),
             Act::Gather { key, item, append, default } => {
-                let (key, item) = (self.thing(key)?, self.thing(item)?);
+                let (key, item) = (self.thing(key)?, self.value(item)?);
                 let (kind, word) = self.place(&key, 0)?;
                 let (item_kind, item) = self.place(&item, ITEM)?;
                 let default = self.int(i64::from(default));
@@ -441,6 +451,7 @@ impl Emitter<'_, '_, '_> {
     /// it instead.
     pub(super) fn risky(&self, s: &Stmt) -> bool {
         match &s.kind {
+            _ if self.fresh_list(s).is_some() => true,
             _ if self.scope.callouts.contains(&super::addr(s)) => false,
             StmtKind::Expr(e) => act(e).is_some() || self.probes(e),
             StmtKind::Return(Some(e)) | StmtKind::Assert(e, ..) => self.probes(e),
@@ -465,9 +476,27 @@ impl Emitter<'_, '_, '_> {
         global && self.sh.session.guards.iter().any(|guard| guard.slot() == slot)
     }
 
+    /// The variable that a statement gives a new list of a few constants and variables, if the region
+    /// itself has no use for that variable.
+    pub(super) fn fresh_list(&self, s: &Stmt) -> Option<Key> {
+        let StmtKind::Assign(targets, Expr::List(parts)) = &s.kind else { return None };
+        let [Expr::Name(name)] = targets.as_slice() else { return None };
+        let simple = |part: &Expr| match part {
+            Expr::Const(_) => true,
+            Expr::Name(name) => seq_key(name.var.get()).is_some(),
+            _ => false,
+        };
+        if parts.len() >= ITEM || !parts.iter().all(simple) {
+            return None;
+        }
+        let key = self.key(name)?;
+        let used = self.slots.contains_key(&key) || self.seqs.iter().any(|(known, _)| *known == key);
+        (!used && !self.relied_on(key)).then_some(key)
+    }
+
     /// `name = value` for a variable that stays in the interpreter's slot.
     pub(super) fn keep(&mut self, (global, slot): Key, value: &Expr) -> Res<()> {
-        let value = self.thing(value)?;
+        let value = self.value(value)?;
         let (kind, word) = self.place(&value, 0)?;
         let to = i64::from(slot).saturating_mul(2).saturating_add(i64::from(global));
         let to = self.int(to);

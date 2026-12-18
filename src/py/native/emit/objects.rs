@@ -58,7 +58,7 @@ impl Emitter<'_, '_, '_> {
 
     /// `object.attr = value`.
     pub(super) fn set_attribute(&mut self, target: &Expr, value: &Expr) -> Res<()> {
-        let value = self.thing(value)?;
+        let value = self.value(value)?;
         self.set(target, &value)
     }
 

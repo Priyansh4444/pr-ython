@@ -44,6 +44,6 @@ impl Typer<'_, '_> {
     /// `object.attr = value`.
     pub(super) fn set_attribute(&mut self, target: &Expr, value: &Expr) -> Res<()> {
         self.attribute(target)?;
-        self.thing(value)
+        self.item(value)
     }
 }

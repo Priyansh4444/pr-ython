@@ -20,6 +20,8 @@ pub const SLOT: i64 = 7;
 /// The tag of a tuple of values from [`Ctx::fields`]: the first one, and [`FIELDS`] times as much
 /// as how many there are.
 pub const TUPLE: i64 = 8;
+/// The tag of a new list of such values, which is no key.
+pub const LIST: i64 = 10;
 /// The tag of a key that [`h_put`] finds where it was looked up.
 pub const FOUND: i64 = 9;
 
@@ -56,7 +58,7 @@ pub fn fetch(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Cow<'sta
     Some(Cow::Borrowed(unsafe { &*std::ptr::from_ref(found) }))
 }
 
-/// The parts of a tuple.
+/// The parts of a tuple or list.
 fn tuple(ctx: &Ctx, interp: &Interp, word: i64) -> Option<Items> {
     let word = usize::try_from(word).ok()?;
     let (count, first) = (word.checked_div(FIELDS)?, word.checked_rem(FIELDS)?);
@@ -66,6 +68,9 @@ fn tuple(ctx: &Ctx, interp: &Interp, word: i64) -> Option<Items> {
 
 /// Like [`fetch`], but of any tag.
 pub fn make(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Value> {
+    if tag == LIST {
+        return tuple(ctx, interp, word).map(|items| Value::list(items.into_vec()));
+    }
     if tag != TUPLE {
         return fetch(ctx, interp, tag, word).map(Cow::into_owned);
     }
