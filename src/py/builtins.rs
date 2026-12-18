@@ -2520,9 +2520,55 @@ pub fn missing_key(key: &Value) -> Ex {
     Ex::Py(Rc::new(ExcObj::new(ExcKind::KeyError, vec![key.clone()], true)))
 }
 
+/// What the methods of an `OrderedDict` raise: `KeyError(*key)` where the key is a tuple.
+fn missing_ordered_key(key: &Value) -> Ex {
+    match key {
+        Value::None | Value::Tuple(_) => Ex::Unsupported("KeyError of an OrderedDict".into()),
+        _ => missing_key(key),
+    }
+}
+
 pub(super) fn dict_get(dict: &RefCell<Dict>, key: &Value, default: Option<&Value>) -> R<Value> {
     let key = Interp::key_ref(key)?;
     Ok(dict.borrow().map.get(&key).or(default).cloned().unwrap_or(Value::None))
+}
+
+/// The methods of an `OrderedDict` that choose an end: `popitem(last=True)` and
+/// `move_to_end(key, last=True)`.
+fn ordered_method(interp: &mut Interp, dict: &RefCell<Dict>, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    let (key, args) = match args.split_first() {
+        Some((key, rest)) if name == "move_to_end" => (Some(key), rest),
+        _ => (None, args),
+    };
+    let last = match (args, kw.as_slice()) {
+        ([], []) => true,
+        ([last], []) => interp.truthy(last)?,
+        ([], [(keyword, last)]) if &**keyword == "last" => interp.truthy(last)?,
+        _ => return unsupported(format!("arguments of OrderedDict.{name}()")),
+    };
+    if name == "popitem" {
+        let map = &mut dict.borrow_mut().map;
+        let entry = if last { map.pop() } else { map.pop_first() };
+        return entry
+            .map(|(key, value)| Value::tuple(vec![key.0, value]))
+            .ok_or_else(|| Interp::exc(ExcKind::KeyError, "dictionary is empty"));
+    }
+    let Some(key) = key else { return unsupported("OrderedDict.move_to_end() without a key") };
+    if !last {
+        return unsupported("OrderedDict.move_to_end(last=False)");
+    }
+    let own = Interp::key(key.clone())?;
+    let map = &mut dict.borrow_mut().map;
+    // The key that was there first stays.
+    let Some((_, old, _)) = map.get_full(&own) else { return Err(missing_ordered_key(key)) };
+    if map.last().is_some_and(|(last, _)| std::ptr::eq(last, old)) {
+        return Ok(Value::None);
+    }
+    let old = Key(old.0.clone());
+    if let Some(value) = map.remove(&own) {
+        map.insert(old, value);
+    }
+    Ok(Value::None)
 }
 
 fn dict_method(
@@ -2533,6 +2579,9 @@ fn dict_method(
     args: &[Value],
     kw: Kw,
 ) -> R<Value> {
+    if matches!(name, "popitem" | "move_to_end") && dict.borrow().kind.is_ordered() {
+        return ordered_method(interp, dict, name, args, &kw);
+    }
     if !matches!(name, "update" | "subtract") {
         no_kw(&kw, name)?;
     }
@@ -2550,13 +2599,10 @@ fn dict_method(
                 return Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()));
             }
             let mut dict = dict.borrow_mut();
-            dict.map.remove(&key).or_else(|| default.cloned()).ok_or_else(|| match value {
-                // OrderedDict raises KeyError(*key) where the key is a tuple.
-                Value::None | Value::Tuple(_) if dict.kind.is_ordered() => {
-                    Ex::Unsupported("KeyError of an OrderedDict".into())
-                }
-                _ => missing_key(value),
-            })
+            dict.map
+                .remove(&key)
+                .or_else(|| default.cloned())
+                .ok_or_else(|| if dict.kind.is_ordered() { missing_ordered_key(value) } else { missing_key(value) })
         }
         "keys" | "values" | "items" => {
             arity(args, 0, 0, name)?;
@@ -2570,12 +2616,13 @@ fn dict_method(
         "popitem" | "copy" | "clear" | "total" | "elements" if !args.is_empty() => {
             Err(Interp::exc_inexact(ExcKind::TypeError, format!("{name}() takes no arguments")))
         }
-        "popitem" => dict
-            .borrow_mut()
-            .map
-            .pop()
-            .map(|(key, value)| Value::tuple(vec![key.0, value]))
-            .ok_or_else(|| Interp::exc(ExcKind::KeyError, "popitem(): dictionary is empty")),
+        "popitem" => {
+            arity(args, 0, 0, name)?;
+            let entry = dict.borrow_mut().map.pop();
+            entry
+                .map(|(key, value)| Value::tuple(vec![key.0, value]))
+                .ok_or_else(|| Interp::exc(ExcKind::KeyError, "popitem(): dictionary is empty"))
+        }
         "update" if !matches!(dict.borrow().kind, DictKind::Counter) => {
             arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {

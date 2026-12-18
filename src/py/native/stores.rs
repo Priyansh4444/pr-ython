@@ -32,6 +32,8 @@ pub mod change {
     pub const REMOVE: i64 = 2;
     /// What [`super::h_gather`] does to a set.
     pub const APPEND: i64 = 3;
+    /// Removes whatever `set.pop()` or `dict.popitem()` does, without a key.
+    pub const TAKE: i64 = 4;
 }
 
 /// The value that a tag and a word stand for, or `None` if it takes the interpreter to handle.
@@ -271,10 +273,27 @@ impl Task for Change<'_> {
     }
 }
 
+/// What [`change::TAKE`] does, or `None` if the interpreter has to: most often to say that there
+/// is nothing left.
+fn take(store: &Value) -> Option<()> {
+    match store {
+        Value::Set(set) => super::super::sets::pop(&mut *set.try_borrow_mut().ok()?).ok().map(drop),
+        Value::Dict(dict) => {
+            // The entry goes once the dict is free again.
+            let entry = dict.try_borrow_mut().ok()?.map.pop();
+            entry.map(drop)
+        }
+        _ => None,
+    }
+}
+
 /// Adds a key to a set or removes one from a set or dict, as `how` says.
 pub extern "C" fn h_change(ctx: *mut Ctx, slot: i64, tag: i64, key: i64, how: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
+    if how == change::TAKE {
+        return if take(held(ctx, slot)).is_some() { 0 } else { give_up(ctx) };
+    }
     match with_key(ctx, interp, tag, key, Change(held(ctx, slot), how)).flatten() {
         None => give_up(ctx),
         Some(false) if how == change::REMOVE => {

@@ -343,7 +343,16 @@ impl Map {
     }
 
     pub fn pop(&mut self) -> Option<(Key, Value)> {
-        let at = self.entries.len().checked_sub(1)?;
+        self.take_at(self.entries.len().checked_sub(1)?)
+    }
+
+    pub fn pop_first(&mut self) -> Option<(Key, Value)> {
+        let (next, ..) = self.next_from(0)?;
+        self.take_at(next.checked_sub(1)?)
+    }
+
+    #[inline]
+    fn take_at(&mut self, at: usize) -> Option<(Key, Value)> {
         if self.indexed() {
             let hash = self.entries.get(at)?.key.spot();
             if let Ok((slot, _)) = self.index.find(hash, |other| other == at) {

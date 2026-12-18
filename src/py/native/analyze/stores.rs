@@ -23,9 +23,10 @@ pub enum Act<'a> {
         default: bool,
     },
     Pop,
+    /// `dict.popitem()`.
+    PopItem,
 }
 
-/// What a call does, and to which variable.
 /// Whether evaluating `e` cannot raise an exception.
 fn harmless(e: &Expr) -> bool {
     match e {
@@ -35,6 +36,7 @@ fn harmless(e: &Expr) -> bool {
     }
 }
 
+/// What a call does, and to which variable.
 pub fn act(call: &Expr) -> Option<(&Expr, Act<'_>)> {
     let Expr::Call(f, args, _) = call else { return None };
     let Expr::Attr(object, method) = &**f else { return None };
@@ -44,6 +46,7 @@ pub fn act(call: &Expr) -> Option<(&Expr, Act<'_>)> {
         ("discard", [Arg::Pos(key)]) | ("pop", [Arg::Pos(key), Arg::Pos(Expr::Const(_))]) => Act::Discard(key),
         ("remove" | "pop", [Arg::Pos(key)]) => Act::Remove(key),
         ("pop", []) => Act::Pop,
+        ("popitem", []) => Act::PopItem,
         _ => return None,
     };
     let (item, append) = match act {
@@ -229,8 +232,8 @@ impl Typer<'_, '_> {
     /// A statement that changes a list, dict or set: the call in it.
     pub(super) fn act(&mut self, call: &Expr) -> Res<()> {
         let (object, act) = act(call).ok_or(Reject)?;
-        if matches!(act, Act::Pop) {
-            return self.list(object).map(drop);
+        if matches!(act, Act::Pop) && self.list(object).is_ok() {
+            return Ok(());
         }
         match (act, self.store_of(object)?) {
             (Act::Append(item), Seq::Items | Seq::List(_)) => self.thing(item),
@@ -241,6 +244,7 @@ impl Typer<'_, '_> {
             (Act::Discard(key) | Act::Remove(key), Seq::Dict(..) | Seq::Table(_)) if method(call) == Some("pop") => {
                 self.thing(key)
             }
+            (Act::Pop, Seq::Set) | (Act::PopItem, Seq::Dict(..) | Seq::Table(_)) => Ok(()),
             // The item comes after the list it goes into is found, so it must not fail first.
             (Act::Gather { key, item, .. }, Seq::Dict(..) | Seq::Table(_)) if harmless(item) => {
                 self.thing(key)?;

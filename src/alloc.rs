@@ -2,12 +2,13 @@
 //! library's caches to fill, so there most requests take its slow path. Here a small block comes
 //! off a list of freed ones of its size, or else off the end of the current chunk. Large blocks
 //! are the C library's, and so are those of other threads, which only carry a child process's
-//! input and output.
+//! input and output, though it is told to hold on to memory once a program reuses a lot of it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sizes are rounded up to a multiple of this, which is also the alignment of every block.
 const STEP: usize = 16;
@@ -71,6 +72,25 @@ impl Allocator {
 /// The size class of a request, or None for the C library's.
 const fn class(layout: Layout) -> Option<usize> {
     if layout.size() <= LARGEST && layout.align() <= STEP { Some(layout.size().div_ceil(STEP)) } else { None }
+}
+
+/// The size of a block of the C library whose release says that the program works with large ones.
+const BIG: usize = 128 << 10;
+static HOLDS: AtomicBool = AtomicBool::new(false);
+
+/// Tells the C library to keep what large blocks leave behind for the next ones. By itself it
+/// gives the end of the heap back each time, and then every round of a program that builds a
+/// table and drops it again has the kernel clear the same pages. Its own limits grow with the
+/// blocks it has seen, but only up to twice the largest.
+#[cold]
+fn hold_on() {
+    HOLDS.store(true, Ordering::Relaxed);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: this only sets limits, at most those that the C library reaches by itself.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 << 20);
+    }
 }
 
 impl Arena {
@@ -269,10 +289,13 @@ unsafe impl GlobalAlloc for Allocator {
 
     #[inline]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        match class(layout) {
-            Some(class) => ARENA.with(|arena| arena.give(class, block)),
-            // SAFETY: the block came from the C library, by its layout.
-            None => unsafe { System.dealloc(block, layout) },
+        if let Some(class) = class(layout) {
+            return ARENA.with(|arena| arena.give(class, block));
+        }
+        // SAFETY: the block came from the C library, by its layout.
+        unsafe { System.dealloc(block, layout) };
+        if layout.size() >= BIG && !HOLDS.load(Ordering::Relaxed) {
+            hold_on();
         }
     }
 

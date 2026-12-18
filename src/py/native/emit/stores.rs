@@ -286,6 +286,15 @@ impl Emitter<'_, '_, '_> {
         self.changed(slot)
     }
 
+    /// Drops the member or entry that `set.pop()` or `dict.popitem()` gives.
+    fn take(&mut self, slot: usize) -> Res<()> {
+        let nothing = self.int(0);
+        let args = [self.slot(slot)?, nothing, nothing, self.int(change::TAKE)];
+        self.helper(field::CHANGE, &args)?;
+        self.check();
+        self.changed(slot)
+    }
+
     /// A statement that is a call which changes a list, dict or set.
     pub(super) fn act(&mut self, call: &Expr) -> Res<()> {
         let (object, act) = act(call).ok_or(Reject)?;
@@ -322,8 +331,10 @@ impl Emitter<'_, '_, '_> {
             }
             Act::Pop => match seq {
                 Seq::List(ty) => self.pop(slot, ty).map(drop),
+                Seq::Set => self.take(slot),
                 _ => Err(Reject),
             },
+            Act::PopItem => self.take(slot),
         }
     }
 
