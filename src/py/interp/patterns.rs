@@ -384,6 +384,9 @@ fn shape(value: &Value) -> R<Shape> {
             | Obj::Time(Time::Moment(_) | Time::Date(_) | Time::Delta(_) | Time::Zone(_)) => Shape::Other,
             _ => return unsupported(format!("matching the parts of a {}", object.type_name())),
         },
+        Value::Instance(instance) if super::super::abcs::matches_parts(&instance.class) => {
+            return unsupported("matching the parts of a class of collections.abc");
+        }
         _ => Shape::Other,
     })
 }

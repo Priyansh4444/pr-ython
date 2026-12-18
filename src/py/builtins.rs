@@ -301,6 +301,11 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
         }
     };
     let attr = attribute_name(attr)?;
+    match super::methods::has(target, &attr) {
+        Some(known) if !getattr => return Ok(Value::Bool(known)),
+        Some(false) if let Some(default) = default => return Ok(default.clone()),
+        _ => {}
+    }
     let found = if &*attr == "__name__" {
         name_of(interp, target)
     } else if !matches!(target, Value::Tuple(items) if items.class().is_some())
@@ -615,11 +620,22 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
     Ok(Value::Bool(!want))
 }
 
+/// `reversed` of an object whose class says what that is, or that there is no such thing.
+fn reversed_by_class(interp: &mut Interp, source: &Value) -> R<Value> {
+    if super::classes::user_class(source).is_some_and(|class| matches!(class.lookup("__reversed__"), Some(Value::None)))
+    {
+        return Err(Interp::type_error(format!("'{}' object is not reversible", source.type_name())));
+    }
+    let result = super::classes::call_special(interp, source, "__reversed__", [])?;
+    result.map_or_else(|| unsupported("reversed() of this object"), Ok)
+}
+
 fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let iterator = match name {
         "reversed" => {
             let ([source], _) = positional(&args, 1, name)?;
             match source {
+                _ if super::classes::has_special(source, "__reversed__") => return reversed_by_class(interp, source),
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
                 Value::Dict(dict) => {
                     let keys = Vec::from_iter(dict.borrow().map.keys().rev().map(|key| key.0.clone()));
@@ -648,9 +664,7 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
                     };
                     Iter::Values(items.into_iter(), name)
                 }
-                Value::Instance(_)
-                    if ["__reversed__", "__getitem__"].iter().any(|name| super::classes::has_special(source, name)) =>
-                {
+                Value::Instance(_) if super::classes::has_special(source, "__getitem__") => {
                     return unsupported("reversed() of an instance");
                 }
                 other => super::deque::iter(other, true)
@@ -1647,22 +1661,24 @@ fn construct_mapping(interp: &mut Interp, kind: TypeKind, args: Vec<Value>, kw: 
     };
     let mut map = Map::default();
     if let Some(init) = args.next() {
-        map.extend(new_items(interp, &kind, &init)?);
+        add_items(interp, &kind, &init, &mut |key, value| {
+            map.insert(key, value);
+        })?;
     }
     map.extend(keyword_items(kw));
     Ok(dict(map, kind))
 }
 
-/// The items of `source` for a dict of this kind.
-fn new_items(interp: &mut Interp, kind: &DictKind, source: &Value) -> R<Vec<(Key, Value)>> {
+/// Hands on the items of `source` for a dict of this kind.
+fn add_items(interp: &mut Interp, kind: &DictKind, source: &Value, add: &mut dyn FnMut(Key, Value)) -> R<()> {
     if !matches!(kind, DictKind::Ordered) {
-        return interp.mapping_items(source);
+        return interp.each_mapping_item(source, add);
     }
     // The C code of OrderedDict words errors in other ways, and asks for an attribute `items`.
     if let Value::Instance(_) = source {
         return unsupported("OrderedDict of an instance");
     }
-    interp.mapping_items(source).map_err(|error| match error {
+    interp.each_mapping_item(source, add).map_err(|error| match error {
         Ex::Py(error) if error.class.is_none() => Interp::exc_inexact(error.kind, error.text()),
         error => error,
     })
@@ -1883,7 +1899,10 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
             }
         }
         other => {
-            for item in interp.collect_values(other)? {
+            if super::abcs::is_mapping(other) {
+                return unsupported("a Counter of this mapping");
+            }
+            interp.each_value(other, |interp, item| {
                 let key = Interp::key(item)?;
                 d.borrow_mut().map.update(key, Value::Int(0), |count| {
                     *count = match count {
@@ -1893,8 +1912,8 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
                         _ => interp.binop(BinOp::Add, count.clone(), Value::Int(sign))?,
                     };
                     Ok(())
-                })?;
-            }
+                })
+            })?;
         }
     }
     Ok(())
@@ -2013,6 +2032,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 }
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
                 Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
+                Obj::Logging(object) => return super::logging::attr(obj, object, name),
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);
@@ -2116,7 +2136,7 @@ const DATA_ATTRS: &[&str] = &[
     "year",
 ];
 
-fn bound_method(obj: &Value, name: &str) -> Value {
+pub fn bound_method(obj: &Value, name: &str) -> Value {
     Value::Method(Rc::new((obj.clone(), Text::from(name))))
 }
 
@@ -2193,6 +2213,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
                 }
                 Ok(())
             }
+            Obj::Logging(object) => super::logging::set_attr(object, name, &value),
             _ => unsupported("attribute assignment on library objects"),
         },
         Value::None
@@ -2271,7 +2292,10 @@ fn call_with_members(interp: &mut Interp, receiver: Value, name: &str, mut args:
         Value::Str(_) => name == "format",
         Value::Bytes(_) | Value::Int(_) | Value::Float(_) => false,
         Value::Obj(object) => {
-            matches!(&**object, Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_))
+            matches!(
+                &**object,
+                Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_) | Obj::Logging(_)
+            )
         }
         Value::List(_) if matches!(name, "insert" | "pop") => {
             super::enums::unwrap_args(args.get_mut(..1).unwrap_or_default(), &mut kw, false);
@@ -2469,8 +2493,7 @@ fn list_method(
         }
         "extend" => {
             let ([source], _) = positional(&args, 1, name)?;
-            let items = interp.collect_values(source)?;
-            list.borrow_mut().extend(items);
+            interp.extend_list(list, source)?;
         }
         "insert" => {
             let [index, value] = owned_args(args, name)?;
@@ -2635,8 +2658,10 @@ fn dict_method(
             arity(args, 0, 1, name)?;
             if let Some(source) = args.first() {
                 let kind = dict.borrow().kind.clone();
-                let pairs = new_items(interp, &kind, source)?;
-                dict.borrow_mut().map.extend(pairs);
+                // Each is there before the next is made, and stays when that fails.
+                add_items(interp, &kind, source, &mut |key, value| {
+                    dict.borrow_mut().map.insert(key, value);
+                })?;
             }
             dict.borrow_mut().map.extend(keyword_items(kw));
             Ok(Value::None)

@@ -1,7 +1,7 @@
 //! User-defined classes: definition, instantiation, attribute lookup, special methods,
 //! exceptions subclasses, `super()`, and dataclasses.
 
-use super::ast::{BinOp, ClassDef, CmpOp};
+use super::ast::{BinOp, ClassDef, CmpOp, Expr};
 use super::attrs::{AttrMap, AttrName, intern, is_special};
 use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Ex, Flow, Frame, Interp, R, unsupported};
@@ -20,11 +20,9 @@ use std::rc::Rc;
 #[rustfmt::skip]
 const UNMODELED: &[&str] = &[
     "__abs__", "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__class_getitem__", "__copy__",
-    "__deepcopy__", "__del__", "__delattr__", "__delete__", "__delitem__", "__dir__", "__float__", "__format__",
-    "__get__", "__getattribute__", "__getstate__", "__hash__", "__iadd__", "__iand__", "__ifloordiv__", "__ilshift__",
-    "__imod__", "__imul__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__invert__", "__ior__",
-    "__ipow__", "__irshift__", "__isub__", "__itruediv__", "__ixor__", "__length_hint__",
-    "__missing__", "__neg__", "__new__", "__pos__", "__post_init__", "__reduce__", "__reversed__", "__round__",
+    "__deepcopy__", "__del__", "__delattr__", "__delete__", "__dir__", "__float__", "__format__",
+    "__get__", "__getattribute__", "__getstate__", "__hash__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__invert__", "__length_hint__",
+    "__missing__", "__neg__", "__new__", "__pos__", "__post_init__", "__reduce__", "__round__",
     "__set__", "__set_name__", "__setattr__", "__setstate__", "__slots__", "__subclasscheck__",
 ];
 
@@ -67,7 +65,7 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
     for d in &def.decorators {
         decorators.push(interp.eval(d, f)?);
     }
-    let given = def.bases.iter().map(|base| interp.eval(base, f)).collect::<R<Vec<_>>>()?;
+    let given = def.bases.iter().map(|base| base_class(interp, base, f)).collect::<R<Vec<_>>>()?;
     let mut keywords = Vec::with_capacity(def.keywords.len());
     for (name, value) in &def.keywords {
         keywords.push((name.clone(), interp.eval(value, f)?));
@@ -92,6 +90,33 @@ pub fn define_class(interp: &mut Interp, def: &Rc<ClassDef>, f: &mut Frame) -> R
         return unsupported("inheriting the methods generated for a dataclass");
     }
     Ok(value)
+}
+
+/// One of the bases of a `class` statement. `Mapping[str, int]` stands for `Mapping`.
+fn base_class(interp: &mut Interp, base: &Expr, f: &mut Frame) -> R<Value> {
+    let Expr::Sub(object, index) = base else { return interp.eval(base, f) };
+    let origin = interp.eval(object, f)?;
+    if super::abcs::is_generic(&origin) {
+        type_argument(interp, index, f)?;
+        return Ok(origin);
+    }
+    let index = interp.eval(index, f)?;
+    interp.get_item(&origin, &index)
+}
+
+/// Evaluates what a generic class of the library is subscripted with, but for the result.
+fn type_argument(interp: &mut Interp, argument: &Expr, f: &mut Frame) -> R<()> {
+    match argument {
+        Expr::Tuple(items) | Expr::List(items) => items.iter().try_for_each(|item| type_argument(interp, item, f)),
+        Expr::Sub(object, index) if matches!(**object, Expr::Name(_)) => {
+            let origin = interp.eval(object, f)?;
+            if !super::abcs::is_generic(&origin) {
+                return unsupported("a generic class as a type argument");
+            }
+            type_argument(interp, index, f)
+        }
+        _ => interp.eval(argument, f).map(|_| ()),
+    }
 }
 
 /// The method resolution order of a class with these bases, without itself.
@@ -122,7 +147,7 @@ fn define_object(
     for base in given {
         match base {
             Value::Class(c) => {
-                super::abcs::check_base(&c)?;
+                super::abcs::check_base(interp, &c)?;
                 if exc_base.is_none() {
                     exc_base = c.exc_base;
                 }
@@ -714,7 +739,7 @@ pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
 
 // ------------------------------------------------------------------ special methods
 
-fn user_class(value: &Value) -> Option<&Rc<ClassObj>> {
+pub fn user_class(value: &Value) -> Option<&Rc<ClassObj>> {
     match value {
         Value::Instance(inst) => Some(&inst.class),
         Value::Exc(exc) => exc.class.as_ref(),

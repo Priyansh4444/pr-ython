@@ -6,7 +6,7 @@ use super::ast::{
 };
 use super::imports::{SEARCH_PATH, is_library_file};
 use super::shared::Text;
-use super::value::Hasher64;
+use super::value::{Hasher64, Value};
 
 type HashMap<K, V> = std::collections::HashMap<K, V, Hasher64>;
 type HashSet<T> = std::collections::HashSet<T, Hasher64>;
@@ -30,6 +30,9 @@ pub struct Resolved {
     /// Whether it adds to `sys.path`.
     pub extends_path: bool,
     pub resources: Resources,
+    pub logs: Logs,
+    /// The names of the classes that its own derive from.
+    pub bases: Vec<Text>,
 }
 
 /// Whether a `ResourceWarning` can show, which a file has that is left open.
@@ -49,6 +52,47 @@ impl Resources {
 
     pub const fn can_show(self) -> bool {
         self.opened != 0 && self.shown
+    }
+}
+
+/// Whether the program logs, and needs more of `logging` than there is natively. It is better
+/// known at once than after the first records are in a file.
+#[derive(Clone, Copy, Default)]
+pub struct Logs {
+    used: bool,
+    beyond: bool,
+}
+
+impl Logs {
+    pub const fn add(&mut self, other: Self) {
+        self.used |= other.used;
+        self.beyond |= other.beyond;
+    }
+
+    pub const fn unsupported(self) -> bool {
+        self.used && self.beyond
+    }
+
+    /// Tracebacks, filters and the rest that reading an attribute shows.
+    fn attribute(&mut self, object: &Expr, name: &str) {
+        self.beyond |= matches!(name, "exception" | "addFilter" | "removeFilter" | "setStream" | "makeRecord")
+            || name == "warn" && last_name(object).is_none_or(|object| object.trim_matches('_') != "warnings");
+    }
+
+    fn call(&mut self, args: &[Arg]) {
+        self.beyond |= args.iter().any(|arg| match arg {
+            Arg::Kw(name, value) if matches!(&**name, "exc_info" | "stack_info") => {
+                !matches!(value, Expr::Const(Value::None | Value::Bool(false)))
+            }
+            _ => false,
+        });
+    }
+
+    fn class(&mut self, bases: &[Expr]) {
+        self.beyond |= bases
+            .iter()
+            .filter_map(last_name)
+            .any(|name| name.ends_with("Handler") || matches!(name, "Formatter" | "Logger" | "LogRecord"));
     }
 }
 
@@ -95,6 +139,8 @@ struct Resolver<'a> {
     loop_depth: usize,
     modules: Modules<'a>,
     resources: Resources,
+    logs: Logs,
+    bases: Vec<Text>,
 }
 
 /// Which names can only be modules, and the attributes read from names.
@@ -190,6 +236,8 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         loop_depth: 0,
         modules: Modules::default(),
         resources: Resources::default(),
+        logs: Logs::default(),
+        bases: Vec::new(),
     };
     for name in module_names.map(Text::from) {
         resolver.global(&name)?;
@@ -202,6 +250,7 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         .filter(|name| !resolver.module_bound.contains(*name) && !super::builtins::is_builtin_name(name))
         .cloned()
         .collect();
+    let logs = resolver.imports.iter().any(|import| &*import.module == "logging");
     Ok(Resolved {
         missing: resolver.modules.missing(),
         from_source: resolver.modules.partly_built_in(),
@@ -214,6 +263,8 @@ pub fn resolve_at(module: &Module, first: usize) -> Result<Resolved, String> {
         has_jit_sites: resolver.has_jit_sites,
         unbound,
         resources: resolver.resources,
+        logs: Logs { used: logs, ..resolver.logs },
+        bases: resolver.bases,
     })
 }
 
@@ -772,6 +823,9 @@ impl<'a> Resolver<'a> {
                 for d in &def.decorators {
                     self.expr(d)?;
                 }
+                self.logs.class(&def.bases);
+                let generic = |base: &'a Expr| if let Expr::Sub(object, _) = base { object } else { base };
+                self.bases.extend(def.bases.iter().map(generic).filter_map(last_name).map(Text::from));
                 self.class(def)?;
                 self.bind_name(name)?;
             }
@@ -905,10 +959,14 @@ impl<'a> Resolver<'a> {
         if opens(expr) {
             self.resources.opened = self.resources.opened.saturating_add(1);
         }
+        if let Expr::Call(_, args, _) = expr {
+            self.logs.call(args);
+        }
         match expr {
             Expr::Name(name) => return self.load_name(name),
             Expr::Attr(object, attr) => {
                 self.modules.calls_vars |= &*attr.id == super::attrs::VARS_SNAPSHOT;
+                self.logs.attribute(object, &attr.id);
                 self.attrs.insert(attr.id.clone());
                 self.has_classes |= makes_classes(&attr.id);
                 if matches!(&**object, Expr::Name(_) | Expr::Attr(..)) {

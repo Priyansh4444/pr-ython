@@ -48,6 +48,7 @@ mod interp;
 mod json;
 mod lexer;
 mod library;
+mod logging;
 mod methods;
 mod modules;
 mod named;
@@ -156,6 +157,7 @@ const ATTRS: &[&str] = &[
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok()
         || named::ATTRS.contains(&name)
+        || logging::ATTRS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }

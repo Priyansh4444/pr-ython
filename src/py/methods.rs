@@ -555,6 +555,11 @@ const BYTES: [&str; 78] = [
 
 /// Whether `receiver` is of a built-in type that has no attribute `name`.
 pub fn lacks(receiver: &Value, name: &str) -> bool {
+    has(receiver, name) == Some(false)
+}
+
+/// Whether `receiver` has an attribute `name`, if its type is one of the built-in ones known here.
+pub fn has(receiver: &Value, name: &str) -> Option<bool> {
     let names: &[&str] = match receiver {
         Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => &INT,
         Value::Float(_) => &FLOAT,
@@ -565,7 +570,7 @@ pub fn lacks(receiver: &Value, name: &str) -> bool {
         Value::Set(_) => &SET,
         Value::FrozenSet(_) => &FROZENSET,
         Value::Bytes(_) => &BYTES,
-        _ => return false,
+        _ => return None,
     };
-    names.binary_search(&name).is_err()
+    Some(names.binary_search(&name).is_ok())
 }
