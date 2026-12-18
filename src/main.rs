@@ -152,7 +152,7 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         }
         let search = py::imports::script_directory(&request.mode);
         if let Some(module) = py::leading_external_import(&request.source)
-            && !search.is_some_and(|directory| directory.join(format!("{module}.py")).exists())
+            && !search.is_some_and(|directory| py::imports::is_local(&directory, module))
         {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                 eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");

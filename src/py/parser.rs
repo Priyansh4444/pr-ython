@@ -33,13 +33,14 @@ const AUG_OPS: [(&str, BinOp); 12] = [
 ];
 
 pub fn parse_module(source: &str) -> ParseResult<Module> {
-    parse_module_at(source, 1, false)
+    parse_module_at(source, 1, false, "")
 }
 
 /// Parses a source whose lines count from `line`. Of `CPython`'s library, most functions get their
-/// bodies later.
-pub fn parse_module_at(source: &str, line: u32, library: bool) -> ParseResult<Module> {
+/// bodies later. Relative imports are from `package`.
+pub fn parse_module_at(source: &str, line: u32, library: bool, package: &str) -> ParseResult<Module> {
     let mut parser = Parser::new(if library { tokenize_library(source, line)? } else { tokenize_at(source, line)? });
+    parser.package = package.to_string();
     let mut body = Vec::new();
     while !parser.at(&Tok::Eof) {
         if !parser.eat(&Tok::Newline) {
@@ -80,6 +81,8 @@ struct Parser {
     yields: bool,
     /// Whether one of the function may run code when its generator is given up.
     notices: bool,
+    /// The package that the module is in or that it is, if any.
+    package: String,
 }
 
 /// Only populated when reparsing a failed line for a traceback.
@@ -263,6 +266,7 @@ impl Parser {
             in_function: false,
             yields: false,
             notices: false,
+            package: String::new(),
         }
     }
 
@@ -859,6 +863,9 @@ impl Parser {
             ("lazy", "import") => {
                 self.advance(2);
                 let StmtKind::Import(names, _) = self.import()? else { return self.err("expected names") };
+                if names.iter().any(|(name, ..)| name.contains('.') && super::modules::module_static(name).is_none()) {
+                    return self.err("lazy imports of submodules are unsupported");
+                }
                 Ok(Some(StmtKind::Import(names, true)))
             }
             ("lazy", "from") => {
@@ -897,10 +904,11 @@ impl Parser {
     }
 
     fn import_from(&mut self) -> ParseResult<StmtKind> {
-        if self.at_op(".") || self.at_op("...") {
-            return self.err("relative imports are unsupported");
+        let mut level = 0usize;
+        while let Some(dots) = [(".", 1), ("...", 3)].iter().find_map(|(op, dots)| self.eat_op(op).then_some(*dots)) {
+            level = level.saturating_add(dots);
         }
-        let module = self.dotted()?;
+        let module = if level == 0 { self.dotted()? } else { self.relative(level)? };
         self.expect_kw("import")?;
         if self.at_op("*") {
             return self.err("star imports are unsupported");
@@ -919,6 +927,17 @@ impl Parser {
             self.expect_op(")")?;
         }
         Ok(StmtKind::ImportFrom(module, names))
+    }
+
+    /// The full name of the module that this many dots and the name behind them stand for.
+    fn relative(&mut self, level: usize) -> ParseResult<Text> {
+        let mut package = std::mem::take(&mut self.package);
+        let full = package.len();
+        let end = (1..level).try_fold(full, |end, _| package.get(..end)?.rfind('.'));
+        let Some(end) = end.filter(|end| *end > 0) else { return self.err("a relative import from outside a package") };
+        let base = package.get(..end).unwrap_or_default().to_string();
+        std::mem::swap(&mut self.package, &mut package);
+        Ok(Text::from(if self.at_kw("import") { base } else { format!("{base}.{}", self.dotted()?) }))
     }
 
     fn at_simple_end(&self) -> bool {
@@ -1723,7 +1742,7 @@ fn library_functions_can_be_parsed() -> Result<(), Box<dyn std::error::Error>> {
     for name in ["argparse", "textwrap"] {
         let source = crate::read_source(std::path::Path::new(&format!("{}/{name}.py", directory.trim())))?;
         let failed = |(line, reason): (u32, String)| format!("{name}.py:{line}: {reason}");
-        parse_module_at(&source, 1, true).map_err(failed)?;
+        parse_module_at(&source, 1, true, "").map_err(failed)?;
         let mut bodies = 0;
         for token in tokenize_library(&source, 1).map_err(failed)? {
             if let Tok::Later(later) = &token.tok {

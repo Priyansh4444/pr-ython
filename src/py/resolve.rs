@@ -29,6 +29,8 @@ pub struct Resolved {
     pub unbound: Vec<Text>,
     /// An attribute of a module that is read or assigned and not provided natively.
     pub missing: Option<String>,
+    /// What may be modules of which it assigns or deletes an attribute, by their full names.
+    pub assigned: Vec<String>,
     /// Library modules of which it uses more than what is built in.
     pub from_source: Vec<Text>,
     /// Whether it adds to `sys.path`.
@@ -100,6 +102,7 @@ impl Logs {
     }
 }
 
+#[derive(Clone)]
 pub struct Import {
     pub module: Text,
     pub member: Option<Text>,
@@ -156,6 +159,8 @@ struct Resolver<'a> {
 struct Modules<'a> {
     /// The one module each name is imported as.
     imported: HashMap<&'a str, Text>,
+    /// Names bound to members of modules, which may be modules too.
+    members: Vec<(&'a str, String)>,
     /// Names bound to anything else, anywhere in the program.
     rebound: HashSet<Text>,
     reads: Vec<(&'a Expr, &'a str)>,
@@ -182,6 +187,20 @@ impl<'a> Modules<'a> {
                 super::modules::submodule(&module, &attr.id).map(Text::from)
             }
             _ => None,
+        }
+    }
+
+    /// The modules that an expression may be, as far as imports tell.
+    fn candidates(&self, expr: &Expr) -> Vec<String> {
+        match expr {
+            Expr::Name(name) => {
+                let member = self.members.iter().filter(|(bound, _)| *bound == &*name.id).map(|(_, full)| full.clone());
+                self.imported.get(&*name.id).map(ToString::to_string).into_iter().chain(member).collect()
+            }
+            Expr::Attr(parent, attr) => {
+                self.candidates(parent).into_iter().map(|parent| format!("{parent}.{}", attr.id)).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -249,6 +268,7 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
     let logs = resolver.imports.iter().any(|import| &*import.module == "logging");
     Ok(Resolved {
         missing: resolver.modules.missing(),
+        assigned: resolver.modules.changed.iter().flat_map(|object| resolver.modules.candidates(object)).collect(),
         from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),
         slots: resolver.globals,
@@ -889,6 +909,9 @@ impl<'a> Resolver<'a> {
         bound_to: Option<&str>,
     ) -> Result<(), String> {
         self.has_classes |= member.as_deref().is_some_and(makes_classes);
+        if let Some(member) = &member {
+            self.modules.members.push((&bound.id, format!("{module}.{member}")));
+        }
         self.imports.push(Import { module: module.clone(), member });
         let Some(target) = bound_to else { return self.bind_name(bound) };
         self.modules.import(bound, target);

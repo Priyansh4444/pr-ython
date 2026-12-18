@@ -1252,6 +1252,7 @@ impl Interp {
         for (module, first) in program.map(|module| (module, 0)).into_iter().chain(self.imports.bodies()) {
             native.add_module(module, first, self.globals.len());
         }
+        native.add_changing(self.imports.submodules());
         self.native = Some(Box::new(native));
     }
 
@@ -1759,13 +1760,15 @@ impl Interp {
                     let whole = self.import(module)?;
                     let value = match module.split_once('.') {
                         Some((head, _)) if !full => self.import(head)?,
-                        _ => whole,
+                        Some((head, rest)) => self.imported_as(head, rest, whole)?,
+                        None => whole,
                     };
                     self.store(bound, value, f);
                 }
             }
             StmtKind::ImportFrom(module, names) => {
                 let value = self.import(module)?;
+                self.import_submodules(module, names.iter().map(|(name, _)| &**name))?;
                 for (attr, bound) in names {
                     let item = self.import_member(&value, attr)?;
                     self.store(bound, item, f);

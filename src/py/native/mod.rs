@@ -601,6 +601,17 @@ impl Jit {
         self.consts = consts.into();
     }
 
+    /// Notes variables that change in ways their modules do not show.
+    pub fn add_changing(&mut self, slots: &[usize]) {
+        let mut consts = self.consts.to_vec();
+        for slot in slots {
+            if let Some(constant) = consts.get_mut(*slot) {
+                *constant = false;
+            }
+        }
+        self.consts = consts.into();
+    }
+
     fn jit_module(&mut self) -> Res<&mut JITModule> {
         if self.module.is_none() {
             let mut flags = settings::builder();

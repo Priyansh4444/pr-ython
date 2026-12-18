@@ -542,6 +542,28 @@ fn local_modules_match_cpython() {
         &["-c", "def f():\n    import units\n    return units.scale(2)\nprint(f(), f())"],
         &["-c", "print(__import__('units').scale(5))"],
         &["-c", "try:\n    import broken\nexcept ZeroDivisionError:\n    print('caught')"],
+        // Packages.
+        &["-c", "import shapes; print(shapes.describe('xx'), shapes.VERSION, shapes.tools.numbers.TWO, shapes)"],
+        &["-c", "import shapes.circle\nprint(shapes.circle.Circle(2).radius, shapes.circle.module_of_area())"],
+        &["-c", "import shapes.area as a, shapes.tools.numbers as n\nprint(a('four'), n.total(5000), n)"],
+        &["-c", "from shapes import area, circle, tools\nprint(area('ab'), circle.NAME, circle, tools.double(4))"],
+        &["-c", "from shapes.tools.deep import up\nprint(up.all_of_it())"],
+        &["-c", "from shapes.tools.deep.up import all_of_it as f, numbers\nprint(f(), numbers.total(3))"],
+        &["-c", "import shapes.tools.deep.side as side\nprint(side.other(), side.up.all_of_it())"],
+        &[
+            "-c",
+            "try:\n    import shapes.failing\nexcept ValueError as e:\n    print(e)\nimport shapes\nprint(hasattr(shapes, 'failing'), hasattr(shapes, 'circle'))",
+        ],
+        &[
+            "-c",
+            "def f():\n    from shapes.tools import deep, numbers\n    import shapes.tools.deep.up\n    return deep.__name__, numbers.total(10), shapes.tools.deep.up.all_of_it()\nprint(f(), f())",
+        ],
+        &["-c", "print(__import__('shapes.tools.numbers').VERSION)"],
+        &["-c", "try:\n    from shapes.tools import nothing\nexcept ImportError as e:\n    print(type(e).__name__)"],
+        &[
+            "-c",
+            "import sys\nsys.path.insert(0, 'shapes')\nfrom tools.numbers import total\nimport tools.deep\nprint(total(4), tools.deep)",
+        ],
     ] {
         let expected = run(false, "", args);
         assert!(expected.status.success(), "{args:?}: {expected:?}");
@@ -559,6 +581,11 @@ fn local_modules_match_cpython() {
         "import units\nprint(units.__dict__)",
         "import missing",
         "import sys\nsys.path.insert(0, 'extra')\nimport missing",
+        "import os\nos.mkdir('never')\nimport plain_dir.inside",
+        "import os\nos.mkdir('never')\nfrom shapes import circle\ncircle.NAME = 3",
+        "import os\nos.mkdir('never')\nimport shapes.tools\nshapes.tools.numbers.TWO = 5",
+        "import os\nos.mkdir('never')\nimport shapes.circle.inner",
+        "from . import shapes",
     ] {
         let output = run(true, "", &["-c", code]);
         assert!(String::from_utf8_lossy(&output.stderr).contains("PRY006"), "{code}: {output:?}");
