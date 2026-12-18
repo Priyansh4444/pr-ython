@@ -4392,8 +4392,16 @@ impl Interp {
             Value::Obj(object) if let Obj::Deque(deque) = &**object => {
                 Ok(deque.borrow().items.iter().cloned().collect())
             }
-            Value::Obj(object) if let Obj::DictView(ViewKind::Values, dict) = &**object => {
-                Ok(dict.borrow().map.values().cloned().collect())
+            Value::Dict(dict) => Ok(dict.borrow().map.keys().map(|key| key.0.clone()).collect()),
+            Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
+                let map = &dict.borrow().map;
+                Ok(match kind {
+                    ViewKind::Keys => map.keys().map(|key| key.0.clone()).collect(),
+                    ViewKind::Values => map.values().cloned().collect(),
+                    ViewKind::Items => {
+                        map.iter().map(|(key, value)| Value::pair(key.0.clone(), value.clone())).collect()
+                    }
+                })
             }
             _ => {
                 let mut it = self.item_stream(value)?;

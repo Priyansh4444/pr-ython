@@ -307,6 +307,22 @@ impl Map {
         self.value_at(at).map(|old| std::mem::replace(old, value))
     }
 
+    /// Adds an entry for a key that is not there yet, which `own` makes. Otherwise gives the position
+    /// of the key and the value back.
+    #[inline]
+    pub fn add<Q: Query + ?Sized>(
+        &mut self,
+        key: &Q,
+        own: impl FnOnce() -> Key,
+        value: Value,
+    ) -> Result<(), (usize, Value)> {
+        if let Some(at) = self.locate(key) {
+            return Err((at, value));
+        }
+        self.entries.push(Entry { key: own(), value });
+        Ok(())
+    }
+
     /// Sets the value of an integer or a string, which is copied if it is new.
     #[inline]
     pub fn set(&mut self, key: &KeyRef<'_>, value: Value) {

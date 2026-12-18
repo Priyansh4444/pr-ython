@@ -234,11 +234,14 @@ impl Task for Put<'_> {
         let mut dict = self.dict.try_borrow_mut().ok()?;
         let hint = self.hint.checked_sub(1).and_then(|at| usize::try_from(at).ok());
         let at = hint.filter(|at| dict.map.get_index(*at).is_some_and(|(other, _)| key.equivalent(other)));
-        let Some(at) = at.or_else(|| dict.map.get_index_of(key)) else {
-            dict.map.insert(own(), self.value);
-            return Some(());
+        let (at, value) = match at {
+            Some(at) => (at, self.value),
+            None => match dict.map.add(key, own, self.value) {
+                Ok(()) => return Some(()),
+                Err(found) => found,
+            },
         };
-        replace(&mut dict.map, at, self.value)
+        replace(&mut dict.map, at, value)
     }
 }
 
