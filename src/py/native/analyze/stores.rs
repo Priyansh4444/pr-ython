@@ -201,6 +201,11 @@ impl Typer<'_, '_> {
 
     /// What a variable, an attribute or an item becomes: a [`Self::thing`], or a short list of them.
     pub(super) fn item(&mut self, e: &Expr) -> Res<()> {
+        if let Expr::Name(name) = e
+            && self.is_line(name)
+        {
+            return Err(Reject);
+        }
         match e {
             Expr::List(parts) if parts.len() < FIELDS.saturating_div(2) => {
                 parts.iter().try_for_each(|part| self.part(part))
@@ -229,6 +234,11 @@ impl Typer<'_, '_> {
     }
 
     fn name_part(&mut self, name: &Name) -> Res<()> {
+        // A line is a span, not a value. Using it as a dict or set key stays in the interpreter,
+        // whose inline counter is faster than a compiled call per line.
+        if self.is_line(name) {
+            return Err(Reject);
+        }
         let var = match binding(&self.levels, name.var.get())? {
             Binding::Item(_) => return Ok(()),
             Binding::Outer(var) => var,

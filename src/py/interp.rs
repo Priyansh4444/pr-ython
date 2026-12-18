@@ -150,6 +150,8 @@ pub enum Iter {
     Csv(Rc<Obj>),
     StdinLines(String, usize),
     Walk(Box<super::modules::WalkState>),
+    /// Lines of a string from this byte offset. Only a `for` over `str.splitlines()` builds one.
+    TextLines(Text, usize),
     /// `re.finditer`, matching as it goes.
     Regex(Box<super::re::Scan>),
     /// `Path.glob` under `**`, walking as it goes.
@@ -243,8 +245,8 @@ impl Iter {
             Self::Tuple(..) => "tuple_iterator",
             Self::Values(_, name) | Self::Done(name) => name,
             Self::Range(..) => "range_iterator",
-            Self::Str(text, _) if text.is_ascii() => "str_ascii_iterator",
-            Self::Str(..) => "str_iterator",
+            Self::Str(text, _) | Self::TextLines(text, _) if text.is_ascii() => "str_ascii_iterator",
+            Self::Str(..) | Self::TextLines(..) => "str_iterator",
             Self::Bytes(..) => "bytes_iterator",
             Self::ByteArray(.., false) => "bytearray_iterator",
             Self::ByteArray(.., true) => "reversed",
@@ -1741,7 +1743,7 @@ impl Interp {
             StmtKind::For(target, iter, body, orelse) => {
                 let blocks = (body.as_slice(), orelse.as_slice());
                 return match self.loop_source(iter, f)? {
-                    LoopSource::SplitLines(text) => self.line_loop(stmt.line, target, &text, blocks, f),
+                    LoopSource::SplitLines(text) => self.line_loop(stmt, target, &text, blocks, f),
                     LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
                     LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
@@ -1907,13 +1909,60 @@ impl Interp {
 
     fn line_loop(
         &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        text: &Text,
+        blocks: (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let line = stmt.line;
+        if super::native::abandoned(stmt) {
+            return self.lines_from(line, target, text, 0, blocks, f);
+        }
+        let (body, orelse) = blocks;
+        let mut at = 0;
+        let mut count = 0;
+        loop {
+            if super::native::abandoned(stmt) {
+                return self.lines_from(line, target, text, at, blocks, f);
+            }
+            if let Some(visit) = super::native::Visit::after(count) {
+                let mut iter = Iter::TextLines(text.clone(), at);
+                if let Some(result) = super::native::run_loop(self, stmt, f, Some(&mut iter), visit) {
+                    return result;
+                }
+                let Iter::TextLines(_, next) = iter else { return unsupported("line cursor") };
+                at = next;
+                if super::native::abandoned(stmt) {
+                    return self.lines_from(line, target, text, at, blocks, f);
+                }
+            }
+            let Some((part, next)) = super::strings::next_line(text, at) else {
+                return self.block(orelse, f);
+            };
+            count = count.saturating_add(1);
+            at = next;
+            self.set_line(line);
+            self.assign(target, Value::str(part), f)?;
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
+        }
+    }
+
+    /// The lines from byte `at` on, scanned the same way as `str.splitlines()`.
+    fn lines_from(
+        &mut self,
         line: u32,
         target: &Expr,
         text: &str,
+        at: usize,
         (body, orelse): (&[Stmt], &[Stmt]),
         f: &mut Frame,
     ) -> R<Flow> {
-        let flow = super::strings::try_visit_lines(text, false, |part| {
+        let flow = super::strings::try_visit_lines_from(text, at, false, |part| {
             self.set_line(line);
             match self.assign(target, Value::str(part), f).and_then(|()| self.block(body, f)) {
                 Ok(Flow::Normal | Flow::Continue) => ControlFlow::Continue(()),

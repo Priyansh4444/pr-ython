@@ -86,6 +86,8 @@ pub type Key = (bool, u32);
 pub enum Elem {
     Num(Ty),
     Any,
+    /// One line of `str.splitlines()`, borrowed from the string the loop goes over.
+    Line,
 }
 
 impl Elem {
@@ -193,6 +195,8 @@ pub enum Shape {
     Enumerate(Box<Self>),
     /// Iterators side by side, and whether they must be equally long.
     Zip(Vec<Self>, bool),
+    /// The lines of `str.splitlines()`, each borrowed until the loop leaves it behind.
+    Lines,
 }
 
 impl Shape {
@@ -203,6 +207,7 @@ impl Shape {
         match iter {
             Iter::Range(_, _, step) => matches!(target, Expr::Name(_)).then(|| Self::Range(steps.then_some(*step))),
             Iter::Str(text, _) => (matches!(target, Expr::Name(_)) && text.is_ascii()).then_some(Self::Chars),
+            Iter::TextLines(_, _) => matches!(target, Expr::Name(_)).then_some(Self::Lines),
             Iter::List(items, at) => {
                 let items = items.try_borrow().ok()?;
                 item_of(target, (items.get(*at)?, items.last()?)).map(Self::Items)
@@ -266,6 +271,7 @@ impl Shape {
             Self::While => return None,
             Self::Range(_) => Item::One(Elem::Num(Ty::Int)),
             Self::Chars => Item::One(Elem::Num(Ty::Char)),
+            Self::Lines => Item::One(Elem::Line),
             Self::Items(item) | Self::Reversed(item) | Self::Dict(_, item) => item.clone(),
             Self::Enumerate(inner) => Item::Many(vec![Item::One(Elem::Num(Ty::Int)), inner.item()?]),
             Self::Zip(inner, _) => Item::Many(inner.iter().map(Self::item).collect::<Option<_>>()?),
@@ -276,7 +282,7 @@ impl Shape {
     pub fn slots(&self) -> usize {
         match self {
             Self::While | Self::Range(_) => 0,
-            Self::Chars | Self::Items(_) | Self::Reversed(_) | Self::Dict(..) => 1,
+            Self::Chars | Self::Lines | Self::Items(_) | Self::Reversed(_) | Self::Dict(..) => 1,
             Self::Enumerate(inner) => inner.slots(),
             Self::Zip(inner, _) => inner.iter().map(Self::slots).sum(),
         }
@@ -815,6 +821,8 @@ pub struct Scope {
     pub loops: Vec<usize>,
     /// Loop variables with values that are no numbers, which only the interpreter reads.
     pub kept: HashSet<Key>,
+    /// Names bound to a borrowed line of `str.splitlines()`.
+    pub lines: HashSet<Key>,
     /// Whether the helper that makes a comprehension's result takes its items one at a time.
     pub emits: bool,
     /// Set while emitting: native code may have to give up where the interpreter cannot go on.
@@ -1080,7 +1088,12 @@ impl Typer<'_, '_> {
             StmtKind::Del(targets) if let [Expr::Sub(dict, key)] = targets.as_slice() => {
                 self.tentative(s, |t| t.table_set(dict, key))
             }
-            StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) => self.callout(s),
+            StmtKind::Expr(_) | StmtKind::AugAssign(..) | StmtKind::Raise(..) => {
+                if mentions_line(self.scope, s) {
+                    return Err(Reject);
+                }
+                self.callout(s)
+            }
             _ => Err(Reject),
         }
     }
@@ -1182,6 +1195,10 @@ impl Typer<'_, '_> {
         for target in targets {
             target_names(target, &mut |name| names.push(name));
         }
+        if targets.iter().any(|target| mentions_line_expr(self.scope, target)) || mentions_line_expr(self.scope, value)
+        {
+            return Err(Reject);
+        }
         for name in names {
             let key = self.key(name).ok_or(Reject)?;
             if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) {
@@ -1234,7 +1251,7 @@ impl Typer<'_, '_> {
         }
         match self.attempt(pass) {
             Ok(()) => Ok(()),
-            Err(Reject) if self.scope.is_loop && !binds(s) => {
+            Err(Reject) if self.scope.is_loop && !binds(s) && !mentions_line(self.scope, s) => {
                 self.scope.callouts.insert(key);
                 self.changed = true;
                 Ok(())
@@ -1296,8 +1313,12 @@ impl Typer<'_, '_> {
 
     /// Whether a variable means nothing to the region yet.
     fn free(&self, key: Key) -> bool {
-        let Scope { is_loop, types, entry, kept, .. } = &self.scope;
-        *is_loop && !types.contains_key(&key) && !entry.contains_key(&key) && !kept.contains(&key)
+        let Scope { is_loop, types, entry, kept, lines, .. } = &self.scope;
+        *is_loop
+            && !types.contains_key(&key)
+            && !entry.contains_key(&key)
+            && !kept.contains(&key)
+            && !lines.contains(&key)
     }
 
     /// The element type of a list subscripted by `target`.
@@ -1327,6 +1348,11 @@ impl Typer<'_, '_> {
 
     /// A comparison of numbers or characters, or with what a container holds.
     fn compared(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Option<Ty>> {
+        if let [(CmpOp::Eq | CmpOp::Ne, other)] = rest
+            && self.line_eq(first, other)
+        {
+            return Ok(Some(Ty::Bool));
+        }
         if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest {
             return self.lookup(first, *op, other);
         }
@@ -1376,7 +1402,23 @@ impl Typer<'_, '_> {
     }
 
     /// `x in container` or `x is None`, where `x` is a string of at most one character.
+    fn line_eq(&self, first: &Expr, other: &Expr) -> bool {
+        match (first, other) {
+            (Expr::Name(name), Expr::Const(Value::Str(_))) | (Expr::Const(Value::Str(_)), Expr::Name(name)) => {
+                self.is_line(name)
+            }
+            _ => false,
+        }
+    }
+
     fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Option<Ty>> {
+        if matches!(op, CmpOp::In | CmpOp::NotIn)
+            && let Expr::Const(Value::Str(_)) = x
+            && let Expr::Name(name) = other
+            && self.is_line(name)
+        {
+            return Ok(Some(Ty::Bool));
+        }
         if matches!(op, CmpOp::In | CmpOp::NotIn)
             && let Ok(found) = self.contained(x, other)
         {
@@ -1409,7 +1451,7 @@ impl Typer<'_, '_> {
         let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
         match self.cond(cond) {
             Ok(()) => Ok(()),
-            Err(Reject) if self.scope.is_loop && !binds_expr(cond) => {
+            Err(Reject) if self.scope.is_loop && !binds_expr(cond) && !mentions_line_expr(self.scope, cond) => {
                 self.session.truncate(plans);
                 self.session.guards = guards;
                 self.unseed(seeded);
@@ -1424,6 +1466,7 @@ impl Typer<'_, '_> {
     /// An expression that only has to be true or false.
     fn cond(&mut self, e: &Expr) -> Res<()> {
         match e {
+            Expr::Name(name) if self.is_line(name) => Ok(()),
             Expr::Name(name) if !self.holds_text(name) && self.store_of(e).is_ok() => Ok(()),
             Expr::Unary(UnaryOp::Not, a) => self.cond(a),
             Expr::And(a, b) | Expr::Or(a, b) => {
@@ -1471,6 +1514,7 @@ impl Typer<'_, '_> {
         if !self.scope.is_loop
             || self.scope.types.contains_key(&key)
             || self.scope.seqs.contains_key(&key)
+            || self.scope.lines.contains(&key)
             || matches!(self.w.value(key), None | Some(Value::Cell(_)))
         {
             return Err(Reject);
@@ -1502,7 +1546,7 @@ impl Typer<'_, '_> {
     fn holds_text(&self, name: &Name) -> bool {
         let Ok(Binding::Outer(var)) = binding(&self.levels, name.var.get()) else { return true };
         let Some(key) = self.key_of(var) else { return false };
-        if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) {
+        if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) || self.scope.lines.contains(&key) {
             return false;
         }
         self.scope.types.get(&key).copied().or_else(|| self.w.value(key).and_then(Ty::held)).is_some_and(Ty::text)
@@ -1520,11 +1564,25 @@ impl Typer<'_, '_> {
         targets(target, item, &mut |name, elem| match elem {
             Elem::Num(ty) => self.store(name, Some(ty)),
             Elem::Any => self.keep(name),
+            Elem::Line => self.bind_line(name),
         })
     }
 
+    fn bind_line(&mut self, name: &Name) -> Res<()> {
+        let key = self.key(name).ok_or(Reject)?;
+        if self.scope.types.contains_key(&key) || self.scope.kept.contains(&key) || self.scope.seqs.contains_key(&key) {
+            return Err(Reject);
+        }
+        self.changed |= self.scope.lines.insert(key);
+        Ok(())
+    }
+
+    fn is_line(&self, name: &Name) -> bool {
+        self.key(name).is_some_and(|key| self.scope.lines.contains(&key))
+    }
+
     fn seed(&mut self, key: Key) -> Res<()> {
-        if self.scope.kept.contains(&key) || self.scope.seqs.contains_key(&key) {
+        if self.scope.kept.contains(&key) || self.scope.seqs.contains_key(&key) || self.scope.lines.contains(&key) {
             return Err(Reject);
         }
         if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
@@ -1547,13 +1605,16 @@ impl Typer<'_, '_> {
     fn load(&mut self, name: &Name) -> Res<Option<Ty>> {
         let var = match binding(&self.levels, name.var.get())? {
             Binding::Item(Elem::Num(ty)) => return Ok(Some(ty)),
-            Binding::Item(Elem::Any) => return Err(Reject),
+            Binding::Item(Elem::Any | Elem::Line) => return Err(Reject),
             Binding::Outer(var) => var,
         };
         let Some(key) = self.key_of(var) else {
             let Var::Global(slot) = var else { return Err(Reject) };
             return self.w.constant(slot).and_then(Ty::held).map(Some).ok_or(Reject);
         };
+        if self.scope.lines.contains(&key) {
+            return Err(Reject);
+        }
         self.seed(key)?;
         let ty = self.scope.types.get(&key).copied();
         if ty.is_none() && self.strict { Err(Reject) } else { Ok(ty) }
@@ -1624,6 +1685,21 @@ impl Typer<'_, '_> {
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<Option<Ty>> {
         if let [Arg::Pos(Expr::Comp(comp))] = args {
             return self.reduction(f, comp);
+        }
+        if let Expr::Attr(text, attr) = f
+            && matches!(&*attr.id, "startswith" | "endswith")
+            && let Expr::Name(name) = &**text
+            && self.is_line(name)
+        {
+            let [Arg::Pos(Expr::Const(Value::Str(_)))] = args else { return Err(Reject) };
+            return Ok(Some(Ty::Bool));
+        }
+        if let [Arg::Pos(Expr::Name(n))] = args
+            && self.w.is_len(f)
+            && self.is_line(n)
+        {
+            self.guard(f)?;
+            return Ok(Some(Ty::Int));
         }
         if let [Arg::Pos(Expr::Name(n))] = args
             && self.w.is_len(f)
@@ -1858,6 +1934,36 @@ fn binds(s: &Stmt) -> bool {
         StmtKind::Del(targets) => targets.iter().any(|t| target_binds(t) || binds_expr(t)),
         _ => true,
     }
+}
+
+fn mentions_line(scope: &Scope, stmt: &Stmt) -> bool {
+    let hit = |expr: &Expr| mentions_line_expr(scope, expr);
+    match &stmt.kind {
+        StmtKind::Assign(targets, value) => targets.iter().any(hit) || hit(value),
+        StmtKind::AnnAssign(target, Some(value), _) | StmtKind::AugAssign(target, _, value) => {
+            hit(target) || hit(value)
+        }
+        StmtKind::Return(Some(value)) | StmtKind::Expr(value) => hit(value),
+        StmtKind::Assert(cond, msg, _) => hit(cond) || msg.as_ref().is_some_and(hit),
+        StmtKind::Del(targets) => targets.iter().any(hit),
+        StmtKind::Raise(exc, cause) => exc.as_ref().is_some_and(hit) || cause.as_ref().is_some_and(hit),
+        _ => false,
+    }
+}
+
+fn mentions_line_expr(scope: &Scope, expr: &Expr) -> bool {
+    let mut found = false;
+    visit(expr, &mut |expr| {
+        if let Expr::Name(name) = expr {
+            let key = match name.var.get() {
+                Var::Local(slot) => Some((false, slot)),
+                Var::Global(slot) if scope.module_level => Some((true, slot)),
+                _ => None,
+            };
+            found |= key.is_some_and(|key| scope.lines.contains(&key));
+        }
+    });
+    found
 }
 
 pub fn binds_expr(e: &Expr) -> bool {
