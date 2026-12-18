@@ -239,6 +239,77 @@ for row in range(40):
 print(cell, size, count)
 
 
+def unpacked(n):
+    rows = [(i, str(i), None) for i in range(20)]
+    pair, words, total = (1, 2.5), ["a", "bc"], 0
+    for i in range(n):
+        a, b = pair
+        first, second = words
+        a, pair = b, pair
+        pair = (i, i * 0.5)
+        words, c = (words, i)
+        total += b
+    print(a, b, first, second, pair, words, c, total)
+    for i in range(n):
+        pair = (i, i) if i < n - 5 else (i, "odd")
+        a, b = pair
+        total += i
+    print(a, b, total)
+    pair = [1, 2]
+    try:
+        for i in range(n):
+            if i == n - 5:
+                pair = (1, 2, 3)
+            total += 1
+            a, b = pair
+    except ValueError as error:
+        print(error, total, a, b)
+    a, b, c = 1, "two", 3.5
+    for i in range(n):
+        a, b, c = b, c, a
+        if i % 2:
+            a, b = b, a
+    print(a, b, c)
+
+
+def comparisons(n):
+    kinds = ["add", "sub", "mul", "é", ""]
+    kind, other, node, total = "add", "sub", None, 0
+    here = there = Node(1)
+    same = False
+    for i in range(n):
+        if kind == "add":
+            total += 1
+        elif kind != other:
+            total += 2
+        if kind < other or "mul" <= kind:
+            total += 10
+        same = kind == other
+        if node is None:
+            total += 100
+        if here is there and node is not here:
+            total += 1000
+        kind, other = other, kind
+        if i % 50 == 0:
+            kind = kinds[i // 50 % 5]
+            node = here if i % 100 else None
+        if i == n - 20:
+            there = Node(1)
+        if i == n - 10:
+            kind = "x"
+        if i == n - 1:
+            other = None
+    print(total, same, kind, other)
+    try:
+        for i in range(n):
+            if i == n - 5:
+                kind = 5
+            total += kind < "zz" if i % 2 else 0
+            kind, total = kind, total + 1
+    except TypeError as error:
+        print(error, total, i)
+
+
 def characters(text):
     """What a loop takes for a character before it finds that the interpreter assigns it."""
     counts, c = {}, "_"
@@ -250,3 +321,8 @@ def characters(text):
 
 for text in ("abé " * 400, "ab c" * 400, "é"):
     characters(text)
+
+
+for _ in range(2):
+    unpacked(1500)
+    comparisons(1500)

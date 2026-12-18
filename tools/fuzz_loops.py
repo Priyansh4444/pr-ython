@@ -21,6 +21,27 @@ ATTRS = ["o.a", "o.b", "u.a", "u.b", "o.at.a", "o.at.b", "o.twice"]
 ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]"]
 
 
+OBJECTS = ["o", "u", "o", "u", "o.at", "u.at"]
+
+
+def method(r):
+    """A call whose value is a number."""
+    o, n = r.choice(OBJECTS), lambda: r.choice(NUMBERS)
+    return r.choice(
+        [f"{o}.get()", f"{o}.get()", f"{o}.same({n()})", f"{o}.mix({n()}, {r.choice(OBJECTS)})", f"{o}.mix({n()}, {o}, {n()})"]
+        + [f"{o}.pick({n()})", f"{o}.nest({n()})", f"{o}.over({n()})", f"part({o})", f"part({o}, {n()})", f"part({o}.at, 2)", f"{o}.bump()"]
+    )
+
+
+def effect(r):
+    """A call for what it does to an object."""
+    o, n = r.choice(OBJECTS), r.choice(NUMBERS)
+    return r.choice(
+        [f"{o}.add({n})", f"{o}.add({n})", f"{o}.top({n})", f"{o}.both({n})", f"{o}.name(w)", f"{o}.link({r.choice(OBJECTS)})"]
+        + [f"put({o}, {n})", f"{o}.get()", f"{o}.same(w)", f"{o}.none()", f"{o}.bump()"]
+    )
+
+
 def key(r):
     return r.choice(KEYS)
 
@@ -34,10 +55,18 @@ def number(r):
         return f"len({r.choice([*DICTS, 's', 'l', 'm', 'q'])})"
     if r.random() < 0.15:
         return r.choice(ATTRS)
+    if r.random() < 0.15:
+        return method(r)
     return r.choice(NUMBERS)
 
 
 def attribute(r):
+    if r.random() < 0.3:
+        return [effect(r)]
+    if r.random() < 0.05:
+        return [r.choice(["if i == 333: o.get = lambda: 7", "if i == 333: P.same = P.over", "if i == 333: o = Q(x, i)", "if i == 333: u = Q(2, 3)"])]
+    if r.random() < 0.1:
+        return [r.choice(["x = sum(p.a for p in pts)", "y = max(p.mix(i, o) for p in pts)", "l.append([p.tag for p in pts])", "v = [p.get() for p in pts if p.b]"])]
     t = r.randrange(12)
     target = r.choice(ATTRS[:-1]) if r.random() < 0.95 else "o.twice"
     if t < 5:
@@ -81,6 +110,10 @@ def condition(r):
         return r.choice([*DICTS, "s", "l", "not q", "not s", "not l"])
     if t == 4:
         return f"{condition(r)} {r.choice(['and', 'or'])} {condition(r)}"
+    if r.random() < 0.3:
+        whole = ["w", "w", "c", "b", "name", "o.tag", "u.tag", "'cat'", "'a'", "''"]
+        same = ["t is None", "t is not None", "o is u", "o.at is not o", "v is None", "a is None", "p is None"]
+        return r.choice([f"{r.choice(whole)} {r.choice(['==', '!=', '==', '<', '>='])} {r.choice(whole)}", r.choice(same)])
     return f"{number(r)} {r.choice(['<', '>', '==', '!=', '<='])} {number(r)}"
 
 
@@ -150,7 +183,7 @@ x=1; y=2.5; i=0; j=0; w='a'; c='b'; v=0; name='total'; text='hello world'
 words='the cat sat on the mat and a cat ran to the hat of a man'.split()*6
 d={}; e={1: 2, 2: 3}; dd=defaultdict(int); df=defaultdict(float); cnt=Counter(); od=OrderedDict()
 g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]
-t=None; n=0; a=1; b='z'; p=(3, 'three')""".split("\n")
+pts=[P(k, k%3) for k in range(60)]; t=None; n=0; a=1; b='z'; p=(3, 'three')""".split("\n")
 SHOW = """\
 class P:
     def __init__(self, a, b): self.a, self.b, self.at, self.tag = a, b, self, 'p'
@@ -159,6 +192,34 @@ class P:
     def twice(self): return self.a * 2
     @twice.setter
     def twice(self, value): self.a = value
+    def get(self): return self.a
+    def same(self, value): return value
+    def mix(self, value, other, by=2):
+        d = self.a - other.b
+        return d * by + value
+    def pick(self, value):
+        if value > self.a: return self.b
+        elif value == 3: return value
+        return self.a
+    def nest(self, value): return self.same(value) + self.at.get()
+    def over(self, value): return 100 // (value - 3)
+    def add(self, value): self.a += value
+    def top(self, value):
+        if value > self.b: self.b = value
+    def both(self, value):
+        self.a += value
+        self.b -= 1
+    def name(self, tag): self.tag = tag
+    def link(self, other): self.at = other
+    def none(self): pass
+    def bump(self):
+        self.b += 1
+        return self.b
+class Q(P):
+    def get(self): return -self.b
+    def add(self, value): self.b += value
+def part(p, k=3): return p.a * k + p.b
+def put(p, value): p.b = value
 def twice(x): return x * 2
 def odd(x): return x if x % 5 else None
 def show(*things):

@@ -3,13 +3,13 @@
 //! that the interpreter holds.
 
 use super::super::builtins::missing_key;
-use super::super::interp::{Ex, Frame, Interp, Items};
+use super::super::interp::{Ex, Frame, Interp, Items, plain_compare};
 use super::super::value::hash::Query;
 use super::super::value::{
     Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TupleKey, TypeKind, Value,
 };
 use super::analyze::{FIELDS, Ty};
-use super::{Ctx, KEPT, changed, kept, parts, read, to_bits, untag, value, word, write};
+use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, read, to_bits, untag, value, word, write};
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -439,6 +439,61 @@ pub extern "C" fn h_store(ctx: *mut Ctx, tag: i64, value: i64, to: i64) -> i64 {
     let frame = unsafe { &mut *ctx.frame };
     write(interp, frame, (to & 1 != 0, u32::try_from(to >> 1).unwrap_or(u32::MAX)), value);
     0
+}
+
+/// Takes a tuple or list apart. The first fields say what each part is for: a tag and a word as of
+/// [`SLOT`] for the interpreter's, or a type whose word it becomes.
+pub extern "C" fn h_unpack(ctx: *mut Ctx, tag: i64, value: i64, count: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let done = match make_parts(ctx, interp, tag, value) {
+        Some(Parts::Made(items)) => spread(ctx, interp, &items, count),
+        Some(Parts::Held(Value::Tuple(items))) => spread(ctx, interp, &items, count),
+        Some(Parts::Held(Value::List(items))) => {
+            items.try_borrow().ok().and_then(|items| spread(ctx, interp, &items, count))
+        }
+        _ => None,
+    };
+    if done.is_some() { 0 } else { give_up(ctx) }
+}
+
+enum Parts {
+    Made(Items),
+    Held(Value),
+}
+
+fn make_parts(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Parts> {
+    if tag == TUPLE { tuple(ctx, interp, word).map(Parts::Made) } else { make(ctx, interp, tag, word).map(Parts::Held) }
+}
+
+/// Gives each of `items` to what is there for it, if all fit.
+fn spread(ctx: &mut Ctx, interp: &mut Interp, items: &[Value], count: i64) -> Option<()> {
+    let count = usize::try_from(count).ok().filter(|count| *count == items.len())?;
+    let fields = ctx.fields.get_mut(..count)?;
+    let fit = |([kind, _], item): (&[i64; 2], &Value)| *kind == SLOT || untag(*kind).is_some_and(|ty| fits(item, ty));
+    if !fields.iter().zip(items).all(fit) {
+        return None;
+    }
+    // SAFETY: loop regions always carry their frame.
+    let frame = unsafe { &mut *ctx.frame };
+    for ([kind, word], item) in fields.iter_mut().zip(items) {
+        if *kind == SLOT {
+            write(interp, frame, (*word & 1 != 0, u32::try_from(*word >> 1).unwrap_or(u32::MAX)), item.clone());
+        } else {
+            *word = to_bits(item).0;
+        }
+    }
+    Some(())
+}
+
+/// A comparison of what is no number, if it runs no code of the program's.
+pub extern "C" fn h_same(ctx: *mut Ctx, op: i64, one: i64, a: i64, other: i64, b: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let op = usize::try_from(op).ok().and_then(|op| CMPS.get(op)).copied();
+    let found = fetch(ctx, interp, one, a).zip(fetch(ctx, interp, other, b));
+    let same = op.zip(found).and_then(|(op, (a, b))| plain_compare(op, &a, &b));
+    same.map_or_else(|| give_up(ctx), i64::from)
 }
 
 /// Nothing is left of an error that the interpreter deals with after all.

@@ -5574,7 +5574,7 @@ fn ordered<T: PartialOrd + ?Sized>(op: CmpOp, a: &T, b: &T) -> Option<bool> {
 }
 
 /// `a op b` for common operands whose comparison runs no code.
-fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+pub fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
     match (a, b) {
         (Value::Int(a), Value::Int(b)) => ordered(op, a, b),
         (Value::Float(a), Value::Float(b)) => ordered(op, a, b),

@@ -2,9 +2,9 @@
 
 use super::super::super::ast::{BinOp, Expr};
 use super::super::super::attrs::AttrName;
-use super::super::analyze::{Elem, FIELDS, Reject, Res, Ty};
+use super::super::analyze::{Elem, FIELDS, ITEM, Reject, Res, Ty};
 use super::super::{KEPT, expose, field, tag};
-use super::stores::{ITEM, Thing};
+use super::stores::Thing;
 use super::{Emitter, V, addr};
 use cranelift_codegen::ir::Value as Cv;
 
@@ -14,7 +14,7 @@ impl Emitter<'_, '_, '_> {
         self.scope.attrs.get(&addr(e)).copied()
     }
 
-    fn attr(&mut self, attr: &AttrName) -> Res<Cv> {
+    pub(super) fn attr(&mut self, attr: &AttrName) -> Res<Cv> {
         Ok(self.int(i64::try_from(expose(attr)).map_err(|_| Reject)?))
     }
 

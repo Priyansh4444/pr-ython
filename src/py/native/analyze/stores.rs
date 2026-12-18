@@ -209,7 +209,7 @@ impl Typer<'_, '_> {
         }
     }
 
-    fn part(&mut self, e: &Expr) -> Res<()> {
+    pub(super) fn part(&mut self, e: &Expr) -> Res<()> {
         match e {
             Expr::Const(_) => Ok(()),
             Expr::Name(name) => self.name_part(name),

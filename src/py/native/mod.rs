@@ -83,7 +83,8 @@ pub const OPS: [BinOp; 13] = [
     BinOp::BitXor,
     BinOp::MatMul,
 ];
-pub const CMPS: [CmpOp; 6] = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+pub const CMPS: [CmpOp; 8] =
+    [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge, CmpOp::Is, CmpOp::IsNot];
 
 type Binop = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Compare = extern "C" fn(*mut Ctx, i64, i64, i64, i64, i64) -> i64;
@@ -143,6 +144,10 @@ pub struct Ctx {
     attr: Help4,
     assign: Help3,
     store: Help3,
+    method: Help4,
+    address: Help2,
+    unpack: Help3,
+    same: Help5,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -198,7 +203,11 @@ pub mod field {
     pub const ATTR: i32 = 224;
     pub const ASSIGN: i32 = 232;
     pub const STORE: i32 = 240;
-    pub const FIELDS: i32 = 248;
+    pub const METHOD: i32 = 248;
+    pub const ADDRESS: i32 = 256;
+    pub const UNPACK: i32 = 264;
+    pub const SAME: i32 = 272;
+    pub const FIELDS: i32 = 280;
 }
 
 const _: () = {
@@ -214,7 +223,8 @@ const _: () = {
     assert!(offset_of!(Ctx, change) == 184 && offset_of!(Ctx, append) == 192 && offset_of!(Ctx, gather) == 200);
     assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
-    assert!(offset_of!(Ctx, fields) == 248);
+    assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
+    assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, fields) == 280);
 };
 
 /// The result of a comprehension as it grows.
@@ -291,6 +301,10 @@ impl Ctx {
             attr: objects::h_attr,
             assign: objects::h_assign,
             store: stores::h_store,
+            method: objects::h_method,
+            address: objects::h_address,
+            unpack: stores::h_unpack,
+            same: stores::h_same,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -689,9 +703,10 @@ impl Jit {
         (body, frame): (Body, &Frame),
         module_level: bool,
         shape: Shape,
+        sample: Option<Value>,
     ) -> Res<Rc<Region>> {
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &frame.slots };
+        let world = World { interp, consts: &consts, slots: &frame.slots, sample };
         let mut session = Session::default();
         let reduce = if let Body::Comp(_, which) = body { which } else { None };
         let mut scope = Scope { module_level, is_loop: true, shape, ..Scope::default() };
@@ -727,7 +742,7 @@ impl Jit {
             return Err(Reject);
         }
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &[] };
+        let world = World { interp, consts: &consts, slots: &[], sample: None };
         let mut session = Session::default();
         session.plan(&func.def, sig, &self.known);
         session.solve(&world, None, &self.known)?;
@@ -782,6 +797,16 @@ fn remaining(iter: &Iter) -> usize {
         Iter::Zip(iters, _) => iters.iter().map(inner).min().unwrap_or(0),
         _ => 0,
     }
+}
+
+/// The next item of an iterator over a list or tuple, if that is an object.
+fn upcoming(iter: &Iter) -> Option<Value> {
+    let item = match iter {
+        Iter::List(items, at) => items.try_borrow().ok()?.get(*at).cloned(),
+        Iter::Tuple(items, at) => items.get(*at).cloned(),
+        _ => None,
+    };
+    item.filter(|item| matches!(item, Value::Instance(_)))
 }
 
 /// Appends the words that say where `iter` stands, and what it goes over, both in the order of
@@ -906,7 +931,8 @@ pub fn comprehension(
         None => {
             let compiled = shape.as_ref().and_then(|_| Shape::of(source, target, attempts == 0)).and_then(|shape| {
                 let mut jit = interp.native.take()?;
-                let compiled = jit.compile_region(interp, (Body::Comp(comp, reduce), &frame), true, shape).ok();
+                let compiled =
+                    jit.compile_region(interp, (Body::Comp(comp, reduce), &frame), true, shape, upcoming(source)).ok();
                 interp.native = Some(jit);
                 compiled
             });
@@ -1037,7 +1063,7 @@ pub fn run_loop(
         None => {
             let shape = shape(attempts == 0)?;
             let mut jit = interp.native.take()?;
-            let compiled = jit.compile_region(interp, (Body::Loop(stmt), frame), module_level, shape).ok();
+            let compiled = jit.compile_region(interp, (Body::Loop(stmt), frame), module_level, shape, None).ok();
             let entry = jit.loops.entry(key).or_default();
             entry.1 = entry.1.saturating_add(1);
             entry.0.extend(compiled.clone());
@@ -1281,6 +1307,10 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
     // SAFETY: called only from native code with its live context.
     let (ctx, _) = unsafe { parts(ctx) };
     let error = match code {
+        9 => {
+            stores::forget(ctx);
+            return stores::give_up(ctx);
+        }
         0 => Ex::Unsupported("native read of an unbound variable".into()),
         1 => Ex::Unsupported("recursion depth beyond the native limit".into()),
         2 => Interp::exc(ExcKind::ValueError, "range() arg 3 must not be zero"),

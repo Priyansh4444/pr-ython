@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+pub mod methods;
 mod objects;
 pub mod stores;
 
@@ -318,6 +319,8 @@ pub enum Body<'a> {
 
 /// The most parts of a tuple that a comprehension makes natively.
 pub const FIELDS: usize = 8;
+/// Where in them the parts of a tuple to store go. Those of a key come first.
+pub const ITEM: usize = FIELDS / 2;
 
 /// Elements checked at each end of a list when its element type is first inferred.
 const SAMPLE: usize = 32;
@@ -477,6 +480,8 @@ pub struct World<'a> {
     /// Globals bound exactly once, by a top-level statement.
     pub consts: &'a [bool],
     pub slots: &'a [Value],
+    /// An item that a comprehension goes over.
+    pub sample: Option<Value>,
 }
 
 impl World<'_> {
@@ -800,6 +805,10 @@ pub struct Scope {
     pub callouts: HashSet<usize>,
     /// Those of them that assign variables of the region, which have to keep their types.
     pub rereads: HashSet<usize>,
+    /// Assignments that unpack a tuple or list natively.
+    pub unpacks: HashSet<usize>,
+    /// Comparisons of what is no number.
+    pub wholes: HashSet<usize>,
     /// What the root goes over.
     pub shape: Shape,
     /// The names of sequences that nested `for` loops go over. Each loop holds its own in a slot.
@@ -812,6 +821,8 @@ pub struct Scope {
     pub stuck: Cell<bool>,
     /// Attributes read or set natively, and what they were when the region was compiled.
     pub attrs: HashMap<usize, Elem>,
+    /// Calls whose functions are part of the region.
+    pub inlined: HashMap<usize, methods::Inlined>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
 }
@@ -905,6 +916,8 @@ struct Typer<'a, 'w> {
     strict: bool,
     changed: bool,
     levels: Levels<Elem>,
+    /// What is known of the objects in some of them.
+    samples: Vec<methods::Samples>,
     /// The variables whose types on entry became part of the region, in that order.
     seeded: Vec<Key>,
 }
@@ -919,7 +932,8 @@ impl Typer<'_, '_> {
         strict: bool,
         mut pass: impl FnMut(&mut Typer) -> Res<()>,
     ) -> Res<bool> {
-        let mut t = Typer { session, w, scope, known, strict, changed: false, levels: Vec::new(), seeded: Vec::new() };
+        let (levels, samples) = (Vec::new(), Vec::new());
+        let mut t = Typer { session, w, scope, known, strict, changed: false, levels, samples, seeded: Vec::new() };
         let mut any = false;
         loop {
             t.changed = false;
@@ -938,8 +952,15 @@ impl Typer<'_, '_> {
             Body::Comp(comp, which) => {
                 let clause = single_for(comp)?;
                 let level = (comp_items(&clause.target, item.ok_or(Reject)?)?, own_captures(comp));
-                let Some(which) = which else { return self.level(clause, level, |t| t.fields(comp)) };
-                let Some(elt) = self.level(clause, level, |t| t.expr(&comp.elt))? else { return Ok(()) };
+                self.sample(&clause.target);
+                let Some(which) = which else {
+                    let made = self.level(clause, level, |t| t.fields(comp));
+                    self.samples.pop();
+                    return made;
+                };
+                let elt = self.level(clause, level, |t| t.expr(&comp.elt));
+                self.samples.pop();
+                let Some(elt) = elt? else { return Ok(()) };
                 self.scope.reductions.insert(addr(comp), (elt, true));
                 return reduce_ty(which, elt, true).map(drop);
             }
@@ -1046,6 +1067,8 @@ impl Typer<'_, '_> {
             StmtKind::Expr(call @ Expr::Call(callee, ..)) => self.tentative(s, |t| {
                 if stores::act(call).is_some() {
                     t.act(call)
+                } else if let Some(made) = t.object_call(call, true) {
+                    made.map(drop)
                 } else if matches!(&**callee, Expr::Name(_)) {
                     // A call of a function for its effects, its result dropped.
                     t.expr(call).map(drop)
@@ -1173,8 +1196,29 @@ impl Typer<'_, '_> {
                 self.keep_key(key)?;
             }
         }
-        self.changed |= self.scope.callouts.insert(addr(s));
+        if self.scope.callouts.contains(&addr(s)) {
+            return Ok(());
+        }
+        let native = match targets {
+            [Expr::Name(name)] => self.keeps(name) && self.attempt(|t| t.thing(value)).is_ok(),
+            [Expr::Tuple(names)] => self.unpacks(names, value),
+            _ => false,
+        };
+        let way = if native { &mut self.scope.unpacks } else { &mut self.scope.callouts };
+        self.changed |= way.insert(addr(s));
         Ok(())
+    }
+
+    /// Whether native code can take `value` apart for these targets.
+    fn unpacks(&mut self, names: &[Expr], value: &Expr) -> bool {
+        if names.len() > ITEM || !names.iter().all(|name| matches!(name, Expr::Name(_))) {
+            return false;
+        }
+        match (value, self.present(value)) {
+            (Expr::Tuple(values), _) => values.len() == names.len() && self.attempt(|t| t.thing(value)).is_ok(),
+            (_, Some(Value::Tuple(_) | Value::List(_))) => self.attempt(|t| t.part(value)).is_ok(),
+            _ => false,
+        }
     }
 
     fn callout(&self, s: &Stmt) -> Res<()> {
@@ -1199,7 +1243,7 @@ impl Typer<'_, '_> {
     }
 
     /// Runs `pass`. The region depends on nothing that one which fails came across.
-    fn attempt(&mut self, pass: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
+    fn attempt<T>(&mut self, pass: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
         let result = pass(self);
         if result.is_err() {
@@ -1278,6 +1322,48 @@ impl Typer<'_, '_> {
 
     fn index(&mut self, at: &Expr) -> Res<()> {
         if self.expr(at)?.is_some_and(|t| !t.int_like()) { Err(Reject) } else { Ok(()) }
+    }
+
+    /// A comparison of numbers or characters, or with what a container holds.
+    fn compared(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Option<Ty>> {
+        if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest {
+            return self.lookup(first, *op, other);
+        }
+        let mut left = self.operand(first)?;
+        let mut known = left.is_some();
+        for (op, operand) in rest {
+            let right = self.operand(operand)?;
+            if let (Some(a), Some(b)) = (left, right)
+                && !comparable(*op, a, b)
+            {
+                return Err(Reject);
+            }
+            known &= right.is_some();
+            left = right;
+        }
+        Ok(known.then_some(Ty::Bool))
+    }
+
+    /// A comparison of strings, or of what is or is not `None` or the same object.
+    fn compare_whole(&mut self, e: &Expr, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Ty> {
+        let [(op, second)] = rest else { return Err(Reject) };
+        if !self.scope.is_loop || matches!(op, CmpOp::In | CmpOp::NotIn) {
+            return Err(Reject);
+        }
+        let now = |e: &Expr| if let Expr::Const(value) = e { Some(value.clone()) } else { self.present(e) };
+        let known = match (now(first), now(second)) {
+            (Some(Value::Str(_)), Some(Value::Str(_))) => !matches!(op, CmpOp::Is | CmpOp::IsNot),
+            (Some(Value::Instance(_)), Some(Value::Instance(_))) => matches!(op, CmpOp::Is | CmpOp::IsNot),
+            (Some(_), _) if matches!(second, Expr::Const(Value::None)) => matches!(op, CmpOp::Is | CmpOp::IsNot),
+            _ => false,
+        };
+        if !known {
+            return Err(Reject);
+        }
+        self.part(first)?;
+        self.part(second)?;
+        self.changed |= self.scope.wholes.insert(addr(e));
+        Ok(Ty::Bool)
     }
 
     /// A comparison operand, which may also be a constant character that is not ASCII.
@@ -1505,26 +1591,10 @@ impl Typer<'_, '_> {
                 self.cond(cond)?;
                 join(self.expr(then)?, self.expr(other)?)?
             }
-            Expr::Compare(first, rest)
-                if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest.as_slice() =>
-            {
-                self.lookup(first, *op, other)?
-            }
-            Expr::Compare(first, rest) => {
-                let mut left = self.operand(first)?;
-                let mut known = left.is_some();
-                for (op, operand) in rest {
-                    let right = self.operand(operand)?;
-                    if let (Some(a), Some(b)) = (left, right)
-                        && !comparable(*op, a, b)
-                    {
-                        return Err(Reject);
-                    }
-                    known &= right.is_some();
-                    left = right;
-                }
-                known.then_some(Ty::Bool)
-            }
+            Expr::Compare(first, rest) => match self.attempt(|t| t.compared(first, rest)) {
+                Ok(ty) => ty,
+                Err(Reject) => self.compare_whole(expr, first, rest).map(Some)?,
+            },
             Expr::Sub(target, at) => {
                 if self.is_table(target) {
                     return self.table_item(target, at);
@@ -1540,7 +1610,10 @@ impl Typer<'_, '_> {
             Expr::Call(..) if let Some(get) = stores::get(expr).filter(|(dict, ..)| self.is_table(dict)) => {
                 self.table_get(get)?
             }
-            Expr::Call(callee, args, _) => self.call(callee, args)?,
+            Expr::Call(callee, args, _) => match self.object_call(expr, false) {
+                Some(made) => made?,
+                None => self.call(callee, args)?,
+            },
             Expr::Attr(..) => Some(self.number(expr)?),
             _ => return Err(Reject),
         };
@@ -1642,7 +1715,10 @@ impl Typer<'_, '_> {
                 && matches!(binding(&self.levels, name.var.get())?, Binding::Item(Elem::Any))
             {
                 self.scope.emits = true;
-            } else if self.expr(field)?.is_some_and(Ty::text) {
+                continue;
+            }
+            let whole = matches!(field, Expr::Attr(..)) && self.attribute(field)? == Elem::Any;
+            if whole || self.expr(field)?.is_some_and(Ty::text) {
                 self.scope.emits = true;
             }
         }

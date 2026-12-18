@@ -5,10 +5,10 @@ use super::super::super::ast::{BinOp, CmpOp, Expr, Stmt, StmtKind};
 use super::super::super::value::Value;
 use super::super::analyze::stores::{Act, act, get};
 use super::super::analyze::{
-    Binding, Elem, FIELDS, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
+    Binding, Elem, FIELDS, ITEM, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
 };
 use super::super::stores::{FOUND, SLOT, TUPLE, change, lack};
-use super::super::{KEPT, expose, field, tag};
+use super::super::{CMPS, KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
@@ -44,9 +44,6 @@ fn unseen(e: &Expr) -> bool {
         _ => false,
     }
 }
-
-/// Where in the context's fields the parts of a tuple to store go. Those of a key come first.
-pub(super) const ITEM: usize = FIELDS / 2;
 
 impl Emitter<'_, '_, '_> {
     fn field_at(i: usize, word: usize) -> Res<i32> {
@@ -429,9 +426,11 @@ impl Emitter<'_, '_, '_> {
             found |= match e {
                 Expr::Sub(object, _) => table(object),
                 Expr::Compare(_, rest) => {
-                    rest.iter().any(|(op, other)| matches!(op, CmpOp::In | CmpOp::NotIn) && table(other))
+                    self.scope.wholes.contains(&super::addr(e))
+                        || rest.iter().any(|(op, other)| matches!(op, CmpOp::In | CmpOp::NotIn) && table(other))
                 }
                 Expr::Attr(..) => self.attribute(e).is_some(),
+                Expr::Call(..) if self.scope.inlined.contains_key(&super::addr(e)) => true,
                 _ => get(e).is_some(),
             };
         });
@@ -443,7 +442,7 @@ impl Emitter<'_, '_, '_> {
     pub(super) fn risky(&self, s: &Stmt) -> bool {
         match &s.kind {
             _ if self.scope.callouts.contains(&super::addr(s)) => false,
-            StmtKind::Expr(e) => act(e).is_some(),
+            StmtKind::Expr(e) => act(e).is_some() || self.probes(e),
             StmtKind::Return(Some(e)) | StmtKind::Assert(e, ..) => self.probes(e),
             StmtKind::Assign(targets, value) if let [Expr::Sub(..)] = targets.as_slice() => {
                 self.probes(value) || targets.iter().any(|target| self.probes(target))
@@ -451,6 +450,9 @@ impl Emitter<'_, '_, '_> {
             StmtKind::Assign(targets, _) if let [Expr::Attr(..)] = targets.as_slice() => true,
             StmtKind::Assign(targets, _) if let [Expr::Name(name)] = targets.as_slice() => {
                 self.key(name).is_some_and(|key| self.scope.kept.contains(&key) && !self.relied_on(key))
+            }
+            StmtKind::Assign(targets, _) if let [Expr::Tuple(_)] = targets.as_slice() => {
+                self.scope.unpacks.contains(&super::addr(s))
             }
             StmtKind::AugAssign(target @ Expr::Sub(..), _, value) => self.probes(target) || self.probes(value),
             StmtKind::AugAssign(Expr::Attr(..), ..) | StmtKind::Del(_) => true,
@@ -473,6 +475,53 @@ impl Emitter<'_, '_, '_> {
         self.check();
         self.commit();
         Ok(())
+    }
+
+    /// `a, b = value`: the helper stores in the interpreter's slots, and gives the numbers for
+    /// variables of the region.
+    pub(super) fn unpack(&mut self, s: &Stmt, names: &[Expr], value: &Expr) -> Res<()> {
+        let mut keys = Vec::with_capacity(names.len());
+        for name in names {
+            let Expr::Name(name) = name else { return Err(Reject) };
+            keys.push((name, self.key(name).ok_or(Reject)?));
+        }
+        if keys.iter().any(|(_, key)| self.relied_on(*key)) {
+            return self.callout_stmt(s);
+        }
+        let value = self.thing(value)?;
+        let (kind, word) = self.place(&value, ITEM)?;
+        for (i, (_, key)) in keys.iter().enumerate() {
+            let kept = || (SLOT, i64::from(key.1).saturating_mul(2).saturating_add(i64::from(key.0)));
+            let (kind, word) = self.slots.get(key).map_or_else(kept, |slot| (tag(slot.ty), 0));
+            let part = (self.int(kind), self.int(word));
+            self.set_field(i, part)?;
+        }
+        let count = self.int(i64::try_from(keys.len()).map_err(|_| Reject)?);
+        self.helper(field::UNPACK, &[kind, word, count])?;
+        self.check();
+        for (i, (name, key)) in keys.into_iter().enumerate() {
+            let Some(ty) = self.slots.get(&key).map(|slot| slot.ty) else { continue };
+            let at = Self::field_at(i, 1)?;
+            let bits = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, at);
+            let v = self.decode(bits, ty);
+            self.store(name, v)?;
+        }
+        self.commit();
+        Ok(())
+    }
+
+    /// A comparison of what is no number.
+    pub(super) fn compare_whole(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Cv> {
+        let [(op, second)] = rest else { return Err(Reject) };
+        if self.bail.is_some() && !self.clean {
+            return Err(Reject);
+        }
+        let ((one, a), (other, b)) = (self.part(first)?, self.part(second)?);
+        let op = CMPS.iter().position(|known| known == op).and_then(|op| i64::try_from(op).ok()).ok_or(Reject)?;
+        let args = [self.int(op), one, a, other, b];
+        let same = self.helper(field::SAME, &args)?;
+        self.check();
+        Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, same, 0))
     }
 
     /// Emits `native`. Where that cannot go on, the interpreter does all of it, with `callout`.

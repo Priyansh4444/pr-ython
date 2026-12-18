@@ -11,7 +11,7 @@ use super::analyze::{
     fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method, unary_ty, view_item,
     visit,
 };
-use super::{CMPS, KEPT, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
+use super::{CMPS, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -20,6 +20,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod methods;
 mod objects;
 mod stores;
 
@@ -1171,6 +1172,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             StmtKind::Expr(call @ Expr::Call(..)) if !self.scope.callouts.contains(&addr(s)) => {
                 if act(call).is_some() {
                     self.act(call)
+                } else if let Some(inlined) = self.inlined(call) {
+                    self.inline(call, &inlined).map(drop)
                 } else {
                     self.expr(call).map(drop)
                 }
@@ -1196,6 +1199,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             && let Some(key) = self.key(name).filter(|key| self.scope.kept.contains(key))
         {
             return if self.relied_on(key) { self.callout_stmt(s) } else { self.keep(key, value) };
+        }
+        if let [Expr::Tuple(names)] = targets
+            && self.scope.unpacks.contains(&addr(s))
+        {
+            return self.unpack(s, names, value);
         }
         if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
             && names.len() == values.len()
@@ -1461,6 +1469,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let size = self.size(seq, slot)?;
                 Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, size, 0))
             }
+            Expr::Compare(first, rest) if self.scope.wholes.contains(&addr(e)) => self.compare_whole(first, rest),
             Expr::Compare(first, rest) => self.compare(first, rest),
             Expr::Unary(UnaryOp::Not, a) => {
                 let c = self.cond(a)?;
@@ -1616,6 +1625,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.builder.switch_to_block(done);
                 Ok(V { v: self.builder.use_var(result), ty })
             }
+            Expr::Call(..) if let Some(inlined) = self.inlined(expr) => self.inline(expr, &inlined)?.ok_or(Reject),
             Expr::Call(callee, args, _) => self.table_get(expr).unwrap_or_else(|| self.call(callee, args)),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
@@ -2214,15 +2224,8 @@ impl Emitter<'_, '_, '_> {
 
     /// Writes part `i` of an item for the helper that collects them, as a tag and a word.
     fn field(&mut self, e: &Expr, i: usize) -> Res<()> {
-        let kept = match e {
-            Expr::Name(name) => match binding(&self.levels, name.var.get())? {
-                Binding::Item(Loaded::At(at)) => Some(at),
-                _ => None,
-            },
-            _ => None,
-        };
-        let (tag, word) = if let Some(at) = kept {
-            (self.int(KEPT), at)
+        let (tag, word) = if let Some(whole) = self.whole(e)? {
+            whole
         } else {
             let v = self.expr(e)?;
             (self.int(tag(v.ty)), self.bits(v))
