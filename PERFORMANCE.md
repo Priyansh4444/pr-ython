@@ -127,20 +127,66 @@ Loops over the characters of a string and loops that call `len` on their items
 still run in the interpreter and take about twice as long as in CPython. A range
 loop around a nested loop of three iterations got 9% slower.
 
-## Removing from dicts and sets
+## Dicts and sets
 
-A removed dict entry now leaves a hole, and the table closes its holes once they
-outnumber the entries, as in CPython. Before, every later entry moved up, so
-emptying a large dict or set took quadratic time. For 60,000 entries, in ms:
+One operation on every entry of a dict or set of 60,000, in ms:
 
-| Operation | CPython 3.15.3 | Before | After |
+| Operation | CPython 3.15.3 | pr-ython | |
 | --- | ---: | ---: | ---: |
-| `del d[i]` for every other key | 1.3 | 3,014 | 1.0 |
-| `d.pop(key)` for all, oldest first | 6.7 | 6,314 | 5.7 |
-| `s.discard(i)` for all | 2.5 | 10,872 | 2.7 |
+| `d.pop(key)`, oldest first | 1.70 | 0.92 | 1.8x |
+| `d.pop(key)`, string keys | 1.91 | 1.87 | tie |
+| `d.pop(key, None)` | 3.27 | 0.84 | 3.9x |
+| `del d[key]`, oldest first | 1.30 | 0.93 | 1.4x |
+| `del d[key]`, newest first | 1.39 | 0.79 | 1.8x |
+| `d.popitem()` | 1.61 | 0.74 | 2.2x |
+| `del d[next(iter(d))]` | 622 | 9.18 | 68x |
+| adding a key, then removing the oldest of 1,000 | 19.6 | 17.3 | 1.1x |
+| `s.discard(i)` | 1.55 | 0.32 | 4.8x |
+| `s.remove(i)` | 1.57 | 0.33 | 4.8x |
+| `s.pop()` | 0.97 | 0.36 | 2.7x |
+| `d[i] = i`, new keys | 1.10 | 0.91 | 1.2x |
+| `s.add(i)`, new members | 1.06 | 0.46 | 2.3x |
+| `total += d[i]` | 1.51 | 0.44 | 3.4x |
+| `total += d.get(i, 0)` | 1.86 | 0.44 | 4.2x |
+| `for _, v in d.items(): total += v` | 1.08 | 0.05 | 22x |
+| `if i in s` | 1.39 | 0.41 | 3.4x |
+| `d.setdefault(i % 1000, []).append(i)` | 2.26 | 0.76 | 3.0x |
 
-Fastest of seven runs on one efficiency core, except for a single run in the slow
-column.
+Fastest of 35 calls, over seven runs of
+[containers.py](benchmarks/interpreter/containers.py) on one efficiency core. The
+row for string keys is from a program that does nothing else, because in this one
+both interpreters take anywhere from 1.9 to 4.3 ms for it. They wait for memory
+there: pr-ython runs about half the instructions in the same time.
+
+These loops are compiled, and reach the table through one call for each operation.
+Code that the compiler does not take runs in the interpreter, where single
+operations such as `d[key] = value`, `object.attribute` and `a, b = pair` take up to
+a half more cycles than in CPython.
+
+A removed entry leaves a hole, and the table closes its holes once they outnumber
+the entries, as in CPython.
+
+## Memory of large structures
+
+Peak resident memory of a program that builds one structure, in MB:
+
+| Structure | CPython 3.15.3 | pr-ython |
+| --- | ---: | ---: |
+| 1,000,000 integers in a list | 49.0 | 19.4 |
+| 1,000,000 floats in a list | 49.0 | 21.4 |
+| 500,000 strings in a list | 45.1 | 27.3 |
+| 500,000 pairs in a list | 75.6 | 36.7 |
+| dict of 500,000 integers | 62.1 | 29.1 |
+| dict of 300,000 strings to integers | 45.4 | 26.4 |
+| 150,000 dicts of three entries | 48.6 | 40.9 |
+| set of 500,000 integers | 44.2 | 32.8 |
+| 300,000 objects with two attributes | 58.8 | 41.1 |
+| 1,000 lists of 1,000 zeros | 18.2 | 19.3 |
+
+Values take 16 bytes and hold numbers themselves, where a CPython list has 8 bytes
+for each item and shares or allocates what they point to. So a list that repeats a
+few objects takes twice as much here, and the last row is the one that loses. Run
+[memory.py](benchmarks/interpreter/memory.py) to repeat this.
 
 ## Standard streams
 
