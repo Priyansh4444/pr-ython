@@ -151,7 +151,7 @@ stdlib! { interp;
     },
     "random" => [
         seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
-        expovariate, Random,
+        expovariate, randbytes, Random,
     ],
     "time" => [time, time_ns, perf_counter, perf_counter_ns, monotonic, monotonic_ns, sleep, gmtime, localtime, strftime],
     "datetime" => [] {
@@ -172,7 +172,7 @@ stdlib! { interp;
         "inf" => Value::Float(f64::INFINITY),
         "nan" => Value::Float(f64::NAN),
     },
-    "statistics" => [mean, fmean, median, median_low, median_high, mode, multimode] {
+    "statistics" => [mean, fmean, median, median_low, median_high, mode, multimode, quantiles] {
         "StatisticsError" => Value::ExcType(ExcKind::StatisticsError),
     },
     "collections" => [namedtuple] {
@@ -1278,6 +1278,9 @@ fn round_exact_ratio(total: i128, mut exp: i32, denominator: u128) -> R<f64> {
 // ------------------------------------------------------------------ statistics
 
 fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    if name == "quantiles" {
+        return quantiles(interp, args, kw.clone());
+    }
     no_kw(kw, name)?;
     let [items] = exact_args(args, name)?;
     let data = interp.collect_values(items)?;
@@ -1316,6 +1319,50 @@ fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw)
         }
         _ => unsupported(format!("statistics.{name}")),
     }
+}
+
+/// `statistics.quantiles(data, *, n=4, method='exclusive')`.
+fn quantiles(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
+    let (parts, method) = (take_kw(&mut kw, "n"), take_kw(&mut kw, "method"));
+    no_kw(&kw, "quantiles")?;
+    let [items] = exact_args(args, "quantiles")?;
+    let Value::Int(parts) = parts.unwrap_or(Value::Int(4)) else { return unsupported("quantiles() in other parts") };
+    if parts < 1 {
+        return Err(Interp::exc(ExcKind::StatisticsError, "n must be at least 1"));
+    }
+    let data = interp.collect_values(items)?;
+    let data = super::builtins::sort_values(interp, data, None, false, false)?;
+    let count = i64::try_from(data.len()).map_err(|_| overflow())?;
+    if let [only] = data.as_slice() {
+        return Ok(Value::list((1..parts).map(|_| only.clone()).collect()));
+    }
+    if data.is_empty() {
+        return Err(Interp::exc(ExcKind::StatisticsError, "must have at least one data point"));
+    }
+    let inclusive = match &method {
+        None => false,
+        Some(Value::Str(method)) if &**method == "exclusive" => false,
+        Some(Value::Str(method)) if &**method == "inclusive" => true,
+        _ => return unsupported("another method of quantiles()"),
+    };
+    let last = count.saturating_sub(1);
+    let span = if inclusive { last } else { count.saturating_add(1) };
+    let mut cuts = Vec::new();
+    for i in 1..parts {
+        let place = i.checked_mul(span).ok_or_else(overflow)?;
+        let found = place.checked_div(parts).ok_or_else(overflow)?;
+        let upper = if inclusive { found.saturating_add(1) } else { found.clamp(1, last) };
+        let lower = upper.saturating_sub(1);
+        let delta = lower.saturating_add(i64::from(!inclusive)).checked_mul(parts).and_then(|at| place.checked_sub(at));
+        let delta = delta.ok_or_else(overflow)?;
+        let item = |at: i64| usize::try_from(at).ok().and_then(|at| data.get(at)).cloned().ok_or_else(overflow);
+        let rest = parts.checked_sub(delta).ok_or_else(overflow)?;
+        let first = interp.binop(BinOp::Mul, item(lower)?, Value::Int(rest))?;
+        let second = interp.binop(BinOp::Mul, item(upper)?, Value::Int(delta))?;
+        let sum = interp.binop(BinOp::Add, first, second)?;
+        cuts.push(interp.binop(BinOp::Div, sum, Value::Int(parts))?);
+    }
+    Ok(Value::list(cuts))
 }
 
 fn statistics_mean(name: &str, data: &[Value]) -> R<Value> {

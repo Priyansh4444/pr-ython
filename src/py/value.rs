@@ -334,6 +334,7 @@ exc_kinds! {
     NotImplementedError => "NotImplementedError", Some(ExcKind::RuntimeError);
     RecursionError => "RecursionError", Some(ExcKind::RuntimeError);
     StopIteration => "StopIteration", Some(ExcKind::Exception);
+    SyntaxError => "SyntaxError", Some(ExcKind::Exception);
     TypeError => "TypeError", Some(ExcKind::Exception);
     ValueError => "ValueError", Some(ExcKind::Exception);
     UnicodeError => "UnicodeError", Some(ExcKind::ValueError);

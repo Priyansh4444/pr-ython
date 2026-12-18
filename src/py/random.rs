@@ -339,6 +339,7 @@ fn call(interp: &mut Interp, source: &Source, name: &str, args: &[Value], mut kw
             no_kw(&kw, name)?;
             getrandbits(interp, source, args)
         }
+        "randbytes" => randbytes(interp, source, args, kw),
         "randint" => {
             no_kw(&kw, name)?;
             let [a, b] = args else { return unsupported("random.randint arguments") };
@@ -435,6 +436,18 @@ fn normal(mt: &mut Mt) -> f64 {
             return z;
         }
     }
+}
+
+fn randbytes(interp: &mut Interp, source: &Source, args: &[Value], mut kw: Kw) -> R<Value> {
+    let [count] =
+        <[Option<Value>; 1]>::try_from(positional(args, &mut kw, &["n"], 1, "randbytes")?).map_err(|_| overflow())?;
+    let count = index(&count.unwrap_or(Value::None))?;
+    let bits = u32::try_from(count).ok().and_then(|count| count.checked_mul(8));
+    let Some(bits) = bits else { return unsupported("that many random bytes") };
+    let drawn = source.draw(interp, |mt| mt.wide_bits(bits))?;
+    let mut bytes = drawn.magnitude().to_bytes_le();
+    bytes.resize(usize::try_from(count).map_err(|_| overflow())?, 0);
+    Ok(Value::Bytes(bytes.into()))
 }
 
 fn getrandbits(interp: &mut Interp, source: &Source, args: &[Value]) -> R<Value> {

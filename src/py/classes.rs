@@ -170,6 +170,7 @@ fn define_object(
                             | ExcKind::JSONDecodeError
                             | ExcKind::TomlDecodeError
                             | ExcKind::UnicodeDecodeError
+                            | ExcKind::SyntaxError
                             | ExcKind::SystemExit
                     )
                 {

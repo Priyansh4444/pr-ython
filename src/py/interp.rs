@@ -2019,6 +2019,7 @@ impl Interp {
     pub(super) fn normalize_exception(&mut self, value: Value) -> R<Rc<ExcObj>> {
         match value {
             Value::Exc(e) => Ok(e),
+            Value::ExcType(ExcKind::SyntaxError) => unsupported("a SyntaxError without a message"),
             Value::ExcType(kind) => Ok(Rc::new(ExcObj::new(kind, Vec::new(), true))),
             Value::Class(c) if c.exc_base.is_some() => {
                 match super::classes::instantiate(self, &c, Vec::new(), Vec::new())? {
@@ -3681,6 +3682,7 @@ impl Interp {
                         | ExcKind::TomlDecodeError
                         | ExcKind::UnicodeDecodeError
                 ) || kind.is_subclass(ExcKind::OSError) && args.len() > 1
+                    || kind == ExcKind::SyntaxError && args.len() != 1
                 {
                     return unsupported("constructing this exception type");
                 }
@@ -3688,6 +3690,12 @@ impl Interp {
                 if kind == ExcKind::SystemExit {
                     let code = obj.args.borrow().first().cloned().unwrap_or(Value::None);
                     obj.attrs.push(("code", code));
+                }
+                if kind == ExcKind::SyntaxError {
+                    let message = obj.args.borrow().first().cloned().unwrap_or(Value::None);
+                    let place = ["filename", "lineno", "offset", "text", "end_lineno", "end_offset"];
+                    obj.attrs.push(("msg", message));
+                    obj.attrs.extend(place.map(|name| (name, Value::None)));
                 }
                 Ok(Value::Exc(Rc::new(obj)))
             }
