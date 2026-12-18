@@ -1079,6 +1079,22 @@ impl Interp {
         }
     }
 
+    /// The global in a slot, or else the builtin of that name.
+    fn load_global(&self, slot: u32, name: &Name) -> R<Value> {
+        let slot = slot_index(slot);
+        match self.globals.get(slot) {
+            Some(Value::Undef) => {
+                let builtin = self.builtins.get(slot).cloned().flatten();
+                if builtin.is_none() && self.imports.in_library(self.line()) {
+                    return unsupported(format!("name '{}' in the library", name.id));
+                }
+                builtin.ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)))
+            }
+            Some(other) => Ok(other.clone()),
+            None => unsupported("invalid global slot"),
+        }
+    }
+
     pub fn load(&self, name: &Name, f: &Frame) -> R<Value> {
         let value = match name.var.get() {
             Var::Local(slot) => match f.slots.get(slot_index(slot)) {
@@ -1092,18 +1108,13 @@ impl Interp {
                 .ok_or_else(|| Ex::Unsupported("invalid free slot".into()))?
                 .borrow()
                 .clone(),
-            Var::Global(slot) => match self.globals.get(slot_index(slot)) {
-                Some(Value::Undef) => {
-                    let builtin = self.builtins.get(slot_index(slot)).cloned().flatten();
-                    if builtin.is_none() && self.imports.in_library(self.line()) {
-                        return unsupported(format!("name '{}' in the library", name.id));
-                    }
-                    return builtin
-                        .ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)));
-                }
-                Some(other) => return Ok(other.clone()),
-                None => return unsupported("invalid global slot"),
-            },
+            Var::Global(slot) => return self.load_global(slot, name),
+            Var::Class(slot, global) => {
+                return match f.slots.get(usize::from(slot)) {
+                    None | Some(Value::Undef) => self.load_global(u32::from(global), name),
+                    Some(value) => Ok(value.clone()),
+                };
+            }
             Var::Unresolved => return unsupported("unresolved name"),
         };
         if matches!(value, Value::Undef) {
@@ -1133,6 +1144,7 @@ impl Interp {
 
     pub fn store(&mut self, name: &Name, value: Value, f: &mut Frame) {
         match name.var.get() {
+            Var::Class(slot, _) => put_slot(f, usize::from(slot), value),
             Var::Local(slot) => put_slot(f, slot_index(slot), value),
             Var::Free(index) => {
                 if let Some(cell) = f.closure.get(slot_index(index)) {
@@ -1390,7 +1402,7 @@ impl Interp {
                 };
             }
             Var::Free(index) => f.closure.get(slot_index(index))?,
-            Var::Unresolved => return None,
+            Var::Class(..) | Var::Unresolved => return None,
         };
         let value = cell.borrow();
         if matches!(&*value, Value::Undef) { None } else { look(&value) }
@@ -2557,7 +2569,7 @@ impl Interp {
         let slot = match name.var.get() {
             Var::Local(slot) => f.slots.get_mut(slot_index(slot)),
             Var::Global(slot) => self.globals.get_mut(slot_index(slot)),
-            Var::Free(_) | Var::Unresolved => None,
+            Var::Free(_) | Var::Class(..) | Var::Unresolved => None,
         };
         let extended = match slot {
             Some(Value::Cell(cell)) => extend(&mut cell.borrow_mut()),

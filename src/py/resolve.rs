@@ -656,8 +656,15 @@ impl<'a> Resolver<'a> {
 
     fn load_name(&mut self, name: &Name) -> Result<(), String> {
         self.resolve_name(name)?;
-        if matches!(name.var.get(), Var::Global(_)) {
-            self.loads.push(name.id.clone());
+        match name.var.get() {
+            Var::Global(_) => self.loads.push(name.id.clone()),
+            Var::Local(slot) if self.scopes.last().is_some_and(|scope| scope.kind == ScopeKind::Class) => {
+                let Var::Global(global) = self.global(&name.id)? else { return Ok(()) };
+                let packed = (u16::try_from(slot), u16::try_from(global));
+                let (Ok(slot), Ok(global)) = packed else { return Err("too many names for a class body".into()) };
+                name.var.set(Var::Class(slot, global));
+            }
+            _ => {}
         }
         Ok(())
     }

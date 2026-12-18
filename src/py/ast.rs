@@ -14,6 +14,8 @@ pub enum Var {
     /// A captured cell from the function's closure.
     Free(u32),
     Global(u32),
+    /// What a class body reads: its frame's slot, or the global while nothing is in there.
+    Class(u16, u16),
 }
 
 #[derive(Debug)]

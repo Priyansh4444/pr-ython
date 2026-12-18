@@ -237,3 +237,16 @@ for row in range(40):
         size = len(str(cell))
         count += size
 print(cell, size, count)
+
+
+def characters(text):
+    """What a loop takes for a character before it finds that the interpreter assigns it."""
+    counts, c = {}, "_"
+    for i in range(len(text)):
+        c = text[i]
+        counts[c] = counts.get(c, 0) + 1
+    print(sorted(counts.items()), c)
+
+
+for text in ("abé " * 400, "ab c" * 400, "é"):
+    characters(text)

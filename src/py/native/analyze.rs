@@ -740,7 +740,7 @@ pub fn binding<T: Copy>(levels: &Levels<T>, mut var: Var) -> Res<Binding<T>> {
             }
             Var::Free(i) => *captures.get(index(i)).ok_or(Reject)?,
             Var::Global(_) => var,
-            Var::Unresolved => return Err(Reject),
+            Var::Class(..) | Var::Unresolved => return Err(Reject),
         };
     }
     Ok(Binding::Outer(var))
@@ -1009,7 +1009,7 @@ impl Typer<'_, '_> {
             }),
             StmtKind::AnnAssign(target @ Expr::Name(name), Some(value), _) => {
                 if self.scope.callouts.contains(&addr(s)) {
-                    return Ok(());
+                    return self.rebind(s, std::slice::from_ref(target), value);
                 }
                 let typed = self.attempt(|t| {
                     let ty = t.expr(value)?;
@@ -1103,8 +1103,9 @@ impl Typer<'_, '_> {
             self.changed |= self.scope.callouts.insert(addr(s));
             return Ok(());
         }
+        // Its targets may have turned out to be variables of the region since.
         if self.scope.callouts.contains(&addr(s)) {
-            return Ok(());
+            return self.rebind(s, targets, value);
         }
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
             return self.tentative(s, |t| {
@@ -1154,7 +1155,9 @@ impl Typer<'_, '_> {
             return Err(Reject);
         }
         let mut names = Vec::new();
-        targets.iter().for_each(|target| target_names(target, &mut |name| names.push(name)));
+        for target in targets {
+            target_names(target, &mut |name| names.push(name));
+        }
         for name in names {
             let key = self.key(name).ok_or(Reject)?;
             if self.scope.seqs.contains_key(&key) || self.scope.kept.contains(&key) {
