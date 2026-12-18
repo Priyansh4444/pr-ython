@@ -557,8 +557,19 @@ struct Stream {
     data: Vec<u8>,
     /// How much of `data` has reached the `BufferedWriter`.
     buffered: usize,
-    /// Whether a line end flushes everything.
-    by_line: bool,
+    /// What makes the stream write out what it holds.
+    flush: Flush,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    /// A full chunk.
+    Chunk,
+    /// A line end, or a full chunk.
+    Line,
+    /// Every write: `PYTHONUNBUFFERED`, a write-through `TextIOWrapper` over an unbuffered
+    /// `FileIO`, so the two streams interleave in program order.
+    Write,
 }
 
 /// `TextIOWrapper._CHUNK_SIZE`
@@ -568,8 +579,8 @@ const WRITE_BUFFER: usize = 128 << 10;
 const LOG_LIMIT: usize = 64 << 20;
 
 impl Stream {
-    const fn new(by_line: bool) -> Self {
-        Self { data: Vec::new(), buffered: 0, by_line }
+    const fn new(flush: Flush) -> Self {
+        Self { data: Vec::new(), buffered: 0, flush }
     }
 
     /// The size of the `BufferedWriter`, which a file system with large blocks raises.
@@ -585,13 +596,21 @@ impl Stream {
 
 impl Output {
     pub fn new() -> Self {
+        // `PYTHONUNBUFFERED`, as `-u` makes `CPython` read it.
+        let unbuffered = std::env::var_os("PYTHONUNBUFFERED").is_some_and(|value| !value.is_empty());
         Self {
             strict: false,
             overflowed: false,
             log: Some(Vec::new()),
             log_size: 0,
-            stdout: Stream::new(unsafe { libc::isatty(1) } == 1),
-            stderr: Stream::new(true),
+            stdout: Stream::new(if unbuffered {
+                Flush::Write
+            } else if unsafe { libc::isatty(1) } == 1 {
+                Flush::Line
+            } else {
+                Flush::Chunk
+            }),
+            stderr: Stream::new(if unbuffered { Flush::Write } else { Flush::Line }),
             failed_stdout: None,
             failed_stderr: false,
             unreported: None,
@@ -610,12 +629,17 @@ impl Output {
 
     /// `sys.stdout.write(text)`, or `sys.stderr`'s.
     pub fn text(&mut self, fd: u8, text: &[u8]) {
+        if self.stream(fd).flush == Flush::Write {
+            self.stream(fd).data.extend_from_slice(text);
+            self.flush(fd);
+            return;
+        }
         if text.len() >= TEXT_CHUNK {
             self.pass_chunk(fd);
         }
         let stream = self.stream(fd);
         stream.data.extend_from_slice(text);
-        if stream.by_line && memchr::memchr2(b'\n', b'\r', text).is_some() {
+        if stream.flush == Flush::Line && memchr::memchr2(b'\n', b'\r', text).is_some() {
             self.flush(fd);
         } else if stream.data.len().saturating_sub(stream.buffered) >= TEXT_CHUNK {
             self.pass_chunk(fd);
