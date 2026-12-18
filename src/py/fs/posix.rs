@@ -6,7 +6,7 @@ use crate::py::builtins::{Kw, arity, expect_int, take_kw};
 use crate::py::interp::{Ex, Interp, Iter, R, unsupported};
 use crate::py::objects::Obj;
 use crate::py::shared::{Shared, Text};
-use crate::py::value::{ExcKind, Key, KeySet, Value, str_repr};
+use crate::py::value::{ExcKind, Value, str_repr};
 use num_traits::AsPrimitive;
 use std::cell::OnceCell;
 use std::ffi::CString;
@@ -276,6 +276,13 @@ fn scandir(args: &[Value], mut kw: Kw) -> R<Value> {
     Ok(Interp::make_iter(Iter::Scan(Box::new(Scan { directory, entries }))))
 }
 
+/// Only Linux has these, apart from the count.
+#[cfg(not(target_os = "linux"))]
+fn affinity(_: &mut Interp, name: &str, _: &[Value], _: Kw) -> R<Value> {
+    unsupported(format!("os.{name}() on this system"))
+}
+
+#[cfg(target_os = "linux")]
 fn affinity(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R<Value> {
     reject_kw(kw, name)?;
     let count = match name {
@@ -310,9 +317,9 @@ fn affinity(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R<Value>
     if name == "process_cpu_count" {
         return Ok(Value::Int(i64::try_from(cpus.count()).unwrap_or_default()));
     }
-    let mut found = KeySet::default();
+    let mut found = crate::py::value::KeySet::default();
     for cpu in cpus {
-        found.insert(Key(Value::Int(i64::try_from(cpu).unwrap_or_default())));
+        found.insert(crate::py::value::Key(Value::Int(i64::try_from(cpu).unwrap_or_default())));
     }
     Ok(Value::Set(Rc::new(std::cell::RefCell::new(found))))
 }

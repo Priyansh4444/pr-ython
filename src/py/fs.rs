@@ -2200,8 +2200,9 @@ fn disk_usage(path: &str) -> R<Value> {
     if status != 0 {
         return Err(Interp::os_error(&std::io::Error::last_os_error(), path));
     }
-    let size = |blocks: u64| {
-        let bytes = i64::try_from(blocks).ok().zip(i64::try_from(stat.f_frsize).ok());
+    // The counts have fewer bits on macOS.
+    let size = |blocks| {
+        let bytes = i64::try_from(u128::from(blocks)).ok().zip(i64::try_from(stat.f_frsize).ok());
         bytes.and_then(|(blocks, unit)| blocks.checked_mul(unit)).map(Value::Int)
     };
     let sizes = [Some(stat.f_blocks), stat.f_blocks.checked_sub(stat.f_bfree), Some(stat.f_bavail)];
