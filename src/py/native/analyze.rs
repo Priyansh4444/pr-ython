@@ -1570,7 +1570,11 @@ impl Typer<'_, '_> {
 
     fn bind_line(&mut self, name: &Name) -> Res<()> {
         let key = self.key(name).ok_or(Reject)?;
-        if self.scope.types.contains_key(&key) || self.scope.kept.contains(&key) || self.scope.seqs.contains_key(&key) {
+        if self.scope.types.contains_key(&key)
+            || self.scope.kept.contains(&key)
+            || self.scope.seqs.contains_key(&key)
+            || matches!(self.w.value(key), Some(Value::Cell(_)))
+        {
             return Err(Reject);
         }
         self.changed |= self.scope.lines.insert(key);

@@ -92,3 +92,34 @@ out = []
 for line in "x\ny".splitlines():
     out.append(line)
 print(out, line)
+
+
+# A line captured by a closure stays in its cell.
+def captured_after(text):
+    for line in text.splitlines():
+        if len(line) == 1:
+            pass
+    return lambda: line
+
+
+def captured_before(text):
+    seen = []
+    get = lambda: line
+    for line in text.splitlines():
+        if len(line) == 4:
+            seen.append(get())
+    return seen, get()
+
+
+print(captured_after("a\nb\nc\n" * 4000)())
+print(captured_before(("a\n" * 4000) + "stop\nb\n"))
+
+
+# A callout inside a module-level loop must see the current global line.
+def peek_global():
+    return line
+
+
+for line in (("a\n" * 12000) + "stop\nb\n").splitlines():
+    if len(line) == 4:
+        print(peek_global())

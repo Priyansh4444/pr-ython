@@ -1510,6 +1510,13 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn callout(&mut self, at: usize, kind_of: i64) -> Res<Cv> {
         let Mode::Loop { vars, .. } = self.mode else { return Err(Reject) };
+        if let Some(span) = self.spans
+            && span.key.0
+        {
+            self.publish_line()?;
+            let zero = self.int(0);
+            self.builder.def_var(span.bound, zero);
+        }
         self.spill();
         let node = i64::try_from(at).map_err(|_| Reject)?;
         let rereads = kind_of == 0 && self.scope.rereads.contains(&at);

@@ -500,7 +500,11 @@ fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
     let slot = index(key.1);
     let target = if key.0 { interp.globals.get_mut(slot) } else { frame.slots.get_mut(slot) };
     if let Some(target) = target {
-        *target = value;
+        if let Value::Cell(cell) = target {
+            *cell.borrow_mut() = value;
+        } else {
+            *target = value;
+        }
     }
 }
 
