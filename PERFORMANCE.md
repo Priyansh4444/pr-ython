@@ -736,6 +736,36 @@ Most calls still cost 1.2 to 1.8 times as much as in CPython, and recursion 2.7
 times. The last row got slower: reading the left operand by reference is tried
 first and fails for a compound expression. With a name there it is 22% faster.
 
+A follow-up pass on plain release builds (`PR_YTHON_JIT=0`, `operations.py`,
+efficiency core 11, instructions and cycles per operation including loop
+overhead) folded `ClassObj::peek_found` so `plain_attr` checks the class once,
+combined `eval_attr_call`'s lookup for quick-named methods, matched simple
+keyword calls in one pass without building a map or iterator, guarded
+`SmallVec::reserve` in `call_frame`, fast-pathed 2/3-tuple and 2-list
+unpacking, ran short `[x.attr for x in list]` comprehensions without a frame,
+and bulk-copied slices of trivially copyable values:
+
+| Operation | CPython (c) | Before (i / c) | After (i / c) |
+|---|---:|---:|---:|
+| `[c.v for c in xs]` (4 items) | 274 | 2,935 / 555 | 968 / 173 |
+| `ys[50:150]` (list slice 100) | 400 | 3,801 / 902 | 3,293 / 796 |
+| Call with two keywords | 228 | 1,636 / 287 | 1,507 / 258 |
+| Call that uses a default | 174 | 1,270 / 228 | 1,174 / 209 |
+| Method call with a default | 134 | 1,403 / 257 | 1,315 / 236 |
+| Method call with an argument | 115 | 1,158 / 202 | 1,124 / 194 |
+| Inherited method call | 143 | 1,165 / 205 | 1,131 / 195 |
+| Property | 95 | 916 / 161 | 895 / 160 |
+| Attribute read | 85 | 362 / 63 | 354 / 65 |
+| `f(*t)` into plain parameters | 185 | 1,087 / 199 | 1,106 / 205 |
+| Method call, no args | 162 | 944 / 163 | 957 / 166 |
+| `__init__` that sets three attrs | 298 | 2,435 / 443 | 2,447 / 427 |
+| The same through `super().__init__` | 432 | 4,023 / 723 | 4,046 / 707 |
+
+The last four rows took 0.5–1.7% more instructions (`f(*t)` and no-arg method
+calls were slightly slower in cycles too, while the two `__init__` rows were
+slightly faster). On `ops.py`, `a, b = p` dropped from 508 to 492 instructions
+and `o.a` from 423 to 415.
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

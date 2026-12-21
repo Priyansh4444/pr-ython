@@ -336,8 +336,18 @@ impl ClassObj {
 
     /// `look` at what the class or one of its bases has under `name`.
     pub fn peek<T>(&self, name: &AttrName, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        self.peek_found(name, look).flatten()
+    }
+
+    /// `look` at what the class or one of its bases has under `name`, or `None` when absent.
+    #[inline]
+    pub fn peek_found<T>(&self, name: &AttrName, look: impl FnOnce(&Value) -> T) -> Option<T> {
         let (class, attribute) = self.find_cached(&name.id, &name.found)?;
-        self.peek_at(usize::try_from(class).ok()?, usize::try_from(attribute).ok()?, look)
+        let class = match usize::try_from(class).ok()?.checked_sub(1) {
+            None => self,
+            Some(base) => self.mro.get(base)?,
+        };
+        Some(look(class.dict.borrow().at(usize::try_from(attribute).ok()?)?))
     }
 
     /// `lookup` through a cache.

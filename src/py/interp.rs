@@ -1589,8 +1589,11 @@ impl Interp {
 
     /// A method of a dict or set at hand that takes an integer or a string at hand, if it does
     /// not fail. A default has to be a constant or a variable.
-    #[inline(never)]
-    fn keyed_method(&self, object: &Expr, quick: Quick, args: &[Arg], f: &Frame) -> Option<Value> {
+    #[inline]
+    fn keyed_value(&self, object: &Value, quick: Quick, args: &[Arg], f: &Frame) -> Option<Value> {
+        if matches!(object, Value::Instance(_) | Value::Class(_) | Value::Module(_) | Value::List(_)) {
+            return None;
+        }
         let [Arg::Pos(key), rest @ ..] = args else { return None };
         let default = match rest {
             [] => None,
@@ -1599,7 +1602,7 @@ impl Interp {
             }
             _ => return None,
         };
-        self.peek(object, f, |object| match (object, quick) {
+        match (object, quick) {
             (Value::Dict(dict), Quick::Get) => self.with_key(key, f, |key| {
                 let dict = dict.borrow();
                 Some(dict.map.get(key).cloned().or(default).unwrap_or(Value::None))
@@ -1623,7 +1626,7 @@ impl Interp {
                 })
             }
             _ => None,
-        })
+        }
     }
 
     /// Deletes an item of a dict at hand by a key at hand, if it is there.
@@ -2352,7 +2355,10 @@ impl Interp {
     #[inline]
     fn call_frame(func: &Function) -> Frame {
         let mut frame = Frame::new(func.closure.clone());
-        frame.slots.reserve(slot_index(func.def.scope.slots.get()));
+        let needed = slot_index(func.def.scope.slots.get());
+        if needed > frame.slots.inline_size() {
+            frame.slots.reserve(needed);
+        }
         frame
     }
 
@@ -2472,31 +2478,71 @@ impl Interp {
     fn assign_part(&mut self, target: &Expr, value: Value, f: &mut Frame) -> R<()> {
         match target {
             Expr::Tuple(items) | Expr::List(items) => self.unpack(items, &value, f),
-            Expr::Sub(obj, index) => {
-                let mut value = Some(value);
-                self.replace_item(obj, index, &mut value, f);
-                let Some(value) = value else { return Ok(()) };
-                let obj = self.eval(obj, f)?;
-                match self.eval_subscript(&obj, index, f)? {
-                    Subscript::Index(index) => self.set_item(&obj, index, value),
-                    Subscript::Slice((lo, hi, step)) => self.set_slice(&obj, lo, hi, step, &value),
-                }
-            }
-            Expr::Attr(obj, name) => {
-                let mut value = Some(value);
-                self.peek(obj, f, |obj| match obj {
-                    Value::Instance(instance) => instance.write(name, &mut value),
-                    _ => None,
-                });
-                let Some(value) = value else { return Ok(()) };
-                let obj = self.eval(obj, f)?;
-                self.write_attr(&obj, name, value)
-            }
+            Expr::Sub(obj, index) => self.assign_sub(obj, index, value, f),
+            Expr::Attr(obj, name) => self.assign_attr(obj, name, value, f),
             _ => unsupported("assignment target"),
         }
     }
 
+    #[inline(never)]
+    fn assign_sub(&mut self, obj: &Expr, index: &Expr, value: Value, f: &mut Frame) -> R<()> {
+        let mut value = Some(value);
+        self.replace_item(obj, index, &mut value, f);
+        let Some(value) = value else { return Ok(()) };
+        let obj = self.eval(obj, f)?;
+        match self.eval_subscript(&obj, index, f)? {
+            Subscript::Index(index) => self.set_item(&obj, index, value),
+            Subscript::Slice((lo, hi, step)) => self.set_slice(&obj, lo, hi, step, &value),
+        }
+    }
+
+    fn assign_attr(&mut self, obj: &Expr, name: &AttrName, value: Value, f: &mut Frame) -> R<()> {
+        let mut value = Some(value);
+        self.peek(obj, f, |obj| match obj {
+            Value::Instance(instance) => instance.write(name, &mut value),
+            _ => None,
+        });
+        let Some(value) = value else { return Ok(()) };
+        let obj = self.eval(obj, f)?;
+        self.write_attr(&obj, name, value)
+    }
+
     fn unpack(&mut self, targets: &[Expr], value: &Value, f: &mut Frame) -> R<()> {
+        match (value, targets) {
+            (Value::Tuple(items), [a, b])
+                if !matches!((a, b), (Expr::Starred(_), _) | (_, Expr::Starred(_)))
+                    && let [x, y] = items.as_ref() =>
+            {
+                self.assign(a, x.clone(), f)?;
+                return self.assign(b, y.clone(), f);
+            }
+            (Value::Tuple(items), [a, b, c])
+                if !matches!(
+                    (a, b, c),
+                    (Expr::Starred(_), _, _) | (_, Expr::Starred(_), _) | (_, _, Expr::Starred(_))
+                ) && let [x, y, z] = items.as_ref() =>
+            {
+                self.assign(a, x.clone(), f)?;
+                self.assign(b, y.clone(), f)?;
+                return self.assign(c, z.clone(), f);
+            }
+            (Value::List(list), [a, b]) if !matches!((a, b), (Expr::Starred(_), _) | (_, Expr::Starred(_))) => {
+                let pair = {
+                    let borrowed = list.borrow();
+                    if let [x, y] = borrowed.as_slice() { Some((x.clone(), y.clone())) } else { None }
+                };
+                if let Some((x, y)) = pair {
+                    self.assign(a, x, f)?;
+                    return self.assign(b, y, f);
+                }
+            }
+            _ => {}
+        }
+        self.unpack_slow(targets, value, f)
+    }
+
+    #[inline(never)]
+    fn unpack_slow(&mut self, targets: &[Expr], value: &Value, f: &mut Frame) -> R<()> {
         let star = targets.iter().position(|target| matches!(target, Expr::Starred(_)));
         if let Value::Tuple(items) = value
             && star.is_none()
@@ -3281,17 +3327,34 @@ impl Interp {
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         if let Some(quick) = attr.quick {
-            let value = match args {
-                [] => self.peek(obj, f, |object| text_method(object, quick)),
-                _ => self.keyed_method(obj, quick, args, f),
-            };
-            if let Some(value) = value {
-                return Ok(value);
+            enum CallTarget {
+                Value(Value),
+                Method(Rc<Function>, Option<Value>),
+            }
+            let found = self.peek(obj, f, |receiver| {
+                let value = match args {
+                    [] => text_method(receiver, quick),
+                    _ => self.keyed_value(receiver, quick, args, f),
+                };
+                if let Some(value) = value {
+                    return Some(CallTarget::Value(value));
+                }
+                super::classes::method(receiver, attr).map(|(method, first)| CallTarget::Method(method, first))
+            });
+            match found {
+                Some(CallTarget::Value(value)) => return Ok(value),
+                Some(CallTarget::Method(method, first)) => return self.eval_function(&method, first, args, line, f),
+                None => return self.eval_attr_call_slow(obj, attr, args, line, f),
             }
         }
         if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
             return self.eval_function(&method, first, args, line, f);
         }
+        self.eval_attr_call_slow(obj, attr, args, line, f)
+    }
+
+    #[inline(never)]
+    fn eval_attr_call_slow(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
         let name = &attr.id;
         if let Expr::Call(callee, none, _) = obj
             && none.is_empty()
@@ -3373,20 +3436,33 @@ impl Interp {
 
     #[inline(never)]
     fn eval_call(&mut self, func: &Expr, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
-        if let Expr::Name(name) = func
-            && let Some(func) = self.peek_name(name, f, |callee| match callee {
-                Value::Func(func) if args.len() != 1 || !func.def.returns_item => Some(func.clone()),
+        if let Expr::Name(name) = func {
+            enum Direct {
+                Func(Rc<Function>),
+                Class(Rc<ClassObj>, Rc<Function>),
+                Len,
+            }
+            let direct = self.peek_name(name, f, |callee| match callee {
+                Value::Func(func) if args.len() != 1 || !func.def.returns_item => Some(Direct::Func(func.clone())),
+                Value::Class(class) => {
+                    let init = plain_init(class, args)?;
+                    Some(Direct::Class(class.clone(), init))
+                }
+                &Value::Builtin(&"len") if &*name.id == "len" && args.len() == 1 => Some(Direct::Len),
                 _ => None,
-            })
-        {
-            return self.eval_function(&func, None, args, line, f);
-        }
-        if let (Expr::Name(name), [Arg::Pos(arg)]) = (func, args)
-            && &*name.id == "len"
-            && self.peek_name(name, f, |callee| matches!(*callee, Value::Builtin(&"len")).then_some(())).is_some()
-            && let Some(len) = self.peek(arg, f, super::builtins::items_in)
-        {
-            return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
+            });
+            match direct {
+                Some(Direct::Func(func)) => return self.eval_function(&func, None, args, line, f),
+                Some(Direct::Class(class, init)) => return self.construct(&class, &init, args, line, f),
+                Some(Direct::Len) => {
+                    if let [Arg::Pos(arg)] = args
+                        && let Some(len) = self.peek(arg, f, super::builtins::items_in)
+                    {
+                        return i64::try_from(len).map(Value::Int).map_err(|_| integer_overflow());
+                    }
+                }
+                None => {}
+            }
         }
         if args.is_empty() && self.is_super(func) {
             return super::classes::make_super(self, f.owner.clone(), first_argument(f));
@@ -3396,7 +3472,13 @@ impl Interp {
             Value::Func(func) if args.len() != 1 || !func.def.returns_item => {
                 return self.eval_function(func, None, args, line, f);
             }
-            Value::Bound(_) | Value::Class(_) => return self.eval_callee(callee, args, line, f),
+            Value::Class(class) => {
+                if let Some(init) = plain_init(class, args) {
+                    return self.construct(class, &init, args, line, f);
+                }
+                return self.eval_callee(callee, args, line, f);
+            }
+            Value::Bound(_) => return self.eval_callee(callee, args, line, f),
             _ => {}
         }
         if let [Arg::Pos(arg)] = args {
@@ -3517,6 +3599,24 @@ impl Interp {
         self.invocation(line, |this| this.call(callee, pos, kw))
     }
 
+    fn construct(&mut self, class: &Rc<ClassObj>, init: &Function, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        let instance = super::classes::blank_instance(class);
+        let receiver = Value::Instance(instance.clone());
+        let def = &init.def;
+        let positional = args.len().saturating_add(1);
+        let result = if positional == def.positional
+            && positional == def.params.len()
+            && args.iter().all(|arg| matches!(arg, Arg::Pos(_)))
+        {
+            self.call_in_place(init, Some(receiver.clone()), args, line, f)?
+        } else {
+            self.eval_function(init, Some(receiver.clone()), args, line, f)?
+        };
+        super::classes::init_returned(&result)?;
+        class.instance_size.set(instance.dict.borrow().len());
+        Ok(receiver)
+    }
+
     #[inline]
     fn eval_function(
         &mut self,
@@ -3526,14 +3626,84 @@ impl Interp {
         line: u32,
         f: &mut Frame,
     ) -> R<Value> {
-        if fits(func, args, usize::from(receiver.is_some())) {
+        let def = &func.def;
+        let bound = usize::from(receiver.is_some());
+        let positional = args.len().saturating_add(bound);
+        if positional == def.positional
+            && positional == def.params.len()
+            && args.iter().all(|arg| matches!(arg, Arg::Pos(_)))
+        {
             return self.call_in_place(func, receiver, args, line, f);
         }
-        let bound = receiver.is_some();
+        match fit_call(func, args, bound) {
+            CallFit::Keywords(kw_slots) => {
+                return self.call_keywords_in_place(func, receiver, args, &kw_slots, line, f);
+            }
+            CallFit::General => return self.call_in_place(func, receiver, args, line, f),
+            CallFit::No => {}
+        }
         let mut frame = Self::call_frame(func);
         frame.slots.extend(receiver);
         let kw = self.eval_args(args, &mut frame.slots, f)?;
-        self.invocation(line, |this| this.invoke_frame(func, bound, &mut frame, kw))
+        self.invocation(line, |this| this.invoke_frame(func, bound != 0, &mut frame, kw))
+    }
+
+    /// Calls a non-collecting function whose keyword arguments already matched `kw_slots`.
+    fn call_keywords_in_place(
+        &mut self,
+        func: &Function,
+        receiver: Option<Value>,
+        args: &[Arg],
+        kw_slots: &[usize; 8],
+        line: u32,
+        f: &mut Frame,
+    ) -> R<Value> {
+        let def = &func.def;
+        let mut frame = Frame::new(func.closure.clone());
+        let slots = &mut frame.slots;
+        let needed = slot_index(def.scope.slots.get());
+        if needed > slots.inline_size() {
+            slots.reserve(needed);
+        }
+        let free = receiver.is_none();
+        if let Some(receiver) = receiver {
+            slots.push(receiver);
+        }
+        let mut kw_start = 0usize;
+        for (i, arg) in args.iter().enumerate() {
+            let Arg::Pos(expr) = arg else {
+                kw_start = i;
+                break;
+            };
+            slots.push(self.eval(expr, f)?);
+            kw_start = i.saturating_add(1);
+        }
+        let provided = slots.len();
+        slots.resize(needed, Value::Undef);
+        for (k, arg) in args.iter().skip(kw_start).enumerate() {
+            if let (Arg::Kw(_, expr), Some(&slot_idx)) = (arg, kw_slots.get(k)) {
+                let value = self.eval(expr, f)?;
+                if let Some(slot) = slots.get_mut(slot_idx) {
+                    *slot = value;
+                }
+            }
+        }
+        for (slot, default) in slots.iter_mut().zip(&func.defaults).skip(provided) {
+            if let (Value::Undef, Some(default)) = (&*slot, default) {
+                *slot = default.clone();
+            }
+        }
+        let count = def.params.len();
+        self.invocation(line, |this| {
+            if free
+                && this.native.is_some()
+                && !matches!(args.last(), Some(Arg::Kw(..)))
+                && let Some(result) = this.call_compiled(func, frame.slots.get(..count).unwrap_or_default())
+            {
+                return result;
+            }
+            this.enter(func, &mut frame)
+        })
     }
 
     /// Calls a function these arguments `fits`, evaluating them into its frame.
@@ -3582,6 +3752,24 @@ impl Interp {
     /// and gives the others their defaults.
     fn fill_parameters(&mut self, func: &Function, slots: &mut Slots, args: &[Arg], f: &mut Frame) -> R<()> {
         let def = &func.def;
+        if !def.collects() {
+            let provided = slots.len();
+            slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
+            for arg in args {
+                if let Arg::Kw(name, value) = arg {
+                    let value = self.eval(value, f)?;
+                    if let Some(slot) = def.parameter(name).and_then(|index| slots.get_mut(index)) {
+                        *slot = value;
+                    }
+                }
+            }
+            for (slot, default) in slots.iter_mut().zip(&func.defaults).skip(provided) {
+                if let (Value::Undef, Some(default)) = (&*slot, default) {
+                    *slot = default.clone();
+                }
+            }
+            return Ok(());
+        }
         let rest = def.vararg.is_some().then(|| self.take_rest(slots, def.positional));
         let provided = slots.len();
         for _ in provided..slot_index(def.scope.slots.get()) {
@@ -3831,6 +4019,12 @@ impl Interp {
         }
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
         let iterable = self.eval(&first.iter, f)?;
+        if comp.kind == CompKind::List
+            && let [clause] = comp.fors.as_slice()
+            && let Some(values) = plain_attr_comp(clause, &comp.elt, &iterable)
+        {
+            return Ok(Value::list(values));
+        }
         let mut frame = Self::new_frame(&comp.scope, Self::capture(&comp.scope, f));
         frame.inlined = Some(comp.clone());
         if let [clause] = comp.fors.as_slice() {
@@ -5722,6 +5916,84 @@ fn put_slot(frame: &mut Frame, index: usize, value: Value) {
     }
 }
 
+/// Whether `class` is a plain object class with a Python `__init__` that these arguments fit.
+fn plain_init(class: &ClassObj, args: &[Arg]) -> Option<Rc<Function>> {
+    if !matches!(class.layout, super::named::Layout::Object)
+        || class.exc_base.is_some()
+        || class.abstracts.as_deref().is_some_and(|names| !names.is_empty())
+    {
+        return None;
+    }
+    let Value::Func(init) = class.lookup_cached("__init__", &class.init)? else { return None };
+    fits(&init, args, 1).then_some(init)
+}
+
+enum CallFit {
+    Keywords([usize; 8]),
+    General,
+    No,
+}
+
+/// Checks non-trivial calls in a single pass, resolving keyword slots for simple signatures.
+#[inline(never)]
+fn fit_call(func: &Function, args: &[Arg], bound: usize) -> CallFit {
+    let def = &func.def;
+    let given = args.iter().take_while(|arg| matches!(arg, Arg::Pos(_))).count();
+    let positional = given.saturating_add(bound);
+    if positional > def.positional && def.vararg.is_none() || def.params.len() > 64 {
+        return CallFit::No;
+    }
+    let simple = !def.collects() && args.len() <= 8;
+    let positional = positional.min(def.positional);
+    let mut named = 0u64;
+    let mut kw_slots = [0usize; 8];
+    for (k, arg) in args.iter().skip(given).enumerate() {
+        let Arg::Kw(name, _) = arg else { return CallFit::No };
+        match def.parameter(name) {
+            Some(index) if index < positional || named & (1 << index) != 0 => return CallFit::No,
+            Some(index) => {
+                named |= 1 << index;
+                if simple && let Some(out) = kw_slots.get_mut(k) {
+                    *out = index;
+                }
+            }
+            None if def.kwarg.is_none() => return CallFit::No,
+            None => {}
+        }
+    }
+    let mut rest = func.defaults.iter().enumerate().skip(positional);
+    if !rest.all(|(index, default)| default.is_some() || named & (1 << index) != 0) {
+        return CallFit::No;
+    }
+    if simple { CallFit::Keywords(kw_slots) } else { CallFit::General }
+}
+
+/// For a short list comprehension `[x.attr for x in list]`, read plain attributes without a frame.
+fn plain_attr_comp(clause: &CompFor, elt: &Expr, iterable: &Value) -> Option<Vec<Value>> {
+    if !clause.ifs.is_empty() {
+        return None;
+    }
+    let Expr::Name(target) = &clause.target else { return None };
+    let Expr::Attr(obj, attr) = elt else { return None };
+    let Expr::Name(obj_name) = &**obj else { return None };
+    if obj_name.var.get() != target.var.get() {
+        return None;
+    }
+    let Value::List(list) = iterable else { return None };
+    let items = list.try_borrow().ok()?;
+    if items.len() > 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        match super::classes::plain_attr(item, attr)? {
+            super::classes::Attr::Value(value) => out.push(value),
+            super::classes::Attr::Getter(..) => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Whether these arguments, after `bound` others, can be evaluated straight into the frame of a
 /// call: positional ones, then keywords, that together are just what the function takes.
 #[inline]
@@ -6257,7 +6529,17 @@ impl Copies for u8 {}
 impl Copies for char {}
 impl Copies for Value {
     fn copies(items: &[Self]) -> Vec<Self> {
-        // Numbers need no call.
+        let plain =
+            |item: &Self| matches!(item, Self::None | Self::Ellipsis | Self::Bool(_) | Self::Int(_) | Self::Float(_));
+        if items.iter().all(plain) {
+            let mut out = Vec::with_capacity(items.len());
+            // SAFETY: every element is a trivially copyable value carrying no ownership or Drop glue.
+            unsafe {
+                std::ptr::copy_nonoverlapping(items.as_ptr(), out.as_mut_ptr(), items.len());
+                out.set_len(items.len());
+            }
+            return out;
+        }
         items.iter().map(|item| if let Self::Int(n) = item { Self::Int(*n) } else { item.clone() }).collect()
     }
 }

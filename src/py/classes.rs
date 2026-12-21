@@ -389,9 +389,8 @@ pub enum Attr {
 #[inline]
 pub fn plain_attr(receiver: &Value, name: &AttrName) -> Option<Attr> {
     let Value::Instance(inst) = receiver else { return super::named::plain_attr(receiver, name) };
-    let value = inst.peek(name, |value| Some(Attr::Value(value.clone())));
-    value.or_else(|| {
-        inst.class.peek(name, |attr| match attr {
+    inst.class
+        .peek_found(name, |attr| match attr {
             Value::Obj(obj) => match &**obj {
                 Obj::Property(Value::Func(getter), _) => Some(Attr::Getter(getter.clone(), receiver.clone())),
                 Obj::EnumField(name) => inst.dict.borrow().get(name).cloned().map(Attr::Value),
@@ -400,7 +399,7 @@ pub fn plain_attr(receiver: &Value, name: &AttrName) -> Option<Attr> {
             Value::Func(_) => None,
             attr => Some(Attr::Value(inst.dict.borrow().get_named(name).unwrap_or(attr).clone())),
         })
-    })
+        .unwrap_or_else(|| inst.dict.borrow().get_hinted(name).cloned().map(Attr::Value))
 }
 
 /// `instance_attr` for a name spelled out in the program.
