@@ -5,48 +5,114 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
-use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 
 // Each array owns its own bounded hint. Keep the original validated bytes
-// through the colon, plus the already interned key. Values are always parsed.
-type RowHint<'a> = Vec<(&'a [u8], Text)>;
+// through the colon, plus the already interned key and its cache id. Values are always parsed.
+type RowHint<'a> = Vec<(&'a [u8], Text, u8)>;
 
-struct Decoder<'a> {
+struct Decoder<'a, 'k> {
     doc: &'a str,
     tail: &'a [u8],
-    keys: KeyMemo,
+    last_dict_cap: usize,
+    keys: &'k mut KeyCache,
 }
 
-// One memo per document, shared by nested objects. Short records need no
-// separate hash table. Move the same string handles into a set on overflow.
-enum KeyMemo {
-    Inline(SmallVec<[Text; 8]>),
-    Hashed(HashSet<Text, foldhash::fast::RandomState>),
+const KEY_CACHE_BUCKETS: usize = 512;
+const KEY_CACHE_MASK: u64 = 511;
+const NO_KEY_ID: u8 = u8::MAX;
+
+#[derive(Clone)]
+struct CachedKey {
+    text: Text,
+    hash: u64,
+    /// Globally unique id in `0..128` assigned monotonically and never reused (or `NO_KEY_ID`).
+    id: u8,
 }
 
-impl KeyMemo {
-    fn intern(&mut self, text: &str) -> Text {
-        let existing = match self {
-            Self::Inline(keys) => keys.iter().find(|&key| key.as_ref() == text),
-            Self::Hashed(keys) => keys.get(text),
-        };
-        if let Some(key) = existing {
-            return key.clone();
-        }
-        let key = Text::from(text);
-        match self {
-            Self::Inline(keys) if keys.len() < keys.inline_size() => keys.push(key.clone()),
-            Self::Inline(keys) => *self = Self::Hashed(keys.drain(..).chain([key.clone()]).collect()),
-            Self::Hashed(keys) => {
-                keys.insert(key.clone());
-            }
-        }
-        key
+/// Bounded 2-way set-associative cache of recently decoded JSON object keys shared across
+/// `json.loads` calls (greatly accelerates JSONL workloads that repeat the same schema per line).
+struct KeyCache {
+    buckets: Box<[(Option<CachedKey>, Option<CachedKey>)]>,
+    next_id: u8,
+}
+
+impl Default for KeyCache {
+    fn default() -> Self {
+        Self { buckets: vec![(None, None); KEY_CACHE_BUCKETS].into_boxed_slice(), next_id: 0 }
     }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+fn bucket_of(hash: u64) -> usize {
+    usize::try_from((hash ^ (hash >> 32)) & KEY_CACHE_MASK).unwrap_or(0)
+}
+
+impl KeyCache {
+    #[inline]
+    const fn alloc_id(&mut self) -> u8 {
+        if self.next_id < 128 {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            id
+        } else {
+            NO_KEY_ID
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_hashed(&mut self, raw: &[u8], hash: u64) -> Option<(Text, u8)> {
+        let idx = bucket_of(hash);
+        let bucket = self.buckets.get_mut(idx)?;
+        if let Some(first) = &bucket.0
+            && first.hash == hash
+            && first.text.as_bytes() == raw
+        {
+            return Some((first.text.clone(), first.id));
+        }
+        if let Some(second) = &bucket.1
+            && second.hash == hash
+            && second.text.as_bytes() == raw
+        {
+            let hit = (second.text.clone(), second.id);
+            std::mem::swap(&mut bucket.0, &mut bucket.1);
+            return Some(hit);
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        let id = self.alloc_id();
+        let entry = CachedKey { text: Text::from(text), hash, id };
+        let out = (entry.text.clone(), id);
+        let bucket = self.buckets.get_mut(idx)?;
+        bucket.1 = bucket.0.replace(entry);
+        Some(out)
+    }
+
+    #[inline]
+    fn intern(&mut self, text: &str) -> (Text, u8) {
+        if text.len() > 64 {
+            return (Text::from(text), NO_KEY_ID);
+        }
+        let hash = hash_bytes(text.as_bytes());
+        self.get_or_insert_hashed(text.as_bytes(), hash).unwrap_or_else(|| (Text::from(text), NO_KEY_ID))
+    }
+}
+
+thread_local! {
+    static JSON_KEYS: RefCell<KeyCache> = RefCell::new(KeyCache::default());
+    static JSON_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(256));
 }
 
 fn skip_ascii(mut text: &[u8], matches: impl Fn(u8) -> bool) -> &[u8] {
@@ -59,7 +125,7 @@ fn skip_ascii(mut text: &[u8], matches: impl Fn(u8) -> bool) -> &[u8] {
     text
 }
 
-impl<'a> Decoder<'a> {
+impl<'a> Decoder<'a, '_> {
     const fn offset(&self, tail: &[u8]) -> usize {
         self.doc.len().saturating_sub(tail.len())
     }
@@ -94,23 +160,34 @@ impl<'a> Decoder<'a> {
 
     fn value(&mut self, depth: usize, mut hint: Option<&mut RowHint<'a>>) -> R<Value> {
         let (literal, value) = match self.tail.first() {
-            Some(b'"') => {
-                return self.string().map(|text| match text {
-                    Cow::Borrowed(s) => Value::str(s),
-                    Cow::Owned(s) => Value::string(s),
-                });
-            }
+            Some(b'"') => return self.string_value(),
             Some(b'{' | b'[') if depth >= 400 => return unsupported("deeply nested JSON"),
             Some(b'{') => {
-                let map = self.collection::<b'}', _>(Map::default(), |decoder, map| {
-                    let key = match hint.as_deref_mut() {
+                let cap = self.last_dict_cap;
+                let mut seen_lo = 0_u64;
+                let mut seen_hi = 0_u64;
+                let map = self.collection::<b'}', _>(Map::with_capacity(cap), |decoder, map| {
+                    let (key, id) = match hint.as_deref_mut() {
                         Some(row) => decoder.row_property(row, map)?,
-                        None => decoder.property()?,
+                        None => decoder.property_with_id()?,
                     };
                     decoder.skip_space();
-                    map.insert(Key(Value::Str(key)), decoder.value(depth.saturating_add(1), None)?);
+                    let val = decoder.value(depth.saturating_add(1), None)?;
+                    if id < 128 {
+                        let slot = if id < 64 { &mut seen_lo } else { &mut seen_hi };
+                        let mask = 1_u64 << (id & 63);
+                        if (*slot & mask) == 0 {
+                            *slot |= mask;
+                            map.push_unique_small(Key(Value::Str(key)), val);
+                            return Ok(());
+                        }
+                    }
+                    map.insert(Key(Value::Str(key)), val);
                     Ok(())
                 })?;
+                if !map.is_empty() {
+                    self.last_dict_cap = map.len().clamp(4, 8);
+                }
                 if let Some(row) = hint {
                     row.truncate(map.len());
                 }
@@ -118,8 +195,9 @@ impl<'a> Decoder<'a> {
             }
             Some(b'[') => {
                 let mut row = RowHint::new();
+                let cap = if self.tail.starts_with(b"[]") { 0 } else { 4 };
                 return self
-                    .collection::<b']', _>(Vec::new(), |decoder, array| {
+                    .collection::<b']', _>(Vec::with_capacity(cap), |decoder, array| {
                         array.push(decoder.value(depth.saturating_add(1), Some(&mut row))?);
                         Ok(())
                     })
@@ -165,9 +243,84 @@ impl<'a> Decoder<'a> {
         self.tail = end;
         let token = self.text(text, end)?;
         if integral.len() == end.len() {
+            if let Some(n) = parse_small_i64(token.as_bytes()) {
+                return Ok(Value::Int(n));
+            }
             token.parse::<i64>().map_or_else(|_| super::bigint::parse(token, 10, false), |n| Ok(Value::Int(n)))
         } else {
             fast_float2::parse::<f64, _>(token).map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
+        }
+    }
+
+    /// Fast path for decoding a JSON string value directly into `Value::Str` without `Cow`
+    /// or re-scanning the prefix when an escape is encountered.
+    #[inline]
+    fn string_value(&mut self) -> R<Value> {
+        let Some(after_quote) = self.tail.strip_prefix(b"\"") else {
+            return Err(self.error("Expecting value"));
+        };
+        let end = next_escape(after_quote, 0, false).unwrap_or(after_quote.len());
+        if after_quote.get(end) == Some(&b'"') {
+            let (_, tail) = after_quote
+                .split_at_checked(end)
+                .ok_or_else(|| Ex::Unsupported("invalid JSON string boundary".into()))?;
+            let span = self.text(after_quote, tail)?;
+            self.tail = tail.get(1..).unwrap_or_default();
+            return Ok(Value::str(span));
+        }
+        let quoted = self.tail;
+        self.tail = after_quote;
+        JSON_SCRATCH.with_borrow_mut(|decoded| {
+            decoded.clear();
+            self.decode_escaped_into(quoted, end, decoded)?;
+            Ok(Value::str(decoded))
+        })
+    }
+
+    /// Decodes a string that has at least one escape/control/EOF at `first_end` into `decoded`.
+    fn decode_escaped_into(&mut self, quoted: &[u8], mut end: usize, decoded: &mut String) -> R<()> {
+        loop {
+            let text = self.tail;
+            let (_, tail) =
+                text.split_at_checked(end).ok_or_else(|| Ex::Unsupported("invalid JSON string boundary".into()))?;
+            let span = self.text(text, tail)?;
+            self.tail = tail;
+            if let Some(&b) = tail.first() {
+                if b == b'"' {
+                    self.tail = tail.get(1..).unwrap_or_default();
+                    decoded.push_str(span);
+                    return Ok(());
+                }
+                if b < 0x20 {
+                    return Err(decode_error(self.doc, "Invalid control character at", self.offset(tail)));
+                }
+            } else {
+                return Err(self.error_at("Unterminated string starting at", quoted));
+            }
+            let [b'\\', escape, ..] = tail else {
+                return Err(self.error_at("Unterminated string starting at", quoted));
+            };
+            self.tail = tail.get(1..).unwrap_or_default();
+            let escaped = if *escape == b'u' {
+                self.unicode_escape()?
+            } else {
+                let ch = match *escape {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    _ => return Err(self.error_at("Invalid \\escape", tail)),
+                };
+                self.tail = tail.get(2..).unwrap_or_default();
+                ch
+            };
+            decoded.push_str(span);
+            decoded.push(escaped);
+            end = next_escape(self.tail, 0, false).unwrap_or(self.tail.len());
         }
     }
 
@@ -278,46 +431,80 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn row_property(&mut self, row: &mut RowHint<'a>, map: &mut Map) -> R<Text> {
+    fn row_property(&mut self, row: &mut RowHint<'a>, map: &mut Map) -> R<(Text, u8)> {
         // A duplicate key can change the predicted column. The exact byte
         // check makes this only a miss, and map.insert keeps normal semantics.
         let column = map.len();
-        if let Some((prefix, key)) = row.get(column)
+        if let Some((prefix, key, id)) = row.get(column)
             && let Some(rest) = self.tail.strip_prefix(*prefix)
         {
-            if column == 0 {
+            if column == 0 && row.len() > 8 {
                 map.reserve(row.len());
             }
             self.tail = rest;
-            return Ok(key.clone());
+            return Ok((key.clone(), *id));
         }
         let start = self.tail;
-        let key = self.property()?;
+        let (key, id) = self.property_with_id()?;
         if column < 64
             && let Some(prefix) = start.get(..start.len().saturating_sub(self.tail.len()))
         {
-            let entry = (prefix, key.clone());
+            let entry = (prefix, key.clone(), id);
             if let Some(previous) = row.get_mut(column) {
                 *previous = entry;
             } else {
                 row.push(entry);
             }
         }
-        Ok(key)
+        Ok((key, id))
     }
 
-    fn property(&mut self) -> R<Text> {
-        if !self.tail.starts_with(b"\"") {
+    #[inline]
+    fn property_with_id(&mut self) -> R<(Text, u8)> {
+        let Some(after_quote) = self.tail.strip_prefix(b"\"") else {
             return Err(self.error("Expecting property name enclosed in double quotes"));
+        };
+        // Single-pass scan + FNV hash for unescaped keys immediately followed by `:`.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut i = 0_usize;
+        while let Some(&b) = after_quote.get(i) {
+            if b == b'"' {
+                if let Some(rest) = after_quote.get(i.saturating_add(1)..).and_then(|t| t.strip_prefix(b":"))
+                    && let Some(raw) = after_quote.get(..i)
+                    && let Some(hit) = self.keys.get_or_insert_hashed(raw, hash)
+                {
+                    self.tail = rest;
+                    return Ok(hit);
+                }
+                break;
+            }
+            if b == b'\\' || b < 0x20 || i >= 64 {
+                break;
+            }
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            i = i.saturating_add(1);
         }
         let name = self.string()?;
-        let name = self.keys.intern(&name);
+        let hit = self.keys.intern(&name);
         self.skip_space();
         if !self.consume(b':') {
             return Err(self.error("Expecting ':' delimiter"));
         }
-        Ok(name)
+        Ok(hit)
     }
+}
+
+fn parse_small_i64(bytes: &[u8]) -> Option<i64> {
+    let (neg, digits) = bytes.strip_prefix(b"-").map_or((false, bytes), |rest| (true, rest));
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut acc = 0_i64;
+    for &b in digits {
+        acc = acc.wrapping_mul(10).wrapping_add(i64::from(b.wrapping_sub(b'0')));
+    }
+    Some(if neg { acc.wrapping_neg() } else { acc })
 }
 
 fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
@@ -340,14 +527,16 @@ fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
 }
 
 pub fn loads_str(text: &str) -> R<Value> {
-    if text.starts_with('\u{feff}') {
+    if text.as_bytes().starts_with(b"\xef\xbb\xbf") {
         return Err(decode_error(text, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
     }
-    let mut decoder = Decoder { doc: text, tail: text.as_bytes(), keys: KeyMemo::Inline(SmallVec::new()) };
-    decoder.skip_space();
-    let value = decoder.value(0, None)?;
-    decoder.skip_space();
-    if decoder.tail.is_empty() { Ok(value) } else { Err(decoder.error("Extra data")) }
+    JSON_KEYS.with_borrow_mut(|keys| {
+        let mut decoder = Decoder { doc: text, tail: text.as_bytes(), last_dict_cap: 6, keys };
+        decoder.skip_space();
+        let value = decoder.value(0, None)?;
+        decoder.skip_space();
+        if decoder.tail.is_empty() { Ok(value) } else { Err(decoder.error("Extra data")) }
+    })
 }
 
 pub fn loads(args: Vec<Value>, mut kw: Kw) -> R<Value> {

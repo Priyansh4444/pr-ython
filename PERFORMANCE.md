@@ -923,6 +923,56 @@ is `bfe3f7b`):
 | Synthetic: `json.loads` array plain (80k rows) | 115.5 | 67.5 | 62.3 | 1.08× | 1.85× faster |
 | Synthetic: `json.loads` array escaped (50k rows) | 83.3 | 40.4 | 42.1 | 0.96× | 1.98× faster |
 
+## AltSpan capture regexes and cached JSON keys
+
+Follow-up profiling on the three scripts still over 70 ms after `927cefd` showed:
+
+- **`re` (`src/py/re.rs`, `src/py/interp.rs`)**:
+  - Added `AltSpan`, a general O(n) matcher for
+    `(class1{lo,hi}) lit1 (class2* (?:alt1|alt2|...) class2*) lit2` when the
+    delimiters are outside `class2`, every inner literal is inside `class2`, and
+    the inner literals share 1–3 distinct first bytes (AVX2
+    `memchr`/`memchr2`/`memchr3`). It eliminates `PikeVM`, `BoundedBacktracker`,
+    and lazy-DFA determinization on capturing alternation scans.
+  - Added a 1-entry MRU (`Interp::last_regex`) in `cached_pattern`, a direct
+    fast path in `re::module_function` for 2-argument `re.search`/`match`/
+    `fullmatch` with no flags or kwargs, and a fast `first()` check in
+    `for_text` for default patterns without `\w`/`\d`/`\s`/`\b` classes.
+- **`json` (`src/py/json.rs`, `src/py/value/map.rs`)**:
+  - Added a bounded 2-way set-associative thread-local `KeyCache` (1,024 slots)
+    borrowed once per `loads_str` call, fusing quote/escape/control scanning and
+    FNV hashing into one pass. Monotonic key IDs (`0..128`, never reused) let
+    each object track uniqueness in a stack `(u64, u64)` bitmask across both
+    `property_with_id` and `row_property`, calling `Map::push_unique_small` to
+    skip `Map::scan` and `memcmp` on the first 8 unique keys.
+  - Added `Decoder::string_value` with a reusable thread-local `JSON_SCRATCH`
+    buffer for escaped strings (avoiding a second scan and per-string `String`
+    allocations), an inline `parse_small_i64` for up to 18-digit integers, and
+    `Vec::with_capacity(4)` for non-empty JSON arrays.
+
+Interleaved best wall time of 5 runs on plain `--release` builds (ms; `before`
+is `927cefd`, measured on a warmer/throttled clock where the same `927cefd`
+binary ran ~25–45% slower than in the previous section):
+
+- **14 slowest pure real-corpus scripts** (aggregate, anonymized): `1505.7 ms`
+  CPython 3.15.3 | `823.6 ms` before | **`689.8 ms` after** (**1.19× faster**,
+  **2.18× faster than CPython**).
+
+| Workload | CPython 3.15.3 | Before | After | Speedup | vs CPython |
+|---|---:|---:|---:|---:|---:|
+| Corpus: `glob` + `json` + `os` + `re` (`AltSpan`) | 213.8 | 161.0 | 41.1 | 3.92× | 5.21× faster |
+| Corpus: `pathlib` + `re` (61 MB `findall`) | 223.1 | 114.3 | 105.9 | 1.08× | 2.11× faster |
+| Corpus: `collections` + `json` + `pathlib` (85 MB JSONL) | 343.0 | 244.9 | 234.5 | 1.04× | 1.46× faster |
+| Corpus: `Path.glob` + `stat` (re-check) | 205.5 | 97.6 | 97.1 | 1.00× | 2.12× faster |
+| Corpus: `pathlib` + `re` (smaller) | 72.8 | 33.5 | 19.0 | 1.76× | 3.83× faster |
+| Corpus: `glob` + `os` + `re` (2) | 93.6 | 36.4 | 21.4 | 1.70× | 4.37× faster |
+| Corpus: `re` (`finditer`, re-check) | 39.8 | 12.2 | 10.3 | 1.18× | 3.87× faster |
+| Corpus: pure Python (output loop) | 87.6 | 44.5 | 28.0 | 1.59× | 3.13× faster |
+| Corpus: `json.load` | 37.6 | 2.3 | 2.4 | 0.98× | 15.83× faster |
+| Synthetic: `json.loads` array escaped (50k rows) | 105.7 | 65.8 | 59.4 | 1.11× | 1.78× faster |
+| Synthetic: `json.loads` array plain (80k rows) | 136.7 | 94.5 | 85.5 | 1.11× | 1.60× faster |
+| Synthetic: `jsonl` 30k `loads` | 112.0 | 46.0 | 45.3 | 1.01× | 2.47× faster |
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

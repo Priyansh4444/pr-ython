@@ -406,6 +406,14 @@ fn needs_python_words(source: &str, text: &str) -> bool {
 /// The matcher for `text`, compiled the first time a pattern is used in this way on this kind of
 /// text.
 fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
+    // Fast path: default Unicode pattern with no \w/\d/\s/\b classes always uses Classes::Ascii.
+    if p.flags & (ASCII | IGNORECASE) == 0
+        && !p.classes
+        && let Some((first_key, first)) = p.matchers.borrow().first()
+        && *first_key == (Classes::Ascii, anchor)
+    {
+        return Ok(first.clone());
+    }
     let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
     let classes = if p.flags & ASCII != 0 {
         if text.is_ascii() {
@@ -432,8 +440,16 @@ fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
         }
     }
     let key = (classes, anchor);
-    if let Some((_, matcher)) = p.matchers.borrow().iter().find(|(made, _)| *made == key) {
-        return Ok(matcher.clone());
+    {
+        let matchers = p.matchers.borrow();
+        if let Some((first_key, first)) = matchers.first()
+            && *first_key == key
+        {
+            return Ok(first.clone());
+        }
+        if let Some((_, matcher)) = matchers.iter().skip(1).find(|(made, _)| *made == key) {
+            return Ok(matcher.clone());
+        }
     }
     let matcher = Rc::new(compile_source(source, p.flags, classes, anchor)?);
     p.matchers.borrow_mut().push((key, matcher.clone()));
@@ -507,8 +523,15 @@ fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option
     {
         return unsupported("regex flags");
     }
+    if let Some((last_src, last_flags, last_pat)) = &interp.last_regex
+        && *last_flags == flags
+        && **last_src == **source
+    {
+        return Ok(last_pat.clone());
+    }
     let key = (source.clone(), flags);
     if let Some(pattern) = interp.regex_cache.get(&key) {
+        interp.last_regex = Some((source.clone(), flags, pattern.clone()));
         return Ok(pattern.clone());
     }
     if flags & IGNORECASE != 0 && !source.is_ascii() {
@@ -524,6 +547,7 @@ fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option
         matchers: RefCell::new(vec![((classes, anchor), Rc::new(matcher))]),
     });
     interp.regex_cache.insert(key, pattern.clone());
+    interp.last_regex = Some((source.clone(), flags, pattern.clone()));
     Ok(pattern)
 }
 
@@ -571,6 +595,9 @@ pub enum Matcher {
     /// Sequential ASCII literals/classes/quantifiers matched in one forward pass with `memchr`
     /// prefiltering and no reverse DFA pass.
     SimpleAscii(Box<SimpleAscii>, meta::Regex, RefCell<Option<meta::Cache>>),
+    /// `(class1{lo,hi}) lit1 (class2* (?:alt1|alt2|...) class2*) lit2` matched in O(n) via
+    /// inner-literal scanning and delimiter checks without `PikeVM` or lazy DFA determinization.
+    AltSpan(Box<AltSpan>, meta::Regex, RefCell<Option<meta::Cache>>),
     /// Matched by backtracking from each position in turn.
     Backtracking(fancy_regex::Regex),
     /// Matched by backtracking from one position. An extra last group takes part instead when
@@ -706,6 +733,203 @@ impl AsciiAtom {
             Self::Class { set, .. } => *set,
         }
     }
+}
+
+/// Fast O(n) matcher for patterns of the shape:
+/// `(class1{lo,hi}) lit1 (class2* (?:alt1|alt2|...) class2*) lit2`
+/// where `lit1`'s last byte and `lit2`'s first byte are NOT in `class2`, and every byte of every
+/// inner literal alternative IS in `class2`.
+#[derive(Debug)]
+pub struct AltSpan {
+    g1_set: ByteSet,
+    g1_lo: usize,
+    g1_hi: Option<usize>,
+    g1_negated: bool,
+    lit1: Vec<u8>,
+    g2_skip: SkipBytes,
+    alts: Vec<Vec<u8>>,
+    alt_first: Option<SkipBytes>,
+    lit2: Vec<u8>,
+    g1_group: bool,
+    g2_group: bool,
+    total_groups: usize,
+}
+
+impl AltSpan {
+    fn compile(expr: &fancy_regex::Expr, anchor: Option<bool>) -> Option<Self> {
+        use fancy_regex::Expr;
+        if anchor.is_some() {
+            return None;
+        }
+        let Expr::Concat(parts) = expr else { return None };
+        let [p0, p1, p2, p3] = parts.as_slice() else { return None };
+        // Part 0: class1{lo,hi}, optionally wrapped in a capturing group.
+        let (g1_inner, g1_group) = match p0 {
+            Expr::Group(inner) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        let Expr::Repeat { child: g1_child, lo: g1_lo, hi: g1_hi_raw, greedy: true } = g1_inner else {
+            return None;
+        };
+        let Expr::Delegate { inner: g1_src, size: 1, casei: false } = g1_child.as_ref() else {
+            return None;
+        };
+        let (g1_set, g1_negated) = parse_ascii_class(g1_src)?;
+        let g1_hi = (*g1_hi_raw != usize::MAX).then_some(*g1_hi_raw);
+        if g1_hi.is_some_and(|h| h < *g1_lo) {
+            return None;
+        }
+        // Part 1: non-empty ASCII literal.
+        let lit1 = literal_bytes(p1)?;
+        // Part 2: class2* (?:alt1|alt2|...) class2*, optionally wrapped in a capturing group.
+        let (g2_inner, g2_group) = match p2 {
+            Expr::Group(inner) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        let Expr::Concat(g2_parts) = g2_inner else { return None };
+        let [g2_pre, g2_alt, g2_post] = g2_parts.as_slice() else { return None };
+        let (g2_set, g2_skip) = parse_unbounded_class(g2_pre)?;
+        let (g2_set_post, _) = parse_unbounded_class(g2_post)?;
+        if g2_set.0 != g2_set_post.0 {
+            return None;
+        }
+        let Expr::Alt(alt_exprs) = g2_alt else { return None };
+        if alt_exprs.len() < 2 {
+            return None;
+        }
+        let mut alts = Vec::with_capacity(alt_exprs.len());
+        let mut first_bytes = SmallVec::<[u8; 4]>::new();
+        for branch in alt_exprs {
+            let bytes = literal_bytes(branch)?;
+            if !bytes.iter().all(|&b| g2_set.contains(b)) {
+                return None;
+            }
+            if let Some(&first) = bytes.first()
+                && !first_bytes.contains(&first)
+            {
+                first_bytes.push(first);
+            }
+            alts.push(bytes);
+        }
+        let alt_first = match *first_bytes.as_slice() {
+            [a] => Some(SkipBytes::One(a)),
+            [a, b] => Some(SkipBytes::Two(a, b)),
+            [a, b, c] => Some(SkipBytes::Three(a, b, c)),
+            _ => None,
+        };
+        // Require a fast 1-3 byte first-byte filter for the inner alternation.
+        alt_first?;
+        // Part 3: non-empty ASCII literal.
+        let lit2 = literal_bytes(p3)?;
+        // Delimiters must not belong to class2 so segments are strictly disjoint.
+        if g2_set.contains(*lit1.last()?) || g2_set.contains(*lit2.first()?) {
+            return None;
+        }
+        let total_groups = 1_usize.saturating_add(usize::from(g1_group)).saturating_add(usize::from(g2_group));
+        Some(Self {
+            g1_set,
+            g1_lo: *g1_lo,
+            g1_hi,
+            g1_negated,
+            lit1,
+            g2_skip,
+            alts,
+            alt_first,
+            lit2,
+            g1_group,
+            g2_group,
+            total_groups,
+        })
+    }
+
+    fn find_spans(&self, hay: &[u8], start: usize) -> Option<Spans> {
+        let finder = self.alt_first?;
+        let mut search_from = start.saturating_add(self.lit1.len()).saturating_add(self.g1_lo);
+        while search_from < hay.len() {
+            let tail = hay.get(search_from..)?;
+            let off = finder.find(tail)?;
+            let p = search_from.saturating_add(off);
+            let Some(matched_alt) = self.alts.iter().find(|a| hay.get(p..).is_some_and(|t| t.starts_with(a))) else {
+                search_from = p.saturating_add(1);
+                continue;
+            };
+            let after_alt = p.saturating_add(matched_alt.len());
+            // Find the full maximal `g2_set` run around `p..after_alt`.
+            let left_window = hay.get(start..p)?;
+            let g2_start = self.g2_skip.rfind(left_window).map_or(start, |i| start.saturating_add(i).saturating_add(1));
+            let right_window = hay.get(after_alt..)?;
+            let g2_end = self.g2_skip.find(right_window).map_or(hay.len(), |i| after_alt.saturating_add(i));
+            // Verify `lit1` immediately before `g2_start` and `lit2` immediately after `g2_end`.
+            let Some(g1_end) = g2_start.checked_sub(self.lit1.len()) else {
+                search_from = g2_end.max(p.saturating_add(1));
+                continue;
+            };
+            let lit1_ok = g1_end >= start && hay.get(g1_end..g2_start) == Some(self.lit1.as_slice());
+            let lit2_ok = hay.get(g2_end..).is_some_and(|t| t.starts_with(&self.lit2));
+            if !lit1_ok || !lit2_ok {
+                search_from = g2_end.max(p.saturating_add(1));
+                continue;
+            }
+            // Walk backward from `g1_end` through `g1_set` (counting UTF-8 scalars if bounded & negated).
+            let count_scalars = self.g1_negated && self.g1_hi.is_some();
+            let mut g1_start = g1_end;
+            let mut count = 0_usize;
+            while g1_start > start && self.g1_hi.is_none_or(|h| count < h) {
+                let prev = g1_start.saturating_sub(1);
+                let Some(&b) = hay.get(prev) else { break };
+                if !self.g1_set.contains(b) {
+                    break;
+                }
+                g1_start = prev;
+                if !count_scalars || (b & 0xc0) != 0x80 {
+                    count = count.saturating_add(1);
+                }
+            }
+            if count < self.g1_lo {
+                search_from = g2_end.max(p.saturating_add(1));
+                continue;
+            }
+            let full_end = g2_end.saturating_add(self.lit2.len());
+            let mut out = Vec::with_capacity(self.total_groups);
+            out.push(Some((g1_start, full_end)));
+            if self.g1_group {
+                out.push(Some((g1_start, g1_end)));
+            }
+            if self.g2_group {
+                out.push(Some((g2_start, g2_end)));
+            }
+            return Some(out);
+        }
+        None
+    }
+}
+
+fn literal_bytes(expr: &fancy_regex::Expr) -> Option<Vec<u8>> {
+    use fancy_regex::Expr;
+    match expr {
+        Expr::Literal { val, casei: false } if !val.is_empty() && val.is_ascii() => Some(val.as_bytes().to_vec()),
+        Expr::Concat(parts) => {
+            let mut out = Vec::new();
+            for part in parts {
+                out.extend_from_slice(&literal_bytes(part)?);
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn parse_unbounded_class(expr: &fancy_regex::Expr) -> Option<(ByteSet, SkipBytes)> {
+    use fancy_regex::Expr;
+    let Expr::Repeat { child, lo: 0, hi: usize::MAX, greedy: true } = expr else {
+        return None;
+    };
+    let Expr::Delegate { inner, size: 1, casei: false } = child.as_ref() else {
+        return None;
+    };
+    let (set, _) = parse_ascii_class(inner)?;
+    let skip = set.stop_bytes()?;
+    Some((set, skip))
 }
 
 #[derive(Debug)]
@@ -1135,15 +1359,19 @@ impl Matcher {
             return unsupported("regex: repeated empty group or lookbehind of varying width");
         }
         if regular(&tree.expr) {
-            let simple = SimpleAscii::compile(&tree.expr, anchor);
+            let alt_span = AltSpan::compile(&tree.expr, anchor);
+            let simple = if alt_span.is_none() { SimpleAscii::compile(&tree.expr, anchor) } else { None };
             let compiled = match anchor {
                 Some(_) => engine(&format!("{flags}\\A(?:{body}){end}")),
                 None => engine(translated),
             };
             if let Ok(regex) = compiled {
-                return Ok(match simple {
-                    Some(fast) => Self::SimpleAscii(Box::new(fast), regex, RefCell::new(None)),
-                    None => Self::Regular(regex, RefCell::new(None)),
+                return Ok(if let Some(fast) = alt_span {
+                    Self::AltSpan(Box::new(fast), regex, RefCell::new(None))
+                } else if let Some(fast) = simple {
+                    Self::SimpleAscii(Box::new(fast), regex, RefCell::new(None))
+                } else {
+                    Self::Regular(regex, RefCell::new(None))
                 });
             }
         }
@@ -1160,7 +1388,7 @@ impl Matcher {
     fn group_names(&self) -> Vec<Option<Text>> {
         let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Text::from)));
         match self {
-            Self::Regular(regex, _) | Self::SimpleAscii(_, regex, _) => {
+            Self::Regular(regex, _) | Self::SimpleAscii(_, regex, _) | Self::AltSpan(_, regex, _) => {
                 regex.group_info().pattern_names(PatternID::ZERO).map(|name| name.map(Text::from)).collect()
             }
             Self::Backtracking(regex) => names(regex),
@@ -1174,7 +1402,7 @@ impl Matcher {
 
     fn take_cache(&self) -> Option<meta::Cache> {
         match self {
-            Self::Regular(regex, slot) | Self::SimpleAscii(_, regex, slot) => {
+            Self::Regular(regex, slot) | Self::SimpleAscii(_, regex, slot) | Self::AltSpan(_, regex, slot) => {
                 Some(slot.try_borrow_mut().ok().and_then(|mut c| c.take()).unwrap_or_else(|| regex.create_cache()))
             }
             _ => None,
@@ -1183,7 +1411,7 @@ impl Matcher {
 
     fn return_cache(&self, cache: Option<meta::Cache>) {
         if let Some(cache) = cache
-            && let Self::Regular(_, slot) | Self::SimpleAscii(_, _, slot) = self
+            && let Self::Regular(_, slot) | Self::SimpleAscii(_, _, slot) | Self::AltSpan(_, _, slot) = self
             && let Ok(mut target) = slot.try_borrow_mut()
             && target.is_none()
         {
@@ -1194,6 +1422,7 @@ impl Matcher {
     /// The first match in `text` at or after `start`.
     fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
         match self {
+            Self::AltSpan(fast, _, _) => Ok(fast.find_spans(text.as_bytes(), start)),
             Self::SimpleAscii(fast, regex, _) => {
                 if fast.utf8_safe || text.is_ascii() {
                     return Ok(fast.find(text.as_bytes(), start).map(|(s, e)| vec![Some((s, e))]));
@@ -1428,6 +1657,10 @@ impl Scan {
     pub fn next_match(&mut self) -> R<Option<MatchObj>> {
         while !self.done {
             let groups = match self.matcher.as_ref() {
+                Matcher::AltSpan(fast, _, _) => {
+                    let Some(found) = fast.find_spans(self.text.as_bytes(), self.pos) else { break };
+                    found
+                }
                 Matcher::SimpleAscii(fast, _, _) if self.ascii => {
                     let Some((s, e)) = fast.find(self.text.as_bytes(), self.pos) else { break };
                     vec![Some((s, e))]
@@ -1541,9 +1774,22 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
         }
         "purge" => {
             interp.regex_cache.clear();
+            interp.last_regex = None;
             Ok(Value::None)
         }
         _ => {
+            // Fast path for `re.search(pat, text)` / `match` / `fullmatch` with no flags or kwargs.
+            if kw.is_empty()
+                && let [pattern, string] = args.as_slice()
+                && matches!(name, "search" | "match" | "fullmatch")
+            {
+                let anchor = (name != "search").then_some(name == "fullmatch");
+                let p = compile(interp, pattern, 0, anchor)?;
+                let text = text_arg(string)?;
+                let matcher = for_text(&p, &text, anchor)?;
+                let found = capture_match(&p, &matcher, &text, 0)?;
+                return Ok(found.map_or(Value::None, make_match));
+            }
             // The pattern-taking functions. Positional count, maxsplit and the flags after them
             // show a DeprecationWarning; the matching functions take flags positionally.
             let mut args = args;

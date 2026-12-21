@@ -132,3 +132,28 @@ for bad in ['"bad\x01str"', '"bad\nstr"', '"bad\x1fstr"', '"unterminated', '"bad
         print("json bad UNEXPECTED OK", repr(bad))
     except json.JSONDecodeError as exc:
         print("json bad:", exc.msg, exc.pos, exc.lineno, exc.colno)
+
+# 7. AltSpan capturing alternation edge cases + JSONL KeyCache uniqueness across >128 keys.
+alt_pat = re.compile(r'([^"\n;]{1,20}):([^";]*(?:alpha_one|beta_two|gamma_thr|delta_for)[^";]*);')
+alt_text = (
+    'foo:pre alpha_one post;'
+    'bar:no match here;'
+    'baz:beta_two and gamma_thr;'
+    'éé:delta_for;'
+    ':alpha_one;'
+    '1234567890123456789012345:alpha_one;'
+    'ok:alpha_one'
+)
+for m in alt_pat.finditer(alt_text):
+    print("alt:", m.span(), m.groups())
+print("alt findall:", alt_pat.findall(alt_text))
+
+# Repeat JSONL-like lines with both duplicate keys and >128 unique keys.
+many_lines = [
+    json.dumps({"a": 1, "b": "plain", "c": "esc\n\"\\x", "d": [1, -42, 0, 999999999999999999]}),
+    '{"a": 1, "a": 2, "b": 3}',
+    json.dumps({f"k_{i}": i for i in range(150)}),
+]
+for line in many_lines:
+    parsed = json.loads(line)
+    print("jsonl:", len(parsed), parsed.get("a"), parsed.get("d"), parsed.get("k_149"))

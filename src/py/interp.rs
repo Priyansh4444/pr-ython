@@ -802,6 +802,7 @@ pub struct Interp {
     environ: std::cell::OnceCell<Value>,
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>, super::value::Hasher64>,
+    pub last_regex: Option<(Text, i64, Rc<super::objects::Pattern>)>,
     /// The Python files the program imports.
     pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
@@ -854,6 +855,7 @@ impl Interp {
             environ: std::cell::OnceCell::new(),
             optimize: false,
             regex_cache: HashMap::default(),
+            last_regex: None,
             imports: super::imports::Imports::default(),
             file: String::new(),
             warnings: super::warnings::State::default(),

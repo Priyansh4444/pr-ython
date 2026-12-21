@@ -307,6 +307,17 @@ impl Map {
         self.value_at(at).map(|old| std::mem::replace(old, value))
     }
 
+    /// Appends a key that the caller has already proven is not present in this small unindexed
+    /// map. Falls back to [`Self::insert`] if the map is indexed or full for inline scanning.
+    #[inline]
+    pub fn push_unique_small(&mut self, key: Key, value: Value) {
+        if !self.indexed() && self.entries.len() < SMALL {
+            self.entries.push(Entry { key, value });
+        } else {
+            self.insert(key, value);
+        }
+    }
+
     /// Adds an entry for a key that is not there yet, which `own` makes. Otherwise gives the position
     /// of the key and the value back.
     #[inline]
