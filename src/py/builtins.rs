@@ -2414,9 +2414,49 @@ fn call_type_method(
     match (kind, name) {
         (TypeKind::Dict, "fromkeys") => {
             no_kw(&kw, name)?;
-            let mut map = Map::default();
             let ([keys], value) = positional(&args, 2, name)?;
             let value = value.first().unwrap_or(&Value::None);
+            let mut map = match keys {
+                Value::List(items) => {
+                    let items = items.borrow();
+                    let mut map = Map::with_capacity(items.len());
+                    for key in items.iter() {
+                        map.insert(Interp::key(key.clone())?, value.clone());
+                    }
+                    return Ok(Value::dict(map));
+                }
+                Value::Tuple(items) => {
+                    let mut map = Map::with_capacity(items.len());
+                    for key in items.iter() {
+                        map.insert(Interp::key(key.clone())?, value.clone());
+                    }
+                    return Ok(Value::dict(map));
+                }
+                Value::Set(set) => {
+                    let set = set.borrow();
+                    let mut map = Map::with_capacity(set.len());
+                    for key in set.iter() {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    return Ok(Value::dict(map));
+                }
+                Value::FrozenSet(set) => {
+                    let mut map = Map::with_capacity(set.len());
+                    for key in set.iter() {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    return Ok(Value::dict(map));
+                }
+                Value::Dict(dict) => {
+                    let dict = dict.borrow();
+                    let mut map = Map::with_capacity(dict.map.len());
+                    for key in dict.map.keys() {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    return Ok(Value::dict(map));
+                }
+                _ => Map::default(),
+            };
             for key in interp.collect_values(keys)? {
                 map.insert(Interp::key(key)?, value.clone());
             }

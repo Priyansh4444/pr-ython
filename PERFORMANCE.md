@@ -766,6 +766,46 @@ calls were slightly slower in cycles too, while the two `__init__` rows were
 slightly faster). On `ops.py`, `a, b = p` dropped from 508 to 492 instructions
 and `o.a` from 423 to 415.
 
+## Bulk string, bytes and stdlib scans
+
+A sweep across 80 string, bytes, container and stdlib hot paths turned up a
+handful of byte-at-a-time and quadratic loops: `str.count`/`bytes.count` ran
+`memmem` even for single-byte needles, `b'sub' in b` used naive O(n·m)
+`windows()`, `str.translate` hashed every character, `bytes.hex()` formatted
+each nibble via `char::from_digit`, `base64.b64decode` grew an un-reserved
+`Vec` through a match per byte, `str.replace`/`bytes.replace` avoided in-place
+single-byte replacement, `math.fsum` allocated a 12 MB `(i128, i32)` buffer
+after cloning its input, `list(str)` allocated a fresh string per ASCII
+character, `[0] * n` cloned plain values one by one, and `dict.fromkeys` copied
+keys into an intermediate `Vec` before hashing into an un-sized map.
+
+Best wall time of 3 runs on plain `--release` builds (ms):
+
+| Benchmark | CPython 3.15.3 | Before | After | Speedup | vs CPython |
+|---|---:|---:|---:|---:|---:|
+| `s.count('a')` (1 MB × 50) | 23.6 | 137.3 | 2.7 | 50.0× | 8.6× faster |
+| `b.count(97)` (1 MB × 50) | 21.5 | 135.4 | 3.3 | 41.5× | 6.6× faster |
+| `b.count(b'a')` (1 MB × 50) | 21.3 | 135.5 | 5.5 | 24.7× | 3.9× faster |
+| `b'xyz' in b` (1 MB × 50) | 40.9 | 66.8 | 5.7 | 11.7× | 7.2× faster |
+| `(b'a'*2k+b'b') in (b'a'*50k+b'b')` | 8.9 | 14.5 | 1.7 | 8.8× | 5.4× faster |
+| `b.replace(b'a', b'c')` (1 MB × 20) | 72.2 | 71.8 | 8.6 | 8.4× | 8.4× faster |
+| `s.translate(table)` (1.2 MB × 10) | 26.0 | 119.6 | 15.6 | 7.7× | 1.7× faster |
+| `b.hex()` (512 KB × 20) | 11.9 | 41.0 | 8.5 | 4.8× | 1.4× faster |
+| `s.replace('a', 'c')` (1 MB × 20) | 13.9 | 54.4 | 11.7 | 4.6× | 1.2× faster |
+| `base64.b64decode` (1.6 MB × 20) | 18.7 | 59.2 | 17.6 | 3.4× | 1.1× faster |
+| `math.fsum` (500k floats × 10) | 58.6 | 79.6 | 40.9 | 2.0× | 1.4× faster |
+| `list(s)` (500k ASCII chars × 10) | 27.4 | 49.9 | 26.3 | 1.9× | 1.0× faster |
+| `dict.fromkeys` (100k strs × 5) | 47.6 | 38.6 | 23.8 | 1.6× | 2.0× faster |
+| `dict.fromkeys` (100k ints × 10) | 42.2 | 37.5 | 24.7 | 1.5× | 1.7× faster |
+| `b.split(b',')` (1 MB × 10) | 59.0 | 30.9 | 22.7 | 1.4× | 2.6× faster |
+| `[0] * 500000` (× 50) | 25.2 | 62.8 | 49.7 | 1.3× | 0.5× |
+| `s.count('ab')` (1 MB × 50) | 38.6 | 62.9 | 54.0 | 1.2× | 0.7× |
+
+`s.replace('xyz', 'abc')` with no match stayed at 2.4 ms (17.2× faster than
+CPython's 41.4 ms). `math.fsum` now uses Shewchuk's exact partial-sum loop in a
+single pass with a `SmallVec<[f64; 32]>`. `[0] * n` still lags CPython because
+values are 16 bytes wide here versus 8-byte pointers in CPython.
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

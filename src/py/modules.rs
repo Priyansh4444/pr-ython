@@ -967,8 +967,25 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
         _ => {
             let [value] = exact_args(args, name)?;
             if name == "fsum" {
-                let values = interp.collect_values(value)?.iter().map(num).collect::<R<Vec<_>>>()?;
-                return exact_ratio_to_f64(&values, 1).map(Value::new_float);
+                let mut partials = smallvec::SmallVec::<[f64; 32]>::new();
+                match value {
+                    Value::List(items) => {
+                        for item in items.borrow().iter() {
+                            shewchuk_add(&mut partials, num(item)?)?;
+                        }
+                    }
+                    Value::Tuple(items) => {
+                        for item in items.iter() {
+                            shewchuk_add(&mut partials, num(item)?)?;
+                        }
+                    }
+                    _ => {
+                        for item in interp.collect_values(value)? {
+                            shewchuk_add(&mut partials, num(&item)?)?;
+                        }
+                    }
+                }
+                return Ok(Value::new_float(shewchuk_sum(&partials)));
             }
             math_unary(name, value)
         }
@@ -1207,6 +1224,72 @@ fn isclose(args: &[Value], mut kw: Kw) -> R<Value> {
 const FRACTION_MASK: u64 = 0x000f_ffff_ffff_ffff;
 
 /// Exact sum followed by correctly rounded division, within the supported exponent range.
+fn shewchuk_add(partials: &mut smallvec::SmallVec<[f64; 32]>, mut x: f64) -> R<()> {
+    if !x.is_finite() {
+        return unsupported("non-finite values in exact sum");
+    }
+    let mut i = 0usize;
+    for j in 0..partials.len() {
+        let Some(&y_init) = partials.get(j) else { break };
+        let (mut a, mut b) = (x, y_init);
+        if a.abs() < b.abs() {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let hi = a + b;
+        let lo = b - (hi - a);
+        if lo != 0.0 {
+            if let Some(slot) = partials.get_mut(i) {
+                *slot = lo;
+            }
+            i = i.saturating_add(1);
+        }
+        x = hi;
+    }
+    if i < partials.len() {
+        if let Some(slot) = partials.get_mut(i) {
+            *slot = x;
+        }
+        partials.truncate(i.saturating_add(1));
+    } else {
+        partials.push(x);
+    }
+    Ok(())
+}
+
+/// Final rounded sum of non-overlapping Shewchuk partials, matching `CPython`'s `math.fsum`.
+fn shewchuk_sum(partials: &[f64]) -> f64 {
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    let mut n = partials.len();
+    if n > 0 {
+        n = n.saturating_sub(1);
+        hi = partials.get(n).copied().unwrap_or(0.0);
+        while n > 0 {
+            let x = hi;
+            n = n.saturating_sub(1);
+            let y = partials.get(n).copied().unwrap_or(0.0);
+            hi = x + y;
+            let yr = hi - x;
+            lo = y - yr;
+            if lo != 0.0 {
+                break;
+            }
+        }
+        if n > 0
+            && let Some(&prev) = partials.get(n.saturating_sub(1))
+            && ((lo < 0.0 && prev < 0.0) || (lo > 0.0 && prev > 0.0))
+        {
+            let y = lo * 2.0;
+            let x = hi + y;
+            let yr = x - hi;
+            if (y - yr).abs() == 0.0 {
+                hi = x;
+            }
+        }
+    }
+    hi
+}
+
 fn exact_ratio_to_f64(values: &[f64], n: u64) -> R<f64> {
     let (mut min_exp, mut max_exp) = (i32::MAX, i32::MIN);
     let mut terms = Vec::with_capacity(values.len());
@@ -2018,35 +2101,95 @@ fn encode_base64(data: &[u8], alphabet: &[u8; 64]) -> R<Vec<u8>> {
     Ok(out)
 }
 
+const B64_DECODE: [u8; 256] = [
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 0..16
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 16..32
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 62, 65, 65, 65, 63, // 32..48 (+, /)
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 65, 65, 65, 64, 65, 65, // 48..64 (0-9, =)
+    65, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, // 64..80 (A-O)
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 65, 65, 65, 65, 65, // 80..96 (P-Z)
+    65, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, // 96..112 (a-o)
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 65, 65, 65, 65, 65, // 112..128 (p-z)
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 128..144
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 144..160
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 160..176
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 176..192
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 192..208
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 208..224
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 224..240
+    65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 240..256
+];
+
 fn decode_base64(data: &[u8], urlsafe: bool) -> R<Vec<u8>> {
-    let (mut bits, mut count, mut pad) = (0_u32, 0_u8, 0_u8);
-    let mut out = Vec::new();
-    for &c in data {
-        let v = match c {
-            b'=' => {
-                pad = pad.saturating_add(1);
-                continue;
+    let mut out = Vec::with_capacity(data.len().saturating_div(4).saturating_mul(3));
+    if !urlsafe {
+        let mut at = 0usize;
+        while let Some(&[b0, b1, b2, b3]) = data.get(at..at.saturating_add(4)).and_then(|s| s.first_chunk::<4>()) {
+            let v0 = B64_DECODE.get(usize::from(b0)).copied().unwrap_or(65);
+            let v1 = B64_DECODE.get(usize::from(b1)).copied().unwrap_or(65);
+            let v2 = B64_DECODE.get(usize::from(b2)).copied().unwrap_or(65);
+            let v3 = B64_DECODE.get(usize::from(b3)).copied().unwrap_or(65);
+            if (v0 | v1 | v2 | v3) >= 64 {
+                break;
             }
-            b'A'..=b'Z' => c.wrapping_sub(b'A'),
-            b'a'..=b'z' => c.wrapping_sub(b'a').wrapping_add(26),
-            b'0'..=b'9' => c.wrapping_sub(b'0').wrapping_add(52),
-            b'+' | b'/' if urlsafe => return unsupported("non-URL-safe Base64 alphabet"),
-            b'+' => 62,
-            b'/' => 63,
-            b'-' if urlsafe => 62,
-            b'_' if urlsafe => 63,
-            _ => continue,
+            let word = (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+            let [_, x, y, z] = word.to_be_bytes();
+            out.extend_from_slice(&[x, y, z]);
+            at = at.saturating_add(4);
+        }
+        return decode_base64_tail(data, at, urlsafe, out);
+    }
+    decode_base64_tail(data, 0, urlsafe, out)
+}
+
+fn decode_base64_tail(data: &[u8], mut at: usize, urlsafe: bool, mut out: Vec<u8>) -> R<Vec<u8>> {
+    let (mut bits, mut count, mut pad) = (0_u32, 0_u8, 0_u8);
+    while let Some(&byte) = data.get(at) {
+        let val = if urlsafe {
+            match byte {
+                b'=' => {
+                    pad = pad.saturating_add(1);
+                    at = at.saturating_add(1);
+                    continue;
+                }
+                b'+' | b'/' => return unsupported("non-URL-safe Base64 alphabet"),
+                b'-' => 62,
+                b'_' => 63,
+                _ => {
+                    let code = B64_DECODE.get(usize::from(byte)).copied().unwrap_or(65);
+                    if code < 64 {
+                        code
+                    } else {
+                        at = at.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+        } else {
+            match B64_DECODE.get(usize::from(byte)).copied().unwrap_or(65) {
+                code @ 0..64 => code,
+                64 => {
+                    pad = pad.saturating_add(1);
+                    at = at.saturating_add(1);
+                    continue;
+                }
+                _ => {
+                    at = at.saturating_add(1);
+                    continue;
+                }
+            }
         };
         if pad > 0 {
             return unsupported("base64 data after padding");
         }
-        bits = bits.wrapping_shl(6) | u32::from(v);
+        bits = bits.wrapping_shl(6) | u32::from(val);
         count = count.saturating_add(1);
         if count == 4 {
-            let [_, a, b, c] = bits.to_be_bytes();
-            out.extend([a, b, c]);
+            let [_, x, y, z] = bits.to_be_bytes();
+            out.extend_from_slice(&[x, y, z]);
             (bits, count) = (0, 0);
         }
+        at = at.saturating_add(1);
     }
     match count {
         0 => {}
@@ -2055,8 +2198,8 @@ fn decode_base64(data: &[u8], urlsafe: bool) -> R<Vec<u8>> {
             out.push(byte);
         }
         3 if pad >= 1 => {
-            let [_, _, a, b] = (bits >> 2).to_be_bytes();
-            out.extend([a, b]);
+            let [_, _, x, y] = (bits >> 2).to_be_bytes();
+            out.extend_from_slice(&[x, y]);
         }
         _ => return unsupported("invalid base64 padding"),
     }
@@ -2064,11 +2207,7 @@ fn decode_base64(data: &[u8], urlsafe: bool) -> R<Vec<u8>> {
 }
 
 fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
-    let offset = if uppercase { b'A' } else { b'a' };
-    let digit = |n: u8| char::from(if n < 10 { b'0'.wrapping_add(n) } else { offset.wrapping_add(n.wrapping_sub(10)) });
-    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
-    text.extend(bytes.iter().flat_map(|&b| [digit(b >> 4), digit(b & 15)]));
-    text
+    super::strings::encode_hex(bytes, uppercase)
 }
 
 fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

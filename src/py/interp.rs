@@ -4667,6 +4667,14 @@ impl Interp {
                 values.extend(range_iter(start, end, step).map(Value::Int));
                 Ok(values)
             }
+            Value::Str(text) => {
+                if text.is_ascii() {
+                    Ok(text.as_bytes().iter().map(|&byte| ascii_char(byte)).collect())
+                } else {
+                    Ok(text.chars().map(char_value).collect())
+                }
+            }
+            Value::Bytes(bytes) => Ok(bytes.iter().map(|&byte| Value::Int(i64::from(byte))).collect()),
             Value::Obj(object) if let Obj::Deque(deque) = &**object => {
                 Ok(deque.borrow().items.iter().cloned().collect())
             }
@@ -5327,13 +5335,17 @@ impl Interp {
                 }
             }
             Value::Bytes(b) => match &super::bytearray::frozen(item) {
-                Value::Bytes(sub) => Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_ref())),
+                Value::Bytes(sub) => Ok(match sub.as_ref() {
+                    [] => true,
+                    &[byte] => memchr::memchr(byte, b).is_some(),
+                    sub => memchr::memmem::find(b, sub).is_some(),
+                }),
                 Value::Int(needle) => {
                     let byte = u8::try_from(*needle)
                         .map_err(|_| Self::exc(ExcKind::ValueError, "byte must be in range(0, 256)"))?;
-                    Ok(b.contains(&byte))
+                    Ok(memchr::memchr(byte, b).is_some())
                 }
-                Value::Bool(needle) => Ok(b.contains(&u8::from(*needle))),
+                Value::Bool(needle) => Ok(memchr::memchr(u8::from(*needle), b).is_some()),
                 Value::BigInt(_) => Err(Self::exc(ExcKind::ValueError, "byte must be in range(0, 256)")),
                 Value::Instance(_) => unsupported("bytes membership of an object"),
                 other => Err(Self::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
@@ -6198,11 +6210,8 @@ impl<'a> SplitItem<'a> {
             rest = tail;
         }
         // Once maxsplit cuts are done, the remainder is one field, separators and all.
-        let part = if self.maxsplit == Some(at) {
-            rest
-        } else {
-            rest.split_once(self.sep).map_or(rest, |(head, _)| head)
-        };
+        let part =
+            if self.maxsplit == Some(at) { rest } else { rest.split_once(self.sep).map_or(rest, |(head, _)| head) };
         Ok(part)
     }
 
@@ -6488,6 +6497,37 @@ fn is_path(value: &Value) -> bool {
     matches!(value, Value::Obj(obj) if matches!(&**obj, Obj::Path(_)))
 }
 
+fn ascii_char(byte: u8) -> Value {
+    thread_local! {
+        static ASCII: [Text; 128] = std::array::from_fn(|i| {
+            let b = u8::try_from(i).unwrap_or(0);
+            let s = [b];
+            // SAFETY: `b < 128`, so `[b]` is valid single-byte UTF-8.
+            Text::from(unsafe { std::str::from_utf8_unchecked(&s) })
+        });
+    }
+    ASCII.with(|table| {
+        table.get(usize::from(byte)).map_or_else(
+            || {
+                let mut buf = [0_u8; 4];
+                Value::str(char::from(byte).encode_utf8(&mut buf))
+            },
+            |text| Value::Str(text.clone()),
+        )
+    })
+}
+
+fn char_value(c: char) -> Value {
+    if c.is_ascii()
+        && let Ok(byte) = u8::try_from(u32::from(c))
+    {
+        ascii_char(byte)
+    } else {
+        let mut buf = [0_u8; 4];
+        Value::str(c.encode_utf8(&mut buf))
+    }
+}
+
 fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {
     let count = usize::try_from(count.max(0)).map_err(|_| integer_overflow())?;
     match seq {
@@ -6498,10 +6538,39 @@ fn repeat_sequence(seq: &Value, count: i64) -> R<Value> {
             Ok(Value::string(text.repeat(count)))
         }
         Value::Bytes(bytes) => repeat_items(bytes, count).map(|bytes| Value::Bytes(Shared::from(bytes))),
-        Value::List(list) => repeat_items(&list.borrow(), count).map(Value::list),
-        Value::Tuple(tuple) => repeat_items(tuple, count).map(Value::tuple),
+        Value::List(list) => repeat_values(&list.borrow(), count).map(Value::list),
+        Value::Tuple(tuple) => repeat_values(tuple, count).map(Value::tuple),
         _ => unsupported("invalid sequence repetition"),
     }
+}
+
+fn repeat_values(items: &[Value], count: usize) -> R<Vec<Value>> {
+    if items.is_empty() || count == 0 {
+        return Ok(Vec::new());
+    }
+    if items.iter().all(is_plain_value) {
+        let size = items.len().checked_mul(count).ok_or_else(integer_overflow)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| Ex::Unsupported("sequence repetition too large".into()))?;
+        // SAFETY: every element is a trivially copyable value with no Drop glue, and `out` has
+        // exact capacity for `size` items. Copy once, then double filled prefix with memcpy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(items.as_ptr(), out.as_mut_ptr(), items.len());
+            let mut filled = items.len();
+            while filled < size {
+                let copy = filled.min(size.saturating_sub(filled));
+                std::ptr::copy_nonoverlapping(out.as_ptr(), out.as_mut_ptr().add(filled), copy);
+                filled = filled.saturating_add(copy);
+            }
+            out.set_len(size);
+        }
+        return Ok(out);
+    }
+    repeat_items(items, count)
+}
+
+const fn is_plain_value(item: &Value) -> bool {
+    matches!(item, Value::None | Value::Ellipsis | Value::Bool(_) | Value::Int(_) | Value::Float(_))
 }
 
 fn repeat_items<T: Clone>(items: &[T], count: usize) -> R<Vec<T>> {

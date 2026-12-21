@@ -48,6 +48,77 @@ fn search_bounds<'a>(s: &'a Text, args: &[Value]) -> R<(usize, Option<&'a str>)>
     Ok((start, s.get(start..super::strindex::byte_offset(s, end))))
 }
 
+/// Counts non-overlapping occurrences of `needle` in `hay`, using SIMD single-byte scan when possible.
+fn count_bytes(hay: &[u8], needle: &[u8]) -> usize {
+    match needle {
+        [] => hay.len().saturating_add(1),
+        &[byte] => memchr::memchr_iter(byte, hay).count(),
+        &[first, second] => {
+            let mut count = 0usize;
+            let mut next = 0usize;
+            for pos in memchr::memchr_iter(first, hay) {
+                if pos >= next && hay.get(pos.saturating_add(1)) == Some(&second) {
+                    count = count.saturating_add(1);
+                    next = pos.saturating_add(2);
+                }
+            }
+            count
+        }
+        needle => memmem::find_iter(hay, needle).count(),
+    }
+}
+
+/// In-place single-byte replacement (auto-vectorizes to SIMD on `old != new`).
+fn replace_one_byte(bytes: &[u8], old: u8, new: u8, limit: usize) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if old == new || limit == 0 {
+        return out;
+    }
+    if limit == usize::MAX {
+        for slot in &mut out {
+            if *slot == old {
+                *slot = new;
+            }
+        }
+    } else {
+        let mut remaining = limit;
+        for slot in &mut out {
+            if *slot == old {
+                *slot = new;
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lowercase or uppercase hexadecimal encoding using a lookup table.
+pub(super) fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let digits = if uppercase { UPPER } else { LOWER };
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        let hi = digits.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
+        let lo = digits.get(usize::from(byte & 0xf)).copied().unwrap_or(b'0');
+        out.extend_from_slice(&[hi, lo]);
+    }
+    // SAFETY: every byte pushed comes from ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], reverse: bool) -> Option<usize> {
+    match needle {
+        &[byte] if reverse => memchr::memrchr(byte, hay),
+        &[byte] => memchr::memchr(byte, hay),
+        needle if reverse => memmem::rfind(hay, needle),
+        needle => memmem::find(hay, needle),
+    }
+}
+
 fn search(s: &Text, name: &str, args: &[Value]) -> R<Value> {
     let ([needle], bounds) = positional(args, 3, name)?;
     if matches!(name, "startswith" | "endswith") {
@@ -84,11 +155,11 @@ fn search(s: &Text, name: &str, args: &[Value]) -> R<Value> {
             if needle.is_empty() {
                 char_len(hay).saturating_add(1)
             } else {
-                memmem::find_iter(hay.as_bytes(), needle.as_bytes()).count()
+                count_bytes(hay.as_bytes(), needle.as_bytes())
             }
         }));
     }
-    let found = hay.and_then(|hay| if name.starts_with('r') { hay.rfind(&**needle) } else { hay.find(&**needle) });
+    let found = hay.and_then(|hay| find_bytes(hay.as_bytes(), needle.as_bytes(), name.starts_with('r')));
     match found {
         Some(pos) => index_value(super::strindex::char_index(s, start.saturating_add(pos))),
         None if matches!(name, "index" | "rindex") => Err(Interp::exc(ExcKind::ValueError, "substring not found")),
@@ -344,10 +415,60 @@ fn replace(s: &Text, args: &[Value], mut kw: Kw) -> R<Value> {
     let old = expect_str(old, "replace() argument 1")?;
     let new = expect_str(new, "replace() argument 2")?;
     let count = rest.first().or(count.as_ref()).map_or(Ok(-1), |v| expect_int(v, "count"))?;
-    if count < 0 && !old.is_empty() && !s.contains(&**old) {
+    let limit = usize::try_from(count).unwrap_or(usize::MAX);
+    if limit == 0 {
         return Ok(Value::Str(s.clone()));
     }
-    Ok(Value::string(s.replacen(&**old, new, usize::try_from(count).unwrap_or(usize::MAX))))
+    if old.is_empty() {
+        return Ok(Value::string(s.replacen("", new, limit)));
+    }
+    let hay = s.as_bytes();
+    let needle = old.as_bytes();
+    let replacement = new.as_bytes();
+    if let (&[old_b], &[new_b]) = (needle, replacement) {
+        if old_b == new_b {
+            return Ok(Value::Str(s.clone()));
+        }
+        let out = replace_one_byte(hay, old_b, new_b, limit);
+        // SAFETY: `hay` is valid UTF-8 and both `old_b` and `new_b` are single-byte ASCII.
+        return Ok(Value::string(unsafe { String::from_utf8_unchecked(out) }));
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut replaced = 0usize;
+    let step = |end: usize, out: &mut Vec<u8>, start: &mut usize, replaced: &mut usize| -> bool {
+        if let Some(chunk) = hay.get(*start..end) {
+            if out.is_empty() {
+                out.reserve(hay.len());
+            }
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(replacement);
+        }
+        *start = end.saturating_add(needle.len());
+        *replaced = replaced.saturating_add(1);
+        *replaced < limit
+    };
+    if let &[byte] = needle {
+        for end in memchr::memchr_iter(byte, hay) {
+            if !step(end, &mut out, &mut start, &mut replaced) {
+                break;
+            }
+        }
+    } else {
+        for end in memmem::find_iter(hay, needle) {
+            if !step(end, &mut out, &mut start, &mut replaced) {
+                break;
+            }
+        }
+    }
+    if replaced == 0 {
+        return Ok(Value::Str(s.clone()));
+    }
+    if let Some(tail) = hay.get(start..) {
+        out.extend_from_slice(tail);
+    }
+    // SAFETY: `hay`, `needle`, and `replacement` are valid UTF-8, and splits fall on `needle` boundaries.
+    Ok(Value::string(unsafe { String::from_utf8_unchecked(out) }))
 }
 
 pub(super) fn trim<'a>(s: &'a str, name: &str, matches: impl FnMut(char) -> bool + Copy) -> &'a str {
@@ -589,26 +710,96 @@ pub fn expandtabs(s: &str, size: Option<&Value>) -> R<Value> {
     Ok(Value::string(out))
 }
 
+#[derive(Clone, Copy)]
+enum AsciiSub {
+    Keep,
+    Drop,
+    Byte(u8),
+    Dict,
+}
+
+fn translate_entry(out: &mut Vec<u8>, c: char, entry: Option<&Value>) -> R<()> {
+    let mut buf = [0_u8; 4];
+    match entry {
+        None => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        Some(Value::None) => {}
+        Some(Value::Str(r)) => out.extend_from_slice(r.as_bytes()),
+        Some(Value::Int(i)) => match u32::try_from(*i).ok().and_then(char::from_u32) {
+            Some(r) => out.extend_from_slice(r.encode_utf8(&mut buf).as_bytes()),
+            None => return unsupported("translate to invalid code point"),
+        },
+        Some(_) => return unsupported("translate value type"),
+    }
+    Ok(())
+}
+
 fn translate(s: &str, args: &[Value]) -> R<Value> {
     let ([table], _) = positional(args, 1, "translate")?;
     let Value::Dict(table) = table else {
         return unsupported("translate with a non-dict table");
     };
     let table = table.borrow();
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match table.map.get(&Key(code_point(c))) {
-            None => out.push(c),
-            Some(Value::None) => {}
-            Some(Value::Str(r)) => out.push_str(r),
-            Some(Value::Int(i)) => match u32::try_from(*i).ok().and_then(char::from_u32) {
-                Some(r) => out.push(r),
-                None => return unsupported("translate to invalid code point"),
-            },
-            Some(_) => return unsupported("translate value type"),
+    let mut ascii = [AsciiSub::Keep; 128];
+    for (key, value) in &table.map {
+        if let Value::Int(code) = key.0
+            && let Ok(index) = usize::try_from(code)
+            && let Some(slot) = ascii.get_mut(index)
+        {
+            *slot = match value {
+                Value::None => AsciiSub::Drop,
+                Value::Int(i) if (0..128).contains(i) => AsciiSub::Byte(u8::try_from(*i).unwrap_or(0)),
+                Value::Str(r) if r.len() == 1 => AsciiSub::Byte(r.as_bytes().first().copied().unwrap_or(0)),
+                _ => AsciiSub::Dict,
+            };
         }
     }
-    Ok(Value::string(out))
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while let Some(&byte) = bytes.get(i) {
+        if let Some(&sub) = ascii.get(usize::from(byte)) {
+            match sub {
+                AsciiSub::Keep => {}
+                AsciiSub::Drop => {
+                    if let Some(run) = bytes.get(start..i) {
+                        out.extend_from_slice(run);
+                    }
+                    start = i.saturating_add(1);
+                }
+                AsciiSub::Byte(rep) => {
+                    if let Some(run) = bytes.get(start..i) {
+                        out.extend_from_slice(run);
+                    }
+                    out.push(rep);
+                    start = i.saturating_add(1);
+                }
+                AsciiSub::Dict => {
+                    if let Some(run) = bytes.get(start..i) {
+                        out.extend_from_slice(run);
+                    }
+                    let c = char::from(byte);
+                    translate_entry(&mut out, c, table.map.get(&Key(code_point(c))))?;
+                    start = i.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        } else {
+            if let Some(run) = bytes.get(start..i) {
+                out.extend_from_slice(run);
+            }
+            let Some(tail) = s.get(i..) else { break };
+            let Some(c) = tail.chars().next() else { break };
+            translate_entry(&mut out, c, table.map.get(&Key(code_point(c))))?;
+            i = i.saturating_add(c.len_utf8());
+            start = i;
+        }
+    }
+    if let Some(run) = bytes.get(start..) {
+        out.extend_from_slice(run);
+    }
+    // SAFETY: `s` is valid UTF-8, ASCII splits occur on ASCII bytes, and every replacement is valid UTF-8.
+    Ok(Value::string(unsafe { String::from_utf8_unchecked(out) }))
 }
 
 /// The items of an argument, with the function's own message for one that has none.
@@ -979,11 +1170,9 @@ fn bytes_search(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
         }
     };
     if name == "count" {
-        return index_value(hay.map_or(0, |hay| {
-            if p.is_empty() { hay.len().saturating_add(1) } else { memmem::find_iter(hay, p).count() }
-        }));
+        return index_value(hay.map_or(0, |hay| count_bytes(hay, p)));
     }
-    match hay.and_then(|hay| if name.starts_with('r') { memmem::rfind(hay, p) } else { memmem::find(hay, p) }) {
+    match hay.and_then(|hay| find_bytes(hay, p, name.starts_with('r'))) {
         Some(pos) => index_value(start.saturating_add(pos)),
         None if name.ends_with("index") => Err(Interp::exc(ExcKind::ValueError, "subsection not found")),
         None => Ok(Value::Int(-1)),
@@ -1002,10 +1191,31 @@ fn bytes_segment(b: &[u8], name: &str, args: &[Value]) -> R<Value> {
         if sep.is_empty() {
             return Err(Interp::exc(ExcKind::ValueError, "empty separator"));
         }
+        if let &[byte] = sep {
+            return Ok(Value::list(b.split(|&c| c == byte).map(|part| Value::Bytes(Shared::from(part))).collect()));
+        }
         return Ok(Value::list(byte_segments(b, sep).map(|part| Value::Bytes(Shared::from(part))).collect()));
     };
     if sep.is_empty() {
         return unsupported("bytes.replace with empty pattern");
+    }
+    if let (&[old_b], &[new_b]) = (sep, replacement) {
+        return Ok(Value::Bytes(Shared::from(replace_one_byte(b, old_b, new_b, usize::MAX))));
+    }
+    if let &[byte] = sep {
+        let mut out = Vec::with_capacity(b.len());
+        let mut start = 0usize;
+        for end in memchr::memchr_iter(byte, b) {
+            if let Some(part) = b.get(start..end) {
+                out.extend_from_slice(part);
+                out.extend_from_slice(replacement);
+            }
+            start = end.saturating_add(1);
+        }
+        if let Some(tail) = b.get(start..) {
+            out.extend_from_slice(tail);
+        }
+        return Ok(Value::Bytes(Shared::from(out)));
     }
     let mut parts = byte_segments(b, sep);
     let mut out = Vec::with_capacity(b.len());
@@ -1044,12 +1254,7 @@ pub fn bytes_method(interp: &mut Interp, b: &Shared<u8>, name: &str, args: &[Val
             if !args.is_empty() {
                 return unsupported("bytes.hex separator");
             }
-            let mut out = String::with_capacity(b.len().saturating_mul(2));
-            for &byte in &**b {
-                out.extend(char::from_digit(u32::from(byte >> 4), 16));
-                out.extend(char::from_digit(u32::from(byte & 0xf), 16));
-            }
-            Ok(Value::string(out))
+            Ok(Value::string(encode_hex(b, false)))
         }
         "startswith" | "endswith" | "count" | "find" | "rfind" | "index" | "rindex" => {
             no_kw(&kw, name)?;
