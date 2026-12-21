@@ -92,17 +92,21 @@ struct Barrier {
 
 impl Barrier {
     fn done(&self) {
+        // Decrement and notify while holding the lock. The barrier lives on the caller's stack,
+        // and `wait` can only see zero after this guard is released, so the caller cannot return
+        // and free the barrier while a helper is still touching it.
+        let _guard = match self.mu.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Take the lock before notifying so `wait` cannot miss the transition to 0.
-            let _guard = self.mu.lock();
             self.cv.notify_one();
         }
     }
 
     fn wait(&self) {
-        if self.pending.load(Ordering::Acquire) == 0 {
-            return;
-        }
+        // No lock-free fast path: reading zero without the lock could return while the last
+        // helper is still inside `done`.
         let mut guard = match self.mu.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
