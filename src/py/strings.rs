@@ -106,6 +106,87 @@ fn line_break_len(bytes: &[u8], index: usize) -> usize {
     }
 }
 
+/// A line of `str.splitlines()` that compiled code can take, or a break it leaves to the interpreter.
+pub(super) enum LineStep<'a> {
+    /// `line` ends at `next`, and `chars` is its length in Unicode scalars.
+    Line { line: &'a str, next: usize, chars: usize },
+    /// The break at `at` is not `\n`, `\r\n`, or the end of the text.
+    Other,
+}
+
+/// The next line from byte `at`, and the offset to continue from.
+pub(super) fn next_line(text: &str, at: usize) -> Option<(&str, usize)> {
+    text.as_bytes().get(at)?;
+    fast_next_line(text, at).or_else(|| slow_next_line(text, at))
+}
+
+/// Like [`next_line`], but only the breaks a compiled loop takes inline.
+pub(super) fn line_step(text: &str, at: usize) -> Option<LineStep<'_>> {
+    text.as_bytes().get(at)?;
+    if let Some((line, next)) = fast_next_line(text, at) {
+        return Some(LineStep::Line { chars: line_chars(line), line, next });
+    }
+    slow_next_line(text, at).map(|_| LineStep::Other)
+}
+
+/// `\n`, `\r\n`, and a final line with no other line break. `None` means a slower break is in the way.
+fn fast_next_line(text: &str, at: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let rest = bytes.get(at..)?;
+    let Some(rel) = memchr::memchr(b'\n', rest) else {
+        return fast_break_free(rest).then(|| text.get(at..).map(|line| (line, bytes.len())))?;
+    };
+    let (end, width) = match rel.checked_sub(1).and_then(|prev| rest.get(prev)).copied() {
+        Some(b'\r') => (rel.saturating_sub(1), 2),
+        _ => (rel, 1),
+    };
+    let line = rest.get(..end)?;
+    fast_break_free(line).then(|| {
+        let content = std::str::from_utf8(line).ok()?;
+        let next = at.saturating_add(end).saturating_add(width);
+        Some((content, next))
+    })?
+}
+
+fn slow_next_line(text: &str, at: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = at;
+    while index < bytes.len() {
+        let len = line_break_len(bytes, index);
+        if len != 0 {
+            let line = text.get(at..index)?;
+            return Some((line, index.saturating_add(len)));
+        }
+        index = index.saturating_add(1);
+    }
+    text.get(at..).map(|line| (line, bytes.len()))
+}
+
+/// Whether `bytes` holds none of the line breaks other than the `\n` a caller already split on.
+fn fast_break_free(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if matches!(byte, b'\r' | b'\x0b' | b'\x0c' | b'\x1c'..=b'\x1e') {
+            return false;
+        }
+        if byte == 0xc2 && bytes.get(index.saturating_add(1)) == Some(&0x85) {
+            return false;
+        }
+        if byte == 0xe2
+            && bytes.get(index.saturating_add(1)) == Some(&0x80)
+            && matches!(bytes.get(index.saturating_add(2)), Some(0xa8 | 0xa9))
+        {
+            return false;
+        }
+        index = index.saturating_add(1);
+    }
+    true
+}
+
+fn line_chars(line: &str) -> usize {
+    if line.is_ascii() { line.len() } else { line.bytes().filter(|byte| byte & 0xc0 != 0x80).count() }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn line_break_candidates(chunk: &[u8; 16]) -> u32 {
@@ -141,11 +222,18 @@ pub(super) fn visit_lines(s: &str, keepends: bool, mut visit: impl FnMut(&str)) 
     });
 }
 
-pub(super) fn try_visit_lines<B>(
+pub(super) fn try_visit_lines<B>(s: &str, keepends: bool, visit: impl FnMut(&str) -> ControlFlow<B>) -> ControlFlow<B> {
+    try_visit_lines_from(s, 0, keepends, visit)
+}
+
+/// `str.splitlines()` from byte `at`, which is the start of a line.
+pub(super) fn try_visit_lines_from<B>(
     s: &str,
+    at: usize,
     keepends: bool,
     mut visit: impl FnMut(&str) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
+    let Some(s) = s.get(at..) else { return ControlFlow::Continue(()) };
     let bytes = s.as_bytes();
     let mut start = 0;
     let mut emit = |index: usize| {

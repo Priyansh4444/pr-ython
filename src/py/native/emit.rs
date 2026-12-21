@@ -2,7 +2,7 @@
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::objects::ViewKind;
-use super::super::shared;
+use super::super::shared::{self, Text};
 use super::super::value::Value;
 use super::analyze::stores::{Act, act};
 use super::analyze::{
@@ -44,6 +44,8 @@ enum Source {
     Reversed(usize, Variable, Item<Elem>),
     /// The characters of the ASCII string in a sequence slot, and which is next.
     Chars(usize, Variable),
+    /// The lines of the string in a sequence slot, and the byte offset of the next one.
+    Lines(usize, Variable),
     /// The number of the next item, and the items.
     Enumerate(Variable, Box<Self>),
     Zip(Vec<Self>, bool),
@@ -73,6 +75,25 @@ enum Base {
 enum Loaded {
     Num(V),
     At(Cv),
+    /// A line borrowed from the string the loop goes over: where it starts, how many bytes it is,
+    /// and how many characters.
+    Line {
+        start: Cv,
+        bytes: Cv,
+        chars: Cv,
+    },
+}
+
+/// The borrowed line of a `splitlines` loop, and the frame slot it is published to.
+#[derive(Clone, Copy)]
+struct LineSpan {
+    key: Key,
+    /// The sequence slot that holds the whole string.
+    slot: usize,
+    start: Variable,
+    bytes: Variable,
+    chars: Variable,
+    bound: Variable,
 }
 
 /// `traceback` frame marker for [`field::UNWIND`]: a generator expression's frame.
@@ -154,6 +175,8 @@ pub struct Emitter<'a, 'w, 'f> {
     sigs: HashMap<usize, SigRef>,
     mode: Mode,
     levels: Levels<Loaded>,
+    /// Set while a root loop goes over the lines of one string.
+    spans: Option<LineSpan>,
 }
 
 /// An error exit for native code that cannot go on although the interpreter can: the context's
@@ -302,6 +325,10 @@ impl Emitter<'_, '_, '_> {
             Shape::Chars => {
                 let (_, at) = word(self, true)?;
                 Source::Chars(next_slot(slot), at)
+            }
+            Shape::Lines => {
+                let (_, at) = word(self, true)?;
+                Source::Lines(next_slot(slot), at)
             }
             Shape::Items(item) => {
                 let (_, at) = word(self, true)?;
@@ -485,6 +512,21 @@ impl Emitter<'_, '_, '_> {
     }
 }
 
+fn line_span(builder: &mut FunctionBuilder, scope: &Scope, slot: usize) -> Option<LineSpan> {
+    if scope.shape != Shape::Lines {
+        return None;
+    }
+    let key = scope.lines.iter().copied().next()?;
+    Some(LineSpan {
+        key,
+        slot,
+        start: builder.declare_var(types::I64),
+        bytes: builder.declare_var(types::I64),
+        chars: builder.declare_var(types::I64),
+        bound: builder.declare_var(types::I64),
+    })
+}
+
 /// Takes the next of the slots the root's sequences are in.
 const fn next_slot(slot: &mut usize) -> usize {
     let next = slot.saturating_add(1);
@@ -591,6 +633,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             .collect();
         let line_var = builder.declare_var(types::I64);
         let err = builder.create_block();
+        let spans = line_span(&mut builder, scope, seqs.len());
         Self {
             builder,
             sh,
@@ -612,6 +655,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             sigs: HashMap::new(),
             mode,
             levels: Vec::new(),
+            spans,
         }
     }
 
@@ -944,6 +988,14 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// `x in container` or `x is None`, where `x` is a string of at most one character.
     fn lookup(&mut self, x: &Expr, op: CmpOp, other: &Expr) -> Res<Cv> {
+        if matches!(op, CmpOp::In | CmpOp::NotIn)
+            && let Expr::Const(Value::Str(needle)) = x
+            && let Expr::Name(name) = other
+            && self.is_line(name)
+        {
+            let found = self.line_probe(needle, 4)?;
+            return Ok(if op == CmpOp::NotIn { self.builder.ins().icmp_imm_s(IntCC::Equal, found, 0) } else { found });
+        }
         if let Some(found) = self.contained(x, op, other) {
             return found;
         }
@@ -1019,7 +1071,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn load(&mut self, name: &Name) -> Res<V> {
         let var = match binding(&self.levels, name.var.get())? {
             Binding::Item(Loaded::Num(item)) => return Ok(item),
-            Binding::Item(Loaded::At(_)) => return Err(Reject),
+            Binding::Item(Loaded::At(_) | Loaded::Line { .. }) => return Err(Reject),
             Binding::Outer(var) => var,
         };
         let Some(key) = self.key_of(var) else {
@@ -1372,17 +1424,65 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         (body, orelse): (&[Stmt], &[Stmt]),
     ) -> Res<()> {
         let after = self.builder.create_block();
+        let publishing = matches!(source, Source::Lines(..));
+        let broke = publishing.then(|| self.builder.create_block());
+        if publishing && let Some(span) = self.spans {
+            let zero = self.int(0);
+            self.builder.def_var(span.bound, zero);
+            self.builder.def_var(span.start, zero);
+            self.builder.def_var(span.bytes, zero);
+            self.builder.def_var(span.chars, zero);
+        }
         self.each(source, bail, |this, item, next| {
             this.bind(target, item)?;
-            this.loops.push((next, after));
+            this.loops.push((next, broke.unwrap_or(after)));
             this.block(body)?;
             this.loops.pop();
             Ok(())
         })?;
+        if publishing {
+            self.publish_line()?;
+        }
         self.block(orelse)?;
         self.builder.ins().jump(after, &[]);
+        if let Some(broke) = broke {
+            self.builder.switch_to_block(broke);
+            self.publish_line()?;
+            self.builder.ins().jump(after, &[]);
+        }
         self.builder.switch_to_block(after);
         Ok(())
+    }
+
+    /// Writes the current line into its frame slot when the loop has bound one.
+    fn publish_line(&mut self) -> Res<()> {
+        let Some(span) = self.spans else { return Ok(()) };
+        let (skip, write) = (self.builder.create_block(), self.builder.create_block());
+        let bound = self.builder.use_var(span.bound);
+        let missing = self.builder.ins().icmp_imm_s(IntCC::Equal, bound, 0);
+        self.builder.ins().brif(missing, skip, &[], write, &[]);
+        self.builder.switch_to_block(write);
+        let (start, bytes) = (self.builder.use_var(span.start), self.builder.use_var(span.bytes));
+        let packed = self.pack_span(start, bytes)?;
+        let dest = self.int(i64::from(span.key.1).saturating_mul(2).saturating_add(i64::from(span.key.0)));
+        let slot = self.int(i64::try_from(span.slot).map_err(|_| Reject)?);
+        let mode = self.int(1);
+        self.helper(field::SPAN, &[slot, packed, dest, mode])?;
+        self.builder.ins().jump(skip, &[]);
+        self.builder.switch_to_block(skip);
+        Ok(())
+    }
+
+    /// `start` in the high 32 bits and `bytes` in the low 32.
+    fn pack_span(&mut self, start: Cv, bytes: Cv) -> Res<Cv> {
+        let limit = self.int(0xffff_ffff);
+        let wide = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, start, limit);
+        let wide_bytes = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, bytes, limit);
+        let either = self.builder.ins().bor(wide, wide_bytes);
+        self.unless(either, self.bail, 4)?;
+        let shifted = self.builder.ins().ishl_imm_u(start, 32);
+        let low = self.builder.ins().band(bytes, limit);
+        Ok(self.builder.ins().bor(shifted, low))
     }
 
     /// Assigns a loop's item to its target. A value that is no number goes to the interpreter's
@@ -1390,6 +1490,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn bind(&mut self, target: &Expr, item: Item<Loaded>) -> Res<()> {
         targets(target, item, &mut |name, item| match item {
             Loaded::Num(v) => self.store(name, v),
+            Loaded::Line { start, bytes, chars } => {
+                let Some(span) = self.spans else { return Err(Reject) };
+                self.builder.def_var(span.start, start);
+                self.builder.def_var(span.bytes, bytes);
+                self.builder.def_var(span.chars, chars);
+                let bound = self.int(1);
+                self.builder.def_var(span.bound, bound);
+                let _ = name;
+                Ok(())
+            }
             Loaded::At(at) => {
                 let (global, slot) = self.key(name).ok_or(Reject)?;
                 let (global, slot) = (self.int(i64::from(global)), self.int(i64::from(slot)));
@@ -1468,6 +1578,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn cond(&mut self, e: &Expr) -> Res<Cv> {
         match e {
+            Expr::Name(name) if self.is_line(name) => {
+                let chars = self.line_chars()?;
+                Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, chars, 0))
+            }
             Expr::Name(_) if let Ok((seq, slot)) = self.slot_of(e) => {
                 let size = self.size(seq, slot)?;
                 Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, size, 0))
@@ -1504,6 +1618,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Res<Cv> {
+        if let [(op @ (CmpOp::Eq | CmpOp::Ne), other)] = rest
+            && let Some(found) = self.line_eq(first, other)?
+        {
+            return Ok(if *op == CmpOp::Eq { found } else { self.builder.ins().icmp_imm_s(IntCC::Equal, found, 0) });
+        }
         if let [(op @ (CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot), other)] = rest {
             return self.lookup(first, *op, other);
         }
@@ -1871,6 +1990,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         {
             return self.reduction(f, comp);
         }
+        if let Some(value) = self.line_method(f, args)? {
+            return Ok(value);
+        }
         if let [Arg::Pos(target)] = args
             && self.sh.world.is_len(f)
         {
@@ -1957,7 +2079,65 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
     }
 
+    fn line_method(&mut self, f: &Expr, args: &[Arg]) -> Res<Option<V>> {
+        let Expr::Attr(text, attr) = f else { return Ok(None) };
+        let Expr::Name(name) = &**text else { return Ok(None) };
+        if !self.is_line(name) {
+            return Ok(None);
+        }
+        let [Arg::Pos(Expr::Const(Value::Str(needle)))] = args else { return Err(Reject) };
+        let mode = match &*attr.id {
+            "startswith" => 2,
+            "endswith" => 3,
+            _ => return Err(Reject),
+        };
+        let found = self.line_probe(needle, mode)?;
+        Ok(Some(V { v: self.builder.ins().uextend(types::I64, found), ty: Ty::Bool }))
+    }
+
+    fn is_line(&self, name: &Name) -> bool {
+        self.key(name).is_some_and(|key| self.scope.lines.contains(&key))
+    }
+
+    fn line_chars(&mut self) -> Res<Cv> {
+        Ok(self.builder.use_var(self.spans.ok_or(Reject)?.chars))
+    }
+
+    /// Whether the current line equals `needle`. `None` when neither side is that line.
+    fn line_eq(&mut self, left: &Expr, right: &Expr) -> Res<Option<Cv>> {
+        let needle = match (left, right) {
+            (Expr::Name(name), Expr::Const(Value::Str(text))) | (Expr::Const(Value::Str(text)), Expr::Name(name))
+                if self.is_line(name) =>
+            {
+                text
+            }
+            _ => return Ok(None),
+        };
+        self.line_probe(needle, 5).map(Some)
+    }
+
+    /// 1 when the current line has `needle` in the way `mode` says: 2 prefix, 3 suffix, 4 anywhere, 5 equal.
+    fn line_probe(&mut self, needle: &Text, mode: i64) -> Res<Cv> {
+        let span = self.spans.ok_or(Reject)?;
+        let (data, start, bytes) =
+            (self.cell(span.slot, |c| c.data)?, self.builder.use_var(span.start), self.builder.use_var(span.bytes));
+        let ptr = i64::try_from(needle.as_ptr().expose_provenance()).map_err(|_| Reject)?;
+        let len = i64::try_from(needle.len()).map_err(|_| Reject)?;
+        let (ptr, len) = (self.int(ptr), self.int(len));
+        self.set_field(2, (ptr, len))?;
+        let mode = self.int(mode);
+        let found = self.helper(field::SPAN, &[data, start, bytes, mode])?;
+        let bad = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, found, 0);
+        self.unless(bad, self.bail, 4)?;
+        Ok(self.builder.ins().icmp_imm_s(IntCC::NotEqual, found, 0))
+    }
+
     fn length(&mut self, of: &Expr) -> Res<V> {
+        if let Expr::Name(name) = of
+            && self.is_line(name)
+        {
+            return Ok(V { v: self.line_chars()?, ty: Ty::Int });
+        }
         let v = if let Ok((seq, slot)) = self.slot_of(of) {
             self.size(seq, slot)?
         } else {
@@ -2426,6 +2606,13 @@ impl Emitter<'_, '_, '_> {
                 let at = self.builder.ins().iadd(data, offset);
                 self.loaded(at, 0, item, (true, bail))
             }
+            Source::Lines(slot, at) => {
+                let (cursor, data, len) =
+                    (self.builder.use_var(*at), self.cell(*slot, |c| c.data)?, self.cell(*slot, |c| c.len)?);
+                let (bytes, chars, next) = self.read_line(cursor, data, len, done, bail)?;
+                moves.push((*at, next));
+                Ok(Item::One(Loaded::Line { start: cursor, bytes, chars }))
+            }
             Source::Chars(slot, at) => {
                 let (i, data, len) =
                     (self.builder.use_var(*at), self.cell(*slot, |c| c.data)?, self.cell(*slot, |c| c.len)?);
@@ -2452,6 +2639,184 @@ impl Emitter<'_, '_, '_> {
                 items.collect::<Res<_>>().map(Item::Many)
             }
         }
+    }
+
+    /// The next `\n` / `\r` / `\r\n` line, or a jump to `done` when `cursor` is at the end.
+    ///
+    /// A break other than those three leaves through `bail` with the cursor unmoved, so the
+    /// interpreter can take the line. Character length counts the same bytes `str.__len__` does.
+    fn read_line(&mut self, cursor: Cv, data: Cv, len: Cv, done: Block, bail: Option<Block>) -> Res<(Cv, Cv, Cv)> {
+        let active = self.builder.ins().icmp(IntCC::SignedLessThan, cursor, len);
+        self.go_on(active, done);
+        let index = self.var(cursor);
+        let zero = self.int(0);
+        let chars = self.var(zero);
+        let (out_b, out_c, out_n) = (
+            self.builder.declare_var(types::I64),
+            self.builder.declare_var(types::I64),
+            self.builder.declare_var(types::I64),
+        );
+        let (header, join) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().jump(header, &[]);
+        self.builder.switch_to_block(header);
+        let i = self.builder.use_var(index);
+        let more = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
+        let (step, tail) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(more, step, &[], tail, &[]);
+        self.builder.switch_to_block(tail);
+        let (bytes, counted) = (self.builder.ins().isub(len, cursor), self.builder.use_var(chars));
+        self.keep_span((out_b, out_c, out_n, join), bytes, counted, len);
+        self.builder.switch_to_block(step);
+        let i = self.builder.use_var(index);
+        let b = self.line_byte(data, i);
+        self.take_break((b, i), (cursor, data, len), (chars, index, header), (out_b, out_c, out_n, join), bail)?;
+        self.builder.switch_to_block(join);
+        Ok((self.builder.use_var(out_b), self.builder.use_var(out_c), self.builder.use_var(out_n)))
+    }
+
+    fn line_byte(&mut self, data: Cv, i: Cv) -> Cv {
+        let address = self.builder.ins().iadd(data, i);
+        self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), address, 0)
+    }
+
+    fn keep_span(&mut self, outs: (Variable, Variable, Variable, Block), bytes: Cv, chars: Cv, next: Cv) {
+        let (out_b, out_c, out_n, join) = outs;
+        self.builder.def_var(out_b, bytes);
+        self.builder.def_var(out_c, chars);
+        self.builder.def_var(out_n, next);
+        self.builder.ins().jump(join, &[]);
+    }
+
+    /// Ends the line on `\n`, `\r` or `\r\n`. Any other `splitlines` break bails out.
+    fn take_break(
+        &mut self,
+        (b, i): (Cv, Cv),
+        (cursor, data, len): (Cv, Cv, Cv),
+        looped: (Variable, Variable, Block),
+        outs: (Variable, Variable, Variable, Block),
+        bail: Option<Block>,
+    ) -> Res<()> {
+        let (on_nl, not_nl, on_cr, other) = (
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+        );
+        let nl = self.builder.ins().icmp_imm_s(IntCC::Equal, b, i64::from(b'\n'));
+        self.builder.ins().brif(nl, on_nl, &[], not_nl, &[]);
+        self.builder.switch_to_block(not_nl);
+        let cr = self.builder.ins().icmp_imm_s(IntCC::Equal, b, i64::from(b'\r'));
+        self.builder.ins().brif(cr, on_cr, &[], other, &[]);
+        // `\n` ends the line after this byte.
+        self.builder.switch_to_block(on_nl);
+        let (bytes, next) = (self.builder.ins().isub(i, cursor), self.builder.ins().iadd_imm_s(i, 1));
+        let counted = self.builder.use_var(looped.0);
+        self.keep_span(outs, bytes, counted, next);
+        self.builder.switch_to_block(on_cr);
+        self.cr_line(i, cursor, data, len, looped.0, outs);
+        self.builder.switch_to_block(other);
+        self.exotic_break(data, i, b, len, bail)?;
+        self.step_line(b, i, looped);
+        Ok(())
+    }
+
+    /// A `\r` or `\r\n` ends the line before the break.
+    fn cr_line(
+        &mut self,
+        i: Cv,
+        cursor: Cv,
+        data: Cv,
+        len: Cv,
+        chars: Variable,
+        outs: (Variable, Variable, Variable, Block),
+    ) {
+        // Read it in this block: the value from the `\n` block does not reach here.
+        let counted = self.builder.use_var(chars);
+        let bytes = self.builder.ins().isub(i, cursor);
+        let next_i = self.builder.ins().iadd_imm_s(i, 1);
+        let has = self.builder.ins().icmp(IntCC::SignedLessThan, next_i, len);
+        let (peek, bare) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(has, peek, &[], bare, &[]);
+        self.builder.switch_to_block(peek);
+        let next_byte = self.line_byte(data, next_i);
+        let paired = self.builder.ins().icmp_imm_s(IntCC::Equal, next_byte, i64::from(b'\n'));
+        let two = self.builder.ins().iadd_imm_s(i, 2);
+        let next = self.builder.ins().select(paired, two, next_i);
+        self.keep_span(outs, bytes, counted, next);
+        self.builder.switch_to_block(bare);
+        self.keep_span(outs, bytes, counted, next_i);
+    }
+
+    /// Bails when `b` starts a line break other than `\n`, `\r` or `\r\n`.
+    fn exotic_break(&mut self, data: Cv, i: Cv, b: Cv, len: Cv, bail: Option<Block>) -> Res<()> {
+        let vt = self.builder.ins().icmp_imm_s(IntCC::Equal, b, 0x0b);
+        self.unless(vt, bail, 4)?;
+        let ff = self.builder.ins().icmp_imm_s(IntCC::Equal, b, 0x0c);
+        self.unless(ff, bail, 4)?;
+        let ge = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, b, 0x1c);
+        let le = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, b, 0x1e);
+        let fs = self.builder.ins().band(ge, le);
+        self.unless(fs, bail, 4)?;
+        self.bail_on_bytes(data, i, b, len, (0xc2, 0x85, None), bail)?;
+        self.bail_on_bytes(data, i, b, len, (0xe2, 0x80, Some(0xa8)), bail)?;
+        Ok(())
+    }
+
+    /// Bails when the bytes at `i` are `lead`, `second` and, if given, `0xa8` or `0xa9`.
+    fn bail_on_bytes(
+        &mut self,
+        data: Cv,
+        i: Cv,
+        b: Cv,
+        len: Cv,
+        seq: (i64, i64, Option<i64>),
+        bail: Option<Block>,
+    ) -> Res<()> {
+        let (lead, second, third) = seq;
+        let is_lead = self.builder.ins().icmp_imm_s(IntCC::Equal, b, lead);
+        let (check, skip) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(is_lead, check, &[], skip, &[]);
+        self.builder.switch_to_block(check);
+        let last =
+            if third.is_some() { self.builder.ins().iadd_imm_s(i, 2) } else { self.builder.ins().iadd_imm_s(i, 1) };
+        let has = self.builder.ins().icmp(IntCC::SignedLessThan, last, len);
+        let (present, short) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.ins().brif(has, present, &[], short, &[]);
+        self.builder.switch_to_block(present);
+        let at = self.builder.ins().iadd_imm_s(i, 1);
+        let mid_byte = self.line_byte(data, at);
+        let mid = self.builder.ins().icmp_imm_s(IntCC::Equal, mid_byte, second);
+        let matched = if let Some(third) = third {
+            let at = self.builder.ins().iadd_imm_s(i, 2);
+            let low = self.line_byte(data, at);
+            let mark = self.builder.ins().icmp_imm_s(IntCC::Equal, low, third);
+            let para = self.builder.ins().icmp_imm_s(IntCC::Equal, low, 0xa9);
+            let either = self.builder.ins().bor(mark, para);
+            self.builder.ins().band(mid, either)
+        } else {
+            mid
+        };
+        self.unless(matched, bail, 4)?;
+        self.builder.ins().jump(skip, &[]);
+        self.builder.switch_to_block(short);
+        self.builder.ins().jump(skip, &[]);
+        self.builder.switch_to_block(skip);
+        Ok(())
+    }
+
+    /// Counts `b` unless it continues a character, and walks one byte further.
+    fn step_line(&mut self, b: Cv, i: Cv, looped: (Variable, Variable, Block)) {
+        let (chars, index, header) = looped;
+        let mask = self.int(0xc0);
+        let bits = self.builder.ins().band(b, mask);
+        let cont = self.builder.ins().icmp_imm_s(IntCC::Equal, bits, 0x80);
+        let (zero, one) = (self.int(0), self.int(1));
+        let add = self.builder.ins().select(cont, zero, one);
+        let counted = self.builder.use_var(chars);
+        let (nchars, next) = (self.builder.ins().iadd(counted, add), self.builder.ins().iadd_imm_s(i, 1));
+        self.builder.def_var(chars, nchars);
+        self.builder.def_var(index, next);
+        self.builder.ins().jump(header, &[]);
     }
 
     /// Goes on if `active`, and to `done` otherwise.
@@ -2484,6 +2849,7 @@ impl Emitter<'_, '_, '_> {
             Item::One(Elem::Any) => {
                 return Ok(Item::One(Loaded::At(self.builder.ins().iadd_imm_s(at, i64::from(offset)))));
             }
+            Item::One(Elem::Line) => return Err(Reject),
             Item::One(Elem::Num(ty)) => value_tag(*ty),
             Item::Many(_) => layout::TUPLE,
         };
@@ -2495,7 +2861,7 @@ impl Emitter<'_, '_, '_> {
         let payload = offset.saturating_add(layout::PAYLOAD);
         match item {
             Item::One(Elem::Num(ty)) => Ok(Item::One(Loaded::Num(self.payload(at, payload, *ty)))),
-            Item::One(Elem::Any) => Err(Reject),
+            Item::One(Elem::Any | Elem::Line) => Err(Reject),
             Item::Many(items) => {
                 let data = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, payload);
                 let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), data, layout::LEN);

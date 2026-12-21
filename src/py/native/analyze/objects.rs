@@ -32,7 +32,7 @@ impl Typer<'_, '_> {
         };
         let var = match binding(&self.levels, name.var.get())? {
             Binding::Item(Elem::Any) => return Ok(()),
-            Binding::Item(Elem::Num(_)) => return Err(Reject),
+            Binding::Item(Elem::Num(_) | Elem::Line) => return Err(Reject),
             Binding::Outer(var) => var,
         };
         match self.key_of(var) {
