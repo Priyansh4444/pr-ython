@@ -736,11 +736,18 @@ fn loads_prescanned(
             let val = if field.wanted {
                 let vs = usize::try_from(field.val_start).unwrap_or(0);
                 let ve = usize::try_from(field.val_end).unwrap_or(0);
-                let Some(val_bytes) = bytes.get(vs..ve) else {
+                // The decoder finds token boundaries by how much of `doc` is left, so its tail must
+                // run to the end of `doc`. A tail cut at `ve` made a number read the file's last
+                // bytes instead of its own digits.
+                let Some(rest) = bytes.get(vs..).filter(|_| vs <= ve && ve <= bytes.len()) else {
                     return Err(Ex::Unsupported("invalid JSONL value span".into()));
                 };
-                decoder.tail = val_bytes;
-                decoder.value(1, None)?
+                decoder.tail = rest;
+                let val = decoder.value(1, None)?;
+                if decoder.offset(decoder.tail) != ve {
+                    return Err(Ex::Unsupported("invalid JSONL value span".into()));
+                }
+                val
             } else {
                 Value::None
             };
