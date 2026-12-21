@@ -5,9 +5,9 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::shared::Text;
 use super::value::{ExcKind, Key, Map, Value};
-use regex_automata::Input;
-use regex_automata::meta;
+use regex_automata::util::prefilter::Prefilter;
 use regex_automata::util::primitives::{NonMaxUsize, PatternID};
+use regex_automata::{Input, MatchKind, Span, meta};
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -735,6 +735,21 @@ impl AsciiAtom {
     }
 }
 
+#[derive(Debug)]
+enum AltFinder {
+    Skip(SkipBytes),
+    Pre(Box<Prefilter>),
+}
+
+impl AltFinder {
+    fn find(&self, hay: &[u8], start: usize) -> Option<usize> {
+        match self {
+            Self::Skip(skip) => hay.get(start..).and_then(|tail| skip.find(tail)).map(|off| start.saturating_add(off)),
+            Self::Pre(pre) => pre.find(hay, Span::from(start..hay.len())).map(|m| m.start),
+        }
+    }
+}
+
 /// Fast O(n) matcher for patterns of the shape:
 /// `(class1{lo,hi}) lit1 (class2* (?:alt1|alt2|...) class2*) lit2`
 /// where `lit1`'s last byte and `lit2`'s first byte are NOT in `class2`, and every byte of every
@@ -748,7 +763,7 @@ pub struct AltSpan {
     lit1: Vec<u8>,
     g2_skip: SkipBytes,
     alts: Vec<Vec<u8>>,
-    alt_first: Option<SkipBytes>,
+    alt_finder: AltFinder,
     lit2: Vec<u8>,
     g1_group: bool,
     g2_group: bool,
@@ -811,14 +826,12 @@ impl AltSpan {
             }
             alts.push(bytes);
         }
-        let alt_first = match *first_bytes.as_slice() {
-            [a] => Some(SkipBytes::One(a)),
-            [a, b] => Some(SkipBytes::Two(a, b)),
-            [a, b, c] => Some(SkipBytes::Three(a, b, c)),
-            _ => None,
+        let alt_finder = match *first_bytes.as_slice() {
+            [a] => AltFinder::Skip(SkipBytes::One(a)),
+            [a, b] => AltFinder::Skip(SkipBytes::Two(a, b)),
+            [a, b, c] => AltFinder::Skip(SkipBytes::Three(a, b, c)),
+            _ => AltFinder::Pre(Box::new(Prefilter::new(MatchKind::LeftmostFirst, &alts)?)),
         };
-        // Require a fast 1-3 byte first-byte filter for the inner alternation.
-        alt_first?;
         // Part 3: non-empty ASCII literal.
         let lit2 = literal_bytes(p3)?;
         // Delimiters must not belong to class2 so segments are strictly disjoint.
@@ -834,7 +847,7 @@ impl AltSpan {
             lit1,
             g2_skip,
             alts,
-            alt_first,
+            alt_finder,
             lit2,
             g1_group,
             g2_group,
@@ -843,12 +856,9 @@ impl AltSpan {
     }
 
     fn find_spans(&self, hay: &[u8], start: usize) -> Option<Spans> {
-        let finder = self.alt_first?;
         let mut search_from = start.saturating_add(self.lit1.len()).saturating_add(self.g1_lo);
         while search_from < hay.len() {
-            let tail = hay.get(search_from..)?;
-            let off = finder.find(tail)?;
-            let p = search_from.saturating_add(off);
+            let p = self.alt_finder.find(hay, search_from)?;
             let Some(matched_alt) = self.alts.iter().find(|a| hay.get(p..).is_some_and(|t| t.starts_with(a))) else {
                 search_from = p.saturating_add(1);
                 continue;

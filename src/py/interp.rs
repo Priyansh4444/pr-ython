@@ -803,6 +803,8 @@ pub struct Interp {
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>, super::value::Hasher64>,
     pub last_regex: Option<(Text, i64, Rc<super::objects::Pattern>)>,
+    pub json_subsets: HashMap<usize, Rc<[Text]>, super::value::Hasher64>,
+    pub active_json_keys: Option<Rc<[Text]>>,
     /// The Python files the program imports.
     pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
@@ -856,6 +858,8 @@ impl Interp {
             optimize: false,
             regex_cache: HashMap::default(),
             last_regex: None,
+            json_subsets: HashMap::default(),
+            active_json_keys: None,
             imports: super::imports::Imports::default(),
             file: String::new(),
             warnings: super::warnings::State::default(),
@@ -1260,6 +1264,7 @@ impl Interp {
             self.start_native_code(Some(module));
         }
         self.stack.push(("<module>", 0));
+        self.json_subsets = super::json::find_subset_loads(&module.body);
         let result = self.block(&module.body, &mut frame);
         if generator::any_waits() {
             super::value::mark_unreproducible("a generator that still waits to clean up at the end");
@@ -1722,7 +1727,30 @@ impl Interp {
                     self.store(name, result, f);
                     return Ok(Flow::Normal);
                 }
-                let value = self.eval(value, f)?;
+                let simple_json_arg = |expr: &Expr| -> bool {
+                    match expr {
+                        Expr::Call(_, args, _) => match args.as_slice() {
+                            [Arg::Pos(Expr::Name(_))] => true,
+                            [Arg::Pos(Expr::Call(callee, inner, _))] => {
+                                inner.is_empty()
+                                    && matches!(callee.as_ref(), Expr::Attr(recv, _) if matches!(recv.as_ref(), Expr::Name(_)))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                };
+                let value = if !self.json_subsets.is_empty()
+                    && let Some(keys) = self.json_subsets.get(&std::ptr::from_ref(stmt).addr()).cloned()
+                    && simple_json_arg(value)
+                {
+                    let prev = self.active_json_keys.replace(keys);
+                    let res = self.eval(value, f);
+                    self.active_json_keys = prev;
+                    res?
+                } else {
+                    self.eval(value, f)?
+                };
                 self.assign(target, value, f).map(|()| Flow::Normal)
             }
             StmtKind::AugAssign(..) | StmtKind::Try { .. } if self.simple_update(stmt, f).is_some() => Ok(Flow::Normal),

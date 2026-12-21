@@ -539,6 +539,429 @@ pub fn loads_str(text: &str) -> R<Value> {
     })
 }
 
+/// Fast path for `json.loads(s)` when static analysis proved only the listed top-level literal
+/// keys are ever read from the returned dict. Skips unrequested subtrees in place with zero heap
+/// allocations while validating JSON syntax, falling back to full [`loads_str`] on any error.
+pub fn loads_subset(text: &str, wanted: &[Text]) -> R<Value> {
+    if text.as_bytes().starts_with(b"\xef\xbb\xbf") {
+        return loads_str(text);
+    }
+    let decoded = JSON_KEYS.with_borrow_mut(|keys| {
+        let mut decoder = Decoder { doc: text, tail: text.as_bytes(), last_dict_cap: wanted.len().min(8), keys };
+        decoder.skip_space();
+        if !decoder.consume(b'{') {
+            return None;
+        }
+        let mut map = Map::with_capacity(wanted.len().min(8));
+        decoder.skip_space();
+        if decoder.consume(b'}') {
+            decoder.skip_space();
+            return decoder.tail.is_empty().then(|| Value::dict(map));
+        }
+        loop {
+            let Ok((key, _)) = decoder.property_with_id() else { return None };
+            decoder.skip_space();
+            if wanted.contains(&key) {
+                let Ok(val) = decoder.value(1, None) else { return None };
+                map.insert(Key(Value::Str(key)), val);
+            } else if !decoder.skip_value(1) {
+                return None;
+            }
+            decoder.skip_space();
+            if decoder.consume(b'}') {
+                decoder.skip_space();
+                return decoder.tail.is_empty().then(|| Value::dict(map));
+            }
+            if !decoder.consume(b',') {
+                return None;
+            }
+            decoder.skip_space();
+            if decoder.tail.first() == Some(&b'}') {
+                return None;
+            }
+        }
+    });
+    decoded.map_or_else(|| loads_str(text), Ok)
+}
+
+pub fn loads_subset_args(args: Vec<Value>, kw: Kw, wanted: &[Text]) -> R<Value> {
+    if kw.is_empty()
+        && let [Value::Str(s)] = args.as_slice()
+    {
+        return loads_subset(s, wanted);
+    }
+    loads(args, kw)
+}
+
+impl Decoder<'_, '_> {
+    /// Validates and skips one JSON value without allocating. Returns `false` on any syntax
+    /// error, excessive depth, or unsupported token so callers fall back to full `loads_str`.
+    fn skip_value(&mut self, depth: usize) -> bool {
+        match self.tail.first() {
+            Some(b'"') => self.skip_string(),
+            Some(b'{' | b'[') if depth >= 400 => false,
+            Some(b'{') => self.skip_object(depth.saturating_add(1)),
+            Some(b'[') => self.skip_array(depth.saturating_add(1)),
+            Some(b'n') => self.skip_literal(b"null"),
+            Some(b't') => self.skip_literal(b"true"),
+            Some(b'f') => self.skip_literal(b"false"),
+            Some(b'N') => self.skip_literal(b"NaN"),
+            Some(b'I') => self.skip_literal(b"Infinity"),
+            Some(b'-') if self.tail.starts_with(b"-Infinity") => self.skip_literal(b"-Infinity"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn skip_literal(&mut self, lit: &[u8]) -> bool {
+        if let Some(rest) = self.tail.strip_prefix(lit) {
+            self.tail = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn skip_string(&mut self) -> bool {
+        let Some(mut cur) = self.tail.strip_prefix(b"\"") else { return false };
+        loop {
+            let end = next_escape(cur, 0, false).unwrap_or(cur.len());
+            let Some(tail) = cur.get(end..) else { return false };
+            let Some((&b, rest)) = tail.split_first() else { return false };
+            if b == b'"' {
+                self.tail = rest;
+                return true;
+            }
+            if b != b'\\' {
+                return false;
+            }
+            let Some((&esc, after_esc)) = rest.split_first() else { return false };
+            cur = if esc == b'u' {
+                self.tail = tail;
+                if self.unicode_escape().is_err() {
+                    return false;
+                }
+                self.tail
+            } else if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                after_esc
+            } else {
+                return false;
+            };
+        }
+    }
+
+    #[inline]
+    fn skip_number(&mut self) -> bool {
+        let text = self.tail;
+        let digits = text.strip_prefix(b"-").unwrap_or(text);
+        let integral = digits.strip_prefix(b"0").unwrap_or_else(|| skip_ascii(digits, |b| b.is_ascii_digit()));
+        if integral.len() == digits.len() {
+            return false;
+        }
+        let mut end = integral;
+        if let [b'.', first, ..] = end
+            && first.is_ascii_digit()
+        {
+            end = skip_ascii(end.get(1..).unwrap_or_default(), |b| b.is_ascii_digit());
+        }
+        if let [b'e' | b'E', exp @ ..] = end {
+            let exp = match exp {
+                [b'+' | b'-', digits @ ..] => digits,
+                _ => exp,
+            };
+            let tail = skip_ascii(exp, |b| b.is_ascii_digit());
+            if tail.len() != exp.len() {
+                end = tail;
+            }
+        }
+        self.tail = end;
+        true
+    }
+
+    fn skip_object(&mut self, depth: usize) -> bool {
+        self.tail = self.tail.get(1..).unwrap_or_default();
+        self.skip_space();
+        if self.consume(b'}') {
+            return true;
+        }
+        loop {
+            if !self.skip_string() {
+                return false;
+            }
+            self.skip_space();
+            if !self.consume(b':') {
+                return false;
+            }
+            self.skip_space();
+            if !self.skip_value(depth) {
+                return false;
+            }
+            self.skip_space();
+            if self.consume(b'}') {
+                return true;
+            }
+            if !self.consume(b',') {
+                return false;
+            }
+            self.skip_space();
+            if self.tail.first() == Some(&b'}') {
+                return false;
+            }
+        }
+    }
+
+    fn skip_array(&mut self, depth: usize) -> bool {
+        self.tail = self.tail.get(1..).unwrap_or_default();
+        self.skip_space();
+        if self.consume(b']') {
+            return true;
+        }
+        loop {
+            if !self.skip_value(depth) {
+                return false;
+            }
+            self.skip_space();
+            if self.consume(b']') {
+                return true;
+            }
+            if !self.consume(b',') {
+                return false;
+            }
+            self.skip_space();
+            if self.tail.first() == Some(&b']') {
+                return false;
+            }
+        }
+    }
+}
+
+/// Finds `target = <mod>.loads(arg)` assignments inside `for` loops where every other reference
+/// to `target` in the entire module is strictly `target["lit"]` or `target.get("lit"[, default])`
+/// (never mutated, aliased, passed out, iterated, or captured).
+pub fn find_subset_loads(
+    body: &[super::ast::Stmt],
+) -> std::collections::HashMap<usize, Rc<[Text]>, super::value::Hasher64> {
+    let mut out = std::collections::HashMap::default();
+    let mut candidates: Vec<(usize, &Text)> = Vec::new();
+    collect_for_json_assigns(body, false, &mut candidates);
+    for (stmt_addr, var_name) in candidates {
+        let mut keys = Vec::<Text>::new();
+        if check_stmts_only_key_reads(body, var_name, stmt_addr, &mut keys) && !keys.is_empty() && keys.len() <= 16 {
+            out.insert(stmt_addr, Rc::from(keys));
+        }
+    }
+    out
+}
+
+fn collect_for_json_assigns<'a>(stmts: &'a [super::ast::Stmt], in_for: bool, out: &mut Vec<(usize, &'a Text)>) {
+    use super::ast::{Arg, Expr, StmtKind};
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::For(_, _, body, _) => {
+                collect_for_json_assigns(body, true, out);
+            }
+            StmtKind::Try { body, .. } if in_for => {
+                collect_for_json_assigns(body, true, out);
+            }
+            StmtKind::Assign(targets, value) if in_for => {
+                if let [Expr::Name(target)] = targets.as_slice()
+                    && let Expr::Call(callee, args, _) = value
+                    && let [Arg::Pos(_)] = args.as_slice()
+                    && let Expr::Attr(_, attr) = callee.as_ref()
+                    && attr.id.as_ref() == "loads"
+                {
+                    out.push((std::ptr::from_ref(stmt).addr(), &target.id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_stmts_only_key_reads(
+    stmts: &[super::ast::Stmt],
+    target: &Text,
+    assign_addr: usize,
+    keys: &mut Vec<Text>,
+) -> bool {
+    stmts.iter().all(|stmt| check_stmt_only_key_reads(stmt, target, assign_addr, keys))
+}
+
+fn check_stmt_only_key_reads(stmt: &super::ast::Stmt, target: &Text, assign_addr: usize, keys: &mut Vec<Text>) -> bool {
+    use super::ast::StmtKind;
+    let is_the_assign = std::ptr::from_ref(stmt).addr() == assign_addr;
+    match &stmt.kind {
+        StmtKind::Assign(targets, value) => {
+            (is_the_assign || targets.iter().all(|t| check_target_not_name(t, target, keys)))
+                && check_expr_only_key_reads(value, target, keys)
+        }
+        StmtKind::AugAssign(lhs, _, rhs) => {
+            check_target_not_name(lhs, target, keys) && check_expr_only_key_reads(rhs, target, keys)
+        }
+        StmtKind::AnnAssign(lhs, value, _) => {
+            check_target_not_name(lhs, target, keys)
+                && value.as_ref().is_none_or(|v| check_expr_only_key_reads(v, target, keys))
+        }
+        StmtKind::Expr(e) => check_expr_only_key_reads(e, target, keys),
+        StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
+            check_expr_only_key_reads(cond, target, keys)
+                && check_stmts_only_key_reads(body, target, assign_addr, keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
+        }
+        StmtKind::For(lhs, iter, body, orelse) => {
+            check_target_not_name(lhs, target, keys)
+                && check_expr_only_key_reads(iter, target, keys)
+                && check_stmts_only_key_reads(body, target, assign_addr, keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
+        }
+        StmtKind::Try { body, handlers, orelse, finally } => {
+            check_stmts_only_key_reads(body, target, assign_addr, keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
+                && check_stmts_only_key_reads(finally, target, assign_addr, keys)
+                && handlers.iter().all(|h| {
+                    h.name.as_ref().is_none_or(|n| n.id != *target)
+                        && h.kind.as_ref().is_none_or(|k| check_expr_only_key_reads(k, target, keys))
+                        && check_stmts_only_key_reads(&h.body, target, assign_addr, keys)
+                })
+        }
+        StmtKind::With(items, body) => {
+            items.iter().all(|(ctx, as_name)| {
+                check_expr_only_key_reads(ctx, target, keys)
+                    && as_name.as_ref().is_none_or(|t| check_target_not_name(t, target, keys))
+            }) && check_stmts_only_key_reads(body, target, assign_addr, keys)
+        }
+        StmtKind::Return(v) => v.as_ref().is_none_or(|e| check_expr_only_key_reads(e, target, keys)),
+        StmtKind::Raise(e, c) => {
+            e.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
+                && c.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
+        }
+        StmtKind::Assert(cond, msg, _) => {
+            check_expr_only_key_reads(cond, target, keys)
+                && msg.as_ref().is_none_or(|m| check_expr_only_key_reads(m, target, keys))
+        }
+        StmtKind::Del(targets) => targets.iter().all(|t| check_target_not_name(t, target, keys)),
+        StmtKind::Pass
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Import(..)
+        | StmtKind::ImportFrom(..)
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_) => true,
+        StmtKind::Def(..) | StmtKind::Class(..) | StmtKind::Match(..) | StmtKind::Yield { .. } => false,
+    }
+}
+
+fn check_target_not_name(lhs: &super::ast::Expr, target: &Text, keys: &mut Vec<Text>) -> bool {
+    use super::ast::Expr;
+    match lhs {
+        Expr::Name(n) => n.id != *target,
+        Expr::Tuple(items) | Expr::List(items) => items.iter().all(|e| check_target_not_name(e, target, keys)),
+        Expr::Starred(inner) => check_target_not_name(inner, target, keys),
+        Expr::Sub(recv, idx) => {
+            if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
+                return false;
+            }
+            check_expr_only_key_reads(recv, target, keys) && check_expr_only_key_reads(idx, target, keys)
+        }
+        Expr::Attr(recv, _) => {
+            if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
+                return false;
+            }
+            check_expr_only_key_reads(recv, target, keys)
+        }
+        _ => false,
+    }
+}
+
+fn push_unique_key(keys: &mut Vec<Text>, key: &Text) {
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.clone());
+    }
+}
+
+fn check_expr_only_key_reads(expr: &super::ast::Expr, target: &Text, keys: &mut Vec<Text>) -> bool {
+    use super::ast::{Arg, Expr, FPart};
+    match expr {
+        Expr::Const(_) => true,
+        Expr::Name(n) => n.id != *target,
+        Expr::Sub(recv, idx) => {
+            if let Expr::Name(n) = recv.as_ref()
+                && n.id == *target
+            {
+                if let Expr::Const(Value::Str(lit)) = idx.as_ref() {
+                    push_unique_key(keys, lit);
+                    return true;
+                }
+                return false;
+            }
+            check_expr_only_key_reads(recv, target, keys) && check_expr_only_key_reads(idx, target, keys)
+        }
+        Expr::Call(callee, args, _) => {
+            if let Expr::Attr(recv, attr) = callee.as_ref()
+                && let Expr::Name(n) = recv.as_ref()
+                && n.id == *target
+            {
+                if attr.id.as_ref() == "get"
+                    && let Some(Arg::Pos(Expr::Const(Value::Str(lit)))) = args.first()
+                    && args.len() <= 2
+                    && args
+                        .iter()
+                        .skip(1)
+                        .all(|a| matches!(a, Arg::Pos(e) if check_expr_only_key_reads(e, target, keys)))
+                {
+                    push_unique_key(keys, lit);
+                    return true;
+                }
+                return false;
+            }
+            check_expr_only_key_reads(callee, target, keys)
+                && args.iter().all(|a| match a {
+                    Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => {
+                        check_expr_only_key_reads(e, target, keys)
+                    }
+                })
+        }
+        Expr::Attr(recv, _) => check_expr_only_key_reads(recv, target, keys),
+        Expr::Slice(a, b, c) => [a, b, c].into_iter().flatten().all(|e| check_expr_only_key_reads(e, target, keys)),
+        Expr::Bin(_, l, r) | Expr::And(l, r) | Expr::Or(l, r) => {
+            check_expr_only_key_reads(l, target, keys) && check_expr_only_key_reads(r, target, keys)
+        }
+        Expr::Unary(_, e) | Expr::Starred(e) => check_expr_only_key_reads(e, target, keys),
+        Expr::Compare(l, ops) => {
+            check_expr_only_key_reads(l, target, keys)
+                && ops.iter().all(|(_, r)| check_expr_only_key_reads(r, target, keys))
+        }
+        Expr::IfExp(c, t, e) => {
+            check_expr_only_key_reads(c, target, keys)
+                && check_expr_only_key_reads(t, target, keys)
+                && check_expr_only_key_reads(e, target, keys)
+        }
+        Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => {
+            xs.iter().all(|e| check_expr_only_key_reads(e, target, keys))
+        }
+        Expr::Dict(pairs) => pairs.iter().all(|(k, v)| {
+            k.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
+                && check_expr_only_key_reads(v, target, keys)
+        }),
+        Expr::FStr(parts) => parts.iter().all(|part| match part {
+            FPart::Lit(_) => true,
+            FPart::Field { expr, spec, .. } => {
+                check_expr_only_key_reads(expr, target, keys)
+                    && spec.as_ref().is_none_or(|sp| {
+                        sp.iter().all(|p| match p {
+                            FPart::Lit(_) => true,
+                            FPart::Field { expr, .. } => check_expr_only_key_reads(expr, target, keys),
+                        })
+                    })
+            }
+        }),
+        Expr::Walrus(n, e) => n.id != *target && check_expr_only_key_reads(e, target, keys),
+        Expr::Lambda(..) | Expr::Comp(..) => false,
+    }
+}
+
 pub fn loads(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if args.len() > 1 {
         return unsupported("extra positional arguments for json.loads");

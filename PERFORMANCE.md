@@ -973,6 +973,30 @@ binary ran ~25–45% slower than in the previous section):
 | Synthetic: `json.loads` array plain (80k rows) | 136.7 | 94.5 | 85.5 | 1.11× | 1.60× faster |
 | Synthetic: `jsonl` 30k `loads` | 112.0 | 46.0 | 45.3 | 1.01× | 2.47× faster |
 
+## SIMD Prefilter for AltSpan and JSON subset decoding
+
+Follow-up work extended `AltSpan` (`src/py/re.rs`) to patterns whose inner
+literal alternation has 4+ distinct first bytes using
+`regex_automata::util::prefilter::Prefilter` (`MatchKind::LeftmostFirst`,
+automatically selecting Teddy/Aho-Corasick), and added a sound single-pass
+`json::loads_subset` fast path (`src/py/json.rs`, `src/py/interp.rs`,
+`src/py/modules.rs`) for `target = json.loads(arg)` inside `for` loops when
+static analysis proves `target` is only ever read via literal `target["k"]` or
+`target.get("k"[, default])` (validating every skipped subtree in place and
+falling back to full `loads_str` on any error or non-object root).
+
+Interleaved best wall time of 5 runs on plain `--release` builds (ms; `before`
+is `ae3c82a`):
+
+| Workload | CPython 3.15.3 | Before | After | Speedup | vs CPython |
+|---|---:|---:|---:|---:|---:|
+| Corpus: `glob` + `json` + `os` + `re` (`AltSpan`) | 204.5 | 42.1 | 26.2 | 1.61× | 7.80× faster |
+| Synthetic: 4-branch `AltSpan` (3-byte excl.) | 156.1 | 100.4 | 50.6 | 1.98× | 3.08× faster |
+| Synthetic: `jsonl` subset loop (30k rows) | 140.0 | 67.1 | 61.0 | 1.10× | 2.30× faster |
+
+Across this series, `glob` + `json` + `os` + `re` (`06337bcf4796ac5b`) dropped
+from **171.6 ms → 26.2 ms** (**6.55× faster**, **7.80× faster than CPython**).
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

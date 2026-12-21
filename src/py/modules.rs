@@ -529,7 +529,10 @@ fn module_function(
         "os" => super::fs::os_function(interp, func, args, kw),
         "os.path" => super::fs::os_path_function(interp, func, args, kw),
         "json" => match func {
-            "loads" => super::json::loads(args, kw),
+            "loads" => match interp.active_json_keys.take() {
+                Some(keys) => super::json::loads_subset_args(args, kw, &keys),
+                None => super::json::loads(args, kw),
+            },
             "dumps" => super::json::dumps(interp, args, kw),
             "load" => super::json::load(interp, args, kw),
             "dump" => super::json::dump(interp, args, kw),

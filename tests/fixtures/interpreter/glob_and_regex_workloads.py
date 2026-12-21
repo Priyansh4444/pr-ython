@@ -157,3 +157,23 @@ many_lines = [
 for line in many_lines:
     parsed = json.loads(line)
     print("jsonl:", len(parsed), parsed.get("a"), parsed.get("d"), parsed.get("k_149"))
+
+# 8. json.loads subset fast path inside a for loop (valid, dup keys, missing keys, nested, error).
+subset_lines = [
+    json.dumps({"id": 1, "skip": {"nested": [1, 2, 3], "s": "a\"b\\c\n\u00e9"}, "ok": True}),
+    '{"id": 2, "id": 9, "skip": [true, false, null, 1.5e-2], "ok": false}',
+    '{"skip": 123}',
+    '{"id": 3, "bad": [1, }',
+]
+subset_out = []
+for raw in subset_lines:
+    try:
+        rec = json.loads(raw)
+        subset_out.append((rec.get("id"), rec.get("ok", "MISSING")))
+    except json.JSONDecodeError as err:
+        subset_out.append(("ERR", err.msg, err.pos))
+print("subset:", subset_out)
+
+# 9. 4-branch AltSpan with 4 distinct first bytes.
+alt4 = re.compile(r'([^":;]{1,20}):([^":;]*(?:alpha_one|beta_two|gamma_thr|delta_for)[^":;]*);')
+print("alt4:", [m.groups() for m in alt4.finditer('a:x alpha_one;b:miss;c:gamma_thr y;d:delta_for;')])
