@@ -431,11 +431,9 @@ fn next_escape(bytes: &[u8], from: usize, ensure_ascii: bool) -> Option<usize> {
     // Sets the high bit of each zero byte of `y`.
     let zero = |y: u64| y.wrapping_sub(ONES) & !y;
     let tail = bytes.get(from..)?;
-    let mut chunks = tail.chunks_exact(8);
+    let (chunks, remainder) = tail.as_chunks::<8>();
     let mut offset = from;
-    for chunk in chunks.by_ref() {
-        let mut word = [0_u8; 8];
-        word.copy_from_slice(chunk);
+    for &word in chunks {
         let x = u64::from_le_bytes(word);
         let below = x.wrapping_sub(splat(0x20)) & !x;
         let mut hits = (below | zero(x ^ splat(b'"')) | zero(x ^ splat(b'\\'))) & HIGHS;
@@ -449,7 +447,7 @@ fn next_escape(bytes: &[u8], from: usize, ensure_ascii: bool) -> Option<usize> {
         }
         offset = offset.checked_add(8)?;
     }
-    let index = chunks.remainder().iter().position(|&b| needs_escape(b, ensure_ascii))?;
+    let index = remainder.iter().position(|&b| needs_escape(b, ensure_ascii))?;
     offset.checked_add(index)
 }
 
