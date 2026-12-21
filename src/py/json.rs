@@ -162,7 +162,7 @@ impl<'a> Decoder<'a> {
         if integral.len() == end.len() {
             token.parse::<i64>().map_or_else(|_| super::bigint::parse(token, 10, false), |n| Ok(Value::Int(n)))
         } else {
-            token.parse::<f64>().map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
+            fast_float2::parse::<f64, _>(token).map(Value::Float).map_err(|_| Ex::Unsupported("float literal".into()))
         }
     }
 
@@ -415,33 +415,84 @@ pub fn options(interp: &mut Interp, kw: &mut Kw) -> R<Options> {
     Ok(Options { indent, item_sep, key_sep, sort_keys, ensure_ascii, allow_nan, invalid_keys, default })
 }
 
+const fn needs_escape(b: u8, ensure_ascii: bool) -> bool {
+    b < 0x20 || b == b'"' || b == b'\\' || (ensure_ascii && b > 0x7e)
+}
+
+/// The index of the first byte at or after `from` that `encode_string` escapes. Eight bytes
+/// are tested at once in a `u64`: a byte's flag is exact when no lower byte is flagged, which is
+/// all the lowest set bit needs, so no byte is misjudged.
+fn next_escape(bytes: &[u8], from: usize, ensure_ascii: bool) -> Option<usize> {
+    const fn splat(byte: u8) -> u64 {
+        u64::from_ne_bytes([byte; 8])
+    }
+    const ONES: u64 = splat(0x01);
+    const HIGHS: u64 = splat(0x80);
+    // Sets the high bit of each zero byte of `y`.
+    let zero = |y: u64| y.wrapping_sub(ONES) & !y;
+    let tail = bytes.get(from..)?;
+    let mut chunks = tail.chunks_exact(8);
+    let mut offset = from;
+    for chunk in chunks.by_ref() {
+        let mut word = [0_u8; 8];
+        word.copy_from_slice(chunk);
+        let x = u64::from_le_bytes(word);
+        let below = x.wrapping_sub(splat(0x20)) & !x;
+        let mut hits = (below | zero(x ^ splat(b'"')) | zero(x ^ splat(b'\\'))) & HIGHS;
+        if ensure_ascii {
+            // Non-ASCII bytes, and DEL.
+            hits |= x & HIGHS | zero(x ^ splat(0x7f)) & HIGHS;
+        }
+        if hits != 0 {
+            let index = usize::try_from(hits.trailing_zeros().checked_div(8)?).ok()?;
+            return offset.checked_add(index);
+        }
+        offset = offset.checked_add(8)?;
+    }
+    let index = chunks.remainder().iter().position(|&b| needs_escape(b, ensure_ascii))?;
+    offset.checked_add(index)
+}
+
 pub fn encode_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        let escape = match c {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            '\u{8}' => "\\b",
-            '\u{c}' => "\\f",
-            '\0'..='\u{1f}' => "",
-            c if ensure_ascii && c > '\u{7e}' => "",
-            _ => continue,
-        };
-        out.push_str(s.get(start..i).unwrap_or_default());
-        if escape.is_empty() {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                let _ = write!(out, "\\u{unit:04x}");
+    let bytes = s.as_bytes();
+    if let Some(first) = next_escape(bytes, 0, ensure_ascii) {
+        let mut start = 0_usize;
+        let mut i = first;
+        while let Some(&b) = bytes.get(i) {
+            if !needs_escape(b, ensure_ascii) {
+                i = next_escape(bytes, i, ensure_ascii).unwrap_or(bytes.len());
+                continue;
             }
-        } else {
+            out.push_str(s.get(start..i).unwrap_or_default());
+            let escape = match b {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                _ => {
+                    let Some(c) = s.get(i..).and_then(|tail| tail.chars().next()) else {
+                        break;
+                    };
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        let _ = write!(out, "\\u{unit:04x}");
+                    }
+                    i = i.saturating_add(c.len_utf8());
+                    start = i;
+                    continue;
+                }
+            };
             out.push_str(escape);
+            i = i.saturating_add(1);
+            start = i;
         }
-        start = i.saturating_add(c.len_utf8());
+        out.push_str(s.get(start..).unwrap_or_default());
+    } else {
+        out.push_str(s);
     }
-    out.push_str(s.get(start..).unwrap_or_default());
     out.push('"');
 }
 
@@ -450,7 +501,7 @@ fn literal(value: &Value, allow_nan: bool, out: &mut String) -> R<bool> {
         Value::None => out.push_str("null"),
         Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Value::Int(value) => {
-            let _ = write!(out, "{value}");
+            out.push_str(itoa::Buffer::new().format(*value));
         }
         Value::BigInt(value) => {
             let _ = write!(out, "{value}");
@@ -739,4 +790,42 @@ pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         exc.library.set(super::library::json_decode(&message, true));
     }
     result
+}
+
+#[cfg(test)]
+mod escape_scan_tests {
+    use super::{needs_escape, next_escape};
+
+    #[test]
+    fn eight_byte_scan_finds_the_same_byte_as_a_plain_scan() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let length = usize::try_from(next() % 40).unwrap_or(0);
+            // Mostly plain letters, so the escapes land at every offset in a word.
+            let bytes: Vec<u8> = (0..length)
+                .map(|_| match next() % 16 {
+                    0 => u8::try_from(next() % 256).unwrap_or(0),
+                    1 => b'"',
+                    2 => b'\\',
+                    3 => 0x7f,
+                    _ => b'a',
+                })
+                .collect();
+            for ensure_ascii in [false, true] {
+                for from in 0..=length {
+                    let plain = bytes
+                        .get(from..)
+                        .and_then(|tail| tail.iter().position(|&b| needs_escape(b, ensure_ascii)))
+                        .and_then(|index| from.checked_add(index));
+                    assert_eq!(next_escape(&bytes, from, ensure_ascii), plain, "{bytes:?} {from} {ensure_ascii}");
+                }
+            }
+        }
+    }
 }
