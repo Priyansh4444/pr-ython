@@ -251,6 +251,17 @@ with tempfile.TemporaryDirectory() as jtmp:
     print("par_jsonl_zero_ids:", sorted(zids.items()))
     print("par_jsonl_zero_last_len:", len(zline))
 
+    # Regression test: pure builtin used inside a subscript AugAssign target must still match.
+    ztypes = {}
+    for tline in par_obj_path.open(encoding="utf-8"):
+        tobj = json.loads(tline)
+        for k in tobj:
+            ztypes[k] = ztypes.get(k, 0) + 1
+        for it in tobj.get("items", []):
+            tname = type(it["id"]).__name__
+            ztypes[tname] = ztypes.get(tname, 0) + 1
+    print("par_jsonl_type_keys:", sorted(ztypes.items()))
+
     # Check break + post-loop line variable + large parallel re.findall (>= 1 MB).
     for bline in jsonl_path.open(encoding="utf-8"):
         bobj = json.loads(bline)
@@ -262,3 +273,13 @@ with tempfile.TemporaryDirectory() as jtmp:
 big_re_text = ("abcde:12345;xy" * 80000)
 big_matches = re.findall(r"[^:;]+:[0-9]+", big_re_text)
 print("par_re_count:", len(big_matches), big_matches[0], big_matches[-1])
+
+# 12. Boolean regex tests (pattern + module search/match/fullmatch, ASCII + UTF-8, list comps).
+bool_pat = re.compile(r"[^:;]*foo[^:;]*")
+bool_samples = ["bar:baz", "a:foo:b", "foo", "éé:foo:é", "nope"]
+print("bool_pat_search:", [s for s in bool_samples if bool_pat.search(s)])
+print("bool_pat_match:", [s for s in bool_samples if bool_pat.match(s)])
+print("bool_pat_full:", [s for s in bool_samples if bool_pat.fullmatch(s)])
+print("bool_mod_search:", [s for s in bool_samples if re.search(r"foo", s)])
+print("bool_mod_match:", [s for s in bool_samples if re.match(r"foo", s)])
+print("bool_mod_full:", [s for s in bool_samples if re.fullmatch(r"foo", s)])

@@ -1497,6 +1497,31 @@ On the 85.4 MB multi-file JSONL run, `perf stat` showed minor page faults droppi
 from **21,163 → 2,551** (8.3× fewer) and kernel (`sys`) time dropping from
 **99.0 ms → 68.3 ms** (matching CPython's 65.5 ms). On the synthetic 50 × 1.7 MB
 JSONL run, skipping JIT entry on short dict loops removed a 23 ms regression
-(`new(on)` 215.2 → 192.4 ms, matching `new(0)` at 194.7 ms). Note that the laptop
-CPU was thermally throttled during the multi-file table above (CPython on the
-4.7 MB regex run shifts between ~97 ms cool and ~215 ms warm).
+(`new(on)` 215.2 → 192.4 ms, matching `new(0)` at 194.7 ms). Note that the laptop CPU was thermally throttled during the multi-file table above
+(CPython on the 4.7 MB regex run shifts between ~97 ms cool and ~215 ms warm).
+
+A subsequent audit and polish pass added:
+
+- Soundness guard in `try_jsonl_file_loop` (`ModuleDefs::None` or local `line_var`)
+  and `target_binds_name` so pure builtins inside subscript `AugAssign` targets
+  (such as `c[type(x)] += 1`) remain eligible without allowing shadowing via
+  tuple unpacking or custom dunders.
+- Persistent `last_dict_cap` across lines inside `ActiveJsonl` for nested dicts.
+- Boolean regex fast path (`Interp::peek_regex_test`, `re::pattern_is_match`,
+  `re::module_is_match`) for `search`/`match`/`fullmatch` in boolean contexts,
+  avoiding `args`, `kw`, `Spans`, and `Match` allocations.
+- `known_stop` propagation in `SimpleAscii::match_tail_with_stop` to skip
+  duplicate forward `stops.find()` scans across classes sharing stop bytes.
+- Raised `is_valid_utf8_parallel` and `has_cr_parallel` thresholds to 16 MB so
+  single-file ~4.7 MB reads do not wake the worker pool unnecessarily.
+
+Interleaved best-of-5 plain `--release` times (`055c2a5` → polish pass, exact
+stdout verified):
+
+| Workload | CPython 3.15.3 | `055c2a5` | Updated | Speedup vs `055c2a5` | vs CPython |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Multi-file JSONL (85.4 MB) | 330.6 ms | 165.9 ms | 155.7 ms | 1.07× | 2.12× |
+| Multi-pattern `re.findall` (13 × 4.7 MB) | 217.0 ms | 109.1 ms | 97.9 ms | 1.11× | 2.22× |
+| Synthetic `re` filter comprehension | 113.5 ms | 71.7 ms | 66.0 ms | 1.09× | 1.72× |
+| `Path.glob` directory walk | 219.1 ms | 99.3 ms | 99.7 ms | 1.00× | 2.20× |
+| Inner-literal alternation regex (`AltSpan`) | 218.8 ms | 30.2 ms | 30.4 ms | 0.99× | 7.21× |

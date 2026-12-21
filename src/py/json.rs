@@ -653,6 +653,7 @@ pub struct ActiveJsonl {
     pub chunk_idx: usize,
     pub line_idx: usize,
     pub plan: Rc<SubsetPlan>,
+    pub last_dict_cap: std::cell::Cell<usize>,
 }
 
 impl ActiveJsonl {
@@ -694,7 +695,7 @@ impl ActiveJsonl {
         let fs = usize::try_from(line.fields_start).unwrap_or(0);
         let fl = usize::try_from(line.fields_len).unwrap_or(0);
         let fields = chunk.fields.get(fs..fs.saturating_add(fl)).unwrap_or_default();
-        loads_prescanned(all_str, fields, &self.plan)
+        loads_prescanned(all_str, fields, &self.plan, &self.last_dict_cap)
     }
 
     pub fn current_line_is_fallback(&self) -> bool {
@@ -709,13 +710,19 @@ impl ActiveJsonl {
     }
 }
 
-fn loads_prescanned(doc: &str, fields: &[FieldSpan], plan: &SubsetPlan) -> R<Value> {
+fn loads_prescanned(
+    doc: &str,
+    fields: &[FieldSpan],
+    plan: &SubsetPlan,
+    last_dict_cap: &std::cell::Cell<usize>,
+) -> R<Value> {
     let bytes = doc.as_bytes();
     let cap = if plan.keep_other_keys { fields.len() } else { plan.wanted.len().min(fields.len()) };
     JSON_KEYS.with_borrow_mut(|keys| {
         let mut map = Map::with_capacity(cap);
         let mut seen_lo = 0_u64;
         let mut seen_hi = 0_u64;
+        let mut decoder = Decoder { doc, tail: &[], last_dict_cap: last_dict_cap.get(), keys };
         for field in fields {
             let ks = usize::try_from(field.key_start).unwrap_or(0);
             let kl = usize::from(field.key_len);
@@ -723,7 +730,7 @@ fn loads_prescanned(doc: &str, fields: &[FieldSpan], plan: &SubsetPlan) -> R<Val
                 return Err(Ex::Unsupported("invalid JSONL key span".into()));
             };
             let hash = hash_bytes(raw_key);
-            let Some((key, id)) = keys.get_or_insert_hashed(raw_key, hash) else {
+            let Some((key, id)) = decoder.keys.get_or_insert_hashed(raw_key, hash) else {
                 return Err(Ex::Unsupported("invalid JSONL key UTF-8".into()));
             };
             let val = if field.wanted {
@@ -732,7 +739,7 @@ fn loads_prescanned(doc: &str, fields: &[FieldSpan], plan: &SubsetPlan) -> R<Val
                 let Some(val_bytes) = bytes.get(vs..ve) else {
                     return Err(Ex::Unsupported("invalid JSONL value span".into()));
                 };
-                let mut decoder = Decoder { doc, tail: val_bytes, last_dict_cap: 6, keys };
+                decoder.tail = val_bytes;
                 decoder.value(1, None)?
             } else {
                 Value::None
@@ -748,6 +755,7 @@ fn loads_prescanned(doc: &str, fields: &[FieldSpan], plan: &SubsetPlan) -> R<Val
             }
             map.insert(Key(Value::Str(key)), val);
         }
+        last_dict_cap.set(decoder.last_dict_cap);
         Ok(Value::dict(map))
     })
 }
@@ -958,15 +966,42 @@ pub fn match_jsonl_loop<'a>(
     Some(MatchedJsonlLoop { mod_name, obj_target, load_line: first.line, plan, rest, safe_builtins })
 }
 
+/// Returns `true` if `stmts` contains any user-defined function or class definitions.
+pub fn has_user_defs(stmts: &[super::ast::Stmt]) -> bool {
+    use super::ast::StmtKind;
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Def(..) | StmtKind::Class(..) => true,
+        StmtKind::If(_, b, o) | StmtKind::While(_, b, o) | StmtKind::For(_, _, b, o) => {
+            has_user_defs(b) || has_user_defs(o)
+        }
+        StmtKind::With(_, b) => has_user_defs(b),
+        StmtKind::Try { body, handlers, orelse, finally } => {
+            has_user_defs(body)
+                || has_user_defs(orelse)
+                || has_user_defs(finally)
+                || handlers.iter().any(|h| has_user_defs(&h.body))
+        }
+        _ => false,
+    })
+}
+
+fn target_binds_name(lhs: &super::ast::Expr, target: &Text) -> bool {
+    use super::ast::Expr;
+    match lhs {
+        Expr::Name(n) => n.id == *target,
+        Expr::Tuple(items) | Expr::List(items) => items.iter().any(|e| target_binds_name(e, target)),
+        Expr::Starred(inner) => target_binds_name(inner, target),
+        _ => false,
+    }
+}
+
 fn check_stmts_assign_free(stmts: &[super::ast::Stmt], target: &Text) -> bool {
     use super::ast::StmtKind;
     stmts.iter().all(|stmt| match &stmt.kind {
-        StmtKind::Assign(ts, _) => ts.iter().all(|t| !matches!(t, super::ast::Expr::Name(n) if n.id == *target)),
-        StmtKind::AugAssign(t, _, _) => !matches!(t, super::ast::Expr::Name(n) if n.id == *target),
+        StmtKind::Assign(ts, _) => ts.iter().all(|t| !target_binds_name(t, target)),
+        StmtKind::AugAssign(t, _, _) => !target_binds_name(t, target),
         StmtKind::For(t, _, b, o) => {
-            !matches!(t, super::ast::Expr::Name(n) if n.id == *target)
-                && check_stmts_assign_free(b, target)
-                && check_stmts_assign_free(o, target)
+            !target_binds_name(t, target) && check_stmts_assign_free(b, target) && check_stmts_assign_free(o, target)
         }
         StmtKind::If(_, b, o) | StmtKind::While(_, b, o) => {
             check_stmts_assign_free(b, target) && check_stmts_assign_free(o, target)

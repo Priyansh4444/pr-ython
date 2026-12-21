@@ -697,6 +697,15 @@ enum SkipBytes {
 }
 
 impl SkipBytes {
+    const fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::One(a1), Self::One(b1)) => a1 == b1,
+            (Self::Two(a1, a2), Self::Two(b1, b2)) => a1 == b1 && a2 == b2,
+            (Self::Three(a1, a2, a3), Self::Three(b1, b2, b3)) => a1 == b1 && a2 == b2 && a3 == b3,
+            _ => false,
+        }
+    }
+
     fn find(self, hay: &[u8]) -> Option<usize> {
         match self {
             Self::One(a) => memchr::memchr(a, hay),
@@ -1159,7 +1168,17 @@ impl SimpleAscii {
         self.match_tail(hay, 0, pos)
     }
 
-    fn match_tail(&self, hay: &[u8], atom_idx: usize, mut pos: usize) -> Option<usize> {
+    fn match_tail(&self, hay: &[u8], atom_idx: usize, pos: usize) -> Option<usize> {
+        self.match_tail_with_stop(hay, atom_idx, pos, None)
+    }
+
+    fn match_tail_with_stop(
+        &self,
+        hay: &[u8],
+        atom_idx: usize,
+        mut pos: usize,
+        mut known_stop: Option<(SkipBytes, usize)>,
+    ) -> Option<usize> {
         let mut idx = atom_idx;
         while let Some(atom) = self.atoms.get(idx) {
             match atom {
@@ -1176,21 +1195,44 @@ impl SimpleAscii {
                         }
                         pos = pos.saturating_add(bytes.len());
                     }
+                    // Keep `known_stop` valid only when every byte in the literal cannot be a stop byte.
+                    if let Some((ks, end)) = known_stop
+                        && (pos > end || ks.find(bytes).is_some())
+                    {
+                        known_stop = None;
+                    }
                     idx = idx.saturating_add(1);
                 }
                 AsciiAtom::Class { set, skip, lo, hi } => {
                     let max_take = hi.unwrap_or(usize::MAX).min(hay.len().saturating_sub(pos));
-                    let take = if let Some(stops) = *skip
-                        && let Some(window) = hay.get(pos..pos.saturating_add(max_take))
-                    {
-                        stops.find(window).unwrap_or(window.len())
-                    } else {
-                        let mut cur = 0_usize;
-                        while cur < max_take && hay.get(pos.saturating_add(cur)).is_some_and(|&c| set.contains(c)) {
-                            cur = cur.saturating_add(1);
-                        }
-                        cur
-                    };
+                    let mut stop_bound = None;
+                    let take = skip.map_or_else(
+                        || {
+                            let mut cur = 0_usize;
+                            while cur < max_take && hay.get(pos.saturating_add(cur)).is_some_and(|&c| set.contains(c)) {
+                                cur = cur.saturating_add(1);
+                            }
+                            cur
+                        },
+                        |stops| {
+                            if let Some((ks, end)) = known_stop
+                                && ks.same(stops)
+                                && pos <= end
+                            {
+                                stop_bound = Some((stops, end));
+                                end.saturating_sub(pos).min(max_take)
+                            } else if let Some(window) = hay.get(pos..pos.saturating_add(max_take)) {
+                                let found = stops.find(window);
+                                let run = found.unwrap_or(window.len());
+                                if found.is_some() || pos.saturating_add(run) == hay.len() {
+                                    stop_bound = Some((stops, pos.saturating_add(run)));
+                                }
+                                run
+                            } else {
+                                0
+                            }
+                        },
+                    );
                     if take < *lo {
                         return None;
                     }
@@ -1201,6 +1243,7 @@ impl SimpleAscii {
                     };
                     if take == *lo || set.is_disjoint(next_atom.can_start()) {
                         pos = pos.saturating_add(take);
+                        known_stop = stop_bound;
                         idx = next_idx;
                         continue;
                     }
@@ -1215,7 +1258,7 @@ impl SimpleAscii {
                             let window = hay.get(lo_pos..hi_pos)?;
                             let off = memchr::memrchr(first_byte, window)?;
                             let cand = lo_pos.saturating_add(off);
-                            if let Some(end) = self.match_tail(hay, next_idx, cand) {
+                            if let Some(end) = self.match_tail_with_stop(hay, next_idx, cand, stop_bound) {
                                 return Some(end);
                             }
                             hi_pos = cand;
@@ -1224,7 +1267,9 @@ impl SimpleAscii {
                     }
                     let mut try_take = take;
                     loop {
-                        if let Some(end) = self.match_tail(hay, next_idx, pos.saturating_add(try_take)) {
+                        if let Some(end) =
+                            self.match_tail_with_stop(hay, next_idx, pos.saturating_add(try_take), stop_bound)
+                        {
                             return Some(end);
                         }
                         if try_take == *lo {
@@ -1946,6 +1991,44 @@ fn deprecated_positions(
     interp.deprecated(warning)?;
     kw.extend(names.into_iter().zip(given).map(|(name, value)| (Text::from(name), value)));
     Ok(())
+}
+
+/// Fast boolean check for `pat.search(text)` / `pat.match(text)` / `pat.fullmatch(text)` used in
+/// boolean contexts (`if`, `while`, comprehension filters) without allocating a `Match`, `Spans`,
+/// `args`, or `kw` vector. Returns `None` to fall back to the normal evaluation path.
+pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &str) -> Option<bool> {
+    let anchor = match name {
+        "search" => None,
+        "match" => Some(false),
+        "fullmatch" => Some(true),
+        _ => return None,
+    };
+    let matcher = for_text(p, text, anchor).ok()?;
+    match &*matcher {
+        Matcher::AltSpan(fast, _, _) => Some(fast.find_spans(text.as_bytes(), 0).is_some()),
+        Matcher::SimpleAscii(fast, _, _) if fast.utf8_safe || text.is_ascii() => {
+            Some(fast.find(text.as_bytes(), 0).is_some())
+        }
+        Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
+            let mut cache = matcher.take_cache();
+            let found = cache.as_mut().map(|c| regex.search_half_with(c, &Input::new(text)).is_some());
+            matcher.return_cache(cache);
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Fast boolean check for `re.search(pat, text)` / `re.match(pat, text)` / `re.fullmatch(pat, text)`.
+pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &str) -> Option<bool> {
+    let anchor = match func {
+        "search" => None,
+        "match" => Some(false),
+        "fullmatch" => Some(true),
+        _ => return None,
+    };
+    let pattern = cached_pattern(interp, pat, 0, anchor).ok()?;
+    pattern_is_match(&pattern, func, text)
 }
 
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

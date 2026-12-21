@@ -365,7 +365,7 @@ fn path_text(data: Shared<u8>, errors: Option<&str>, translate: bool) -> R<Value
 }
 
 fn is_valid_utf8_parallel(data: &[u8]) -> bool {
-    const PAR_THRESHOLD: usize = 256 << 10;
+    const PAR_THRESHOLD: usize = 16 << 20;
     let threads = super::pool::max_threads();
     if data.len() < PAR_THRESHOLD || threads <= 1 {
         return simdutf8::basic::from_utf8(data).is_ok();
@@ -394,7 +394,7 @@ fn is_valid_utf8_parallel(data: &[u8]) -> bool {
 }
 
 fn has_cr_parallel(data: &[u8]) -> bool {
-    const PAR_THRESHOLD: usize = 1 << 20;
+    const PAR_THRESHOLD: usize = 16 << 20;
     let threads = super::pool::max_threads();
     if data.len() < PAR_THRESHOLD || threads <= 1 {
         return memchr::memchr(b'\r', data).is_some();

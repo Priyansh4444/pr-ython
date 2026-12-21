@@ -805,6 +805,7 @@ pub struct Interp {
     pub last_regex: Option<(Text, i64, Rc<super::objects::Pattern>)>,
     pub json_subsets: HashMap<usize, Rc<super::json::SubsetPlan>, super::value::Hasher64>,
     pub active_json_keys: Option<Rc<super::json::SubsetPlan>>,
+    module_defs: ModuleDefs,
     /// The Python files the program imports.
     pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
@@ -824,6 +825,11 @@ pub struct Interp {
     lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
     writers: Vec<std::rc::Weak<Obj>>,
     temp_dirs: Vec<std::rc::Weak<super::objects::Obj>>,
+}
+
+enum ModuleDefs {
+    None,
+    Present,
 }
 
 enum Effects {
@@ -860,6 +866,7 @@ impl Interp {
             last_regex: None,
             json_subsets: HashMap::default(),
             active_json_keys: None,
+            module_defs: ModuleDefs::None,
             imports: super::imports::Imports::default(),
             file: String::new(),
             warnings: super::warnings::State::default(),
@@ -1265,6 +1272,8 @@ impl Interp {
         }
         self.stack.push(("<module>", 0));
         self.json_subsets = super::json::find_subset_loads(&module.body);
+        self.module_defs =
+            if super::json::has_user_defs(&module.body) { ModuleDefs::Present } else { ModuleDefs::None };
         let result = self.block(&module.body, &mut frame);
         if generator::any_waits() {
             super::value::mark_unreproducible("a generator that still waits to clean up at the end");
@@ -2068,6 +2077,11 @@ impl Interp {
             return None;
         }
         let matched = super::json::match_jsonl_loop(body, &line_var.id, &self.json_subsets)?;
+        // When `line_var` is a global, ensure no user-defined functions or classes exist that
+        // could observe the unmaterialized global via a custom dunder method.
+        if matches!(self.module_defs, ModuleDefs::Present) && !matches!(line_var.var.get(), Var::Local(_)) {
+            return None;
+        }
         self.peek_name(matched.mod_name, f, |v| matches!(v, Value::Module(m) if **m == "json").then_some(()))?;
         for builtin in &matched.safe_builtins {
             self.peek_name(builtin, f, |v| matches!(v, Value::Builtin(_)).then_some(()))?;
@@ -2077,8 +2091,14 @@ impl Interp {
             super::fs::restore_text_data(file_obj, data, start_pos);
             return None;
         };
-        let mut jsonl =
-            super::json::ActiveJsonl { data, chunks, chunk_idx: 0, line_idx: 0, plan: matched.plan.clone() };
+        let mut jsonl = super::json::ActiveJsonl {
+            data,
+            chunks,
+            chunk_idx: 0,
+            line_idx: 0,
+            plan: matched.plan.clone(),
+            last_dict_cap: std::cell::Cell::new(6),
+        };
         let mut last_line: Option<(usize, usize)> = None;
         let mut final_pos = start_pos;
         let outcome = (|| -> R<Flow> {
@@ -2959,12 +2979,58 @@ impl Interp {
             Expr::Or(a, b) => Ok(self.test(a, f)? || self.test(b, f)?),
             Expr::Unary(UnaryOp::Not, operand) => Ok(!self.test(operand, f)?),
             _ => {
+                if let Some(truth) = self.peek_regex_test(e, f) {
+                    return Ok(truth);
+                }
                 if let Some(truth) = self.peek(e, f, plain_truth) {
                     return Ok(truth);
                 }
                 let value = self.eval(e, f)?;
                 self.truthy(&value)
             }
+        }
+    }
+
+    /// Fast boolean path for `pat.search(s)` / `pat.match(s)` / `pat.fullmatch(s)` and
+    /// `re.search(pat, s)` / `re.match(pat, s)` / `re.fullmatch(pat, s)` in boolean contexts.
+    /// Avoids allocating `args`, `kw`, `Spans`, and `Match` objects when only truthiness is used.
+    fn peek_regex_test(&mut self, e: &Expr, f: &Frame) -> Option<bool> {
+        let Expr::Call(callee, args, _) = e else { return None };
+        let Expr::Attr(recv, attr) = callee.as_ref() else { return None };
+        let name = attr.id.as_ref();
+        if !matches!(name, "search" | "match" | "fullmatch") {
+            return None;
+        }
+        let peek_str = |this: &Self, expr: &Expr| -> Option<Text> {
+            match expr {
+                Expr::Const(Value::Str(s)) => Some(s.clone()),
+                _ => this.peek(expr, f, |v| match v {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                }),
+            }
+        };
+        match args.as_slice() {
+            [Arg::Pos(text_expr)] => {
+                let text = peek_str(self, text_expr)?;
+                let pat = self.peek(recv, f, |v| match v {
+                    Value::Obj(o) => match &**o {
+                        Obj::Pattern(p) => Some(p.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })?;
+                super::re::pattern_is_match(&pat, name, &text)
+            }
+            [Arg::Pos(pat_expr), Arg::Pos(text_expr)] => {
+                let is_re = self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()));
+                is_re?;
+                // Fast path: check `last_regex` cache hit first.
+                let pat = peek_str(self, pat_expr)?;
+                let text = peek_str(self, text_expr)?;
+                super::re::module_is_match(self, name, &pat, &text)
+            }
+            _ => None,
         }
     }
 
