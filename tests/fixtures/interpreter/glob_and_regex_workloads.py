@@ -86,3 +86,49 @@ print("sub count-1:", re.sub(r"[0-9]+", "N", sample, count=-1))
 print("subn backref:", re.subn(r"([a-z]+)=([0-9]+)", r"\1:\2", sample))
 print("sub empty:", re.sub(r"a*", "-", "ba"))
 print("sub fn:", re.sub(r"[0-9]+", lambda m: str(int(m.group(0)) + 1), "a=1 b=2"))
+
+# 5. SimpleAscii greedy/backtracking/UTF-8 edge cases (escaped literals, negated classes, bounds).
+mixed = "a,b;c,d;é,f;x,y,z;aaab;12345,67890,end;"
+for pat in [
+    r"[^,;]*,[^,;]*;",
+    r"[^,;]*\,[^,;]*\;",
+    r"[^,;]{1,5},",
+    r"[^,;]{2,4},",
+    r"[^,]{1,3},",
+    r"[^ab]*,[^ab]*;",
+    r"a*ab",
+    r"a+a",
+    r"[^x]*x[^x]*y",
+    r"[^x]*y",
+    r"[^a]*",
+    r"[a-z]+=[0-9]+",
+    r"\d{2,4}",
+]:
+    print("edge", pat, re.findall(pat, mixed))
+    print("edge_sub", pat, re.sub(pat, "#", mixed))
+    print("edge_iter", pat, [m.span() for m in re.finditer(pat, mixed)])
+
+# Non-ASCII UTF-8 negated class with finite bound vs unbounded.
+uni = "αβγ,δ;εζ,η;θι,κ;"
+print("uni unbounded:", re.findall(r"[^,;]*,[^,;]*;", uni))
+print("uni bounded:", re.findall(r"[^,;]{1,2},", uni))
+print("uni empty retry:", re.findall(r"a*", "éaé"))
+
+# 6. JSON SWAR string scan, escaped strings, control-char errors, and >16-column row hints.
+import json
+
+rows = [
+    {f"col_{c}": (f"v{r}_{c}\n\"\\\t\u00e9" if c % 3 == 0 else f"plain_{r}_{c}") for c in range(24)}
+    for r in range(5)
+]
+encoded = json.dumps(rows)
+decoded = json.loads(encoded)
+assert decoded == rows
+print("json rows:", len(decoded), len(decoded[0]), decoded[0]["col_0"], decoded[4]["col_23"])
+
+for bad in ['"bad\x01str"', '"bad\nstr"', '"bad\x1fstr"', '"unterminated', '"bad\\q"']:
+    try:
+        json.loads(bad)
+        print("json bad UNEXPECTED OK", repr(bad))
+    except json.JSONDecodeError as exc:
+        print("json bad:", exc.msg, exc.pos, exc.lineno, exc.colno)

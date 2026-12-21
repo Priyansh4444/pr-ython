@@ -24,7 +24,7 @@ struct Decoder<'a> {
 // One memo per document, shared by nested objects. Short records need no
 // separate hash table. Move the same string handles into a set on overflow.
 enum KeyMemo {
-    Inline(SmallVec<[Text; 6]>),
+    Inline(SmallVec<[Text; 8]>),
     Hashed(HashSet<Text, foldhash::fast::RandomState>),
 }
 
@@ -94,7 +94,12 @@ impl<'a> Decoder<'a> {
 
     fn value(&mut self, depth: usize, mut hint: Option<&mut RowHint<'a>>) -> R<Value> {
         let (literal, value) = match self.tail.first() {
-            Some(b'"') => return self.string().map(|text| Value::str(&text)),
+            Some(b'"') => {
+                return self.string().map(|text| match text {
+                    Cow::Borrowed(s) => Value::str(s),
+                    Cow::Owned(s) => Value::string(s),
+                });
+            }
             Some(b'{' | b'[') if depth >= 400 => return unsupported("deeply nested JSON"),
             Some(b'{') => {
                 let map = self.collection::<b'}', _>(Map::default(), |decoder, map| {
@@ -166,27 +171,31 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Borrow unescaped strings. Scan UTF-8 spans between ASCII delimiters.
+    /// Borrow unescaped strings. Scan quotes, backslashes, and control bytes in one 8-byte SWAR pass.
     fn string(&mut self) -> R<Cow<'a, str>> {
         let quoted = self.tail;
         self.consume(b'"');
         let mut out = None::<String>;
         loop {
             let text = self.tail;
-            let end = memchr::memchr2(b'"', b'\\', text).unwrap_or(text.len());
-            let (span, tail) =
+            let end = next_escape(text, 0, false).unwrap_or(text.len());
+            let (_, tail) =
                 text.split_at_checked(end).ok_or_else(|| Ex::Unsupported("invalid JSON string boundary".into()))?;
-            if let Some(control) = span.iter().position(|&b| b < 0x20) {
-                let byte = self.offset(text).saturating_add(control);
-                return Err(decode_error(self.doc, "Invalid control character at", byte));
-            }
             let span = self.text(text, tail)?;
             self.tail = tail;
-            if self.consume(b'"') {
-                return Ok(out.map_or(Cow::Borrowed(span), |mut decoded| {
-                    decoded.push_str(span);
-                    Cow::Owned(decoded)
-                }));
+            if let Some(&b) = tail.first() {
+                if b == b'"' {
+                    self.tail = tail.get(1..).unwrap_or_default();
+                    return Ok(out.map_or(Cow::Borrowed(span), |mut decoded| {
+                        decoded.push_str(span);
+                        Cow::Owned(decoded)
+                    }));
+                }
+                if b < 0x20 {
+                    return Err(decode_error(self.doc, "Invalid control character at", self.offset(tail)));
+                }
+            } else {
+                return Err(self.error_at("Unterminated string starting at", quoted));
             }
             let [b'\\', escape, ..] = tail else {
                 return Err(self.error_at("Unterminated string starting at", quoted));
@@ -202,7 +211,7 @@ impl<'a> Decoder<'a> {
                 self.tail = tail.get(2..).unwrap_or_default();
                 char::from(*value)
             };
-            let decoded = out.get_or_insert_with(String::new);
+            let decoded = out.get_or_insert_with(|| String::with_capacity(span.len().saturating_add(32)));
             decoded.push_str(span);
             decoded.push(escaped);
         }
@@ -284,7 +293,7 @@ impl<'a> Decoder<'a> {
         }
         let start = self.tail;
         let key = self.property()?;
-        if column < 16
+        if column < 64
             && let Some(prefix) = start.get(..start.len().saturating_sub(self.tail.len()))
         {
             let entry = (prefix, key.clone());

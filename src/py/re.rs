@@ -567,12 +567,561 @@ type Spans = Vec<Option<(usize, usize)>>;
 #[derive(Debug)]
 pub enum Matcher {
     /// Without lookaround, backreferences or possessive repeats: matched in linear time.
-    Regular(meta::Regex),
+    Regular(meta::Regex, RefCell<Option<meta::Cache>>),
+    /// Sequential ASCII literals/classes/quantifiers matched in one forward pass with `memchr`
+    /// prefiltering and no reverse DFA pass.
+    SimpleAscii(Box<SimpleAscii>, meta::Regex, RefCell<Option<meta::Cache>>),
     /// Matched by backtracking from each position in turn.
     Backtracking(fancy_regex::Regex),
     /// Matched by backtracking from one position. An extra last group takes part instead when
     /// the pattern does not match there, which stops the search from trying later positions.
     Anchored(fancy_regex::Regex, Option<Box<memchr::memmem::Finder<'static>>>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    const fn empty() -> Self {
+        Self([0; 4])
+    }
+
+    const fn insert(&mut self, byte: u8) {
+        let bit = byte & 63;
+        let [w0, w1, w2, w3] = &mut self.0;
+        let mask = 1_u64 << bit;
+        match byte >> 6 {
+            0 => *w0 |= mask,
+            1 => *w1 |= mask,
+            2 => *w2 |= mask,
+            _ => *w3 |= mask,
+        }
+    }
+
+    const fn contains(self, byte: u8) -> bool {
+        let [w0, w1, w2, w3] = self.0;
+        let bit = byte & 63;
+        let slot = match byte >> 6 {
+            0 => w0,
+            1 => w1,
+            2 => w2,
+            _ => w3,
+        };
+        (slot >> bit) & 1 != 0
+    }
+
+    const fn invert_utf8(&mut self) {
+        let [w0, w1, w2, w3] = &mut self.0;
+        *w0 = !*w0;
+        *w1 = !*w1;
+        *w2 = u64::MAX;
+        *w3 = u64::MAX;
+    }
+
+    const fn is_disjoint(self, other: Self) -> bool {
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = other.0;
+        (a0 & b0 | a1 & b1 | a2 & b2 | a3 & b3) == 0
+    }
+
+    fn ascii_members(self) -> SmallVec<[u8; 4]> {
+        let mut out = SmallVec::new();
+        for b in 0_u8..128 {
+            if self.contains(b) {
+                out.push(b);
+                if out.len() > 3 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// If `self` matches every valid UTF-8 byte except 1-3 ASCII bytes, returns those stop bytes
+    /// so we can scan with AVX2 `memchr` instead of a byte loop.
+    fn stop_bytes(self) -> Option<SkipBytes> {
+        let [_, _, w2, w3] = self.0;
+        if w2 != u64::MAX || w3 != u64::MAX {
+            return None;
+        }
+        let mut stops = SmallVec::<[u8; 4]>::new();
+        for b in 0_u8..128 {
+            if !self.contains(b) {
+                stops.push(b);
+                if stops.len() > 3 {
+                    return None;
+                }
+            }
+        }
+        match *stops.as_slice() {
+            [a] => Some(SkipBytes::One(a)),
+            [a, b] => Some(SkipBytes::Two(a, b)),
+            [a, b, c] => Some(SkipBytes::Three(a, b, c)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SkipBytes {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl SkipBytes {
+    fn find(self, hay: &[u8]) -> Option<usize> {
+        match self {
+            Self::One(a) => memchr::memchr(a, hay),
+            Self::Two(a, b) => memchr::memchr2(a, b, hay),
+            Self::Three(a, b, c) => memchr::memchr3(a, b, c, hay),
+        }
+    }
+
+    fn rfind(self, hay: &[u8]) -> Option<usize> {
+        match self {
+            Self::One(a) => memchr::memrchr(a, hay),
+            Self::Two(a, b) => memchr::memrchr2(a, b, hay),
+            Self::Three(a, b, c) => memchr::memrchr3(a, b, c, hay),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AsciiAtom {
+    Lit(Vec<u8>),
+    Class { set: ByteSet, skip: Option<SkipBytes>, lo: usize, hi: Option<usize> },
+}
+
+impl AsciiAtom {
+    fn can_start(&self) -> ByteSet {
+        match self {
+            Self::Lit(bytes) => {
+                let mut set = ByteSet::empty();
+                if let Some(&first) = bytes.first() {
+                    set.insert(first);
+                }
+                set
+            }
+            Self::Class { set, .. } => *set,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AsciiPrefilter {
+    None,
+    Byte(u8),
+    Byte2(u8, u8),
+    Byte3(u8, u8, u8),
+    Memmem(Box<memchr::memmem::Finder<'static>>),
+    /// First atom is `Class { set, lo, hi }` followed by mandatory literal starting with `byte`,
+    /// where `byte` is NOT in `set`.
+    Pivot {
+        byte: u8,
+        set: ByteSet,
+        skip: Option<SkipBytes>,
+        lo: usize,
+        hi: Option<usize>,
+    },
+}
+
+#[derive(Debug)]
+pub struct SimpleAscii {
+    atoms: Vec<AsciiAtom>,
+    prefilter: AsciiPrefilter,
+    start_anchored: bool,
+    end_anchored: bool,
+    /// True when matching UTF-8 bytes produces the exact same spans as matching chars even on
+    /// non-ASCII UTF-8 text (no counted `{m,n}` over multi-byte characters).
+    utf8_safe: bool,
+    min_len: usize,
+}
+
+impl SimpleAscii {
+    fn compile(expr: &fancy_regex::Expr, anchor: Option<bool>) -> Option<Self> {
+        let mut atoms = Vec::new();
+        let mut start_anchored = anchor.is_some();
+        let mut end_anchored = anchor == Some(true);
+        let mut utf8_safe = true;
+        if !collect_ascii_atoms(expr, &mut atoms, &mut start_anchored, &mut end_anchored, &mut utf8_safe)
+            || atoms.is_empty()
+        {
+            return None;
+        }
+        // Coalesce consecutive literal atoms.
+        let mut merged: Vec<AsciiAtom> = Vec::with_capacity(atoms.len());
+        for atom in atoms {
+            if let (Some(AsciiAtom::Lit(prev)), AsciiAtom::Lit(next)) = (merged.last_mut(), &atom) {
+                prev.extend_from_slice(next);
+            } else {
+                merged.push(atom);
+            }
+        }
+        let min_len = merged.iter().fold(0_usize, |sum, a| match a {
+            AsciiAtom::Lit(b) => sum.saturating_add(b.len()),
+            AsciiAtom::Class { lo, .. } => sum.saturating_add(*lo),
+        });
+        let prefilter = if start_anchored { AsciiPrefilter::None } else { choose_prefilter(&merged) };
+        Some(Self { atoms: merged, prefilter, start_anchored, end_anchored, utf8_safe, min_len })
+    }
+
+    fn find(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
+        if start > hay.len() || hay.len().saturating_sub(start) < self.min_len {
+            return None;
+        }
+        if self.start_anchored {
+            return (start == 0).then(|| self.match_at(hay, 0).map(|end| (0, end))).flatten();
+        }
+        match &self.prefilter {
+            AsciiPrefilter::Pivot { byte, set, skip, lo, hi } => {
+                let mut search_from = start.saturating_add(*lo);
+                while search_from <= hay.len() {
+                    let tail = hay.get(search_from..)?;
+                    let off = memchr::memchr(*byte, tail)?;
+                    let p = search_from.saturating_add(off);
+                    let earliest = hi.map_or(start, |h| p.saturating_sub(h).max(start));
+                    let s = if let Some(stops) = *skip
+                        && let Some(window) = hay.get(earliest..p)
+                    {
+                        stops.rfind(window).map_or(earliest, |i| earliest.saturating_add(i).saturating_add(1))
+                    } else {
+                        let mut cur = p;
+                        while cur > earliest {
+                            let prev = cur.saturating_sub(1);
+                            if hay.get(prev).is_some_and(|&c| set.contains(c)) {
+                                cur = prev;
+                            } else {
+                                break;
+                            }
+                        }
+                        cur
+                    };
+                    if p.saturating_sub(s) >= *lo
+                        && let Some(end) = self.match_tail(hay, 1, p)
+                    {
+                        return Some((s, end));
+                    }
+                    search_from = p.saturating_add(1);
+                }
+            }
+            AsciiPrefilter::Byte(b) => {
+                let mut pos = start;
+                while pos <= hay.len() {
+                    let off = memchr::memchr(*b, hay.get(pos..)?)?;
+                    let at = pos.saturating_add(off);
+                    if let Some(end) = self.match_at(hay, at) {
+                        return Some((at, end));
+                    }
+                    pos = at.saturating_add(1);
+                }
+            }
+            AsciiPrefilter::Byte2(a, b) => {
+                let mut pos = start;
+                while pos <= hay.len() {
+                    let off = memchr::memchr2(*a, *b, hay.get(pos..)?)?;
+                    let at = pos.saturating_add(off);
+                    if let Some(end) = self.match_at(hay, at) {
+                        return Some((at, end));
+                    }
+                    pos = at.saturating_add(1);
+                }
+            }
+            AsciiPrefilter::Byte3(a, b, c) => {
+                let mut pos = start;
+                while pos <= hay.len() {
+                    let off = memchr::memchr3(*a, *b, *c, hay.get(pos..)?)?;
+                    let at = pos.saturating_add(off);
+                    if let Some(end) = self.match_at(hay, at) {
+                        return Some((at, end));
+                    }
+                    pos = at.saturating_add(1);
+                }
+            }
+            AsciiPrefilter::Memmem(finder) => {
+                let mut pos = start;
+                while pos <= hay.len() {
+                    let off = finder.find(hay.get(pos..)?)?;
+                    let at = pos.saturating_add(off);
+                    if let Some(end) = self.match_at(hay, at) {
+                        return Some((at, end));
+                    }
+                    pos = at.saturating_add(1);
+                }
+            }
+            AsciiPrefilter::None => {
+                let mut pos = start;
+                let limit = hay.len().saturating_sub(self.min_len);
+                while pos <= limit {
+                    if let Some(end) = self.match_at(hay, pos) {
+                        return Some((pos, end));
+                    }
+                    pos = pos.saturating_add(1);
+                }
+            }
+        }
+        None
+    }
+
+    fn match_at(&self, hay: &[u8], pos: usize) -> Option<usize> {
+        self.match_tail(hay, 0, pos)
+    }
+
+    fn match_tail(&self, hay: &[u8], atom_idx: usize, mut pos: usize) -> Option<usize> {
+        let mut idx = atom_idx;
+        while let Some(atom) = self.atoms.get(idx) {
+            match atom {
+                AsciiAtom::Lit(bytes) => {
+                    if let [b] = bytes.as_slice() {
+                        if hay.get(pos) != Some(b) {
+                            return None;
+                        }
+                        pos = pos.saturating_add(1);
+                    } else {
+                        let rest = hay.get(pos..)?;
+                        if !rest.starts_with(bytes) {
+                            return None;
+                        }
+                        pos = pos.saturating_add(bytes.len());
+                    }
+                    idx = idx.saturating_add(1);
+                }
+                AsciiAtom::Class { set, skip, lo, hi } => {
+                    let max_take = hi.unwrap_or(usize::MAX).min(hay.len().saturating_sub(pos));
+                    let take = if let Some(stops) = *skip
+                        && let Some(window) = hay.get(pos..pos.saturating_add(max_take))
+                    {
+                        stops.find(window).unwrap_or(window.len())
+                    } else {
+                        let mut cur = 0_usize;
+                        while cur < max_take && hay.get(pos.saturating_add(cur)).is_some_and(|&c| set.contains(c)) {
+                            cur = cur.saturating_add(1);
+                        }
+                        cur
+                    };
+                    if take < *lo {
+                        return None;
+                    }
+                    let next_idx = idx.saturating_add(1);
+                    let Some(next_atom) = self.atoms.get(next_idx) else {
+                        let end = pos.saturating_add(take);
+                        return (!self.end_anchored || end == hay.len()).then_some(end);
+                    };
+                    if take == *lo || set.is_disjoint(next_atom.can_start()) {
+                        pos = pos.saturating_add(take);
+                        idx = next_idx;
+                        continue;
+                    }
+                    // Fast greedy backtrack when the next atom begins with a literal byte:
+                    // jump straight to each matching byte from right to left with AVX2 `memrchr`.
+                    if let AsciiAtom::Lit(next_bytes) = next_atom
+                        && let Some(&first_byte) = next_bytes.first()
+                    {
+                        let lo_pos = pos.saturating_add(*lo);
+                        let mut hi_pos = pos.saturating_add(take).saturating_add(1).min(hay.len());
+                        while hi_pos > lo_pos {
+                            let window = hay.get(lo_pos..hi_pos)?;
+                            let off = memchr::memrchr(first_byte, window)?;
+                            let cand = lo_pos.saturating_add(off);
+                            if let Some(end) = self.match_tail(hay, next_idx, cand) {
+                                return Some(end);
+                            }
+                            hi_pos = cand;
+                        }
+                        return None;
+                    }
+                    let mut try_take = take;
+                    loop {
+                        if let Some(end) = self.match_tail(hay, next_idx, pos.saturating_add(try_take)) {
+                            return Some(end);
+                        }
+                        if try_take == *lo {
+                            return None;
+                        }
+                        try_take = try_take.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        (!self.end_anchored || pos == hay.len()).then_some(pos)
+    }
+}
+
+fn choose_prefilter(atoms: &[AsciiAtom]) -> AsciiPrefilter {
+    match atoms.first() {
+        Some(AsciiAtom::Lit(bytes)) => match bytes.as_slice() {
+            [] => AsciiPrefilter::None,
+            &[b] => AsciiPrefilter::Byte(b),
+            _ => AsciiPrefilter::Memmem(Box::new(memchr::memmem::Finder::new(bytes).into_owned())),
+        },
+        Some(AsciiAtom::Class { set, skip, lo, hi }) => {
+            if let Some(AsciiAtom::Lit(next_bytes)) = atoms.get(1)
+                && let Some(&b) = next_bytes.first()
+                && !set.contains(b)
+            {
+                return AsciiPrefilter::Pivot { byte: b, set: *set, skip: *skip, lo: *lo, hi: *hi };
+            }
+            if *lo >= 1 {
+                let members = set.ascii_members();
+                match *members.as_slice() {
+                    [a] => return AsciiPrefilter::Byte(a),
+                    [a, b] => return AsciiPrefilter::Byte2(a, b),
+                    [a, b, c] => return AsciiPrefilter::Byte3(a, b, c),
+                    _ => {}
+                }
+            }
+            AsciiPrefilter::None
+        }
+        None => AsciiPrefilter::None,
+    }
+}
+
+const fn utf8_any(newline: bool) -> ByteSet {
+    let w0 = if newline { u64::MAX } else { !(1_u64 << b'\n') };
+    ByteSet([w0, u64::MAX, u64::MAX, u64::MAX])
+}
+
+fn collect_ascii_atoms(
+    expr: &fancy_regex::Expr,
+    out: &mut Vec<AsciiAtom>,
+    start_anchored: &mut bool,
+    end_anchored: &mut bool,
+    utf8_safe: &mut bool,
+) -> bool {
+    use fancy_regex::{Assertion, Expr};
+    match expr {
+        Expr::Empty => true,
+        Expr::Assertion(Assertion::StartText) => {
+            if out.is_empty() {
+                *start_anchored = true;
+                true
+            } else {
+                false
+            }
+        }
+        Expr::Assertion(Assertion::EndText) => {
+            *end_anchored = true;
+            true
+        }
+        Expr::Literal { val, casei: false } if val.is_ascii() => {
+            out.push(AsciiAtom::Lit(val.as_bytes().to_vec()));
+            true
+        }
+        Expr::Any { newline } => {
+            *utf8_safe = false;
+            out.push(AsciiAtom::Class { set: utf8_any(*newline), skip: None, lo: 1, hi: Some(1) });
+            true
+        }
+        Expr::Delegate { inner, size: 1, casei: false } => {
+            let Some((set, negated)) = parse_ascii_class(inner) else { return false };
+            if negated {
+                *utf8_safe = false;
+            }
+            out.push(AsciiAtom::Class { set, skip: None, lo: 1, hi: Some(1) });
+            true
+        }
+        Expr::Concat(parts) => parts
+            .iter()
+            .all(|part| !*end_anchored && collect_ascii_atoms(part, out, start_anchored, end_anchored, utf8_safe)),
+        Expr::Repeat { child, lo, hi, greedy: true } => {
+            if *hi < *lo {
+                return false;
+            }
+            let hi_opt = (*hi != usize::MAX).then_some(*hi);
+            let (set, negated) = match child.as_ref() {
+                Expr::Literal { val, casei: false } if val.len() == 1 && val.is_ascii() => {
+                    let mut s = ByteSet::empty();
+                    if let Some(&b) = val.as_bytes().first() {
+                        s.insert(b);
+                    }
+                    (s, false)
+                }
+                Expr::Any { newline } => (utf8_any(*newline), true),
+                Expr::Delegate { inner, size: 1, casei: false } => {
+                    let Some(parsed) = parse_ascii_class(inner) else { return false };
+                    parsed
+                }
+                _ => return false,
+            };
+            if negated && (*lo > 1 || hi_opt.is_some()) {
+                *utf8_safe = false;
+            }
+            if *lo == 0 && hi_opt == Some(0) {
+                return true;
+            }
+            let skip = set.stop_bytes();
+            out.push(AsciiAtom::Class { set, skip, lo: *lo, hi: hi_opt });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parses a flat single-level ASCII character class string produced by `fancy_regex::Expr::Delegate`.
+/// Returns `(byte_set, negated)`. When `negated` is true, bits 128..256 are set so valid UTF-8
+/// continuation/leading bytes match identically to non-ASCII characters.
+fn parse_ascii_class(src: &str) -> Option<(ByteSet, bool)> {
+    let inner = src.strip_prefix('[')?.strip_suffix(']')?;
+    let (negated, mut bytes) =
+        inner.strip_prefix('^').map_or((false, inner.as_bytes()), |rest| (true, rest.as_bytes()));
+    if bytes.is_empty() || !inner.is_ascii() {
+        return None;
+    }
+    let next_byte = |b: &mut &[u8]| -> Option<u8> {
+        let (&first, rest) = b.split_first()?;
+        if first == b'\\' {
+            let (&esc, tail) = rest.split_first()?;
+            *b = tail;
+            return Some(match esc {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'f' => 0x0c,
+                b'v' => 0x0b,
+                b'a' => 0x07,
+                b'x' => {
+                    let (&h0, rest) = b.split_first()?;
+                    let (&h1, rest) = rest.split_first()?;
+                    let d0 = char::from(h0).to_digit(16)?;
+                    let d1 = char::from(h1).to_digit(16)?;
+                    *b = rest;
+                    u8::try_from((d0 << 4) | d1).ok()?
+                }
+                c if c.is_ascii_punctuation() => c,
+                _ => return None,
+            });
+        }
+        if matches!(first, b'[' | b']') {
+            return None;
+        }
+        *b = rest;
+        Some(first)
+    };
+    let mut set = ByteSet::empty();
+    while !bytes.is_empty() {
+        let start = next_byte(&mut bytes)?;
+        if start >= 128 {
+            return None;
+        }
+        if let Some(after_dash) = bytes.strip_prefix(b"-")
+            && !after_dash.is_empty()
+        {
+            bytes = after_dash;
+            let end = next_byte(&mut bytes)?;
+            if end < start || end >= 128 {
+                return None;
+            }
+            for c in start..=end {
+                set.insert(c);
+            }
+        } else {
+            set.insert(start);
+        }
+    }
+    if negated {
+        set.invert_utf8();
+    }
+    Some((set, negated))
 }
 
 impl Matcher {
@@ -586,12 +1135,16 @@ impl Matcher {
             return unsupported("regex: repeated empty group or lookbehind of varying width");
         }
         if regular(&tree.expr) {
+            let simple = SimpleAscii::compile(&tree.expr, anchor);
             let compiled = match anchor {
                 Some(_) => engine(&format!("{flags}\\A(?:{body}){end}")),
                 None => engine(translated),
             };
             if let Ok(regex) = compiled {
-                return Ok(Self::Regular(regex));
+                return Ok(match simple {
+                    Some(fast) => Self::SimpleAscii(Box::new(fast), regex, RefCell::new(None)),
+                    None => Self::Regular(regex, RefCell::new(None)),
+                });
             }
         }
         let build = |text: &str| {
@@ -607,7 +1160,7 @@ impl Matcher {
     fn group_names(&self) -> Vec<Option<Text>> {
         let names = |regex: &fancy_regex::Regex| Vec::from_iter(regex.capture_names().map(|name| name.map(Text::from)));
         match self {
-            Self::Regular(regex) => {
+            Self::Regular(regex, _) | Self::SimpleAscii(_, regex, _) => {
                 regex.group_info().pattern_names(PatternID::ZERO).map(|name| name.map(Text::from)).collect()
             }
             Self::Backtracking(regex) => names(regex),
@@ -619,17 +1172,55 @@ impl Matcher {
         }
     }
 
+    fn take_cache(&self) -> Option<meta::Cache> {
+        match self {
+            Self::Regular(regex, slot) | Self::SimpleAscii(_, regex, slot) => {
+                Some(slot.try_borrow_mut().ok().and_then(|mut c| c.take()).unwrap_or_else(|| regex.create_cache()))
+            }
+            _ => None,
+        }
+    }
+
+    fn return_cache(&self, cache: Option<meta::Cache>) {
+        if let Some(cache) = cache
+            && let Self::Regular(_, slot) | Self::SimpleAscii(_, _, slot) = self
+            && let Ok(mut target) = slot.try_borrow_mut()
+            && target.is_none()
+        {
+            *target = Some(cache);
+        }
+    }
+
     /// The first match in `text` at or after `start`.
     fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
         match self {
-            Self::Regular(regex) => {
-                let input = Input::new(text).span(start..text.len());
-                if regex.captures_len() == 1 {
-                    return Ok(regex.find(input).map(|found| vec![Some((found.start(), found.end()))]));
+            Self::SimpleAscii(fast, regex, _) => {
+                if fast.utf8_safe || text.is_ascii() {
+                    return Ok(fast.find(text.as_bytes(), start).map(|(s, e)| vec![Some((s, e))]));
                 }
-                let mut slots: SmallVec<[_; 12]> = smallvec![None; regex.captures_len().saturating_mul(2)];
-                let found = regex.search_slots(&input, &mut slots);
-                Ok(found.map(|_| slots.chunks(2).map(span).collect()))
+                let mut cache = self.take_cache();
+                let found = cache.as_mut().and_then(|c| {
+                    let mut pair = [None; 2];
+                    regex.search_slots_with(c, &Input::new(text).span(start..text.len()), &mut pair)?;
+                    span(&pair).map(|range| vec![Some(range)])
+                });
+                self.return_cache(cache);
+                Ok(found)
+            }
+            Self::Regular(regex, _) => {
+                let input = Input::new(text).span(start..text.len());
+                let mut cache = self.take_cache();
+                let out = cache.as_mut().and_then(|c| {
+                    if regex.captures_len() == 1 {
+                        let mut pair = [None; 2];
+                        regex.search_slots_with(c, &input, &mut pair).and_then(|_| span(&pair)).map(|r| vec![Some(r)])
+                    } else {
+                        let mut slots: SmallVec<[_; 12]> = smallvec![None; regex.captures_len().saturating_mul(2)];
+                        regex.search_slots_with(c, &input, &mut slots).map(|_| slots.chunks(2).map(span).collect())
+                    }
+                });
+                self.return_cache(cache);
+                Ok(out)
             }
             Self::Backtracking(regex) => {
                 Ok(regex.captures_from_pos(text, start).map_err(|e| failure(&e))?.map(|captures| spans(&captures)))
@@ -783,25 +1374,92 @@ fn empty_retry_safe(pattern: &Pattern) -> bool {
 }
 
 /// Successive non-overlapping matches, as `finditer` produces them.
-#[derive(Debug)]
 pub struct Scan {
     pattern: Rc<Pattern>,
     matcher: Rc<Matcher>,
     text: Text,
+    ascii: bool,
+    cache: Option<meta::Cache>,
+    slots: SmallVec<[Option<NonMaxUsize>; 12]>,
     pos: usize,
     must_advance: bool,
     done: bool,
 }
 
+impl std::fmt::Debug for Scan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scan").field("pos", &self.pos).field("done", &self.done).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.matcher.return_cache(self.cache.take());
+    }
+}
+
 impl Scan {
     fn new(pattern: Rc<Pattern>, text: Text) -> R<Self> {
         let matcher = for_text(&pattern, &text, None)?;
-        Ok(Self { pattern, matcher, text, pos: 0, must_advance: false, done: false })
+        let ascii = match matcher.as_ref() {
+            Matcher::SimpleAscii(fast, _, _) => fast.utf8_safe || text.is_ascii(),
+            _ => false,
+        };
+        let (cache, nslots) = match matcher.as_ref() {
+            Matcher::SimpleAscii(..) if ascii => (None, 0),
+            Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
+                (matcher.take_cache(), regex.captures_len().saturating_mul(2))
+            }
+            _ => (None, 0),
+        };
+        Ok(Self {
+            pattern,
+            matcher,
+            text,
+            ascii,
+            cache,
+            slots: smallvec![None; nslots],
+            pos: 0,
+            must_advance: false,
+            done: false,
+        })
     }
 
     pub fn next_match(&mut self) -> R<Option<MatchObj>> {
         while !self.done {
-            let Some(m) = capture_match(&self.pattern, &self.matcher, &self.text, self.pos)? else { break };
+            let groups = match self.matcher.as_ref() {
+                Matcher::SimpleAscii(fast, _, _) if self.ascii => {
+                    let Some((s, e)) = fast.find(self.text.as_bytes(), self.pos) else { break };
+                    vec![Some((s, e))]
+                }
+                Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
+                    let input = Input::new(&*self.text).span(self.pos..self.text.len());
+                    let Some(cache) = self.cache.as_mut() else {
+                        return unsupported("missing regex cache");
+                    };
+                    if regex.captures_len() == 1 {
+                        let mut pair = [None; 2];
+                        let found = regex.search_slots_with(cache, &input, &mut pair);
+                        if found.is_none() {
+                            break;
+                        }
+                        let Some(range) = span(&pair) else { break };
+                        vec![Some(range)]
+                    } else {
+                        self.slots.fill(None);
+                        let found = regex.search_slots_with(cache, &input, &mut self.slots);
+                        if found.is_none() {
+                            break;
+                        }
+                        self.slots.chunks(2).map(span).collect()
+                    }
+                }
+                other => {
+                    let Some(found) = other.find(&self.text, self.pos)? else { break };
+                    found
+                }
+            };
+            let m = MatchObj { text: self.text.clone(), groups, pattern: self.pattern.clone() };
             let (start, end) = whole_match(&m)?;
             if self.must_advance && start == self.pos && end == self.pos {
                 if !empty_retry_safe(&self.pattern) {
@@ -994,26 +1652,11 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
                 return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter(), "callable_iterator")));
             }
             let groups = p.group_names.len().saturating_sub(1);
-            if groups == 0 && empty_retry_safe(p) {
-                let matcher = for_text(p, &text, None)?;
-                if let Matcher::Regular(regex) = matcher.as_ref() {
-                    let mut items = Vec::new();
-                    let mut pos = 0usize;
-                    let mut must_advance = false;
-                    while let Some(found) = regex.find(Input::new(&*text).span(pos..text.len())) {
-                        let (start, end) = (found.start(), found.end());
-                        if must_advance && start == pos && end == pos {
-                            let Some(ch) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
-                            pos = pos.saturating_add(ch.len_utf8());
-                            must_advance = false;
-                        } else {
-                            items.push(Value::str(text_span(&text, start..end)?));
-                            pos = end;
-                            must_advance = start == end;
-                        }
-                    }
-                    return Ok(Value::list(items));
-                }
+            if groups == 0
+                && empty_retry_safe(p)
+                && let Some(list) = findall_zero_group(p, &text)?
+            {
+                return Ok(list);
             }
             let empty = Value::str("");
             let items = all_matches(p, &text, 0, |m| match groups {
@@ -1050,6 +1693,131 @@ fn text_span(text: &str, range: impl std::slice::SliceIndex<str, Output = str>) 
     text.get(range).ok_or_else(|| Ex::Unsupported("invalid regex match boundaries".into()))
 }
 
+fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
+    let matcher = for_text(p, text, None)?;
+    match matcher.as_ref() {
+        Matcher::SimpleAscii(fast, _, _) if fast.utf8_safe || text.is_ascii() => {
+            let hay = text.as_bytes();
+            let mut items = Vec::new();
+            let mut pos = 0usize;
+            let mut must_advance = false;
+            while let Some((start, end)) = fast.find(hay, pos) {
+                if must_advance && start == pos && end == pos {
+                    let Some(ch) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
+                    pos = pos.saturating_add(ch.len_utf8());
+                    must_advance = false;
+                } else {
+                    items.push(Value::str(text_span(text, start..end)?));
+                    pos = end;
+                    must_advance = start == end;
+                }
+            }
+            Ok(Some(Value::list(items)))
+        }
+        Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
+            let mut cache = matcher.take_cache();
+            let mut items = Vec::new();
+            let mut pos = 0usize;
+            let mut must_advance = false;
+            let mut pair = [None; 2];
+            let mut result = Ok(());
+            if let Some(c) = cache.as_mut() {
+                while regex.search_slots_with(c, &Input::new(&**text).span(pos..text.len()), &mut pair).is_some() {
+                    let Some((start, end)) = span(&pair) else { break };
+                    if must_advance && start == pos && end == pos {
+                        let Some(ch) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
+                        pos = pos.saturating_add(ch.len_utf8());
+                        must_advance = false;
+                    } else {
+                        match text_span(text, start..end) {
+                            Ok(slice) => items.push(Value::str(slice)),
+                            Err(err) => {
+                                result = Err(err);
+                                break;
+                            }
+                        }
+                        pos = end;
+                        must_advance = start == end;
+                    }
+                }
+            }
+            matcher.return_cache(cache);
+            result?;
+            Ok(Some(Value::list(items)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn substitute_template(p: &Rc<Pattern>, name: &str, text: Text, limit: Option<usize>, parts: &[Part<'_>]) -> R<Value> {
+    let Some(limit) = limit else {
+        return Ok(if name == "subn" { Value::tuple(vec![Value::Str(text), Value::Int(0)]) } else { Value::Str(text) });
+    };
+    let mut scan = Scan::new(p.clone(), text.clone())?;
+    let mut count = 0usize;
+    let mut last = 0usize;
+    let mut out = String::new();
+    if let Matcher::SimpleAscii(fast, _, _) = scan.matcher.as_ref()
+        && scan.ascii
+        && empty_retry_safe(p)
+    {
+        let hay = text.as_bytes();
+        let mut pos = 0usize;
+        let mut must_advance = false;
+        while limit == 0 || count < limit {
+            let Some((start, end)) = fast.find(hay, pos) else { break };
+            if must_advance && start == pos && end == pos {
+                let Some(ch) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
+                pos = pos.saturating_add(ch.len_utf8());
+                must_advance = false;
+                continue;
+            }
+            if count == 0 {
+                out.reserve(text.len());
+            }
+            out.push_str(text_span(&text, last..start)?);
+            for part in parts {
+                match part {
+                    Part::Literal(s) => out.push_str(s),
+                    Part::Group(0) => out.push_str(text_span(&text, start..end)?),
+                    Part::Group(_) => {}
+                }
+            }
+            last = end;
+            pos = end;
+            must_advance = start == end;
+            count = count.saturating_add(1);
+        }
+    } else {
+        while limit == 0 || count < limit {
+            let Some(m) = scan.next_match()? else { break };
+            if count == 0 {
+                out.reserve(text.len());
+            }
+            let (start, end) = whole_match(&m)?;
+            out.push_str(text_span(&text, last..start)?);
+            for part in parts {
+                match part {
+                    Part::Literal(s) => out.push_str(s),
+                    Part::Group(index) => {
+                        if let Some((start, end)) = m.groups.get(*index).copied().flatten() {
+                            out.push_str(text_span(&text, start..end)?);
+                        }
+                    }
+                }
+            }
+            last = end;
+            count = count.saturating_add(1);
+        }
+    }
+    if count == 0 {
+        return Ok(if name == "subn" { Value::tuple(vec![Value::Str(text), Value::Int(0)]) } else { Value::Str(text) });
+    }
+    out.push_str(text_span(&text, last..)?);
+    let result = Value::string(out);
+    Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result })
+}
+
 fn substitute(
     interp: &mut Interp,
     p: &Rc<Pattern>,
@@ -1079,47 +1847,7 @@ fn substitute(
         _ => None,
     };
     if let Some(parts) = &template {
-        let Some(limit) = limit else {
-            return Ok(if name == "subn" {
-                Value::tuple(vec![Value::Str(text), Value::Int(0)])
-            } else {
-                Value::Str(text)
-            });
-        };
-        let mut scan = Scan::new(p.clone(), text.clone())?;
-        let mut count = 0usize;
-        let mut last = 0usize;
-        let mut out = String::new();
-        while limit == 0 || count < limit {
-            let Some(m) = scan.next_match()? else { break };
-            if count == 0 {
-                out.reserve(text.len());
-            }
-            let (start, end) = whole_match(&m)?;
-            out.push_str(text_span(&text, last..start)?);
-            for part in parts {
-                match part {
-                    Part::Literal(s) => out.push_str(s),
-                    Part::Group(index) => {
-                        if let Some((start, end)) = m.groups.get(*index).copied().flatten() {
-                            out.push_str(text_span(&text, start..end)?);
-                        }
-                    }
-                }
-            }
-            last = end;
-            count = count.saturating_add(1);
-        }
-        if count == 0 {
-            return Ok(if name == "subn" {
-                Value::tuple(vec![Value::Str(text), Value::Int(0)])
-            } else {
-                Value::Str(text)
-            });
-        }
-        out.push_str(text_span(&text, last..)?);
-        let result = Value::string(out);
-        return Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result });
+        return substitute_template(p, name, text, limit, parts);
     }
     let matches = match limit {
         Some(limit) => all_matches(p, &text, limit, std::convert::identity)?,

@@ -1443,7 +1443,6 @@ fn entry_name(entry: &fs::DirEntry) -> R<String> {
 struct DirEntry {
     name: String,
     is_dir: bool,
-    is_dir_nofollow: bool,
 }
 
 fn scandir(path: &str) -> R<Vec<DirEntry>> {
@@ -1451,21 +1450,147 @@ fn scandir(path: &str) -> R<Vec<DirEntry>> {
 }
 
 fn scan_walk_dir(path: &str) -> R<Option<Vec<DirEntry>>> {
-    fs::read_dir(dot_if_empty(path)).ok().map(read_dir_entries).transpose()
+    let mut entries = Vec::new();
+    let found = visit_dir(path, true, |name, is_dir, _| {
+        entries.push(DirEntry { name: name.to_owned(), is_dir });
+        Ok(())
+    })?;
+    Ok(found.then_some(entries))
 }
 
-fn read_dir_entries(entries: fs::ReadDir) -> R<Vec<DirEntry>> {
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let name = entry_name(&entry)?;
-            let file_type = entry.file_type().ok();
-            let is_dir_nofollow = file_type.is_some_and(|t| t.is_dir());
-            let is_dir = is_dir_nofollow
-                || (file_type.is_some_and(|t| t.is_symlink()) && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
-            Ok(DirEntry { name, is_dir, is_dir_nofollow })
-        })
-        .collect()
+fn visit_dir(path: &str, follow_symlinks: bool, mut on_entry: impl FnMut(&str, bool, bool) -> R<()>) -> R<bool> {
+    visit_dir_bytes(path, follow_symlinks, |name_bytes, is_dir, is_dir_nofollow| {
+        let name = std::str::from_utf8(name_bytes).map_err(|_| Ex::Unsupported("non-UTF-8 file names".into()))?;
+        on_entry(name, is_dir, is_dir_nofollow)
+    })
+}
+
+/// Calls `on_entry(name_bytes, is_dir, is_dir_nofollow)` for every entry in `path` (excluding `.`
+/// and `..`). Callers only validate UTF-8 for entries they actually keep.
+/// Returns `Ok(false)` when `path` cannot be opened as a directory.
+#[cfg(target_os = "linux")]
+fn visit_dir_bytes(path: &str, follow_symlinks: bool, mut on_entry: impl FnMut(&[u8], bool, bool) -> R<()>) -> R<bool> {
+    struct DirFd(libc::c_int);
+    impl Drop for DirFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open directory fd owned solely by this guard.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    const BUF_LEN: usize = 64 * 1024;
+    let Ok(c_path) = std::ffi::CString::new(dot_if_empty(path)) else {
+        return Ok(false);
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    let raw_fd =
+        unsafe { libc::openat(libc::AT_FDCWD, c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if raw_fd < 0 {
+        return Ok(false);
+    }
+    let fd = DirFd(raw_fd);
+    let reclen_off = std::mem::offset_of!(libc::dirent64, d_reclen);
+    let type_off = std::mem::offset_of!(libc::dirent64, d_type);
+    let name_off = std::mem::offset_of!(libc::dirent64, d_name);
+    let stat_dir = |name_ptr: *const libc::c_char, flags: libc::c_int| -> Option<u32> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd.0` is an open directory fd and `name_ptr` is NUL-terminated inside `buf`.
+        let rc = unsafe { libc::fstatat(fd.0, name_ptr, st.as_mut_ptr(), flags) };
+        if rc == 0 {
+            // SAFETY: `fstatat` succeeded and initialized `st`.
+            Some(unsafe { st.assume_init().st_mode } & libc::S_IFMT)
+        } else {
+            None
+        }
+    };
+
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0_u8; BUF_LEN]);
+    }
+    let mut reused = BUF.with(|cell| cell.try_borrow_mut().ok().map(|mut slot| std::mem::take(&mut *slot)));
+    let mut buf = reused.take().unwrap_or_else(|| vec![0_u8; BUF_LEN]);
+    let from_pool = !buf.is_empty();
+    if buf.len() < BUF_LEN {
+        buf.resize(BUF_LEN, 0);
+    }
+    let result = (|| -> R<()> {
+        loop {
+            // SAFETY: `fd.0` is open and `buf` is valid writable memory of length `buf.len()`.
+            let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd.0, buf.as_mut_ptr(), buf.len()) };
+            if nread <= 0 {
+                break;
+            }
+            let Ok(filled) = usize::try_from(nread) else {
+                break;
+            };
+            let mut offset = 0_usize;
+            while offset < filled {
+                let Some(header_buf) = buf.get(offset..filled) else { break };
+                let Some(reclen_bytes) = header_buf.get(reclen_off..reclen_off.saturating_add(2)) else { break };
+                let [r0, r1] = *reclen_bytes else { break };
+                let reclen = usize::from(u16::from_ne_bytes([r0, r1]));
+                if reclen == 0 {
+                    break;
+                }
+                let entry_end = offset.saturating_add(reclen).min(filled);
+                let Some(entry_buf) = buf.get(offset..entry_end) else { break };
+                let d_type = entry_buf.get(type_off).copied().unwrap_or(libc::DT_UNKNOWN);
+                let Some(name_tail) = entry_buf.get(name_off..) else { break };
+                let name_len = name_tail.iter().position(|&b| b == 0).unwrap_or(name_tail.len());
+                let Some(name_bytes) = name_tail.get(..name_len) else { break };
+                if !matches!(name_bytes, b"." | b"..") {
+                    // SAFETY: `name_tail` is inside `buf` and NUL-terminated by the kernel.
+                    let name_ptr = name_tail.as_ptr().cast::<libc::c_char>();
+                    let (is_dir, is_dir_nofollow) = match d_type {
+                        libc::DT_DIR => (true, true),
+                        libc::DT_LNK => {
+                            let is_dir = follow_symlinks && stat_dir(name_ptr, 0) == Some(libc::S_IFDIR);
+                            (is_dir, false)
+                        }
+                        libc::DT_UNKNOWN => match stat_dir(name_ptr, libc::AT_SYMLINK_NOFOLLOW) {
+                            Some(libc::S_IFDIR) => (true, true),
+                            Some(libc::S_IFLNK) if follow_symlinks => {
+                                (stat_dir(name_ptr, 0) == Some(libc::S_IFDIR), false)
+                            }
+                            _ => (false, false),
+                        },
+                        _ => (false, false),
+                    };
+                    on_entry(name_bytes, is_dir, is_dir_nofollow)?;
+                }
+                offset = entry_end;
+            }
+        }
+        Ok(())
+    })();
+    if from_pool {
+        BUF.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = buf;
+            }
+        });
+    }
+    result.map(|()| true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn visit_dir_bytes(path: &str, follow_symlinks: bool, mut on_entry: impl FnMut(&[u8], bool, bool) -> R<()>) -> R<bool> {
+    let Ok(entries) = fs::read_dir(dot_if_empty(path)) else {
+        return Ok(false);
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry_name(&entry)?;
+        let file_type = entry.file_type().ok();
+        let is_dir_nofollow = file_type.is_some_and(|t| t.is_dir());
+        let is_dir = is_dir_nofollow
+            || (follow_symlinks
+                && file_type.is_some_and(|t| t.is_symlink())
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+        on_entry(name.as_bytes(), is_dir, is_dir_nofollow)?;
+    }
+    Ok(true)
 }
 
 pub fn has_magic(s: &str) -> bool {
@@ -1518,7 +1643,7 @@ fn glob_class(pattern: &str) -> Option<(String, &str)> {
 
 /// Fast matcher for `fnmatch`/`glob` patterns. Wildcard-only patterns avoid compiling a full
 /// `regex_automata` lazy DFA (and allocating its 2 MB cache).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum GlobPattern {
     Any,
     Literal(String),
@@ -1530,7 +1655,7 @@ pub enum GlobPattern {
     Regex(Rc<regex_automata::meta::Regex>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum GlobNeedle {
     Byte(u8),
     Bytes(Rc<memchr::memmem::Finder<'static>>),
@@ -1599,29 +1724,37 @@ impl GlobPattern {
     }
 
     pub fn is_match(&self, name: &str) -> bool {
-        match self {
+        self.is_match_bytes(name.as_bytes()).unwrap_or_else(|| match self {
+            Self::Regex(regex) => regex.is_match(name),
+            _ => false,
+        })
+    }
+
+    /// Matches raw UTF-8/filename bytes without validating UTF-8 for wildcard-only patterns.
+    /// Returns `None` when a regex engine is required.
+    pub fn is_match_bytes(&self, name: &[u8]) -> Option<bool> {
+        Some(match self {
             Self::Any => true,
-            Self::Literal(lit) => name == lit,
-            Self::Prefix(prefix) => name.starts_with(prefix),
-            Self::Suffix(suffix) => name.ends_with(suffix),
+            Self::Literal(lit) => name == lit.as_bytes(),
+            Self::Prefix(prefix) => name.starts_with(prefix.as_bytes()),
+            Self::Suffix(suffix) => name.ends_with(suffix.as_bytes()),
             Self::PrefixSuffix(prefix, suffix) => {
-                name.len() >= prefix.len().saturating_add(suffix.len())
-                    && name.starts_with(prefix)
-                    && name.ends_with(suffix)
+                let (p, s) = (prefix.as_bytes(), suffix.as_bytes());
+                name.len() >= p.len().saturating_add(s.len()) && name.starts_with(p) && name.ends_with(s)
             }
-            Self::Contains(needle) => needle.find(name.as_bytes()).is_some(),
+            Self::Contains(needle) => needle.find(name).is_some(),
             Self::Parts(first, middle, last) => {
-                let Some(rest) = name.strip_prefix(first.as_str()) else { return false };
-                let Some(mut rest) = rest.strip_suffix(last.as_str()) else { return false };
+                let Some(rest) = name.strip_prefix(first.as_bytes()) else { return Some(false) };
+                let Some(mut rest) = rest.strip_suffix(last.as_bytes()) else { return Some(false) };
                 for needle in middle {
-                    let Some(pos) = needle.find(rest.as_bytes()) else { return false };
-                    let Some(next) = rest.get(pos.saturating_add(needle.len())..) else { return false };
+                    let Some(pos) = needle.find(rest) else { return Some(false) };
+                    let Some(next) = rest.get(pos.saturating_add(needle.len())..) else { return Some(false) };
                     rest = next;
                 }
                 true
             }
-            Self::Regex(regex) => regex.is_match(name),
-        }
+            Self::Regex(_) => return None,
+        })
     }
 }
 
@@ -1675,10 +1808,13 @@ impl GlobOutput {
 
 /// A `Path.glob` that starts with `**`, walked one directory at a time as `CPython`'s
 /// generators do, so a loop that stops early does not walk the whole tree.
+/// Each queued directory optionally carries the subdirectory names already discovered while
+/// matching its entries, avoiding a second `getdents64` scan per directory.
 #[derive(Debug)]
 pub struct GlobWalk {
     rest: Vec<String>,
-    stack: Vec<String>,
+    single_matcher: Option<GlobPattern>,
+    stack: Vec<(String, Option<Vec<String>>)>,
     queue: std::collections::VecDeque<String>,
     output: GlobOutput,
 }
@@ -1689,10 +1825,10 @@ impl GlobWalk {
             if let Some(path) = self.queue.pop_front() {
                 return Ok(Some(path_obj(Text::from(self.output.finish(path)?))));
             }
-            let Some(dir) = self.stack.pop() else { return Ok(None) };
+            let Some((dir, cached)) = self.stack.pop() else { return Ok(None) };
             let rest: Vec<&str> = self.rest.iter().map(String::as_str).collect();
             let mut found = Vec::new();
-            recursive_step(&rest, &dir, &mut found, &mut self.stack)?;
+            recursive_step(&rest, self.single_matcher.as_ref(), &dir, cached, &mut found, &mut self.stack)?;
             self.queue.extend(found);
         }
     }
@@ -1730,15 +1866,68 @@ fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
     if parts.first() == Some(&"**") {
         let rest: Vec<String> = parts.iter().skip_while(|p| **p == "**").map(|p| (*p).to_string()).collect();
         let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let single_matcher = single_glob_matcher(&rest_refs)?;
         let mut first = Vec::new();
-        select(&rest_refs, &start, false, &mut first)?;
-        let walk = GlobWalk { rest, stack: vec![start], queue: first.into(), output };
+        let cached = select_collecting_subdirs(&rest_refs, single_matcher.as_ref(), &start, false, &mut first)?;
+        let walk = GlobWalk { rest, single_matcher, stack: vec![(start, cached)], queue: first.into(), output };
         return Ok(Iter::Glob(Box::new(walk)));
     }
     let mut out = Vec::new();
     select(&parts, &start, false, &mut out)?;
     let items = out.into_iter().map(|path| Ok(path_obj(Text::from(output.finish(path)?)))).collect::<R<Vec<_>>>()?;
     Ok(Iter::Values(items.into_iter(), "map"))
+}
+
+fn single_glob_matcher(parts: &[&str]) -> R<Option<GlobPattern>> {
+    if let &[part] = parts
+        && has_magic(part)
+        && part != "**"
+        && part != "*"
+    {
+        return glob_matcher(part, "glob").map(Some);
+    }
+    Ok(None)
+}
+
+fn match_entry_bytes(matcher: Option<&GlobPattern>, name_bytes: &[u8]) -> R<bool> {
+    let Some(matcher) = matcher else { return Ok(true) };
+    if let Some(matched) = matcher.is_match_bytes(name_bytes) {
+        return Ok(matched);
+    }
+    let name = std::str::from_utf8(name_bytes).map_err(|_| Ex::Unsupported("non-UTF-8 file names".into()))?;
+    Ok(matcher.is_match(name))
+}
+
+fn select_collecting_subdirs(
+    parts: &[&str],
+    single_matcher: Option<&GlobPattern>,
+    path: &str,
+    exists: bool,
+    out: &mut Vec<String>,
+) -> R<Option<Vec<String>>> {
+    if let &[part] = parts
+        && has_magic(part)
+        && part != "**"
+    {
+        let mut subdirs = Vec::new();
+        let found = visit_dir_bytes(path, false, |name_bytes, _, is_dir_nofollow| {
+            let matched = match_entry_bytes(single_matcher, name_bytes)?;
+            if matched || is_dir_nofollow {
+                let name =
+                    std::str::from_utf8(name_bytes).map_err(|_| Ex::Unsupported("non-UTF-8 file names".into()))?;
+                if matched {
+                    out.push(os_join(path, name));
+                }
+                if is_dir_nofollow {
+                    subdirs.push(name.to_owned());
+                }
+            }
+            Ok(())
+        })?;
+        return Ok(found.then_some(subdirs));
+    }
+    select(parts, path, exists, out)?;
+    Ok(None)
 }
 
 fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
@@ -1756,16 +1945,25 @@ fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<
         select(rest, &format!("{path}{part}{slash}"), exists, out)?;
     } else if has_magic(part) {
         let matcher = (part != "*").then(|| glob_matcher(part, "glob")).transpose()?;
-        for entry in scandir(path)? {
-            if !matcher.as_ref().is_none_or(|m| m.is_match(&entry.name)) {
-                continue;
-            }
-            let mut child = os_join(path, &entry.name);
-            if rest.is_empty() {
-                out.push(child);
-            } else if entry.is_dir {
-                child.push('/');
-                select(rest, &child, true, out)?;
+        if rest.is_empty() {
+            visit_dir_bytes(path, false, |name_bytes, _, _| {
+                if match_entry_bytes(matcher.as_ref(), name_bytes)? {
+                    let name =
+                        std::str::from_utf8(name_bytes).map_err(|_| Ex::Unsupported("non-UTF-8 file names".into()))?;
+                    out.push(os_join(path, name));
+                }
+                Ok(())
+            })?;
+        } else {
+            for entry in scandir(path)? {
+                if !matcher.as_ref().is_none_or(|m| m.is_match(&entry.name)) {
+                    continue;
+                }
+                if entry.is_dir {
+                    let mut child = os_join(path, &entry.name);
+                    child.push('/');
+                    select(rest, &child, true, out)?;
+                }
             }
         }
     } else {
@@ -1787,30 +1985,47 @@ fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<
 }
 
 fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
-    select(rest, path, exists, out)?;
-    let mut stack = vec![path.to_string()];
-    while let Some(dir) = stack.pop() {
-        recursive_step(rest, &dir, out, &mut stack)?;
+    let single_matcher = single_glob_matcher(rest)?;
+    let cached = select_collecting_subdirs(rest, single_matcher.as_ref(), path, exists, out)?;
+    let mut stack = vec![(path.to_string(), cached)];
+    while let Some((dir, cached)) = stack.pop() {
+        recursive_step(rest, single_matcher.as_ref(), &dir, cached, out, &mut stack)?;
     }
     Ok(())
 }
 
 /// One directory of a `**` walk: its matches, and its subdirectories pushed to walk next.
-fn recursive_step(rest: &[&str], dir: &str, out: &mut Vec<String>, stack: &mut Vec<String>) -> R<()> {
-    for entry in scandir(dir)? {
-        if rest.is_empty() || entry.is_dir_nofollow {
-            let mut child = os_join(dir, &entry.name);
-            if rest.is_empty() {
+fn recursive_step(
+    rest: &[&str],
+    single_matcher: Option<&GlobPattern>,
+    dir: &str,
+    cached: Option<Vec<String>>,
+    out: &mut Vec<String>,
+    stack: &mut Vec<(String, Option<Vec<String>>)>,
+) -> R<()> {
+    let mut visit_child = |name: &str, is_dir_nofollow: bool| -> R<()> {
+        if rest.is_empty() || is_dir_nofollow {
+            let mut child = os_join(dir, name);
+            let child_cached = if rest.is_empty() {
                 out.push(child.clone());
+                None
             } else {
                 child.push('/');
-                select(rest, &child, true, out)?;
-            }
-            if entry.is_dir_nofollow {
-                stack.push(child);
+                select_collecting_subdirs(rest, single_matcher, &child, true, out)?
+            };
+            if is_dir_nofollow {
+                stack.push((child, child_cached));
             }
         }
+        Ok(())
+    };
+    if let Some(subdirs) = cached {
+        for name in subdirs {
+            visit_child(&name, true)?;
+        }
+        return Ok(());
     }
+    visit_dir(dir, false, |name, _, is_dir_nofollow| visit_child(name, is_dir_nofollow))?;
     Ok(())
 }
 

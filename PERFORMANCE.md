@@ -859,6 +859,70 @@ Interleaved best wall time of 5 runs on plain `--release` builds (ms):
 | Synthetic: `re` escaped literal (200k lines) | 37.9 | 28.4 | 25.5 | 1.11× | 1.48× faster |
 | Synthetic: JSONL `Counter` (100k events) | 93.6 | 39.9 | 40.7 | 0.98× | 2.30× faster |
 
+## Single-scan Path.glob, SWAR JSON strings and SimpleAscii regexes
+
+Profiling the 14 slowest pure (non-sleep, non-subprocess) scripts in the local
+corpus pointed directly at three library-level bottlenecks:
+
+- **`pathlib` / `glob` (`src/py/fs.rs`)**: `recursive_step` was calling
+  `scandir` on every subdirectory twice (once for `select`, once to list child
+  directories), going through glibc `readdir()`, and running UTF-8 validation on
+  every non-matching filename. `GlobWalk` now carries discovered subdirectories
+  between steps so each directory is scanned once, Linux walks directories with
+  `openat`/`getdents64` using a thread-local 64 KB buffer, the single-segment
+  `GlobPattern` lives directly on `GlobWalk` (skipping the `HashMap` lookup per
+  directory), and wildcard patterns match raw `&[u8]` so non-matching entries
+  never validate UTF-8 or allocate a `String`.
+- **`re` (`src/py/re.rs`, `src/py/interp.rs`)**: Sequential non-alternating
+  patterns of ASCII literals, character classes and greedy quantifiers now
+  compile to `SimpleAscii`, which scans forward in one pass with AVX2
+  `memchr`/`memrchr` (including `utf8_safe` negated ASCII classes where bits
+  128..256 are set for unbounded `*`/`+` repeats so non-ASCII UTF-8 files stay
+  on the fast path, 1-byte literal comparisons without `memcmp`, and `memrchr`
+  greedy backtracking). `Matcher` now keeps a warm `meta::Cache` reused across
+  `Scan`/`findall`/`search` calls (avoiding cold lazy-DFA re-determinization on
+  multi-file `finditer` loops), and `interp.regex_cache` uses `Hasher64`.
+- **`json` (`src/py/json.rs`)**: `Decoder::string` now scans quotes,
+  backslashes and control bytes in one 8-byte SWAR pass (`next_escape`),
+  pre-reserves the escape buffer, moves owned strings with `Value::string`,
+  widens `KeyMemo::Inline` to 8 slots, and raises the `row_property` hint cap
+  from 16 to 64 columns.
+
+Interleaved best wall time of 5 runs on plain `--release` builds (ms; `before`
+is `bfe3f7b`):
+
+- **14 slowest pure real-corpus scripts** (aggregate, anonymized): `1291.7 ms`
+  CPython 3.15.3 | `868.6 ms` before | **`588.6 ms` after** (**1.48× faster**,
+  **2.19× faster than CPython**), with zero scripts slower than CPython.
+
+| Workload | CPython 3.15.3 | Before | After | Speedup | vs CPython |
+|---|---:|---:|---:|---:|---:|
+| Corpus: `pathlib` + `re` (61 MB `findall`) | 185.8 | 236.2 | 76.4 | 3.09× | 2.43× faster |
+| Corpus: `Path.glob` + `stat` | 206.2 | 133.2 | 66.9 | 1.99× | 3.08× faster |
+| Corpus: `pathlib` + `re` (smaller) | 66.8 | 35.4 | 22.1 | 1.60× | 3.02× faster |
+| Corpus: `glob` + `json` + `os` + `re` | 191.6 | 144.0 | 136.8 | 1.05× | 1.40× faster |
+| Corpus: `collections` + `json` + `pathlib` | 300.1 | 206.2 | 178.5 | 1.16× | 1.68× faster |
+| Corpus: `json` (large doc) | 25.9 | 16.0 | 13.1 | 1.22× | 1.97× faster |
+| Corpus: `glob` + `os` + `re` (1) | 58.4 | 23.3 | 21.4 | 1.09× | 2.74× faster |
+| Corpus: `re` (`finditer`) | 32.3 | 9.5 | 9.2 | 1.04× | 3.52× faster |
+| Corpus: `json` (medium 1) | 31.3 | 9.4 | 8.3 | 1.13× | 3.76× faster |
+| Corpus: `json` (medium 2) | 22.3 | 6.1 | 5.7 | 1.07× | 3.92× faster |
+| Corpus: `glob` + `os` + `re` (2) | 79.7 | 20.6 | 21.4 | 0.96× | 3.73× faster |
+| Corpus: `re.search` loop | 82.7 | 23.4 | 23.0 | 1.02× | 3.59× faster |
+| Corpus: `json.load` | 28.5 | 1.0 | 0.8 | 1.21× | 33.83× faster |
+| Corpus: pure Python (output loop) | 67.1 | 28.5 | 27.2 | 1.05× | 2.47× faster |
+| Synthetic: `rglob('*.py')` (2k files) | 21.2 | 3.3 | 2.1 | 1.54× | 10.04× faster |
+| Synthetic: `glob('**/*_*.*')` (2k files) | 27.4 | 2.9 | 2.7 | 1.06× | 10.06× faster |
+| Synthetic: `glob('**/*')` (2k files) | 22.5 | 3.3 | 1.8 | 1.81× | 12.18× faster |
+| Synthetic: `re.findall` neg2 UTF-8 | 43.4 | 18.4 | 9.7 | 1.89× | 4.47× faster |
+| Synthetic: `re.findall` neg2 escaped | 45.1 | 18.5 | 8.9 | 2.08× | 5.05× faster |
+| Synthetic: `re.findall` neg2 no-match | 228.6 | 4.9 | 4.8 | 1.03× | 47.98× faster |
+| Synthetic: `re.sub` neg2 UTF-8 | 36.8 | 17.1 | 5.3 | 3.21× | 6.88× faster |
+| Synthetic: `re.findall` 0-group (200k lines) | 89.8 | 61.9 | 36.2 | 1.71× | 2.48× faster |
+| Synthetic: `re.sub` logs (200k lines) | 65.3 | 26.0 | 24.2 | 1.08× | 2.70× faster |
+| Synthetic: `json.loads` array plain (80k rows) | 115.5 | 67.5 | 62.3 | 1.08× | 1.85× faster |
+| Synthetic: `json.loads` array escaped (50k rows) | 83.3 | 40.4 | 42.1 | 0.96× | 1.98× faster |
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |
