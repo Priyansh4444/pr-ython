@@ -494,6 +494,13 @@ fn compile_source(source: &str, flags: i64, classes: Classes, anchor: Option<boo
     Matcher::new(&translated, anchor, prefix.as_deref())
 }
 
+fn has_char_class(source: &str) -> bool {
+    source
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, b"\\w" | b"\\W" | b"\\b" | b"\\B" | b"\\d" | b"\\D" | b"\\s" | b"\\S"))
+}
+
 fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
     if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE | ASCII | VERBOSE) != 0
         || flags & (UNICODE | ASCII) == UNICODE | ASCII
@@ -513,7 +520,7 @@ fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option
         source: Value::Str(source.clone()),
         flags: if flags & ASCII == 0 { flags | UNICODE } else { flags },
         group_names: matcher.group_names(),
-        classes: source.contains('\\'),
+        classes: has_char_class(source),
         matchers: RefCell::new(vec![((classes, anchor), Rc::new(matcher))]),
     });
     interp.regex_cache.insert(key, pattern.clone());
@@ -987,6 +994,27 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
                 return Ok(Interp::make_iter(super::interp::Iter::Values(items.into_iter(), "callable_iterator")));
             }
             let groups = p.group_names.len().saturating_sub(1);
+            if groups == 0 && empty_retry_safe(p) {
+                let matcher = for_text(p, &text, None)?;
+                if let Matcher::Regular(regex) = matcher.as_ref() {
+                    let mut items = Vec::new();
+                    let mut pos = 0usize;
+                    let mut must_advance = false;
+                    while let Some(found) = regex.find(Input::new(&*text).span(pos..text.len())) {
+                        let (start, end) = (found.start(), found.end());
+                        if must_advance && start == pos && end == pos {
+                            let Some(ch) = text.get(pos..).and_then(|tail| tail.chars().next()) else { break };
+                            pos = pos.saturating_add(ch.len_utf8());
+                            must_advance = false;
+                        } else {
+                            items.push(Value::str(text_span(&text, start..end)?));
+                            pos = end;
+                            must_advance = start == end;
+                        }
+                    }
+                    return Ok(Value::list(items));
+                }
+            }
             let empty = Value::str("");
             let items = all_matches(p, &text, 0, |m| match groups {
                 0 => m.group(0),
@@ -1050,17 +1078,25 @@ fn substitute(
         Value::Bytes(_) => return unsupported("bytes replacement"),
         _ => None,
     };
-    let matches = match limit {
-        Some(limit) => all_matches(p, &text, limit, std::convert::identity)?,
-        None => Vec::new(),
-    };
-    let count = matches.len();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for m in matches {
-        let (start, end) = whole_match(&m)?;
-        out.push_str(text_span(&text, last..start)?);
-        if let Some(parts) = &template {
+    if let Some(parts) = &template {
+        let Some(limit) = limit else {
+            return Ok(if name == "subn" {
+                Value::tuple(vec![Value::Str(text), Value::Int(0)])
+            } else {
+                Value::Str(text)
+            });
+        };
+        let mut scan = Scan::new(p.clone(), text.clone())?;
+        let mut count = 0usize;
+        let mut last = 0usize;
+        let mut out = String::new();
+        while limit == 0 || count < limit {
+            let Some(m) = scan.next_match()? else { break };
+            if count == 0 {
+                out.reserve(text.len());
+            }
+            let (start, end) = whole_match(&m)?;
+            out.push_str(text_span(&text, last..start)?);
             for part in parts {
                 match part {
                     Part::Literal(s) => out.push_str(s),
@@ -1071,16 +1107,38 @@ fn substitute(
                     }
                 }
             }
-        } else {
-            let value = interp.call(repl.clone(), vec![make_match(m)], Vec::new())?;
-            let Value::Str(s) = value else {
-                return Err(Interp::exc_inexact(
-                    ExcKind::TypeError,
-                    format!("expected str instance, {} found", value.type_name()),
-                ));
-            };
-            out.push_str(&s);
+            last = end;
+            count = count.saturating_add(1);
         }
+        if count == 0 {
+            return Ok(if name == "subn" {
+                Value::tuple(vec![Value::Str(text), Value::Int(0)])
+            } else {
+                Value::Str(text)
+            });
+        }
+        out.push_str(text_span(&text, last..)?);
+        let result = Value::string(out);
+        return Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result });
+    }
+    let matches = match limit {
+        Some(limit) => all_matches(p, &text, limit, std::convert::identity)?,
+        None => Vec::new(),
+    };
+    let count = matches.len();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in matches {
+        let (start, end) = whole_match(&m)?;
+        out.push_str(text_span(&text, last..start)?);
+        let value = interp.call(repl.clone(), vec![make_match(m)], Vec::new())?;
+        let Value::Str(s) = value else {
+            return Err(Interp::exc_inexact(
+                ExcKind::TypeError,
+                format!("expected str instance, {} found", value.type_name()),
+            ));
+        };
+        out.push_str(&s);
         last = end;
     }
     out.push_str(text_span(&text, last..)?);

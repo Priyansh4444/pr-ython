@@ -1516,23 +1516,132 @@ fn glob_class(pattern: &str) -> Option<(String, &str)> {
     Some((class, rest))
 }
 
+/// Fast matcher for `fnmatch`/`glob` patterns. Wildcard-only patterns avoid compiling a full
+/// `regex_automata` lazy DFA (and allocating its 2 MB cache).
+#[derive(Clone)]
+pub enum GlobPattern {
+    Any,
+    Literal(String),
+    Prefix(String),
+    Suffix(String),
+    PrefixSuffix(String, String),
+    Contains(GlobNeedle),
+    Parts(String, Vec<GlobNeedle>, String),
+    Regex(Rc<regex_automata::meta::Regex>),
+}
+
+#[derive(Clone)]
+pub enum GlobNeedle {
+    Byte(u8),
+    Bytes(Rc<memchr::memmem::Finder<'static>>),
+}
+
+impl GlobNeedle {
+    fn new(text: &str) -> Self {
+        if let &[byte] = text.as_bytes() {
+            Self::Byte(byte)
+        } else {
+            Self::Bytes(Rc::new(memchr::memmem::Finder::new(text.as_bytes()).into_owned()))
+        }
+    }
+
+    fn find(&self, hay: &[u8]) -> Option<usize> {
+        match self {
+            Self::Byte(byte) => memchr::memchr(*byte, hay),
+            Self::Bytes(finder) => finder.find(hay),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Byte(_) => 1,
+            Self::Bytes(finder) => finder.needle().len(),
+        }
+    }
+}
+
+impl GlobPattern {
+    pub fn compile(pattern: &str, kind: &str) -> R<Self> {
+        if !pattern.contains(['?', '[']) {
+            if !pattern.contains('*') {
+                return Ok(Self::Literal(pattern.to_string()));
+            }
+            let parts: Vec<&str> = pattern.split('*').collect();
+            let first = parts.first().copied().unwrap_or_default();
+            let last = parts.last().copied().unwrap_or_default();
+            let middle: Vec<GlobNeedle> = parts
+                .get(1..parts.len().saturating_sub(1))
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|p| !p.is_empty())
+                .map(GlobNeedle::new)
+                .collect();
+            if middle.is_empty() {
+                return Ok(match (first.is_empty(), last.is_empty()) {
+                    (true, true) => Self::Any,
+                    (false, true) => Self::Prefix(first.to_string()),
+                    (true, false) => Self::Suffix(last.to_string()),
+                    (false, false) => Self::PrefixSuffix(first.to_string(), last.to_string()),
+                });
+            }
+            if first.is_empty()
+                && last.is_empty()
+                && let [needle] = middle.as_slice()
+            {
+                return Ok(Self::Contains(needle.clone()));
+            }
+            return Ok(Self::Parts(first.to_string(), middle, last.to_string()));
+        }
+        let regex =
+            super::re::engine(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
+        Ok(Self::Regex(Rc::new(regex)))
+    }
+
+    pub fn is_match(&self, name: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Literal(lit) => name == lit,
+            Self::Prefix(prefix) => name.starts_with(prefix),
+            Self::Suffix(suffix) => name.ends_with(suffix),
+            Self::PrefixSuffix(prefix, suffix) => {
+                name.len() >= prefix.len().saturating_add(suffix.len())
+                    && name.starts_with(prefix)
+                    && name.ends_with(suffix)
+            }
+            Self::Contains(needle) => needle.find(name.as_bytes()).is_some(),
+            Self::Parts(first, middle, last) => {
+                let Some(rest) = name.strip_prefix(first.as_str()) else { return false };
+                let Some(mut rest) = rest.strip_suffix(last.as_str()) else { return false };
+                for needle in middle {
+                    let Some(pos) = needle.find(rest.as_bytes()) else { return false };
+                    let Some(next) = rest.get(pos.saturating_add(needle.len())..) else { return false };
+                    rest = next;
+                }
+                true
+            }
+            Self::Regex(regex) => regex.is_match(name),
+        }
+    }
+}
+
 /// A compiled fnmatch pattern. Compiled patterns are kept, as `CPython` caches them, because
 /// a recursive glob matches the same part in every directory it visits.
-fn glob_matcher(pattern: &str, kind: &str) -> R<regex_automata::meta::Regex> {
+fn glob_matcher(pattern: &str, kind: &str) -> R<GlobPattern> {
     thread_local! {
-        static MATCHERS: RefCell<std::collections::HashMap<String, regex_automata::meta::Regex>> = RefCell::default();
+        static MATCHERS: RefCell<std::collections::HashMap<String, GlobPattern, super::value::Hasher64>> = RefCell::default();
     }
-    if let Some(regex) = MATCHERS.with_borrow(|cache| cache.get(pattern).cloned()) {
-        return Ok(regex);
+    if let Some(matcher) = MATCHERS.with_borrow(|cache| cache.get(pattern).cloned()) {
+        return Ok(matcher);
     }
-    let regex = super::re::engine(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
+    let matcher = GlobPattern::compile(pattern, kind)?;
     MATCHERS.with_borrow_mut(|cache| {
         if cache.len() >= 512 {
             cache.clear();
         }
-        cache.insert(pattern.to_string(), regex.clone());
+        cache.insert(pattern.to_string(), matcher.clone());
     });
-    Ok(regex)
+    Ok(matcher)
 }
 
 pub fn fnmatch(name: &str, pattern: &str) -> R<bool> {

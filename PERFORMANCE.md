@@ -806,6 +806,59 @@ CPython's 41.4 ms). `math.fsum` now uses Shewchuk's exact partial-sum loop in a
 single pass with a `SmallVec<[f64; 32]>`. `[0] * n` still lags CPython because
 values are 16 bytes wide here versus 8-byte pointers in CPython.
 
+## Glob, fnmatch and regex workloads
+
+Looking at the slowest non-sleep native scripts in the local agent-trace corpus
+pointed away from microbenchmarks and toward three recurring stdlib paths:
+`pathlib.Path.glob`/`glob`/`fnmatch`, regex scanning (`re.findall`, `re.sub`,
+`re.search`), and JSON/log parsing. Profiling the slowest glob script showed
+~23% in lazy DFA cache initialization, ~14% in determinization, ~11% in SipHash
+and ~19% in repeated `memmem` needle setup.
+
+Three general fixes replaced that work:
+
+- `glob`/`Path.glob` and `fnmatch.filter` now compile common wildcard patterns
+  (`*`, literals, prefix/suffix, single contains, and multi-`*` literal parts)
+  into a `GlobPattern` backed by pre-built `memchr`/`memmem::Finder` needles
+  cached with `Hasher64`, falling back to `regex_automata::meta::Regex` only for
+  character classes or `?`.
+- `re.rs` checks for real regex character classes (`\w`, `\W`, `\b`, `\B`, `\d`,
+  `\D`, `\s`, `\S`) instead of any backslash, so escaped literals like `\.py` no
+  longer scan whole texts for ASCII.
+- `re.findall` skips `MatchObj` allocation for zero-group patterns when empty
+  retries are not needed, and string-replacement `re.sub`/`re.subn` stream
+  directly from `Scan::next_match` (returning the original string untouched on
+  zero matches).
+
+Enabling a 64 KB full DFA in `re::engine` was tested and reverted because it
+regressed several real scripts and log-scanning workloads; `.dfa(false)` stays
+faster.
+
+Interleaved best wall time of 5 runs on plain `--release` builds (ms):
+
+- **8 slowest live real-corpus scripts** (aggregate, anonymized): `1091.5 ms`
+  CPython 3.15.3 | `645.3 ms` before | **`583.0 ms` after** (**1.11× faster**,
+  **1.87× faster than CPython**), with every script faster than before.
+
+| Workload | CPython 3.15.3 | Before | After | Speedup | vs CPython |
+|---|---:|---:|---:|---:|---:|
+| Corpus: `pathlib` + `re` | 177.7 | 229.5 | 227.0 | 1.01× | 0.78× |
+| Corpus: `glob` + `json` + `os` + `re` | 181.7 | 137.0 | 131.5 | 1.04× | 1.38× faster |
+| Corpus: `Path.glob` + `stat` | 207.3 | 173.4 | 128.9 | 1.35× | 1.61× faster |
+| Corpus: `pathlib` + `re` (smaller) | 55.5 | 29.0 | 27.8 | 1.05× | 2.00× faster |
+| Corpus: `glob` + `os` + `re` (1) | 298.3 | 28.1 | 24.7 | 1.14× | 12.08× faster |
+| Corpus: `re.search` loop | 67.0 | 21.3 | 18.8 | 1.13× | 3.57× faster |
+| Corpus: `glob` + `os` + `re` (2) | 73.2 | 19.1 | 17.0 | 1.13× | 4.30× faster |
+| Corpus: `json.load` | 30.9 | 7.8 | 7.3 | 1.07× | 4.23× faster |
+| Synthetic: `rglob` + `stat` (2k files) | 18.3 | 2.9 | 2.5 | 1.16× | 7.23× faster |
+| Synthetic: multi-`*` `glob` (2k files) | 17.8 | 4.2 | 2.0 | 2.10× | 8.81× faster |
+| Synthetic: `fnmatch.filter` (10k paths) | 17.5 | 3.0 | 2.4 | 1.24× | 7.17× faster |
+| Synthetic: `re.findall` 0-group (200k lines) | 52.1 | 39.6 | 35.7 | 1.11× | 1.46× faster |
+| Synthetic: `re.sub` logs (200k lines) | 62.6 | 53.3 | 45.1 | 1.18× | 1.39× faster |
+| Synthetic: `re.sub` no-match (200k lines) | 34.3 | 32.7 | 22.7 | 1.44× | 1.51× faster |
+| Synthetic: `re` escaped literal (200k lines) | 37.9 | 28.4 | 25.5 | 1.11× | 1.48× faster |
+| Synthetic: JSONL `Counter` (100k events) | 93.6 | 39.9 | 40.7 | 0.98× | 2.30× faster |
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

@@ -650,12 +650,11 @@ fn fnmatch_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) ->
         return Ok(Value::Bool(super::fs::fnmatch(&subject, &super::fs::fspath(pattern)?)?));
     }
     let pattern = super::fs::fspath(pattern)?;
-    let re = super::re::engine(&super::fs::fnmatch_regex(&pattern))
-        .map_err(|_| Ex::Unsupported("fnmatch pattern".into()))?;
+    let matcher = super::fs::GlobPattern::compile(&pattern, "fnmatch")?;
     let mut out = Vec::new();
     for name in interp.collect_values(subject)? {
         let (Value::Str(_) | Value::Obj(_)) = name else { return unsupported("fnmatch.filter of no strings") };
-        if re.is_match(&super::fs::fspath(&name)?) {
+        if matcher.is_match(&super::fs::fspath(&name)?) {
             out.push(name);
         }
     }
