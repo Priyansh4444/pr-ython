@@ -539,33 +539,62 @@ pub fn loads_str(text: &str) -> R<Value> {
     })
 }
 
+/// Plan describing which top-level JSON keys a `json.loads` call must materialize.
+#[derive(Debug)]
+pub struct SubsetPlan {
+    pub wanted: Box<[Text]>,
+    /// When true, unrequested keys are still inserted with `Value::None` so `for k in obj:`,
+    /// `k in obj`, `len(obj)`, and `obj.keys()` observe the exact key set and insertion order
+    /// while unrequested *values* are skipped in place without allocating.
+    pub keep_other_keys: bool,
+}
+
 /// Fast path for `json.loads(s)` when static analysis proved only the listed top-level literal
-/// keys are ever read from the returned dict. Skips unrequested subtrees in place with zero heap
-/// allocations while validating JSON syntax, falling back to full [`loads_str`] on any error.
-pub fn loads_subset(text: &str, wanted: &[Text]) -> R<Value> {
+/// keys' values are ever read from the returned dict. Skips unrequested subtrees in place with
+/// zero heap allocations while validating JSON syntax, falling back to full [`loads_str`] on error.
+pub fn loads_subset(text: &str, plan: &SubsetPlan) -> R<Value> {
     if text.as_bytes().starts_with(b"\xef\xbb\xbf") {
         return loads_str(text);
     }
     let decoded = JSON_KEYS.with_borrow_mut(|keys| {
-        let mut decoder = Decoder { doc: text, tail: text.as_bytes(), last_dict_cap: wanted.len().min(8), keys };
+        let cap = if plan.keep_other_keys { 8 } else { plan.wanted.len().min(8) };
+        let mut decoder = Decoder { doc: text, tail: text.as_bytes(), last_dict_cap: cap, keys };
         decoder.skip_space();
         if !decoder.consume(b'{') {
             return None;
         }
-        let mut map = Map::with_capacity(wanted.len().min(8));
+        let mut map = Map::with_capacity(cap);
+        let mut seen_lo = 0_u64;
+        let mut seen_hi = 0_u64;
         decoder.skip_space();
         if decoder.consume(b'}') {
             decoder.skip_space();
             return decoder.tail.is_empty().then(|| Value::dict(map));
         }
         loop {
-            let Ok((key, _)) = decoder.property_with_id() else { return None };
+            let Ok((key, id)) = decoder.property_with_id() else { return None };
             decoder.skip_space();
-            if wanted.contains(&key) {
+            let val = if plan.wanted.contains(&key) {
                 let Ok(val) = decoder.value(1, None) else { return None };
-                map.insert(Key(Value::Str(key)), val);
-            } else if !decoder.skip_value(1) {
+                Some(val)
+            } else if decoder.skip_value(1) {
+                plan.keep_other_keys.then_some(Value::None)
+            } else {
                 return None;
+            };
+            if let Some(val) = val {
+                if id < 128 {
+                    let slot = if id < 64 { &mut seen_lo } else { &mut seen_hi };
+                    let mask = 1_u64 << (id & 63);
+                    if (*slot & mask) == 0 {
+                        *slot |= mask;
+                        map.push_unique_small(Key(Value::Str(key)), val);
+                    } else {
+                        map.insert(Key(Value::Str(key)), val);
+                    }
+                } else {
+                    map.insert(Key(Value::Str(key)), val);
+                }
             }
             decoder.skip_space();
             if decoder.consume(b'}') {
@@ -584,172 +613,801 @@ pub fn loads_subset(text: &str, wanted: &[Text]) -> R<Value> {
     decoded.map_or_else(|| loads_str(text), Ok)
 }
 
-pub fn loads_subset_args(args: Vec<Value>, kw: Kw, wanted: &[Text]) -> R<Value> {
+pub fn loads_subset_args(args: Vec<Value>, kw: Kw, plan: &SubsetPlan) -> R<Value> {
     if kw.is_empty()
         && let [Value::Str(s)] = args.as_slice()
     {
-        return loads_subset(s, wanted);
+        return loads_subset(s, plan);
     }
     loads(args, kw)
 }
 
-impl Decoder<'_, '_> {
-    /// Validates and skips one JSON value without allocating. Returns `false` on any syntax
-    /// error, excessive depth, or unsupported token so callers fall back to full `loads_str`.
-    fn skip_value(&mut self, depth: usize) -> bool {
-        match self.tail.first() {
-            Some(b'"') => self.skip_string(),
-            Some(b'{' | b'[') if depth >= 400 => false,
-            Some(b'{') => self.skip_object(depth.saturating_add(1)),
-            Some(b'[') => self.skip_array(depth.saturating_add(1)),
-            Some(b'n') => self.skip_literal(b"null"),
-            Some(b't') => self.skip_literal(b"true"),
-            Some(b'f') => self.skip_literal(b"false"),
-            Some(b'N') => self.skip_literal(b"NaN"),
-            Some(b'I') => self.skip_literal(b"Infinity"),
-            Some(b'-') if self.tail.starts_with(b"-Infinity") => self.skip_literal(b"-Infinity"),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            _ => false,
-        }
+const FALLBACK_FIELDS: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub struct FieldSpan {
+    key_start: u32,
+    val_start: u32,
+    val_end: u32,
+    key_len: u16,
+    wanted: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct LineSpan {
+    pub line_start: u32,
+    pub line_end: u32,
+    fields_start: u32,
+    fields_len: u32,
+}
+
+pub struct JsonlChunk {
+    pub lines: Vec<LineSpan>,
+    pub fields: Vec<FieldSpan>,
+}
+
+/// Active state for zero-copy, parallel pre-scanned JSONL iteration (`for line in f: obj = json.loads(line)`).
+pub struct ActiveJsonl {
+    pub data: Vec<u8>,
+    pub chunks: Vec<JsonlChunk>,
+    pub chunk_idx: usize,
+    pub line_idx: usize,
+    pub plan: Rc<SubsetPlan>,
+}
+
+impl ActiveJsonl {
+    /// Safety invariant: `self.data` must come from a validated UTF-8 text file (`fs::take_text_data_for_scan`).
+    const fn as_str(&self) -> &str {
+        // SAFETY: `ActiveJsonl` is only built from text `FileObj` buffers already UTF-8 validated on open.
+        unsafe { std::str::from_utf8_unchecked(self.data.as_slice()) }
     }
 
+    pub fn current_line(&self) -> Option<&LineSpan> {
+        self.chunks.get(self.chunk_idx)?.lines.get(self.line_idx)
+    }
+
+    pub fn advance(&mut self) -> bool {
+        while let Some(chunk) = self.chunks.get(self.chunk_idx) {
+            if self.line_idx < chunk.lines.len() {
+                return true;
+            }
+            self.chunk_idx = self.chunk_idx.saturating_add(1);
+            self.line_idx = 0;
+        }
+        false
+    }
+
+    pub fn decode_current(&self) -> R<Value> {
+        let Some(chunk) = self.chunks.get(self.chunk_idx) else {
+            return unsupported("missing JSONL chunk");
+        };
+        let Some(line) = chunk.lines.get(self.line_idx) else {
+            return unsupported("missing JSONL line");
+        };
+        let all_str = self.as_str();
+        if line.fields_len == FALLBACK_FIELDS {
+            let ls = usize::try_from(line.line_start).unwrap_or(0);
+            let le = usize::try_from(line.line_end).unwrap_or(0);
+            let text = all_str.get(ls..le).unwrap_or_default();
+            return loads_str(text);
+        }
+        let fs = usize::try_from(line.fields_start).unwrap_or(0);
+        let fl = usize::try_from(line.fields_len).unwrap_or(0);
+        let fields = chunk.fields.get(fs..fs.saturating_add(fl)).unwrap_or_default();
+        loads_prescanned(all_str, fields, &self.plan)
+    }
+
+    pub fn current_line_is_fallback(&self) -> bool {
+        self.current_line().is_some_and(|l| l.fields_len == FALLBACK_FIELDS)
+    }
+
+    pub fn current_line_str(&self) -> Option<&str> {
+        let line = self.current_line()?;
+        let ls = usize::try_from(line.line_start).unwrap_or(0);
+        let le = usize::try_from(line.line_end).unwrap_or(0);
+        self.as_str().get(ls..le)
+    }
+}
+
+fn loads_prescanned(doc: &str, fields: &[FieldSpan], plan: &SubsetPlan) -> R<Value> {
+    let bytes = doc.as_bytes();
+    let cap = if plan.keep_other_keys { fields.len() } else { plan.wanted.len().min(fields.len()) };
+    JSON_KEYS.with_borrow_mut(|keys| {
+        let mut map = Map::with_capacity(cap);
+        let mut seen_lo = 0_u64;
+        let mut seen_hi = 0_u64;
+        for field in fields {
+            let ks = usize::try_from(field.key_start).unwrap_or(0);
+            let kl = usize::from(field.key_len);
+            let Some(raw_key) = bytes.get(ks..ks.saturating_add(kl)) else {
+                return Err(Ex::Unsupported("invalid JSONL key span".into()));
+            };
+            let hash = hash_bytes(raw_key);
+            let Some((key, id)) = keys.get_or_insert_hashed(raw_key, hash) else {
+                return Err(Ex::Unsupported("invalid JSONL key UTF-8".into()));
+            };
+            let val = if field.wanted {
+                let vs = usize::try_from(field.val_start).unwrap_or(0);
+                let ve = usize::try_from(field.val_end).unwrap_or(0);
+                let Some(val_bytes) = bytes.get(vs..ve) else {
+                    return Err(Ex::Unsupported("invalid JSONL value span".into()));
+                };
+                let mut decoder = Decoder { doc, tail: val_bytes, last_dict_cap: 6, keys };
+                decoder.value(1, None)?
+            } else {
+                Value::None
+            };
+            if id < 128 {
+                let slot = if id < 64 { &mut seen_lo } else { &mut seen_hi };
+                let mask = 1_u64 << (id & 63);
+                if (*slot & mask) == 0 {
+                    *slot |= mask;
+                    map.push_unique_small(Key(Value::Str(key)), val);
+                    continue;
+                }
+            }
+            map.insert(Key(Value::Str(key)), val);
+        }
+        Ok(Value::dict(map))
+    })
+}
+
+fn prescan_object_line(
+    data: &[u8],
+    line_start: usize,
+    line_end: usize,
+    wanted: &[&[u8]],
+    keep_other_keys: bool,
+    fields: &mut Vec<FieldSpan>,
+) -> Option<u32> {
+    let base_ptr = data.as_ptr().addr();
+    let mut p = data.get(line_start..line_end)?;
+    skip_ws(&mut p);
+    p = p.strip_prefix(b"{")?;
+    skip_ws(&mut p);
+    let start_len = fields.len();
+    if let Some(rest) = p.strip_prefix(b"}") {
+        let mut tail = rest;
+        skip_ws(&mut tail);
+        return tail.is_empty().then_some(0);
+    }
+    loop {
+        let after_quote = p.strip_prefix(b"\"")?;
+        let mut i = 0_usize;
+        let key_len = loop {
+            let &b = after_quote.get(i)?;
+            if b == b'"' {
+                break i;
+            }
+            if b == b'\\' || b < 0x20 || i >= 64 {
+                fields.truncate(start_len);
+                return None;
+            }
+            i = i.saturating_add(1);
+        };
+        let after_close = after_quote.get(key_len.saturating_add(1)..)?;
+        let rest_after_colon = after_close.strip_prefix(b":")?;
+        let raw_key = after_quote.get(..key_len)?;
+        let is_wanted = wanted.contains(&raw_key);
+        p = rest_after_colon;
+        skip_ws(&mut p);
+        let val_start = p.as_ptr().addr().saturating_sub(base_ptr);
+        if !skip_val(&mut p, 1) {
+            fields.truncate(start_len);
+            return None;
+        }
+        let val_end = p.as_ptr().addr().saturating_sub(base_ptr);
+        if is_wanted || keep_other_keys {
+            let ks = after_quote.as_ptr().addr().saturating_sub(base_ptr);
+            let (Ok(key_start), Ok(klen), Ok(vs), Ok(ve)) =
+                (u32::try_from(ks), u16::try_from(key_len), u32::try_from(val_start), u32::try_from(val_end))
+            else {
+                fields.truncate(start_len);
+                return None;
+            };
+            fields.push(FieldSpan { key_start, val_start: vs, val_end: ve, key_len: klen, wanted: is_wanted });
+        }
+        skip_ws(&mut p);
+        if let Some(rest) = p.strip_prefix(b"}") {
+            let mut tail = rest;
+            skip_ws(&mut tail);
+            if tail.is_empty() {
+                return u32::try_from(fields.len().saturating_sub(start_len)).ok();
+            }
+            fields.truncate(start_len);
+            return None;
+        }
+        let Some(rest) = p.strip_prefix(b",") else {
+            fields.truncate(start_len);
+            return None;
+        };
+        p = rest;
+        skip_ws(&mut p);
+        if p.first() == Some(&b'}') {
+            fields.truncate(start_len);
+            return None;
+        }
+    }
+}
+
+fn prescan_chunk(
+    data: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    wanted: &[&[u8]],
+    keep_other_keys: bool,
+) -> JsonlChunk {
+    let mut lines = Vec::new();
+    let mut fields = Vec::new();
+    let mut pos = chunk_start;
+    while pos < chunk_end {
+        let rest = data.get(pos..chunk_end).unwrap_or_default();
+        let next = memchr::memchr(b'\n', rest).map_or(chunk_end, |off| pos.saturating_add(off).saturating_add(1));
+        let fields_start = u32::try_from(fields.len()).unwrap_or(u32::MAX);
+        let fields_len = if fields_start == u32::MAX {
+            FALLBACK_FIELDS
+        } else {
+            prescan_object_line(data, pos, next, wanted, keep_other_keys, &mut fields).unwrap_or(FALLBACK_FIELDS)
+        };
+        let (Ok(ls), Ok(le)) = (u32::try_from(pos), u32::try_from(next)) else {
+            lines.push(LineSpan { line_start: 0, line_end: 0, fields_start: 0, fields_len: FALLBACK_FIELDS });
+            break;
+        };
+        lines.push(LineSpan { line_start: ls, line_end: le, fields_start, fields_len });
+        pos = next;
+    }
+    JsonlChunk { lines, fields }
+}
+
+/// Splits `data[start..]` at `\n` boundaries and pre-scans JSONL lines across the persistent
+/// worker pool, validating skipped subtrees with AVX2 `skip_str` + iterative `skip_val` and
+/// capturing compact key/wanted-value byte spans.
+pub fn prescan_jsonl(data: &[u8], start: usize, plan: &SubsetPlan) -> Option<Vec<JsonlChunk>> {
+    const PAR_THRESHOLD: usize = 128 << 10;
+    if data.len() > usize::try_from(u32::MAX).unwrap_or(usize::MAX) || start >= data.len() {
+        return None;
+    }
+    let remaining = data.len().saturating_sub(start);
+    let wanted_bytes: Vec<&[u8]> = plan.wanted.iter().map(|t| t.as_bytes()).collect();
+    let keep_other_keys = plan.keep_other_keys;
+    let threads = super::pool::max_threads();
+    if remaining < PAR_THRESHOLD || threads <= 1 {
+        return Some(vec![prescan_chunk(data, start, data.len(), &wanted_bytes, keep_other_keys)]);
+    }
+    let mut ranges = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+    let chunk_target = remaining.checked_div(threads.saturating_mul(2)).unwrap_or(remaining).max(64 << 10);
+    let mut cur = start;
+    while cur < data.len() {
+        let probe = cur.saturating_add(chunk_target);
+        if probe >= data.len() {
+            ranges.push((cur, data.len()));
+            break;
+        }
+        let tail = data.get(probe..).unwrap_or_default();
+        let end = memchr::memchr(b'\n', tail).map_or(data.len(), |off| probe.saturating_add(off).saturating_add(1));
+        ranges.push((cur, end));
+        cur = end;
+    }
+    Some(super::pool::parallel_map(&ranges, |&(s, e)| prescan_chunk(data, s, e, &wanted_bytes, keep_other_keys)))
+}
+
+pub struct MatchedJsonlLoop<'a> {
+    pub mod_name: &'a super::ast::Name,
+    pub obj_target: &'a super::ast::Expr,
+    pub load_line: u32,
+    pub plan: Rc<SubsetPlan>,
+    pub rest: &'a [super::ast::Stmt],
+    pub safe_builtins: Vec<&'a super::ast::Name>,
+}
+
+/// Checks whether a `for line_var in <file_call>:` loop body only uses `line_var` as the sole
+/// argument to the first `json_subsets` assignment `target = json.loads(line_var)` and has no
+/// calls that could observe the unmaterialized `line_var` or rebind `json`.
+pub fn match_jsonl_loop<'a>(
+    body: &'a [super::ast::Stmt],
+    line_var: &Text,
+    subsets: &std::collections::HashMap<usize, Rc<SubsetPlan>, super::value::Hasher64>,
+) -> Option<MatchedJsonlLoop<'a>> {
+    use super::ast::{Arg, Expr, StmtKind};
+    if subsets.is_empty() {
+        return None;
+    }
+    let first = body.first()?;
+    let StmtKind::Assign(targets, Expr::Call(callee, args, _)) = &first.kind else {
+        return None;
+    };
+    let [obj_target @ Expr::Name(_)] = targets.as_slice() else {
+        return None;
+    };
+    let Expr::Attr(mod_expr, attr) = callee.as_ref() else { return None };
+    let Expr::Name(mod_name) = mod_expr.as_ref() else { return None };
+    if attr.id.as_ref() != "loads" {
+        return None;
+    }
+    if !matches!(args.as_slice(), [Arg::Pos(Expr::Name(arg))] if arg.id == *line_var) {
+        return None;
+    }
+    let assign_addr = std::ptr::from_ref(first).addr();
+    let plan = subsets.get(&assign_addr)?.clone();
+    // Ensure remaining statements never read/overwrite `line_var`, never overwrite `mod_name`,
+    // and never call arbitrary functions that could inspect globals.
+    let rest = body.get(1..)?;
+    let mut dummy = Vec::new();
+    let mut dummy_keep = false;
+    if !check_stmts_only_key_reads(rest, line_var, usize::MAX, &mut dummy, &mut dummy_keep)
+        || !dummy.is_empty()
+        || dummy_keep
+    {
+        return None;
+    }
+    if !check_stmts_only_key_reads(rest, &mod_name.id, usize::MAX, &mut dummy, &mut dummy_keep)
+        || !dummy.is_empty()
+        || dummy_keep
+    {
+        return None;
+    }
+    let mut safe_builtins = Vec::new();
+    if !stmts_safe_calls(rest, &mut safe_builtins) {
+        return None;
+    }
+    for b in &safe_builtins {
+        if !check_stmts_assign_free(rest, &b.id) {
+            return None;
+        }
+    }
+    Some(MatchedJsonlLoop { mod_name, obj_target, load_line: first.line, plan, rest, safe_builtins })
+}
+
+fn check_stmts_assign_free(stmts: &[super::ast::Stmt], target: &Text) -> bool {
+    use super::ast::StmtKind;
+    stmts.iter().all(|stmt| match &stmt.kind {
+        StmtKind::Assign(ts, _) => ts.iter().all(|t| !matches!(t, super::ast::Expr::Name(n) if n.id == *target)),
+        StmtKind::AugAssign(t, _, _) => !matches!(t, super::ast::Expr::Name(n) if n.id == *target),
+        StmtKind::For(t, _, b, o) => {
+            !matches!(t, super::ast::Expr::Name(n) if n.id == *target)
+                && check_stmts_assign_free(b, target)
+                && check_stmts_assign_free(o, target)
+        }
+        StmtKind::If(_, b, o) | StmtKind::While(_, b, o) => {
+            check_stmts_assign_free(b, target) && check_stmts_assign_free(o, target)
+        }
+        StmtKind::Expr(_) | StmtKind::Pass | StmtKind::Break | StmtKind::Continue => true,
+        _ => false,
+    })
+}
+
+fn is_pure_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "abs"
+            | "bool"
+            | "chr"
+            | "dict"
+            | "enumerate"
+            | "float"
+            | "frozenset"
+            | "hash"
+            | "int"
+            | "isinstance"
+            | "len"
+            | "list"
+            | "max"
+            | "min"
+            | "ord"
+            | "range"
+            | "repr"
+            | "round"
+            | "set"
+            | "sorted"
+            | "str"
+            | "sum"
+            | "tuple"
+            | "type"
+            | "zip"
+    )
+}
+
+fn stmts_safe_calls<'a>(stmts: &'a [super::ast::Stmt], out: &mut Vec<&'a super::ast::Name>) -> bool {
+    stmts.iter().all(|s| stmt_safe_calls(s, out))
+}
+
+fn stmt_safe_calls<'a>(stmt: &'a super::ast::Stmt, out: &mut Vec<&'a super::ast::Name>) -> bool {
+    use super::ast::StmtKind;
+    match &stmt.kind {
+        StmtKind::Assign(ts, v) => ts.iter().all(|t| expr_safe_calls(t, out)) && expr_safe_calls(v, out),
+        StmtKind::AugAssign(t, _, v) => expr_safe_calls(t, out) && expr_safe_calls(v, out),
+        StmtKind::Expr(e) => expr_safe_calls(e, out),
+        StmtKind::If(c, b, o) | StmtKind::While(c, b, o) => {
+            expr_safe_calls(c, out) && stmts_safe_calls(b, out) && stmts_safe_calls(o, out)
+        }
+        StmtKind::For(t, it, b, o) => {
+            expr_safe_calls(t, out) && expr_safe_calls(it, out) && stmts_safe_calls(b, out) && stmts_safe_calls(o, out)
+        }
+        StmtKind::Pass | StmtKind::Break | StmtKind::Continue => true,
+        _ => false,
+    }
+}
+
+fn expr_safe_calls<'a>(expr: &'a super::ast::Expr, out: &mut Vec<&'a super::ast::Name>) -> bool {
+    use super::ast::{Arg, Expr};
+    match expr {
+        Expr::Const(_) | Expr::Name(_) => true,
+        Expr::Sub(a, b) | Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            expr_safe_calls(a, out) && expr_safe_calls(b, out)
+        }
+        Expr::Attr(a, _) | Expr::Unary(_, a) | Expr::Starred(a) => expr_safe_calls(a, out),
+        Expr::Compare(l, ops) => expr_safe_calls(l, out) && ops.iter().all(|(_, r)| expr_safe_calls(r, out)),
+        Expr::IfExp(c, t, e) => expr_safe_calls(c, out) && expr_safe_calls(t, out) && expr_safe_calls(e, out),
+        Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => xs.iter().all(|x| expr_safe_calls(x, out)),
+        Expr::Call(callee, args, _) => {
+            let ok = match callee.as_ref() {
+                Expr::Attr(recv, attr) => matches!(attr.id.as_ref(), "get" | "keys") && expr_safe_calls(recv, out),
+                Expr::Name(name) if is_pure_builtin_name(&name.id) => {
+                    out.push(name);
+                    true
+                }
+                _ => false,
+            };
+            ok && args.iter().all(|a| match a {
+                Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => expr_safe_calls(e, out),
+            })
+        }
+        _ => false,
+    }
+}
+
+impl Decoder<'_, '_> {
+    /// Validates and skips one JSON value without allocating. Uses a local byte slice so the
+    /// hot scanning loop stays in registers without reloading `self.tail` on every byte.
     #[inline]
-    fn skip_literal(&mut self, lit: &[u8]) -> bool {
-        if let Some(rest) = self.tail.strip_prefix(lit) {
-            self.tail = rest;
+    fn skip_value(&mut self, depth: usize) -> bool {
+        let mut p = self.tail;
+        if skip_val(&mut p, depth) {
+            self.tail = p;
             true
         } else {
             false
         }
     }
+}
 
-    #[inline]
-    fn skip_string(&mut self) -> bool {
-        let Some(mut cur) = self.tail.strip_prefix(b"\"") else { return false };
-        loop {
-            let end = next_escape(cur, 0, false).unwrap_or(cur.len());
-            let Some(tail) = cur.get(end..) else { return false };
-            let Some((&b, rest)) = tail.split_first() else { return false };
-            if b == b'"' {
-                self.tail = rest;
-                return true;
-            }
-            if b != b'\\' {
-                return false;
-            }
-            let Some((&esc, after_esc)) = rest.split_first() else { return false };
-            cur = if esc == b'u' {
-                self.tail = tail;
-                if self.unicode_escape().is_err() {
-                    return false;
+#[inline]
+const fn skip_ws(p: &mut &[u8]) {
+    let mut cur = *p;
+    while let Some((&b, rest)) = cur.split_first() {
+        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        cur = rest;
+    }
+    *p = cur;
+}
+
+#[inline]
+const fn hex_digit(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some(u16::from_le_bytes([b.wrapping_sub(b'0'), 0])),
+        b'a'..=b'f' => Some(u16::from_le_bytes([b.wrapping_sub(b'a').wrapping_add(10), 0])),
+        b'A'..=b'F' => Some(u16::from_le_bytes([b.wrapping_sub(b'A').wrapping_add(10), 0])),
+        _ => None,
+    }
+}
+
+#[inline]
+fn skip_hex4(bytes: &[u8]) -> Option<(u16, &[u8])> {
+    let (hex, rest) = bytes.split_at_checked(4)?;
+    let [a, b, c, d] = *hex else { return None };
+    let val = (hex_digit(a)? << 12) | (hex_digit(b)? << 8) | (hex_digit(c)? << 4) | hex_digit(d)?;
+    Some((val, rest))
+}
+
+#[cold]
+fn skip_u_escape(after_u: &[u8]) -> Option<&[u8]> {
+    let (val, after_hex) = skip_hex4(after_u)?;
+    if (0xd800..0xdc00).contains(&val) {
+        let low_hex = after_hex.strip_prefix(b"\\u")?;
+        let (lval, after_low) = skip_hex4(low_hex)?;
+        if !(0xdc00..0xe000).contains(&lval) {
+            return None;
+        }
+        Some(after_low)
+    } else if (0xdc00..0xe000).contains(&val) {
+        None
+    } else {
+        Some(after_hex)
+    }
+}
+
+#[inline]
+fn skip_escape(rest: &[u8]) -> Option<&[u8]> {
+    let (&esc, after_esc) = rest.split_first()?;
+    if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+        return Some(after_esc);
+    }
+    if esc == b'u' { skip_u_escape(after_esc) } else { None }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn skip_str_avx2(mut cur: &[u8]) -> Option<&[u8]> {
+    use std::arch::x86_64::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+    };
+    let quote = _mm256_set1_epi8(i8::from_ne_bytes(*b"\""));
+    let back = _mm256_set1_epi8(i8::from_ne_bytes(*b"\\"));
+    let max_ctrl = _mm256_set1_epi8(0x1f);
+    loop {
+        let mut off = 0_usize;
+        let len = cur.len();
+        let base = cur.as_ptr();
+        while len.saturating_sub(off) >= 32 {
+            // SAFETY: `off + 32 <= cur.len()`.
+            let v = unsafe { _mm256_loadu_si256(base.add(off).cast()) };
+            let is_q = _mm256_cmpeq_epi8(v, quote);
+            let is_b = _mm256_cmpeq_epi8(v, back);
+            let is_c = _mm256_cmpeq_epi8(_mm256_min_epu8(v, max_ctrl), v);
+            let hits = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(is_q, is_b), is_c));
+            if hits != 0 {
+                let idx = usize::try_from(hits.trailing_zeros()).unwrap_or(0);
+                off = off.saturating_add(idx);
+                let tail = cur.get(off..)?;
+                let (&b, rest) = tail.split_first()?;
+                if b == b'"' {
+                    return Some(rest);
                 }
-                self.tail
-            } else if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                after_esc
-            } else {
-                return false;
-            };
+                if b != b'\\' {
+                    return None;
+                }
+                let (&esc, after_esc) = rest.split_first()?;
+                cur = if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    after_esc
+                } else if esc == b'u' {
+                    skip_u_escape(after_esc)?
+                } else {
+                    return None;
+                };
+                off = usize::MAX;
+                break;
+            }
+            off = off.saturating_add(32);
+        }
+        if off == usize::MAX {
+            continue;
+        }
+        let mut tail = cur.get(off..)?;
+        while let Some((&b, rest)) = tail.split_first() {
+            if b == b'"' {
+                return Some(rest);
+            }
+            if b == b'\\' {
+                cur = skip_escape(rest)?;
+                break;
+            }
+            if b < 0x20 {
+                return None;
+            }
+            tail = rest;
+        }
+        if tail.is_empty() {
+            return None;
         }
     }
+}
 
-    #[inline]
-    fn skip_number(&mut self) -> bool {
-        let text = self.tail;
-        let digits = text.strip_prefix(b"-").unwrap_or(text);
-        let integral = digits.strip_prefix(b"0").unwrap_or_else(|| skip_ascii(digits, |b| b.is_ascii_digit()));
-        if integral.len() == digits.len() {
+/// Fast register-resident JSON string skipper. Uses runtime-dispatched 32-byte AVX2 on `x86_64`
+/// (with inline 8-byte SWAR fallback) and handles escapes in place without leaving the loop.
+#[inline]
+fn skip_str(p: &mut &[u8]) -> bool {
+    const fn splat(byte: u8) -> u64 {
+        u64::from_ne_bytes([byte; 8])
+    }
+    const ONES: u64 = splat(0x01);
+    const HIGHS: u64 = splat(0x80);
+    const LOW20: u64 = splat(0x20);
+    const QUOTE: u64 = splat(b'"');
+    const BACK: u64 = splat(b'\\');
+    let Some(mut cur) = p.strip_prefix(b"\"") else { return false };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cur.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 support on this CPU.
+            return unsafe { skip_str_avx2(cur) }.is_some_and(|rest| {
+                *p = rest;
+                true
+            });
+        }
+    }
+    loop {
+        let mut off = 0_usize;
+        let (chunks, _) = cur.as_chunks::<8>();
+        for &word in chunks {
+            let x = u64::from_le_bytes(word);
+            let q = x ^ QUOTE;
+            let k = x ^ BACK;
+            let hits =
+                ((x.wrapping_sub(LOW20) & !x) | (q.wrapping_sub(ONES) & !q) | (k.wrapping_sub(ONES) & !k)) & HIGHS;
+            if hits != 0 {
+                let idx = usize::try_from(hits.trailing_zeros() / 8).unwrap_or(0);
+                off = off.saturating_add(idx);
+                break;
+            }
+            off = off.saturating_add(8);
+        }
+        let mut tail = cur.get(off..).unwrap_or_default();
+        if chunks.len().saturating_mul(8) == off {
+            while let Some((&b, rest)) = tail.split_first() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                tail = rest;
+            }
+        }
+        let Some((&b, rest)) = tail.split_first() else { return false };
+        if b == b'"' {
+            *p = rest;
+            return true;
+        }
+        if b != b'\\' {
             return false;
         }
-        let mut end = integral;
-        if let [b'.', first, ..] = end
-            && first.is_ascii_digit()
-        {
-            end = skip_ascii(end.get(1..).unwrap_or_default(), |b| b.is_ascii_digit());
+        let Some(next) = skip_escape(rest) else { return false };
+        cur = next;
+    }
+}
+
+#[inline]
+fn skip_num(p: &mut &[u8]) -> bool {
+    let text = *p;
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    let integral = digits.strip_prefix(b"0").unwrap_or_else(|| skip_ascii(digits, |b| b.is_ascii_digit()));
+    if integral.len() == digits.len() {
+        return false;
+    }
+    let mut end = integral;
+    if let [b'.', first, ..] = end
+        && first.is_ascii_digit()
+    {
+        end = skip_ascii(end.get(1..).unwrap_or_default(), |b| b.is_ascii_digit());
+    }
+    if let [b'e' | b'E', exp @ ..] = end {
+        let exp = match exp {
+            [b'+' | b'-', digits @ ..] => digits,
+            _ => exp,
+        };
+        let tail = skip_ascii(exp, |b| b.is_ascii_digit());
+        if tail.len() != exp.len() {
+            end = tail;
         }
-        if let [b'e' | b'E', exp @ ..] = end {
-            let exp = match exp {
-                [b'+' | b'-', digits @ ..] => digits,
-                _ => exp,
-            };
-            let tail = skip_ascii(exp, |b| b.is_ascii_digit());
-            if tail.len() != exp.len() {
-                end = tail;
-            }
-        }
-        self.tail = end;
+    }
+    *p = end;
+    true
+}
+
+#[inline]
+fn skip_lit(p: &mut &[u8], lit: &[u8]) -> bool {
+    p.strip_prefix(lit).is_some_and(|rest| {
+        *p = rest;
         true
-    }
+    })
+}
 
-    fn skip_object(&mut self, depth: usize) -> bool {
-        self.tail = self.tail.get(1..).unwrap_or_default();
-        self.skip_space();
-        if self.consume(b'}') {
-            return true;
-        }
-        loop {
-            if !self.skip_string() {
-                return false;
-            }
-            self.skip_space();
-            if !self.consume(b':') {
-                return false;
-            }
-            self.skip_space();
-            if !self.skip_value(depth) {
-                return false;
-            }
-            self.skip_space();
-            if self.consume(b'}') {
-                return true;
-            }
-            if !self.consume(b',') {
-                return false;
-            }
-            self.skip_space();
-            if self.tail.first() == Some(&b'}') {
-                return false;
-            }
-        }
+#[inline]
+fn skip_scalar_val(p: &mut &[u8]) -> Option<bool> {
+    match p.first() {
+        Some(b'"') => Some(skip_str(p)),
+        Some(b'n') => Some(skip_lit(p, b"null")),
+        Some(b't') => Some(skip_lit(p, b"true")),
+        Some(b'f') => Some(skip_lit(p, b"false")),
+        Some(b'N') => Some(skip_lit(p, b"NaN")),
+        Some(b'I') => Some(skip_lit(p, b"Infinity")),
+        Some(b'-') if p.starts_with(b"-Infinity") => Some(skip_lit(p, b"-Infinity")),
+        Some(b'-' | b'0'..=b'9') => Some(skip_num(p)),
+        _ => None,
     }
+}
 
-    fn skip_array(&mut self, depth: usize) -> bool {
-        self.tail = self.tail.get(1..).unwrap_or_default();
-        self.skip_space();
-        if self.consume(b']') {
-            return true;
-        }
-        loop {
-            if !self.skip_value(depth) {
-                return false;
+/// Validates and skips one JSON value iteratively without heap allocation for typical depths.
+fn skip_val(p: &mut &[u8], initial_depth: usize) -> bool {
+    const OBJ: u8 = 0;
+    const ARR: u8 = 1;
+    let mut stack = smallvec::SmallVec::<[u8; 32]>::new();
+    let mut expect_value = true;
+    loop {
+        if expect_value {
+            if let Some(ok) = skip_scalar_val(p) {
+                if !ok {
+                    return false;
+                }
+                expect_value = false;
+                continue;
             }
-            self.skip_space();
-            if self.consume(b']') {
+            match p.first() {
+                Some(b'{') if initial_depth.saturating_add(stack.len()) < 400 => {
+                    *p = p.get(1..).unwrap_or_default();
+                    skip_ws(p);
+                    if let Some(rest) = p.strip_prefix(b"}") {
+                        *p = rest;
+                        expect_value = false;
+                    } else {
+                        if !skip_str(p) {
+                            return false;
+                        }
+                        skip_ws(p);
+                        let Some(rest) = p.strip_prefix(b":") else { return false };
+                        *p = rest;
+                        skip_ws(p);
+                        stack.push(OBJ);
+                    }
+                }
+                Some(b'[') if initial_depth.saturating_add(stack.len()) < 400 => {
+                    *p = p.get(1..).unwrap_or_default();
+                    skip_ws(p);
+                    if let Some(rest) = p.strip_prefix(b"]") {
+                        *p = rest;
+                        expect_value = false;
+                    } else {
+                        stack.push(ARR);
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            let Some(&container) = stack.last() else {
                 return true;
+            };
+            skip_ws(p);
+            if container == OBJ {
+                if let Some(rest) = p.strip_prefix(b"}") {
+                    *p = rest;
+                    stack.pop();
+                    continue;
+                }
+                let Some(rest) = p.strip_prefix(b",") else { return false };
+                *p = rest;
+                skip_ws(p);
+                if p.first() == Some(&b'}') || !skip_str(p) {
+                    return false;
+                }
+                skip_ws(p);
+                let Some(rest) = p.strip_prefix(b":") else { return false };
+                *p = rest;
+                skip_ws(p);
+            } else {
+                if let Some(rest) = p.strip_prefix(b"]") {
+                    *p = rest;
+                    stack.pop();
+                    continue;
+                }
+                let Some(rest) = p.strip_prefix(b",") else { return false };
+                *p = rest;
+                skip_ws(p);
+                if p.first() == Some(&b']') {
+                    return false;
+                }
             }
-            if !self.consume(b',') {
-                return false;
-            }
-            self.skip_space();
-            if self.tail.first() == Some(&b']') {
-                return false;
-            }
+            expect_value = true;
         }
     }
 }
 
 /// Finds `target = <mod>.loads(arg)` assignments inside `for` loops where every other reference
-/// to `target` in the entire module is strictly `target["lit"]` or `target.get("lit"[, default])`
-/// (never mutated, aliased, passed out, iterated, or captured).
+/// to `target` in the entire module only accesses literal keys (`target["lit"]`,
+/// `target.get("lit"[, default])`) or key-only operations (`for k in target:`, `k in target`,
+/// `len(target)`, `target.keys()`).
 pub fn find_subset_loads(
     body: &[super::ast::Stmt],
-) -> std::collections::HashMap<usize, Rc<[Text]>, super::value::Hasher64> {
+) -> std::collections::HashMap<usize, Rc<SubsetPlan>, super::value::Hasher64> {
     let mut out = std::collections::HashMap::default();
     let mut candidates: Vec<(usize, &Text)> = Vec::new();
     collect_for_json_assigns(body, false, &mut candidates);
     for (stmt_addr, var_name) in candidates {
         let mut keys = Vec::<Text>::new();
-        if check_stmts_only_key_reads(body, var_name, stmt_addr, &mut keys) && !keys.is_empty() && keys.len() <= 16 {
-            out.insert(stmt_addr, Rc::from(keys));
+        let mut keep_other_keys = false;
+        if check_stmts_only_key_reads(body, var_name, stmt_addr, &mut keys, &mut keep_other_keys)
+            && keys.len() <= 16
+            && (!keys.is_empty() || keep_other_keys)
+        {
+            out.insert(stmt_addr, Rc::new(SubsetPlan { wanted: keys.into_boxed_slice(), keep_other_keys }));
         }
     }
     out
@@ -761,6 +1419,9 @@ fn collect_for_json_assigns<'a>(stmts: &'a [super::ast::Stmt], in_for: bool, out
         match &stmt.kind {
             StmtKind::For(_, _, body, _) => {
                 collect_for_json_assigns(body, true, out);
+            }
+            StmtKind::With(_, body) | StmtKind::If(_, body, _) | StmtKind::While(_, body, _) => {
+                collect_for_json_assigns(body, in_for, out);
             }
             StmtKind::Try { body, .. } if in_for => {
                 collect_for_json_assigns(body, true, out);
@@ -785,63 +1446,77 @@ fn check_stmts_only_key_reads(
     target: &Text,
     assign_addr: usize,
     keys: &mut Vec<Text>,
+    keep_other_keys: &mut bool,
 ) -> bool {
-    stmts.iter().all(|stmt| check_stmt_only_key_reads(stmt, target, assign_addr, keys))
+    stmts.iter().all(|stmt| check_stmt_only_key_reads(stmt, target, assign_addr, keys, keep_other_keys))
 }
 
-fn check_stmt_only_key_reads(stmt: &super::ast::Stmt, target: &Text, assign_addr: usize, keys: &mut Vec<Text>) -> bool {
-    use super::ast::StmtKind;
+fn check_stmt_only_key_reads(
+    stmt: &super::ast::Stmt,
+    target: &Text,
+    assign_addr: usize,
+    keys: &mut Vec<Text>,
+    keep_other_keys: &mut bool,
+) -> bool {
+    use super::ast::{Expr, StmtKind};
     let is_the_assign = std::ptr::from_ref(stmt).addr() == assign_addr;
     match &stmt.kind {
         StmtKind::Assign(targets, value) => {
-            (is_the_assign || targets.iter().all(|t| check_target_not_name(t, target, keys)))
-                && check_expr_only_key_reads(value, target, keys)
+            (is_the_assign || targets.iter().all(|t| check_target_not_name(t, target, keys, keep_other_keys)))
+                && check_expr_only_key_reads(value, target, keys, keep_other_keys)
         }
         StmtKind::AugAssign(lhs, _, rhs) => {
-            check_target_not_name(lhs, target, keys) && check_expr_only_key_reads(rhs, target, keys)
+            check_target_not_name(lhs, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(rhs, target, keys, keep_other_keys)
         }
         StmtKind::AnnAssign(lhs, value, _) => {
-            check_target_not_name(lhs, target, keys)
-                && value.as_ref().is_none_or(|v| check_expr_only_key_reads(v, target, keys))
+            check_target_not_name(lhs, target, keys, keep_other_keys)
+                && value.as_ref().is_none_or(|v| check_expr_only_key_reads(v, target, keys, keep_other_keys))
         }
-        StmtKind::Expr(e) => check_expr_only_key_reads(e, target, keys),
+        StmtKind::Expr(e) => check_expr_only_key_reads(e, target, keys, keep_other_keys),
         StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
-            check_expr_only_key_reads(cond, target, keys)
-                && check_stmts_only_key_reads(body, target, assign_addr, keys)
-                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
+            check_expr_only_key_reads(cond, target, keys, keep_other_keys)
+                && check_stmts_only_key_reads(body, target, assign_addr, keys, keep_other_keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys, keep_other_keys)
         }
         StmtKind::For(lhs, iter, body, orelse) => {
-            check_target_not_name(lhs, target, keys)
-                && check_expr_only_key_reads(iter, target, keys)
-                && check_stmts_only_key_reads(body, target, assign_addr, keys)
-                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
+            let iter_ok = if matches!(iter, Expr::Name(n) if n.id == *target) {
+                *keep_other_keys = true;
+                true
+            } else {
+                check_expr_only_key_reads(iter, target, keys, keep_other_keys)
+            };
+            check_target_not_name(lhs, target, keys, keep_other_keys)
+                && iter_ok
+                && check_stmts_only_key_reads(body, target, assign_addr, keys, keep_other_keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys, keep_other_keys)
         }
         StmtKind::Try { body, handlers, orelse, finally } => {
-            check_stmts_only_key_reads(body, target, assign_addr, keys)
-                && check_stmts_only_key_reads(orelse, target, assign_addr, keys)
-                && check_stmts_only_key_reads(finally, target, assign_addr, keys)
+            check_stmts_only_key_reads(body, target, assign_addr, keys, keep_other_keys)
+                && check_stmts_only_key_reads(orelse, target, assign_addr, keys, keep_other_keys)
+                && check_stmts_only_key_reads(finally, target, assign_addr, keys, keep_other_keys)
                 && handlers.iter().all(|h| {
                     h.name.as_ref().is_none_or(|n| n.id != *target)
-                        && h.kind.as_ref().is_none_or(|k| check_expr_only_key_reads(k, target, keys))
-                        && check_stmts_only_key_reads(&h.body, target, assign_addr, keys)
+                        && h.kind.as_ref().is_none_or(|k| check_expr_only_key_reads(k, target, keys, keep_other_keys))
+                        && check_stmts_only_key_reads(&h.body, target, assign_addr, keys, keep_other_keys)
                 })
         }
         StmtKind::With(items, body) => {
             items.iter().all(|(ctx, as_name)| {
-                check_expr_only_key_reads(ctx, target, keys)
-                    && as_name.as_ref().is_none_or(|t| check_target_not_name(t, target, keys))
-            }) && check_stmts_only_key_reads(body, target, assign_addr, keys)
+                check_expr_only_key_reads(ctx, target, keys, keep_other_keys)
+                    && as_name.as_ref().is_none_or(|t| check_target_not_name(t, target, keys, keep_other_keys))
+            }) && check_stmts_only_key_reads(body, target, assign_addr, keys, keep_other_keys)
         }
-        StmtKind::Return(v) => v.as_ref().is_none_or(|e| check_expr_only_key_reads(e, target, keys)),
+        StmtKind::Return(v) => v.as_ref().is_none_or(|e| check_expr_only_key_reads(e, target, keys, keep_other_keys)),
         StmtKind::Raise(e, c) => {
-            e.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
-                && c.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
+            e.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys, keep_other_keys))
+                && c.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys, keep_other_keys))
         }
         StmtKind::Assert(cond, msg, _) => {
-            check_expr_only_key_reads(cond, target, keys)
-                && msg.as_ref().is_none_or(|m| check_expr_only_key_reads(m, target, keys))
+            check_expr_only_key_reads(cond, target, keys, keep_other_keys)
+                && msg.as_ref().is_none_or(|m| check_expr_only_key_reads(m, target, keys, keep_other_keys))
         }
-        StmtKind::Del(targets) => targets.iter().all(|t| check_target_not_name(t, target, keys)),
+        StmtKind::Del(targets) => targets.iter().all(|t| check_target_not_name(t, target, keys, keep_other_keys)),
         StmtKind::Pass
         | StmtKind::Break
         | StmtKind::Continue
@@ -853,23 +1528,31 @@ fn check_stmt_only_key_reads(stmt: &super::ast::Stmt, target: &Text, assign_addr
     }
 }
 
-fn check_target_not_name(lhs: &super::ast::Expr, target: &Text, keys: &mut Vec<Text>) -> bool {
+fn check_target_not_name(
+    lhs: &super::ast::Expr,
+    target: &Text,
+    keys: &mut Vec<Text>,
+    keep_other_keys: &mut bool,
+) -> bool {
     use super::ast::Expr;
     match lhs {
         Expr::Name(n) => n.id != *target,
-        Expr::Tuple(items) | Expr::List(items) => items.iter().all(|e| check_target_not_name(e, target, keys)),
-        Expr::Starred(inner) => check_target_not_name(inner, target, keys),
+        Expr::Tuple(items) | Expr::List(items) => {
+            items.iter().all(|e| check_target_not_name(e, target, keys, keep_other_keys))
+        }
+        Expr::Starred(inner) => check_target_not_name(inner, target, keys, keep_other_keys),
         Expr::Sub(recv, idx) => {
             if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
                 return false;
             }
-            check_expr_only_key_reads(recv, target, keys) && check_expr_only_key_reads(idx, target, keys)
+            check_expr_only_key_reads(recv, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(idx, target, keys, keep_other_keys)
         }
         Expr::Attr(recv, _) => {
             if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
                 return false;
             }
-            check_expr_only_key_reads(recv, target, keys)
+            check_expr_only_key_reads(recv, target, keys, keep_other_keys)
         }
         _ => false,
     }
@@ -881,8 +1564,13 @@ fn push_unique_key(keys: &mut Vec<Text>, key: &Text) {
     }
 }
 
-fn check_expr_only_key_reads(expr: &super::ast::Expr, target: &Text, keys: &mut Vec<Text>) -> bool {
-    use super::ast::{Arg, Expr, FPart};
+fn check_expr_only_key_reads(
+    expr: &super::ast::Expr,
+    target: &Text,
+    keys: &mut Vec<Text>,
+    keep_other_keys: &mut bool,
+) -> bool {
+    use super::ast::{Arg, CmpOp, Expr, FPart};
     match expr {
         Expr::Const(_) => true,
         Expr::Name(n) => n.id != *target,
@@ -896,7 +1584,8 @@ fn check_expr_only_key_reads(expr: &super::ast::Expr, target: &Text, keys: &mut 
                 }
                 return false;
             }
-            check_expr_only_key_reads(recv, target, keys) && check_expr_only_key_reads(idx, target, keys)
+            check_expr_only_key_reads(recv, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(idx, target, keys, keep_other_keys)
         }
         Expr::Call(callee, args, _) => {
             if let Expr::Attr(recv, attr) = callee.as_ref()
@@ -906,58 +1595,71 @@ fn check_expr_only_key_reads(expr: &super::ast::Expr, target: &Text, keys: &mut 
                 if attr.id.as_ref() == "get"
                     && let Some(Arg::Pos(Expr::Const(Value::Str(lit)))) = args.first()
                     && args.len() <= 2
-                    && args
-                        .iter()
-                        .skip(1)
-                        .all(|a| matches!(a, Arg::Pos(e) if check_expr_only_key_reads(e, target, keys)))
+                    && args.iter().skip(1).all(
+                        |a| matches!(a, Arg::Pos(e) if check_expr_only_key_reads(e, target, keys, keep_other_keys)),
+                    )
                 {
                     push_unique_key(keys, lit);
                     return true;
                 }
+                if attr.id.as_ref() == "keys" && args.is_empty() {
+                    *keep_other_keys = true;
+                    return true;
+                }
                 return false;
             }
-            check_expr_only_key_reads(callee, target, keys)
+            check_expr_only_key_reads(callee, target, keys, keep_other_keys)
                 && args.iter().all(|a| match a {
                     Arg::Pos(e) | Arg::Star(e) | Arg::Kw(_, e) | Arg::StarStar(e) => {
-                        check_expr_only_key_reads(e, target, keys)
+                        check_expr_only_key_reads(e, target, keys, keep_other_keys)
                     }
                 })
         }
-        Expr::Attr(recv, _) => check_expr_only_key_reads(recv, target, keys),
-        Expr::Slice(a, b, c) => [a, b, c].into_iter().flatten().all(|e| check_expr_only_key_reads(e, target, keys)),
-        Expr::Bin(_, l, r) | Expr::And(l, r) | Expr::Or(l, r) => {
-            check_expr_only_key_reads(l, target, keys) && check_expr_only_key_reads(r, target, keys)
+        Expr::Attr(recv, _) => check_expr_only_key_reads(recv, target, keys, keep_other_keys),
+        Expr::Slice(a, b, c) => {
+            [a, b, c].into_iter().flatten().all(|e| check_expr_only_key_reads(e, target, keys, keep_other_keys))
         }
-        Expr::Unary(_, e) | Expr::Starred(e) => check_expr_only_key_reads(e, target, keys),
+        Expr::Bin(_, l, r) | Expr::And(l, r) | Expr::Or(l, r) => {
+            check_expr_only_key_reads(l, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(r, target, keys, keep_other_keys)
+        }
+        Expr::Unary(_, e) | Expr::Starred(e) => check_expr_only_key_reads(e, target, keys, keep_other_keys),
         Expr::Compare(l, ops) => {
-            check_expr_only_key_reads(l, target, keys)
-                && ops.iter().all(|(_, r)| check_expr_only_key_reads(r, target, keys))
+            if let [(CmpOp::In | CmpOp::NotIn, Expr::Name(rhs))] = ops.as_slice()
+                && rhs.id == *target
+                && check_expr_only_key_reads(l, target, keys, keep_other_keys)
+            {
+                *keep_other_keys = true;
+                return true;
+            }
+            check_expr_only_key_reads(l, target, keys, keep_other_keys)
+                && ops.iter().all(|(_, r)| check_expr_only_key_reads(r, target, keys, keep_other_keys))
         }
         Expr::IfExp(c, t, e) => {
-            check_expr_only_key_reads(c, target, keys)
-                && check_expr_only_key_reads(t, target, keys)
-                && check_expr_only_key_reads(e, target, keys)
+            check_expr_only_key_reads(c, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(t, target, keys, keep_other_keys)
+                && check_expr_only_key_reads(e, target, keys, keep_other_keys)
         }
         Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => {
-            xs.iter().all(|e| check_expr_only_key_reads(e, target, keys))
+            xs.iter().all(|e| check_expr_only_key_reads(e, target, keys, keep_other_keys))
         }
         Expr::Dict(pairs) => pairs.iter().all(|(k, v)| {
-            k.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys))
-                && check_expr_only_key_reads(v, target, keys)
+            k.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys, keep_other_keys))
+                && check_expr_only_key_reads(v, target, keys, keep_other_keys)
         }),
         Expr::FStr(parts) => parts.iter().all(|part| match part {
             FPart::Lit(_) => true,
             FPart::Field { expr, spec, .. } => {
-                check_expr_only_key_reads(expr, target, keys)
+                check_expr_only_key_reads(expr, target, keys, keep_other_keys)
                     && spec.as_ref().is_none_or(|sp| {
                         sp.iter().all(|p| match p {
                             FPart::Lit(_) => true,
-                            FPart::Field { expr, .. } => check_expr_only_key_reads(expr, target, keys),
+                            FPart::Field { expr, .. } => check_expr_only_key_reads(expr, target, keys, keep_other_keys),
                         })
                     })
             }
         }),
-        Expr::Walrus(n, e) => n.id != *target && check_expr_only_key_reads(e, target, keys),
+        Expr::Walrus(n, e) => n.id != *target && check_expr_only_key_reads(e, target, keys, keep_other_keys),
         Expr::Lambda(..) | Expr::Comp(..) => false,
     }
 }

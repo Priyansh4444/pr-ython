@@ -969,6 +969,9 @@ pub struct SimpleAscii {
     /// True when matching UTF-8 bytes produces the exact same spans as matching chars even on
     /// non-ASCII UTF-8 text (no counted `{m,n}` over multi-byte characters).
     utf8_safe: bool,
+    /// Optional delimiter bytes that can NEVER appear anywhere inside any match of this pattern.
+    /// Used to split large haystacks across worker threads with 100% exact boundary semantics.
+    split_delims: Option<SkipBytes>,
     min_len: usize,
 }
 
@@ -996,8 +999,63 @@ impl SimpleAscii {
             AsciiAtom::Lit(b) => sum.saturating_add(b.len()),
             AsciiAtom::Class { lo, .. } => sum.saturating_add(*lo),
         });
+        let split_delims =
+            if !start_anchored && !end_anchored && min_len >= 1 { find_split_delims(&merged) } else { None };
         let prefilter = if start_anchored { AsciiPrefilter::None } else { choose_prefilter(&merged) };
-        Some(Self { atoms: merged, prefilter, start_anchored, end_anchored, utf8_safe, min_len })
+        Some(Self { atoms: merged, prefilter, start_anchored, end_anchored, utf8_safe, split_delims, min_len })
+    }
+
+    fn find_all_spans(&self, hay: &[u8]) -> Vec<(usize, usize)> {
+        const PAR_THRESHOLD: usize = 8 << 20;
+        let threads = super::pool::max_threads();
+        if hay.len() >= PAR_THRESHOLD
+            && threads > 1
+            && let Some(delims) = self.split_delims
+        {
+            let mut ranges = SmallVec::<[(usize, usize); 4]>::new();
+            let mut prev = 0_usize;
+            let mut ok = true;
+            for i in 1..threads {
+                let target = hay.len().saturating_mul(i).checked_div(threads).unwrap_or(hay.len());
+                let search_start = target.max(prev);
+                if let Some(tail) = hay.get(search_start..)
+                    && let Some(off) = delims.find(tail)
+                {
+                    let cut = search_start.saturating_add(off).saturating_add(1).min(hay.len());
+                    ranges.push((prev, cut));
+                    prev = cut;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                ranges.push((prev, hay.len()));
+                let chunks = super::pool::parallel_map(&ranges, |&(s, e)| {
+                    let slice = hay.get(s..e).unwrap_or_default();
+                    let mut local = Vec::new();
+                    let mut pos = 0_usize;
+                    while let Some((a, b)) = self.find(slice, pos) {
+                        local.push((s.saturating_add(a), s.saturating_add(b)));
+                        pos = b.max(a.saturating_add(1));
+                    }
+                    local
+                });
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                let mut all = Vec::with_capacity(total);
+                for local in chunks {
+                    all.extend(local);
+                }
+                return all;
+            }
+        }
+        let mut items = Vec::new();
+        let mut pos = 0_usize;
+        while let Some((start, end)) = self.find(hay, pos) {
+            items.push((start, end));
+            pos = end.max(start.saturating_add(1));
+        }
+        items
     }
 
     fn find(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -1179,6 +1237,26 @@ impl SimpleAscii {
         }
         (!self.end_anchored || pos == hay.len()).then_some(pos)
     }
+}
+
+fn find_split_delims(atoms: &[AsciiAtom]) -> Option<SkipBytes> {
+    // Union of all bytes that any atom in the pattern can match.
+    let mut used = ByteSet::empty();
+    for atom in atoms {
+        match atom {
+            AsciiAtom::Lit(bytes) => {
+                for &b in bytes {
+                    used.insert(b);
+                }
+            }
+            AsciiAtom::Class { set, .. } => {
+                let [a0, a1, a2, a3] = used.0;
+                let [b0, b1, b2, b3] = set.0;
+                used.0 = [a0 | b0, a1 | b1, a2 | b2, a3 | b3];
+            }
+        }
+    }
+    used.stop_bytes()
 }
 
 fn choose_prefilter(atoms: &[AsciiAtom]) -> AsciiPrefilter {
@@ -1954,6 +2032,14 @@ fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
     match matcher.as_ref() {
         Matcher::SimpleAscii(fast, _, _) if fast.utf8_safe || text.is_ascii() => {
             let hay = text.as_bytes();
+            if fast.min_len >= 1 {
+                let spans = fast.find_all_spans(hay);
+                let mut items = Vec::with_capacity(spans.len());
+                for (start, end) in spans {
+                    items.push(Value::str(text_span(text, start..end)?));
+                }
+                return Ok(Some(Value::list(items)));
+            }
             let mut items = Vec::new();
             let mut pos = 0usize;
             let mut must_advance = false;

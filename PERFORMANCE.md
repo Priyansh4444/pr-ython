@@ -1450,3 +1450,53 @@ between 0.980 and 1.026 versus the prior executable.
 [Single-pass trial](benchmarks/reductions/single-pass.csv) ·
 [Peak RSS and CPU times](benchmarks/reductions/resources.tsv) ·
 [Projection regression check](benchmarks/reductions/projections.csv)
+
+## Parallel pre-scanning, AVX2 JSON skipping, and read-buffer reuse
+
+A follow-up pass targeted real multi-file JSONL, regex, and glob workloads without
+adding narrow special cases:
+
+- **Persistent worker pool (`src/py/pool.rs`)**: up to 3 background workers plus the
+  calling thread, spawned lazily once per process so repeated scans pay only a
+  condvar wake rather than OS thread creation. Shared by regex scanning, parallel
+  UTF-8 validation, `\r` checking, and JSONL pre-scanning.
+- **AVX2 `skip_str` and iterative `skip_val` (`src/py/json.rs`)**: runtime-dispatched
+  32-byte AVX2 scanning (`b'"'`, `b'\\'`, `b < 0x20`) with inline single-byte escape
+  handling (keeping only `\uXXXX` out of line) and a stack-based iterative skipper
+  using `SmallVec<[u8; 32]>`.
+- **Zero-copy parallel JSONL loops (`src/py/json.rs`, `src/py/fs.rs`, `src/py/interp.rs`)**:
+  for `for line in <file_call>: obj = json.loads(line)` where `obj` only needs a
+  `SubsetPlan` (literal value reads plus optional key iteration/membership), `line` is
+  never allocated per iteration and skipped subtrees are validated across the worker
+  pool into compact `(key_start, key_len, val_start, val_end)` spans. Non-object
+  roots, escaped keys, and syntax errors fall back per line to full `loads_str`.
+  `keep_other_keys` preserves exact key order and counts while skipping unrequested
+  values in place.
+- **Read-buffer reuse and direct `load_rest` (`src/py/fs.rs`, `src/py/objects.rs`)**:
+  removed the duplicate pre-open `fs::metadata` call in `open_bounded`, recycled disk
+  read buffers (128 KB–16 MB) across sequential file reads via `FileObj::drop`, read
+  lazy-file tails straight into `file.data` without a second full-buffer copy, and
+  parallelized `simdutf8` validation (≥ 256 KB) and `\r` scanning (≥ 1 MB).
+- **Short dict JIT guard (`src/py/native/mod.rs`)**: skip entering compiled code for
+  `Iter::Dict` loops with fewer than 16 remaining keys, avoiding `h_seqs` snapshot
+  overhead on tiny nested object-key loops inside JSONL scans.
+
+Interleaved best-of-5 wall times on plain `--release` builds (vs `7bf8411` plain
+`--release` and CPython 3.15.3, exact stdout verified on every case):
+
+| Workload | CPython 3.15.3 | `7bf8411` release | Updated release | Speedup vs `7bf8411` | vs CPython |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Multi-file JSONL subset + key count (85.4 MB) | 333.8 ms | 226.0 ms | 163.8 ms | 1.38× | 2.04× |
+| Synthetic JSONL (50 × 1.7 MB, with `Counter`) | 410.7 ms | 237.8 ms | 192.4 ms | 1.24× | 2.13× |
+| Synthetic JSONL (50 × 1.7 MB, no `Counter`) | 341.6 ms | 165.0 ms | 138.5 ms | 1.19× | 2.47× |
+| Multi-pattern `re.findall` (13 × 4.7 MB) | 215.1 ms | 106.9 ms | 106.2 ms | 1.01× | 2.03× |
+| `Path.glob` directory walk | 209.2 ms | 101.2 ms | 98.3 ms | 1.03× | 2.13× |
+| Inner-literal alternation regex (`AltSpan`) | 219.4 ms | 41.5 ms | 24.9 ms | 1.67× | 8.81× |
+
+On the 85.4 MB multi-file JSONL run, `perf stat` showed minor page faults dropping
+from **21,163 → 2,551** (8.3× fewer) and kernel (`sys`) time dropping from
+**99.0 ms → 68.3 ms** (matching CPython's 65.5 ms). On the synthetic 50 × 1.7 MB
+JSONL run, skipping JIT entry on short dict loops removed a 23 ms regression
+(`new(on)` 215.2 → 192.4 ms, matching `new(0)` at 194.7 ms). Note that the laptop
+CPU was thermally throttled during the multi-file table above (CPython on the
+4.7 MB regex run shifts between ~97 ms cool and ~215 ms warm).

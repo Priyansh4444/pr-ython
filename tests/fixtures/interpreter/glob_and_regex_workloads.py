@@ -177,3 +177,88 @@ print("subset:", subset_out)
 # 9. 4-branch AltSpan with 4 distinct first bytes.
 alt4 = re.compile(r'([^":;]{1,20}):([^":;]*(?:alpha_one|beta_two|gamma_thr|delta_for)[^":;]*);')
 print("alt4:", [m.groups() for m in alt4.finditer('a:x alpha_one;b:miss;c:gamma_thr y;d:delta_for;')])
+
+# 10. json.loads keep_other_keys fast path (for k in obj + obj.get + list fallback + syntax error).
+key_lines = [
+    json.dumps({"z": [1, 2], "a": {"deep": "x\"y\n\u00e9"}, "items": [{"n": 1}, {"n": 2}]}),
+    '{"z": 1, "z": 2, "items": [{"n": 3}]}',
+    '[1, 2, 3]',
+    '{"z": 1, "bad": [1, }',
+]
+key_out = []
+for raw in key_lines:
+    try:
+        doc = json.loads(raw)
+        if isinstance(doc, dict):
+            ks = [k for k in doc]
+            vals = doc.get("items", [])
+            key_out.append((ks, len(vals), "a" in doc))
+        else:
+            key_out.append(("LIST", doc))
+    except json.JSONDecodeError as err:
+        key_out.append(("ERR", err.msg, err.pos))
+print("keep_keys:", key_out)
+
+# 11. Zero-copy parallel JSONL loop (AVX2 skip_str, escapes, surrogates, dup/escaped keys, break, post-loop var).
+with tempfile.TemporaryDirectory() as jtmp:
+    jsonl_path = Path(jtmp) / "records.jsonl"
+    long_plain = "p" * 80
+    long_esc = "prefix_" + "a" * 40 + "\\\"mid\\n" + "b" * 40 + "\u00e9"
+    rows = []
+    for i in range(400):
+        rows.append(
+            json.dumps(
+                {
+                    "kind": "ev",
+                    "big": long_plain if i % 2 == 0 else long_esc,
+                    "nested": {"arr": [1, 2, {"s": "x" * 50, "f": 1.25e-3, "n": None, "t": True}]},
+                    "items": [{"id": i % 7}],
+                }
+            )
+        )
+    # Add edge-case lines: escaped key, duplicate key, surrogate pair, trailing whitespace, non-object.
+    rows.append('{"k\\"1": 1, "kind": "esc", "big": "' + "z" * 45 + '\\uD83D\\uDE00", "items": [{"id": 99}]}  ')
+    rows.append('{"kind": "a", "kind": "b", "items": [{"id": 1}, {"id": 2}]}')
+    rows.append('[1, 2, 3]')
+    rows.append('{"kind": "big_str", "big": "' + "q" * 100 + '", "items": []}')
+    jsonl_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    seen_keys = {}
+    item_ids = {}
+    for fline in jsonl_path.open(encoding="utf-8"):
+        jobj = json.loads(fline)
+        if isinstance(jobj, dict):
+            for k in jobj:
+                seen_keys[k] = seen_keys.get(k, 0) + 1
+            for it in jobj.get("items", []):
+                item_ids[it["id"]] = item_ids.get(it["id"], 0) + 1
+    print("par_jsonl_keys:", sorted(seen_keys.items()))
+    print("par_jsonl_ids:", sorted(item_ids.items()))
+    print("par_jsonl_last_len:", len(fline))
+
+    # Direct zero-copy parallel JSONL loop (no bare calls inside body).
+    par_obj_path = Path(jtmp) / "records_obj.jsonl"
+    par_obj_path.write_text("\n".join(rows[:-2] + [rows[-1]]) + "\n", encoding="utf-8")
+    zkeys = {}
+    zids = {}
+    for zline in par_obj_path.open(encoding="utf-8"):
+        zobj = json.loads(zline)
+        for k in zobj:
+            zkeys[k] = zkeys.get(k, 0) + 1
+        for it in zobj.get("items", []):
+            zids[it["id"]] = zids.get(it["id"], 0) + 1
+    print("par_jsonl_zero_keys:", sorted(zkeys.items()))
+    print("par_jsonl_zero_ids:", sorted(zids.items()))
+    print("par_jsonl_zero_last_len:", len(zline))
+
+    # Check break + post-loop line variable + large parallel re.findall (>= 1 MB).
+    for bline in jsonl_path.open(encoding="utf-8"):
+        bobj = json.loads(bline)
+        if bobj.get("kind") == "ev":
+            break
+    print("par_jsonl_break_len:", len(bline))
+
+# Parallel SimpleAscii findall (> 1 MB input).
+big_re_text = ("abcde:12345;xy" * 80000)
+big_matches = re.findall(r"[^:;]+:[0-9]+", big_re_text)
+print("par_re_count:", len(big_matches), big_matches[0], big_matches[-1])

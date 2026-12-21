@@ -267,32 +267,57 @@ pub fn read_file(interp: &Interp, path: &str) -> R<Vec<u8>> {
 
 const FILE_LIMIT: usize = 64 << 20;
 
+thread_local! {
+    static READ_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn recycle_read_buf(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if (128 << 10..=16 << 20).contains(&cap) {
+        buf.clear();
+        READ_BUF.with_borrow_mut(|slot| {
+            if slot.capacity() < cap {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+fn take_read_buf(needed: usize) -> Vec<u8> {
+    let mut buf = READ_BUF.with_borrow_mut(std::mem::take);
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed.saturating_sub(buf.capacity()));
+    }
+    buf
+}
+
 fn open_bounded(path: &str) -> R<(std::io::Take<fs::File>, usize)> {
     const READ_LIMIT: u64 = (64 << 20) + 1;
-    let check = |metadata: fs::Metadata| {
-        if metadata.is_file()
-            && let Ok(size) = usize::try_from(metadata.len())
-            && size <= FILE_LIMIT
-        {
-            return Ok(size);
-        }
-        unsupported("non-regular or large file requires CPython")
-    };
-    check(fs::metadata(path).map_err(|e| Interp::os_error(&e, path))?)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| Interp::os_error(&e, path))?;
-    let length = check(file.metadata().map_err(|e| Interp::os_error(&e, path))?)?;
-    Ok((file.take(READ_LIMIT), length))
+    let metadata = file.metadata().map_err(|e| Interp::os_error(&e, path))?;
+    if metadata.is_file()
+        && let Ok(size) = usize::try_from(metadata.len())
+        && size <= FILE_LIMIT
+    {
+        return Ok((file.take(READ_LIMIT), size));
+    }
+    unsupported("non-regular or large file requires CPython")
 }
 
 pub fn read_bounded_regular_file(path: &str) -> R<Vec<u8>> {
     let (mut file, length) = open_bounded(path)?;
-    let mut bytes = Vec::with_capacity(length);
-    file.read_to_end(&mut bytes).map_err(|e| Interp::os_error(&e, path))?;
+    let mut bytes = take_read_buf(length);
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        recycle_read_buf(bytes);
+        return Err(Interp::os_error(&e, path));
+    }
     if bytes.len() > FILE_LIMIT {
+        recycle_read_buf(bytes);
         return unsupported("large file requires CPython");
     }
     Ok(bytes)
@@ -339,8 +364,56 @@ fn path_text(data: Shared<u8>, errors: Option<&str>, translate: bool) -> R<Value
     Ok(Value::Str(unsafe { Text::from_utf8_unchecked(data) }))
 }
 
+fn is_valid_utf8_parallel(data: &[u8]) -> bool {
+    const PAR_THRESHOLD: usize = 256 << 10;
+    let threads = super::pool::max_threads();
+    if data.len() < PAR_THRESHOLD || threads <= 1 {
+        return simdutf8::basic::from_utf8(data).is_ok();
+    }
+    let mut ranges = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+    let chunk = data.len().checked_div(threads).unwrap_or(data.len());
+    let mut start = 0_usize;
+    while start < data.len() {
+        let mut end = start.saturating_add(chunk).min(data.len());
+        if end < data.len() {
+            // Advance past any UTF-8 continuation bytes so each chunk starts on a char boundary.
+            while let Some(&b) = data.get(end)
+                && (b & 0xc0) == 0x80
+            {
+                end = end.saturating_add(1);
+            }
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    let results = super::pool::parallel_map(&ranges, |&(s, e)| {
+        let slice = data.get(s..e).unwrap_or_default();
+        simdutf8::basic::from_utf8(slice).is_ok()
+    });
+    results.into_iter().all(|ok| ok)
+}
+
+fn has_cr_parallel(data: &[u8]) -> bool {
+    const PAR_THRESHOLD: usize = 1 << 20;
+    let threads = super::pool::max_threads();
+    if data.len() < PAR_THRESHOLD || threads <= 1 {
+        return memchr::memchr(b'\r', data).is_some();
+    }
+    let mut ranges = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+    let chunk = data.len().checked_div(threads).unwrap_or(data.len());
+    let mut start = 0_usize;
+    while start < data.len() {
+        let end = start.saturating_add(chunk).min(data.len());
+        ranges.push((start, end));
+        start = end;
+    }
+    super::pool::parallel_map(&ranges, |&(s, e)| memchr::memchr(b'\r', data.get(s..e).unwrap_or_default()).is_some())
+        .into_iter()
+        .any(|found| found)
+}
+
 pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<String> {
-    let text = if simdutf8::basic::from_utf8(&data).is_ok() {
+    let text = if is_valid_utf8_parallel(&data) {
         // The complete buffer was validated above, and ownership has not changed.
         unsafe { String::from_utf8_unchecked(data) }
     } else {
@@ -350,7 +423,7 @@ pub fn decode_text(data: Vec<u8>, errors: Option<&str>, translate: bool) -> R<St
             _ => return super::builtins::decode_bytes(&data, None, None, "decode").and_then(|_| unsupported("decode")),
         }
     };
-    if !translate || memchr::memchr(b'\r', text.as_bytes()).is_none() {
+    if !translate || !has_cr_parallel(text.as_bytes()) {
         return Ok(text);
     }
     Ok(translate_newlines(&text))
@@ -670,12 +743,36 @@ fn open_lazily(path: &str, binary: bool, errors: Option<Text>, translate: bool) 
 pub fn load_rest(file: &mut FileObj) -> R<()> {
     let Some(mut rest) = file.rest.take() else { return Ok(()) };
     let path = file.path.clone();
-    let mut raw = std::mem::take(&mut rest.raw);
-    rest.file.read_to_end(&mut raw).map_err(|e| Interp::os_error(&e, &path))?;
-    if rest.binary {
-        file.data.extend_from_slice(&raw);
-    } else {
-        file.data.extend_from_slice(decode_text(raw, rest.errors.as_deref(), rest.translate)?.as_bytes());
+    let prefix_len = file.data.len();
+    let tail_cap = rest
+        .file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .map_or(0, |total| total.saturating_sub(prefix_len));
+    let needed = prefix_len.saturating_add(rest.raw.len()).saturating_add(tail_cap);
+    if file.data.capacity() < needed {
+        let mut buf = take_read_buf(needed);
+        buf.extend_from_slice(&file.data);
+        let old = std::mem::replace(&mut file.data, buf);
+        recycle_read_buf(old);
+    }
+    file.data.extend_from_slice(&rest.raw);
+    rest.raw.clear();
+    rest.file.read_to_end(&mut file.data).map_err(|e| Interp::os_error(&e, &path))?;
+    if !rest.binary {
+        let added = file.data.get(prefix_len..).unwrap_or_default();
+        if is_valid_utf8_parallel(added) {
+            if rest.translate && has_cr_parallel(added) {
+                let tail = file.data.split_off(prefix_len);
+                // SAFETY: `added` was just validated as UTF-8.
+                let text = unsafe { String::from_utf8_unchecked(tail) };
+                file.data.extend_from_slice(translate_newlines(&text).as_bytes());
+            }
+        } else {
+            let tail = file.data.split_off(prefix_len);
+            file.data.extend_from_slice(decode_text(tail, rest.errors.as_deref(), rest.translate)?.as_bytes());
+        }
     }
     Ok(())
 }
@@ -886,6 +983,30 @@ pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool)
             Ok(line) => count = count.wrapping_add(usize::from(matches(text_file_slice(line)))),
             Err(error) => return Some(Err(error)),
         }
+    }
+}
+
+/// Moves the full validated UTF-8 buffer of a readable text file out for zero-copy parallel
+/// pre-scanning. Call [`restore_text_data`] once iteration finishes.
+pub(super) fn take_text_data_for_scan(obj: &Obj) -> Option<(Vec<u8>, usize)> {
+    let Obj::File(cell) = obj else { return None };
+    let mut file = readable_file(cell, "iter").ok()?;
+    if file.binary || file.line_end != LineEnd::Newline || file.fault.is_some() {
+        return None;
+    }
+    load_rest(&mut file).ok()?;
+    let pos = file.pos;
+    let data = std::mem::take(&mut file.data);
+    file.pos = 0;
+    Some((data, pos))
+}
+
+/// Restores a buffer previously moved out by [`take_text_data_for_scan`].
+pub(super) fn restore_text_data(obj: &Obj, data: Vec<u8>, pos: usize) {
+    if let Obj::File(cell) = obj {
+        let mut file = cell.borrow_mut();
+        file.data = data;
+        file.pos = pos;
     }
 }
 

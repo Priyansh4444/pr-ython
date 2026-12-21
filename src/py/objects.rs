@@ -114,6 +114,15 @@ pub struct FileObj {
     pub fault: Option<Text>,
 }
 
+impl Drop for FileObj {
+    fn drop(&mut self) {
+        if self.kind == FileKind::Disk && self.reading {
+            let buf = std::mem::take(&mut self.data);
+            super::fs::recycle_read_buf(buf);
+        }
+    }
+}
+
 impl FileObj {
     /// A file object for contents that are in memory.
     pub fn in_memory(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Value {

@@ -803,8 +803,8 @@ pub struct Interp {
     pub optimize: bool,
     pub regex_cache: HashMap<(Text, i64), Rc<super::objects::Pattern>, super::value::Hasher64>,
     pub last_regex: Option<(Text, i64, Rc<super::objects::Pattern>)>,
-    pub json_subsets: HashMap<usize, Rc<[Text]>, super::value::Hasher64>,
-    pub active_json_keys: Option<Rc<[Text]>>,
+    pub json_subsets: HashMap<usize, Rc<super::json::SubsetPlan>, super::value::Hasher64>,
+    pub active_json_keys: Option<Rc<super::json::SubsetPlan>>,
     /// The Python files the program imports.
     pub imports: super::imports::Imports,
     /// The program as tracebacks name it: a path, or `<stdin>` or `<string>`.
@@ -1780,7 +1780,14 @@ impl Interp {
                     LoopSource::SplitLines(text) => self.line_loop(stmt, target, &text, blocks, f),
                     LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
-                    LoopSource::Iterable(value) => self.for_stmt(stmt, target, value, blocks, f),
+                    LoopSource::Iterable(value) => {
+                        if matches!(iter, Expr::Call(..))
+                            && let Some(flow) = self.try_jsonl_file_loop(stmt, target, &value, body, orelse, f)
+                        {
+                            return flow;
+                        }
+                        self.for_stmt(stmt, target, value, blocks, f)
+                    }
                 };
             }
             StmtKind::Match(subject, cases) => {
@@ -2041,6 +2048,73 @@ impl Interp {
             }
         }
         self.block(orelse, f)
+    }
+
+    /// Zero-copy, parallel pre-scanned JSONL loop for `for line in <file_call>: obj = json.loads(line); ...`.
+    /// Validates skipped JSON subtrees in parallel across the persistent worker pool and avoids
+    /// per-line `String`/`Text` allocation while preserving exact `CPython` output and errors.
+    fn try_jsonl_file_loop(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        value: &Value,
+        body: &[Stmt],
+        orelse: &[Stmt],
+        f: &mut Frame,
+    ) -> Option<R<Flow>> {
+        let Expr::Name(line_var) = target else { return None };
+        let Value::Obj(file_obj) = value else { return None };
+        if !matches!(&**file_obj, Obj::File(_)) {
+            return None;
+        }
+        let matched = super::json::match_jsonl_loop(body, &line_var.id, &self.json_subsets)?;
+        self.peek_name(matched.mod_name, f, |v| matches!(v, Value::Module(m) if **m == "json").then_some(()))?;
+        for builtin in &matched.safe_builtins {
+            self.peek_name(builtin, f, |v| matches!(v, Value::Builtin(_)).then_some(()))?;
+        }
+        let (data, start_pos) = super::fs::take_text_data_for_scan(file_obj)?;
+        let Some(chunks) = super::json::prescan_jsonl(&data, start_pos, &matched.plan) else {
+            super::fs::restore_text_data(file_obj, data, start_pos);
+            return None;
+        };
+        let mut jsonl =
+            super::json::ActiveJsonl { data, chunks, chunk_idx: 0, line_idx: 0, plan: matched.plan.clone() };
+        let mut last_line: Option<(usize, usize)> = None;
+        let mut final_pos = start_pos;
+        let outcome = (|| -> R<Flow> {
+            while jsonl.advance() {
+                self.set_line(stmt.line);
+                if let Some(cur) = jsonl.current_line() {
+                    let ls = usize::try_from(cur.line_start).unwrap_or(0);
+                    let le = usize::try_from(cur.line_end).unwrap_or(0);
+                    last_line = Some((ls, le));
+                    final_pos = le;
+                }
+                self.set_line(matched.load_line);
+                if jsonl.current_line_is_fallback()
+                    && let Some(line_text) = jsonl.current_line_str()
+                {
+                    self.store(line_var, Value::str(line_text), f);
+                }
+                let decoded = jsonl.decode_current()?;
+                self.assign(matched.obj_target, decoded, f)?;
+                jsonl.line_idx = jsonl.line_idx.saturating_add(1);
+                match self.block(matched.rest, f)? {
+                    Flow::Break => return Ok(Flow::Normal),
+                    result @ Flow::Return(_) => return Ok(result),
+                    _ => {}
+                }
+            }
+            self.block(orelse, f)
+        })();
+        if let Some((ls, le)) = last_line
+            && let Some(slice) = jsonl.data.get(ls..le)
+            && let Ok(text) = std::str::from_utf8(slice)
+        {
+            self.store(line_var, Value::str(text), f);
+        }
+        super::fs::restore_text_data(file_obj, jsonl.data, final_pos);
+        Some(outcome)
     }
 
     fn for_stmt(

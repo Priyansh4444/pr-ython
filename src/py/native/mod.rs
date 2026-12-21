@@ -1069,6 +1069,11 @@ pub fn run_loop(
         let eager = interp.native.as_ref()?.eager;
         if let Some(iter) = iter.as_deref() {
             left = u32::try_from(remaining(iter)).unwrap_or(u32::MAX);
+            // Short dict iterations cost more to enter compiled code and snapshot keys (`h_seqs`)
+            // than to interpret directly.
+            if matches!(iter, Iter::Dict(..)) && left < 16 {
+                return None;
+            }
         }
         if !recurs(stmt, left, eager) {
             return None;

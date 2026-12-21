@@ -56,6 +56,7 @@ mod native;
 mod norm;
 mod objects;
 mod parser;
+mod pool;
 mod printable;
 mod process;
 mod random;
