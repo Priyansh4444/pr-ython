@@ -101,6 +101,7 @@ type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Find = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Emit = extern "C" fn(*mut Ctx) -> i64;
+type Rounding = extern "C" fn(f64) -> f64;
 type Help1 = extern "C" fn(*mut Ctx, i64) -> i64;
 type Help2 = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Help3 = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
@@ -677,7 +678,15 @@ impl Jit {
             }
             let isa = cranelift_native::builder().map_err(|_| Reject)?;
             let isa = isa.finish(settings::Flags::new(flags)).map_err(|_| Reject)?;
-            self.module = Some(JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names())));
+            let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+            // Processors from before SSE4.1 have no instruction for these, and a static binary has
+            // no table of symbols to find them in.
+            let rounding: [(&str, Rounding); 3] = [("floor", h_floor), ("ceil", h_ceil), ("trunc", h_trunc)];
+            for (name, function) in rounding {
+                // SAFETY: both are the address of the function's code.
+                builder.symbol(name, unsafe { std::mem::transmute_copy(&function) });
+            }
+            self.module = Some(JITModule::new(builder));
         }
         self.module.as_mut().ok_or(Reject)
     }
@@ -1380,6 +1389,18 @@ extern "C" fn h_callout(ctx: *mut Ctx, node: i64, kind: i64, vars: *mut i64) -> 
 
 extern "C" fn h_new_nan(_: *mut Ctx, bits: i64) -> i64 {
     super::value::fresh_nan(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed()
+}
+
+const extern "C" fn h_floor(value: f64) -> f64 {
+    value.floor()
+}
+
+const extern "C" fn h_ceil(value: f64) -> f64 {
+    value.ceil()
+}
+
+const extern "C" fn h_trunc(value: f64) -> f64 {
+    value.trunc()
 }
 
 extern "C" fn h_pow(_: *mut Ctx, base: i64, exponent: i64) -> i64 {

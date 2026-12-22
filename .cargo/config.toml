@@ -2,8 +2,9 @@
 # and relocate, the binary starts in about half the time, and startup is most of what a short
 # script costs. install.sh drops the flag where the C library has no static archive.
 #
-# On x86-64 the binary also has a fixed address, like the CPython builds it stands in for. A
-# movable one has 12,000 pointers to adjust before it can start, about a fifth of what is left.
+# The binary also has a fixed address, like the CPython builds it stands in for. A movable one has
+# 12,000 pointers to adjust before it can start, about a fifth of what is left. Under QEMU, which
+# runs ARM containers on other machines, its heap also ends at another mapping, and glibc aborts.
 #
 # nocona is the first 64-bit Intel CPU, so any x86-64 machine runs the result. It is named for
 # what it makes the compiler avoid: copying Python values with 16-byte moves. Reading back in
@@ -17,4 +18,4 @@
 rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=nocona", "-C", "relocation-model=static", "-C", "llvm-args=-max-store-memcpy=16"]
 
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]

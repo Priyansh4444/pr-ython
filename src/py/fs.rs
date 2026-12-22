@@ -2865,7 +2865,7 @@ fn uname() -> R<Value> {
         return unsupported("uname() that fails");
     }
     let text = |field: &[std::ffi::c_char]| {
-        let bytes: Vec<u8> = field.iter().map(|c| c.cast_unsigned()).take_while(|c| *c != 0).collect();
+        let bytes: Vec<u8> = field.iter().flat_map(|c| c.to_ne_bytes()).take_while(|c| *c != 0).collect();
         String::from_utf8(bytes).map(Value::string).map_err(|_| Ex::Unsupported("a name that is not UTF-8".into()))
     };
     Ok(super::named::uname([

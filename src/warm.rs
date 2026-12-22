@@ -507,11 +507,11 @@ mod platform {
             header.msg_iov = &raw mut part;
             header.msg_iovlen = 1;
             header.msg_control = control.as_mut_ptr().cast();
-            header.msg_controllen = usize::try_from(libc::CMSG_SPACE(size)).map_err(io::Error::other)?;
+            header.msg_controllen = libc::CMSG_SPACE(size).try_into().map_err(io::Error::other)?;
             let first = libc::CMSG_FIRSTHDR(&raw const header);
             (*first).cmsg_level = libc::SOL_SOCKET;
             (*first).cmsg_type = libc::SCM_RIGHTS;
-            (*first).cmsg_len = usize::try_from(libc::CMSG_LEN(size)).map_err(io::Error::other)?;
+            (*first).cmsg_len = libc::CMSG_LEN(size).try_into().map_err(io::Error::other)?;
             std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(first).cast(), fds.len());
             libc::sendmsg(stream.as_raw_fd(), &raw const header, 0)
         };

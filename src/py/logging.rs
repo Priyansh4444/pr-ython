@@ -12,6 +12,14 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 
+/// What `threading.get_ident()` gives: the C library's name for this thread, which is a number in
+/// some and a pointer in others.
+fn thread_ident() -> i64 {
+    // SAFETY: the call always succeeds, and either kind of name has the size of a pointer.
+    let ident: isize = unsafe { std::mem::transmute_copy(&libc::pthread_self()) };
+    ident.as_()
+}
+
 /// The names of attributes and methods of loggers, handlers and formatters.
 pub const ATTRS: &[&str] = &[
     "addHandler",
@@ -297,8 +305,7 @@ impl Record {
             ("created", Value::Float(super::modules::ns_to_seconds(now))),
             ("msecs", Value::Float(AsPrimitive::<f64>::as_(millis))),
             ("relativeCreated", Value::Float(AsPrimitive::<f64>::as_(since) / 1e6)),
-            // SAFETY: it always succeeds.
-            ("thread", Value::Int(unsafe { libc::pthread_self() }.as_())),
+            ("thread", Value::Int(thread_ident())),
             ("threadName", Value::str("MainThread")),
             ("processName", Value::str("MainProcess")),
             ("process", Value::Int(i64::from(std::process::id()))),
