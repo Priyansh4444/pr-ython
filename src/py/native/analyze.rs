@@ -538,6 +538,8 @@ pub struct World<'a> {
     /// Globals bound exactly once, by a top-level statement.
     pub consts: &'a [bool],
     pub slots: &'a [Value],
+    /// Whether an inner scope assigns any of those.
+    pub reassigned: bool,
     /// An item that a comprehension goes over.
     pub sample: Option<Value>,
 }
@@ -548,7 +550,10 @@ impl World<'_> {
     }
 
     fn value(&self, key: Key) -> Option<&Value> {
-        if key.0 { self.global(key.1) } else { self.slots.get(index(key.1)) }
+        if key.0 {
+            return self.global(key.1);
+        }
+        self.slots.get(index(key.1)).map(|slot| super::opened(slot, self.reassigned))
     }
 
     /// Whether `f` is the builtin `len`.
@@ -1679,8 +1684,7 @@ impl Typer<'_, '_> {
         if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
             return Ok(());
         }
-        let value = if key.0 { self.w.global(key.1) } else { self.w.slots.get(index(key.1)) };
-        let ty = match value {
+        let ty = match self.w.value(key) {
             Some(Value::Undef) => None,
             Some(v) => Some(Ty::held(v).ok_or(Reject)?),
             None => return Err(Reject),

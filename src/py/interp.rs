@@ -108,12 +108,14 @@ pub struct Frame {
     /// The list, set or dict comprehension this is for, which `CPython` runs in the frame of
     /// the enclosing function.
     pub inlined: Option<Rc<Comp>>,
+    /// Whether an inner scope assigns variables of this one.
+    pub reassigned: bool,
 }
 
 impl Frame {
     #[inline]
     pub fn new(closure: Closure) -> Self {
-        Self { slots: Slots::new(), closure, owner: None, inlined: None }
+        Self { slots: Slots::new(), closure, owner: None, inlined: None, reassigned: false }
     }
 
     pub fn empty() -> Self {
@@ -2546,13 +2548,15 @@ impl Interp {
 
     pub fn new_frame(scope: &ScopeInfo, closure: Closure) -> Frame {
         let mut frame = Frame::new(closure);
-        Self::fill_slots(scope, &mut frame.slots);
+        Self::fill_slots(scope, &mut frame);
         frame
     }
 
     /// Adds the variables without a value yet, and moves those that inner scopes capture to cells.
     #[inline]
-    fn fill_slots(scope: &ScopeInfo, slots: &mut Slots) {
+    fn fill_slots(scope: &ScopeInfo, frame: &mut Frame) {
+        frame.reassigned = scope.reassigned.get();
+        let slots = &mut frame.slots;
         for _ in slots.len()..slot_index(scope.slots.get()) {
             slots.push(Value::Undef);
         }
@@ -2636,7 +2640,7 @@ impl Interp {
         if def.scope.calls_super.get() {
             frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
-        Self::fill_slots(&def.scope, &mut frame.slots);
+        Self::fill_slots(&def.scope, frame);
         if def.generator {
             let frame = std::mem::replace(frame, Frame::empty());
             return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));

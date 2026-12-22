@@ -524,7 +524,19 @@ fn from_bits(bits: i64, ty: Option<Ty>) -> Value {
 fn read<'a>(globals: &'a [Value], frame: &'a Frame, key: Key) -> &'a Value {
     let slot = index(key.1);
     let value = if key.0 { globals.get(slot) } else { frame.slots.get(slot) };
-    value.unwrap_or(&Value::Undef)
+    value.map_or(&Value::Undef, |value| opened(value, frame.reassigned))
+}
+
+/// What a slot holds, also where inner scopes share the variable. They read it only while the
+/// interpreter runs, which has the region's variables then. If they may assign it, the region
+/// has to leave the variable alone, so its cell stays closed.
+fn opened(slot: &Value, reassigned: bool) -> &Value {
+    match slot {
+        // SAFETY: what is behind the reference is only looked at or copied before anything else
+        // runs that could assign the variable.
+        Value::Cell(cell) if !reassigned => unsafe { &*cell.as_ptr() },
+        slot => slot,
+    }
 }
 
 fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
@@ -757,7 +769,7 @@ impl Jit {
         sample: Option<Value>,
     ) -> Res<Rc<Region>> {
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &frame.slots, sample };
+        let world = World { interp, consts: &consts, slots: &frame.slots, reassigned: frame.reassigned, sample };
         let mut session = Session::default();
         let reduce = if let Body::Comp(_, which) = body { which } else { None };
         let mut scope = Scope { module_level, is_loop: true, shape, ..Scope::default() };
@@ -793,7 +805,7 @@ impl Jit {
             return Err(Reject);
         }
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &[], sample: None };
+        let world = World { interp, consts: &consts, slots: &[], reassigned: false, sample: None };
         let mut session = Session::default();
         session.plan(&func.def, sig, &self.known);
         session.solve(&world, None, &self.known)?;

@@ -125,6 +125,8 @@ pub struct ScopeInfo {
     pub slots: Cell<u32>,
     /// Slots that hold cells because an inner scope captures them.
     pub cells: RefCell<Vec<u32>>,
+    /// Whether an inner scope assigns any of them.
+    pub reassigned: Cell<bool>,
     /// Where each closure cell comes from in the defining scope.
     pub captures: RefCell<Vec<Var>>,
     /// Whether it calls `super()`, so that its frames need the class that defines the method.

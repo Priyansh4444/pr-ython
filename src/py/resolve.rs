@@ -674,7 +674,16 @@ impl<'a> Resolver<'a> {
         if !self.names_only && !self.modules.rebound.contains(&name.id) {
             self.modules.rebound.insert(name.id.clone());
         }
-        self.resolve_name(name)
+        self.resolve_name(name)?;
+        if matches!(name.var.get(), Var::Free(_)) {
+            let owner = self.scopes.iter().rev().skip(1).find(|scope| {
+                scope.kind != ScopeKind::Class
+                    && !scope.nonlocals.contains(&name.id)
+                    && scope.names.contains_key(&name.id)
+            });
+            owner.inspect(|scope| scope.info.reassigned.set(true));
+        }
+        Ok(())
     }
 
     fn resolve_name(&mut self, name: &Name) -> Result<(), String> {
