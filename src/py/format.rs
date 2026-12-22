@@ -36,6 +36,18 @@ enum Argument {
 }
 
 fn take_char(text: &mut &str, choices: &[char]) -> Option<char> {
+    // Every caller's choices are ASCII, so an ASCII first byte settles it without decoding.
+    if let Some((&byte, rest)) = text.as_bytes().split_first()
+        && byte.is_ascii()
+    {
+        let first = char::from(byte);
+        if !choices.contains(&first) {
+            return None;
+        }
+        // Splitting after an ASCII byte keeps `rest` on a character boundary.
+        *text = text.get(1..).filter(|tail| tail.len() == rest.len())?;
+        return Some(first);
+    }
     let mut chars = text.chars();
     let first = chars.next()?;
     choices.contains(&first).then(|| {
@@ -45,13 +57,20 @@ fn take_char(text: &mut &str, choices: &[char]) -> Option<char> {
 }
 
 fn take_digits(text: &mut &str) -> R<Option<usize>> {
-    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
-    let digits = text.get(..text.len().saturating_sub(rest.len())).unwrap_or_default();
+    let count = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = text.split_at_checked(count).unwrap_or((text, ""));
     *text = rest;
     if digits.is_empty() {
         return Ok(None);
     }
-    digits.parse().map(Some).map_err(|_| Ex::Unsupported("format size exceeds native limits".into()))
+    let mut value = 0_usize;
+    for digit in digits.bytes() {
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(usize::from(digit.wrapping_sub(b'0'))))
+            .ok_or_else(|| Ex::Unsupported("format size exceeds native limits".into()))?;
+    }
+    Ok(Some(value))
 }
 
 // The opener has already been consumed. Borrow both the contents and the remainder.
@@ -191,12 +210,33 @@ pub(super) fn pad_sections(body: &str, prefix: &str, fill: char, [left, middle, 
     let total = left.saturating_add(middle).saturating_add(right);
     let size = total.saturating_mul(fill.len_utf8()).saturating_add(prefix.len()).saturating_add(body.len());
     out.try_reserve_exact(size).map_err(|_| Ex::Unsupported("width exceeds native allocation limits".into()))?;
-    out.extend(repeat_n(fill, left));
+    push_fill(&mut out, fill, left);
     out.push_str(prefix);
-    out.extend(repeat_n(fill, middle));
+    push_fill(&mut out, fill, middle);
     out.push_str(body);
-    out.extend(repeat_n(fill, right));
+    push_fill(&mut out, fill, right);
     Ok(out)
+}
+
+/// Appends `count` copies of `fill`, an ASCII fill a block at a time.
+fn push_fill(out: &mut String, fill: char, count: usize) {
+    const BLOCK: usize = 32;
+    const SPACES: &str = "                                ";
+    const ZEROS: &str = "00000000000000000000000000000000";
+    let block = match fill {
+        ' ' => SPACES,
+        '0' => ZEROS,
+        _ => {
+            out.extend(repeat_n(fill, count));
+            return;
+        }
+    };
+    let mut left = count;
+    while left > 0 {
+        let take = left.min(BLOCK);
+        out.push_str(block.get(..take).unwrap_or_default());
+        left = left.saturating_sub(take);
+    }
 }
 
 fn truncate(body: &str, precision: Option<usize>) -> &str {
@@ -511,7 +551,7 @@ fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
     let (digits, negative) = match value {
         Value::Int(_) | Value::Bool(_) => {
             let n = as_int(value);
-            (n.unsigned_abs().to_string(), n < 0)
+            (itoa::Buffer::new().format(n.unsigned_abs()).to_owned(), n < 0)
         }
         Value::Float(f) if f.abs() < 9.2e18 => (fixed(f.abs().trunc(), 0), *f <= -1.0),
         Value::Float(f) if f.is_finite() => return unsupported("%d of a large float"),
@@ -539,6 +579,7 @@ fn percent_value(interp: &mut Interp, value: &Value, spec: &Spec, ty: char) -> R
         return super::enums::unwrapped(percent_value(interp, &plain, spec, ty));
     }
     match ty {
+        's' if let Value::Str(text) = value => pad(truncate(text, spec.precision), "", spec, '>'),
         's' | 'r' | 'a' => {
             let text = match ty {
                 's' => interp.str_value(value)?,
@@ -591,8 +632,11 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         Value::Instance(_) => super::classes::has_special(args, "__getitem__"),
         _ => false,
     };
-    let (mut out, mut rest, mut keyed) = (String::new(), fmt, false);
-    while let Some((literal, field)) = rest.split_once('%') {
+    let (mut out, mut rest, mut keyed) = (String::with_capacity(fmt.len().saturating_add(16)), fmt, false);
+    // `%` is ASCII, so its byte position is a character boundary.
+    while let Some(at) = memchr::memchr(b'%', rest.as_bytes()) {
+        let (literal, field) =
+            (rest.get(..at).unwrap_or_default(), rest.get(at.saturating_add(1)..).unwrap_or_default());
         out.push_str(literal);
         rest = field;
         let key = if let Some(field) = rest.strip_prefix('(') {
