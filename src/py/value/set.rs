@@ -45,9 +45,9 @@ impl Rows {
     }
 
     #[inline]
-    const fn row(&self) -> std::ops::RangeInclusive<usize> {
-        let last = self.start.saturating_add(RUN);
-        self.start..=if last <= self.mask { last } else { self.start }
+    const fn row(&self) -> std::ops::Range<usize> {
+        let end = self.start.saturating_add(RUN);
+        self.start..if end <= self.mask { end } else { self.start }.saturating_add(1)
     }
 
     const fn jump(&mut self) {
@@ -83,6 +83,14 @@ impl KeySet {
     pub fn iter(&self) -> impl Iterator<Item = &Key> {
         let at = self.slots.iter().filter_map(|slot| slot.position());
         at.filter_map(|at| self.entries.get(at))
+    }
+
+    /// The members in the set's order, with their hashes, which the slots know unless one is wide.
+    fn hashed(&self) -> impl Iterator<Item = (u64, &Key)> {
+        self.slots.iter().filter_map(|slot| {
+            let key = self.entries.get(slot.position()?)?;
+            Some((if self.wide { key.hash() } else { u64::from(slot.hash) }, key))
+        })
     }
 
     /// Whether `CPython` can have the same order, if only with the right hashes of strings.
@@ -126,7 +134,12 @@ impl KeySet {
 
     #[inline]
     pub fn contains<Q: Query + ?Sized>(&self, key: &Q) -> bool {
-        !self.slots.is_empty() && self.find(key.hash(), key).is_ok()
+        self.has(key.hash(), key)
+    }
+
+    #[inline]
+    fn has<Q: Query + ?Sized>(&self, hash: u64, key: &Q) -> bool {
+        !self.slots.is_empty() && self.find(hash, key).is_ok()
     }
 
     /// Adds a key, and says whether it is new.
@@ -141,10 +154,23 @@ impl KeySet {
     /// Like [`Self::insert`], with the key itself made only if it is new.
     #[inline]
     pub fn add<Q: Query + ?Sized>(&mut self, key: &Q, own: impl FnOnce() -> Key) -> bool {
-        let hash = key.hash();
+        self.add_hashed(key.hash(), key, own)
+    }
+
+    #[inline]
+    fn add_hashed<Q: Query + ?Sized>(&mut self, hash: u64, key: &Q, own: impl FnOnce() -> Key) -> bool {
         let Err(at) = self.place(hash, key) else { return false };
         self.put(at, hash, own());
         true
+    }
+
+    /// The set that results from adding these keys, all different, to an empty one.
+    fn of_distinct<'a>(keys: impl Iterator<Item = (u64, &'a Key)>) -> Self {
+        let mut set = Self { slots: Slot::empty(SMALLEST), ..Self::default() };
+        for (hash, key) in keys {
+            set.put(free(&set.slots, hash), hash, key.clone());
+        }
+        set
     }
 
     /// Like [`Self::find`], in a set that may have no table yet.
@@ -217,10 +243,15 @@ impl KeySet {
     /// Removes a key, and says whether it was there.
     #[inline]
     pub fn remove<Q: Query + ?Sized>(&mut self, key: &Q) -> bool {
+        self.remove_hashed(key.hash(), key)
+    }
+
+    #[inline]
+    fn remove_hashed<Q: Query + ?Sized>(&mut self, hash: u64, key: &Q) -> bool {
         if self.slots.is_empty() {
             return false;
         }
-        let found = self.find(key.hash(), key);
+        let found = self.find(hash, key);
         found.is_ok_and(|(slot, position)| self.vacate(slot, position).is_some())
     }
 
@@ -252,8 +283,8 @@ impl KeySet {
             self.resize(self.len().saturating_add(other.len()).saturating_mul(2));
         }
         if !self.entries.is_empty() {
-            for key in other.iter() {
-                self.insert(key.clone());
+            for (hash, key) in other.hashed() {
+                self.add_hashed(hash, key, || key.clone());
             }
             self.order.join(other.order);
             return;
@@ -300,7 +331,7 @@ impl KeySet {
             return self.clone();
         }
         let (small, large) = if other.len() > self.len() { (self, other) } else { (other, self) };
-        let mut result: Self = small.iter().filter(|key| large.contains(*key)).cloned().collect();
+        let mut result = Self::of_distinct(small.hashed().filter(|(hash, key)| large.has(*hash, *key)));
         result.follow(self);
         result.follow(other);
         result
@@ -312,7 +343,7 @@ impl KeySet {
             result.subtract(other);
             return result;
         }
-        let mut result: Self = self.iter().filter(|key| !other.contains(*key)).cloned().collect();
+        let mut result = Self::of_distinct(self.hashed().filter(|(hash, key)| !other.has(*hash, *key)));
         result.follow(self);
         result
     }
@@ -345,9 +376,9 @@ impl KeySet {
     /// Adds the members of `other` that are not there, and removes those that are.
     pub fn toggle(&mut self, other: &Self) {
         self.order.join(other.order);
-        for key in other.iter() {
-            if !self.remove(key) {
-                self.insert(key.clone());
+        for (hash, key) in other.hashed() {
+            if !self.remove_hashed(hash, key) {
+                self.add_hashed(hash, key, || key.clone());
             }
         }
     }
