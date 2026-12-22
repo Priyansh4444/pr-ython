@@ -1773,13 +1773,13 @@ pub enum GlobPattern {
     PrefixSuffix(String, String),
     Contains(GlobNeedle),
     Parts(String, Vec<GlobNeedle>, String),
-    Regex(Rc<regex_automata::meta::Regex>),
+    Regex(std::sync::Arc<regex_automata::meta::Regex>),
 }
 
 #[derive(Clone, Debug)]
 pub enum GlobNeedle {
     Byte(u8),
-    Bytes(Rc<memchr::memmem::Finder<'static>>),
+    Bytes(std::sync::Arc<memchr::memmem::Finder<'static>>),
 }
 
 impl GlobNeedle {
@@ -1787,7 +1787,7 @@ impl GlobNeedle {
         if let &[byte] = text.as_bytes() {
             Self::Byte(byte)
         } else {
-            Self::Bytes(Rc::new(memchr::memmem::Finder::new(text.as_bytes()).into_owned()))
+            Self::Bytes(std::sync::Arc::new(memchr::memmem::Finder::new(text.as_bytes()).into_owned()))
         }
     }
 
@@ -1841,7 +1841,7 @@ impl GlobPattern {
         }
         let regex =
             super::re::engine(&fnmatch_regex(pattern)).map_err(|_| Ex::Unsupported(format!("{kind} pattern")))?;
-        Ok(Self::Regex(Rc::new(regex)))
+        Ok(Self::Regex(std::sync::Arc::new(regex)))
     }
 
     pub fn is_match(&self, name: &str) -> bool {
@@ -1927,6 +1927,22 @@ impl GlobOutput {
     }
 }
 
+type GlobPrefetch = Result<(Vec<String>, Vec<WalkDir>), String>;
+
+#[derive(Debug)]
+struct WalkDir {
+    path: String,
+    cached: Option<Vec<String>>,
+    /// Order-preserving parallel prefetch result, consumed only when this directory is popped.
+    prefetched: Option<GlobPrefetch>,
+}
+
+impl WalkDir {
+    const fn new(path: String, cached: Option<Vec<String>>) -> Self {
+        Self { path, cached, prefetched: None }
+    }
+}
+
 /// A `Path.glob` that starts with `**`, walked one directory at a time as `CPython`'s
 /// generators do, so a loop that stops early does not walk the whole tree.
 /// Each queued directory optionally carries the subdirectory names already discovered while
@@ -1935,9 +1951,48 @@ impl GlobOutput {
 pub struct GlobWalk {
     rest: Vec<String>,
     single_matcher: Option<GlobPattern>,
-    stack: Vec<(String, Option<Vec<String>>)>,
+    stack: Vec<WalkDir>,
     queue: std::collections::VecDeque<String>,
     output: GlobOutput,
+}
+
+/// Prefetches up to `max_dirs` un-scanned directories from the top of `stack` in parallel without
+/// altering exact DFS traversal or error order.
+fn prefetch_glob_wave(rest: &[&str], matcher: Option<&GlobPattern>, stack: &mut [WalkDir], max_dirs: usize) {
+    if stack.last().is_none_or(|top| top.prefetched.is_some()) {
+        return;
+    }
+    let mut indices = smallvec::SmallVec::<[usize; 32]>::new();
+    for (idx, item) in stack.iter().enumerate().rev() {
+        if item.prefetched.is_none() {
+            indices.push(idx);
+            if indices.len() >= max_dirs {
+                break;
+            }
+        }
+    }
+    if indices.len() < 4 {
+        return;
+    }
+    let work: Vec<(&str, Option<&[String]>)> = indices
+        .iter()
+        .filter_map(|&idx| stack.get(idx).map(|item| (item.path.as_str(), item.cached.as_deref())))
+        .collect();
+    let results = super::pool::parallel_map(&work, |(dir, cached)| {
+        let mut local_found = Vec::new();
+        let mut local_sub = Vec::new();
+        let owned_cached = cached.map(<[String]>::to_vec);
+        match recursive_step(rest, matcher, dir, owned_cached, &mut local_found, &mut local_sub) {
+            Ok(()) => Ok((local_found, local_sub)),
+            Err(Ex::Unsupported(msg)) => Err(msg),
+            Err(_) => Err("glob walk error".to_string()),
+        }
+    });
+    for (idx, res) in indices.into_iter().zip(results) {
+        if let Some(slot) = stack.get_mut(idx) {
+            slot.prefetched = Some(res);
+        }
+    }
 }
 
 impl GlobWalk {
@@ -1946,10 +2001,10 @@ impl GlobWalk {
             if let Some(path) = self.queue.pop_front() {
                 return Ok(Some(path_obj(Text::from(self.output.finish(path)?))));
             }
-            let Some((dir, cached)) = self.stack.pop() else { return Ok(None) };
+            let Some(item) = self.stack.pop() else { return Ok(None) };
             let rest: Vec<&str> = self.rest.iter().map(String::as_str).collect();
             let mut found = Vec::new();
-            recursive_step(&rest, self.single_matcher.as_ref(), &dir, cached, &mut found, &mut self.stack)?;
+            recursive_step(&rest, self.single_matcher.as_ref(), &item.path, item.cached, &mut found, &mut self.stack)?;
             self.queue.extend(found);
         }
     }
@@ -1990,7 +2045,8 @@ fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
         let single_matcher = single_glob_matcher(&rest_refs)?;
         let mut first = Vec::new();
         let cached = select_collecting_subdirs(&rest_refs, single_matcher.as_ref(), &start, false, &mut first)?;
-        let walk = GlobWalk { rest, single_matcher, stack: vec![(start, cached)], queue: first.into(), output };
+        let walk =
+            GlobWalk { rest, single_matcher, stack: vec![WalkDir::new(start, cached)], queue: first.into(), output };
         return Ok(Iter::Glob(Box::new(walk)));
     }
     let mut out = Vec::new();
@@ -2108,9 +2164,20 @@ fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<
 fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
     let single_matcher = single_glob_matcher(rest)?;
     let cached = select_collecting_subdirs(rest, single_matcher.as_ref(), path, exists, out)?;
-    let mut stack = vec![(path.to_string(), cached)];
-    while let Some((dir, cached)) = stack.pop() {
-        recursive_step(rest, single_matcher.as_ref(), &dir, cached, out, &mut stack)?;
+    let mut stack = vec![WalkDir::new(path.to_string(), cached)];
+    while !stack.is_empty() {
+        if stack.len() >= 4 && super::pool::max_threads() > 1 {
+            prefetch_glob_wave(rest, single_matcher.as_ref(), &mut stack, 32);
+        }
+        let Some(item) = stack.pop() else { break };
+        match item.prefetched {
+            Some(Ok((local_found, local_sub))) => {
+                out.extend(local_found);
+                stack.extend(local_sub);
+            }
+            Some(Err(msg)) => return Err(Ex::Unsupported(msg)),
+            None => recursive_step(rest, single_matcher.as_ref(), &item.path, item.cached, out, &mut stack)?,
+        }
     }
     Ok(())
 }
@@ -2122,7 +2189,7 @@ fn recursive_step(
     dir: &str,
     cached: Option<Vec<String>>,
     out: &mut Vec<String>,
-    stack: &mut Vec<(String, Option<Vec<String>>)>,
+    stack: &mut Vec<WalkDir>,
 ) -> R<()> {
     let mut visit_child = |name: &str, is_dir_nofollow: bool| -> R<()> {
         if rest.is_empty() || is_dir_nofollow {
@@ -2135,7 +2202,7 @@ fn recursive_step(
                 select_collecting_subdirs(rest, single_matcher, &child, true, out)?
             };
             if is_dir_nofollow {
-                stack.push((child, child_cached));
+                stack.push(WalkDir::new(child, child_cached));
             }
         }
         Ok(())

@@ -1525,3 +1525,34 @@ stdout verified):
 | Synthetic `re` filter comprehension | 113.5 ms | 71.7 ms | 66.0 ms | 1.09× | 1.72× |
 | `Path.glob` directory walk | 219.1 ms | 99.3 ms | 99.7 ms | 1.00× | 2.20× |
 | Inner-literal alternation regex (`AltSpan`) | 218.8 ms | 30.2 ms | 30.4 ms | 0.99× | 7.21× |
+
+## Order-preserving parallel prefetch for full recursive globs
+
+Profiling `Path.glob` walks showed ~85% of wall time in sequential kernel
+`openat`/`getdents64`/`fstatat` calls (`154 ms sys / 22 ms user`). Switching
+`GlobNeedle::Bytes` and `GlobPattern::Regex` from `Rc` to `Arc` made matchers
+`Send + Sync`, allowing `select_recursive` (full recursive walks such as
+`sub/**/*.py` that must visit every directory) to prefetch waves of up to 32
+un-scanned subdirectories in parallel via `pool::parallel_map` while preserving
+exact CPython 3.15 `_GlobberBase` DFS traversal and error order.
+
+We also tested parallel prefetch and BFS wave batching inside lazy
+`GlobWalk::next_value`:
+- BFS batching sped up a large `Path.glob` walk from `151.4 → 115.0 ms`
+  (`1.32×`, `3.45×` vs CPython), but changed DFS traversal order and failed
+  `tests/fixtures/regressions/glob_lazy.py`.
+- Exact-DFS prefetch inside `GlobWalk` preserved `glob_lazy.py` byte-for-byte
+  but regressed the early-break workload (`148.6 → 183.0 ms`) because it
+  prefetched deeper siblings that were never visited before `break`.
+
+Accordingly, `GlobWalk::next_value` stays single-threaded exact DFS and
+`prefetch_glob_wave` is enabled only on `select_recursive`.
+
+Interleaved best-of-5 plain `--release` times (`c436a2c` → `select_recursive`
+order-preserving prefetch, exact stdout and DFS order verified):
+
+| Workload | CPython 3.15.3 | `c436a2c` | Updated | vs `c436a2c` | vs CPython |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic `sub/**/*.py` (200 dirs, 4,000 files) | 56.6 ms | 9.9 ms | 7.3 ms | 1.36× | 7.75× |
+| Recursive glob + regex (large tree) | 685.4 ms | 85.7 ms | 56.0 ms | 1.53× | 12.23× |
+| Inner-literal alternation regex (`AltSpan`) | 442.2 ms | 59.6 ms | 55.9 ms | 1.07× | 7.91× |
