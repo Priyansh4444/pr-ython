@@ -1029,6 +1029,45 @@ User-mode cycles per operation there, from `benchmarks/interpreter/operations.py
 CPython still wins where many small tuples or sets are made: it reuses the result tuple of
 `combinations` while nothing else holds it.
 
+## Nested lists, reversed iterators and text that grows in place
+
+Compiled loops now read and write `rows[i][j]` where the rows are lists of numbers or strings, and
+read variables that inner functions and comprehensions share. `reversed` and the iterators of sets
+hold a position instead of a copy of what is left. `+=` on text in an attribute or an item grows it
+in place, as it did for variables. `Counter.most_common(n)` selects before it sorts.
+
+One run of each on CPU 2 of an Intel Core Ultra 7 255H; the scripts time their own loops:
+
+| Loop over lists of lists | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| Matrix product | 191 ms | 766 ms | 43 ms |
+| Matrix product, row held in a variable | 109 ms | 550 ms | 21 ms |
+| Game of life | 80 ms | 353 ms | 22 ms |
+| Floyd-Warshall | 124 ms | 583 ms | 28 ms |
+| Longest common subsequence | 83 ms | 367 ms | 22 ms |
+
+Whole scripts, start included:
+
+| Script | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| `reversed(d.items())`, left early, 1,000 times | 17 ms | 214 ms | 3.3 ms |
+| `next(iter(s))` of a large set, 1,000 times | 18 ms | 154 ms | 4.9 ms |
+| `d["a"] += "xy"`, 40,000 times | 62 ms | 107 ms | 5.1 ms |
+| `a.s += "xy"`, 40,000 times | 60 ms | 85 ms | 6.1 ms |
+| `Counter.most_common(1)` of 5,000, 200 times | 36 ms | 62 ms | 5.8 ms |
+
+CPython still wins at `pop(0)` and `insert(0, x)` on lists of tens of thousands of items, whose
+slots are half the size there, at slices with a step assigned from a list, and at `yield from` and
+chains of generators.
+
+### How much is left
+
+Of 1,479 sampled agent scripts, the 1,305 that run natively take a median of 42.1 ms in CPython and
+1.4 ms here. An empty script takes 0.62 ms here, and an empty static C program 0.35 ms in the same
+sandbox (minimum of 40). Starting a process is most of what remains, so no interpreter can make
+such scripts 100 times faster. The other 174 go to CPython and take as long as before, mostly for
+PIL, `urllib.request`, `sqlite3` and numpy.
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

@@ -150,7 +150,8 @@ generator expressions over short lists).
 
 ## Install and enable
 
-On Linux or macOS (x86_64 or arm64):
+On Linux or macOS (x86_64 or arm64), with Python 3 installed. Any x86-64 processor will do, and any
+Linux distribution, Alpine included. Windows needs WSL.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
