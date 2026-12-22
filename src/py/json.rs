@@ -947,7 +947,7 @@ pub fn prescan_jsonl(
         return Some(vec![scan_one(start, data.len())?]);
     }
     let mut ranges = smallvec::SmallVec::<[(usize, usize); 8]>::new();
-    let chunk_target = remaining.checked_div(threads.saturating_mul(2)).unwrap_or(remaining).max(64 << 10);
+    let chunk_target = remaining.checked_div(threads.saturating_mul(2)).unwrap_or(remaining).clamp(64 << 10, 512 << 10);
     let mut cur = start;
     while cur < data.len() {
         let probe = cur.saturating_add(chunk_target);
@@ -1433,6 +1433,24 @@ fn skip_escape(rest: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
+fn skip_str_tail(mut tail: &[u8]) -> Option<Result<&[u8], &[u8]>> {
+    while let Some((&b, rest)) = tail.split_first() {
+        if b == b'"' {
+            return Some(Ok(rest));
+        }
+        if b == b'\\' {
+            return Some(Err(skip_escape(rest)?));
+        }
+        if b < 0x20 {
+            return None;
+        }
+        tail = rest;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn skip_str_avx2(mut cur: &[u8]) -> Option<&[u8]> {
     use std::arch::x86_64::{
@@ -1476,17 +1494,37 @@ unsafe fn skip_str_avx2(mut cur: &[u8]) -> Option<&[u8]> {
                 _mm256_or_si256(_mm256_cmpeq_epi8(v1, quote), _mm256_cmpeq_epi8(v1, back)),
                 _mm256_cmpeq_epi8(_mm256_min_epu8(v1, max_ctrl), v1),
             );
-            let combined = _mm256_movemask_epi8(_mm256_or_si256(m0, m1));
-            if combined != 0 {
-                let h0 = _mm256_movemask_epi8(m0);
-                let idx = if h0 != 0 {
-                    usize::try_from(h0.trailing_zeros()).unwrap_or(0)
-                } else {
-                    let h1 = _mm256_movemask_epi8(m1);
-                    32_usize.saturating_add(usize::try_from(h1.trailing_zeros()).unwrap_or(0))
-                };
-                handle_hit!(off.saturating_add(idx));
-                off = usize::MAX;
+            let h0 = _mm256_movemask_epi8(m0).cast_unsigned();
+            let h1 = _mm256_movemask_epi8(m1).cast_unsigned();
+            let mut mask = u64::from(h0) | (u64::from(h1) << 32);
+            while mask != 0 {
+                let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                let (&b, rest) = cur.get(off.saturating_add(idx)..)?.split_first()?;
+                if b == b'"' {
+                    return Some(rest);
+                }
+                if b != b'\\' {
+                    return None;
+                }
+                let (&esc, after_esc) = rest.split_first()?;
+                if matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    let next_idx = idx.saturating_add(1);
+                    if next_idx < 64 {
+                        mask &= !(1_u64 << idx) & !(1_u64 << next_idx);
+                        continue;
+                    }
+                    cur = after_esc;
+                    off = usize::MAX;
+                    break;
+                }
+                if esc == b'u' {
+                    cur = skip_u_escape(after_esc)?;
+                    off = usize::MAX;
+                    break;
+                }
+                return None;
+            }
+            if off == usize::MAX {
                 break;
             }
             off = off.saturating_add(64);
@@ -1503,8 +1541,7 @@ unsafe fn skip_str_avx2(mut cur: &[u8]) -> Option<&[u8]> {
             );
             let hits = _mm256_movemask_epi8(m);
             if hits != 0 {
-                let idx = usize::try_from(hits.trailing_zeros()).unwrap_or(0);
-                handle_hit!(off.saturating_add(idx));
+                handle_hit!(off.saturating_add(usize::try_from(hits.trailing_zeros()).unwrap_or(0)));
                 off = usize::MAX;
                 break;
             }
@@ -1513,22 +1550,9 @@ unsafe fn skip_str_avx2(mut cur: &[u8]) -> Option<&[u8]> {
         if off == usize::MAX {
             continue;
         }
-        let mut tail = cur.get(off..)?;
-        while let Some((&b, rest)) = tail.split_first() {
-            if b == b'"' {
-                return Some(rest);
-            }
-            if b == b'\\' {
-                cur = skip_escape(rest)?;
-                break;
-            }
-            if b < 0x20 {
-                return None;
-            }
-            tail = rest;
-        }
-        if tail.is_empty() {
-            return None;
+        match skip_str_tail(cur.get(off..)?)? {
+            Ok(rest) => return Some(rest),
+            Err(next) => cur = next,
         }
     }
 }

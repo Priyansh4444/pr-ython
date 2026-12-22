@@ -1608,3 +1608,42 @@ This release also adds a fail-closed `uv` shim (`src/main.rs`, `install.sh`) tha
 standalone `uv run [--no-project] (python|python3|<script.py>)` natively and forwards all
 other subcommands, flags, project directories, user `uv.toml` configs, `UV_*` selection
 variables, and PEP 723 `# /// script` scripts to the real `uv` executable.
+
+## `PivotMemmem` regex prefilter, in-mask 64-byte `skip_str_avx2`, and fast-path fuzzing
+
+Profiling the remaining slowest script in the 1,753-script benchmark sweep (`1.2 s` in CPython,
+`513 ms` in `pr-ython`) revealed `[^x]*<long literal>[^x]*...` patterns where the literal's
+first byte also appeared inside the leading character class `[^x]`, causing `SimpleAscii` to
+scan byte-by-byte and repeatedly run `memrchr` + `memcmp` on hundreds of thousands of false
+starts.
+
+- **`PivotMemmem` (`src/py/re.rs`)**: extends leading `Class + Lit` prefiltering to multi-byte
+  literals via `memchr::memmem::Finder`, even when the literal's bytes appear inside `set`
+  (`len >= 4`, or `len >= 2` when disjoint). Disjoint pivots skip re-checking `atoms[1]` via
+  `match_tail(2)`; overlapping pivots walk back to the segment start and run `match_at` for
+  exact leftmost-first greedy semantics, jumping past the segment on failure only when
+  `hi.is_none()` and the literal contains no stop byte.
+- **In-mask 64-byte `skip_str_avx2` and L2-sized `prescan_jsonl` chunks (`src/py/json.rs`)**:
+  handles common 1-byte escapes (`\"`, `\\`, `\n`, etc.) directly inside the same 64-bit
+  SIMD hit mask without restarting the outer scan loop, and caps `prescan_jsonl` chunks at
+  `512 KB` (down from ~6 MB on 72 MB files) so UTF-8 validation, `\r` checks, and JSONL
+  pre-scanning stay hot in L2 cache across heterogeneous cores.
+- **Targeted fast-path differential fuzzer (`tools/fuzz_fastpaths.py`)**: compares randomized
+  JSONL nested/`TypeOnly`/`keep_other_keys`/`mmap`/CRLF/escape programs, fused `re.findall` +
+  `PivotMemmem` + `AltSpan` programs, and `GlobWalk` `skip_parts` pruning trees directly
+  against CPython 3.15.
+
+Interleaved best-of-5 wall times (plain `--release` vs previous PGO `66a0521` and CPython
+3.15.3, exact stdout verified):
+
+| Workload | CPython 3.15.3 | Previous PGO | Updated release | vs previous | vs CPython |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `[^x]*<25-byte literal>[^x]*` regex (2.9 MB × 5) | 1,153.3 ms | 513.3 ms | **7.3 ms** | **70.58×** | **158.58×** |
+| Multi-file JSONL (85.4 MB, A/B best-of-10) | 362.6 ms | 80.4 ms | **73.8 ms** | **1.09×** | **4.91×** |
+| Multi-pattern `re.findall` + filter (13 × 4.7 MB) | 222.8 ms | 30.7 ms | **27.3 ms** | **1.12×** | **8.15×** |
+| Recursive glob + regex (medium tree) | 84.3 ms | 38.1 ms | **23.1 ms** | **1.65×** | **3.65×** |
+| `Path.glob` walk with `p.parts` skip | 222.3 ms | 40.7 ms | **41.6 ms** | 0.98× | **5.34×** |
+| Recursive glob + regex (large tree) | 342.4 ms | 37.4 ms | **41.5 ms** | 0.90× | **8.25×** |
+| Inner-literal alternation regex (`AltSpan`) | 222.5 ms | 28.2 ms | **30.7 ms** | 0.92× | **7.24×** |
+
+(Note: the previous binary above is PGO-built while the updated column is plain `--release`.)

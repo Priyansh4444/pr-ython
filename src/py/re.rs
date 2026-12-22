@@ -1066,6 +1066,20 @@ enum AsciiPrefilter {
         lo: usize,
         hi: Option<usize>,
     },
+    /// First atom is `Class { set, lo, hi }` followed by a multi-byte mandatory literal (even if
+    /// its bytes appear in `set`); jumps directly to each literal hit via `memmem`, walks back to
+    /// the segment start, and delegates to `match_at` (when bytes are in `set`) or `match_tail(2)`
+    /// (when the first byte is excluded from `set`) for 100% exact leftmost-first greedy semantics.
+    PivotMemmem {
+        finder: Box<memchr::memmem::Finder<'static>>,
+        lit_len: usize,
+        set: ByteSet,
+        skip: Option<SkipBytes>,
+        lo: usize,
+        hi: Option<usize>,
+        disjoint: bool,
+        skip_on_fail: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -1166,6 +1180,69 @@ impl SimpleAscii {
         items
     }
 
+    fn walk_back_pivot(
+        hay: &[u8],
+        start: usize,
+        p: usize,
+        set: ByteSet,
+        skip: Option<SkipBytes>,
+        hi: Option<usize>,
+    ) -> usize {
+        let earliest = hi.map_or(start, |h| p.saturating_sub(h).max(start));
+        if let Some(stops) = skip
+            && let Some(window) = hay.get(earliest..p)
+        {
+            return stops.rfind(window).map_or(earliest, |i| earliest.saturating_add(i).saturating_add(1));
+        }
+        let mut cur = p;
+        while cur > earliest {
+            let prev = cur.saturating_sub(1);
+            if hay.get(prev).is_some_and(|&c| set.contains(c)) {
+                cur = prev;
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn find_pivot_memmem(
+        &self,
+        hay: &[u8],
+        start: usize,
+        finder: &memchr::memmem::Finder<'static>,
+        lit_len: usize,
+        (set, skip, lo, hi, disjoint, skip_on_fail): (ByteSet, Option<SkipBytes>, usize, Option<usize>, bool, bool),
+    ) -> Option<(usize, usize)> {
+        let mut search_from = start.saturating_add(lo);
+        while search_from <= hay.len() {
+            let off = finder.find(hay.get(search_from..)?)?;
+            let p = search_from.saturating_add(off);
+            let s = Self::walk_back_pivot(hay, start, p, set, skip, hi);
+            if disjoint {
+                if p.saturating_sub(s) >= lo
+                    && let Some(end) = self.match_tail(hay, 2, p.saturating_add(lit_len))
+                {
+                    return Some((s, end));
+                }
+                search_from = p.saturating_add(1);
+            } else if let Some(end) = self.match_at(hay, s) {
+                return Some((s, end));
+            } else if skip_on_fail
+                && let Some(stops) = skip
+                && let Some(tail) = hay.get(p.saturating_add(lit_len)..)
+            {
+                search_from = stops.find(tail).map_or_else(
+                    || hay.len().saturating_add(1),
+                    |i| p.saturating_add(lit_len).saturating_add(i).saturating_add(1),
+                );
+            } else {
+                search_from = p.saturating_add(1);
+            }
+        }
+        None
+    }
+
     fn find(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
         if start > hay.len() || hay.len().saturating_sub(start) < self.min_len {
             return None;
@@ -1174,29 +1251,21 @@ impl SimpleAscii {
             return (start == 0).then(|| self.match_at(hay, 0).map(|end| (0, end))).flatten();
         }
         match &self.prefilter {
+            AsciiPrefilter::PivotMemmem { finder, lit_len, set, skip, lo, hi, disjoint, skip_on_fail } => {
+                return self.find_pivot_memmem(
+                    hay,
+                    start,
+                    finder,
+                    *lit_len,
+                    (*set, *skip, *lo, *hi, *disjoint, *skip_on_fail),
+                );
+            }
             AsciiPrefilter::Pivot { byte, set, skip, lo, hi } => {
                 let mut search_from = start.saturating_add(*lo);
                 while search_from <= hay.len() {
-                    let tail = hay.get(search_from..)?;
-                    let off = memchr::memchr(*byte, tail)?;
+                    let off = memchr::memchr(*byte, hay.get(search_from..)?)?;
                     let p = search_from.saturating_add(off);
-                    let earliest = hi.map_or(start, |h| p.saturating_sub(h).max(start));
-                    let s = if let Some(stops) = *skip
-                        && let Some(window) = hay.get(earliest..p)
-                    {
-                        stops.rfind(window).map_or(earliest, |i| earliest.saturating_add(i).saturating_add(1))
-                    } else {
-                        let mut cur = p;
-                        while cur > earliest {
-                            let prev = cur.saturating_sub(1);
-                            if hay.get(prev).is_some_and(|&c| set.contains(c)) {
-                                cur = prev;
-                            } else {
-                                break;
-                            }
-                        }
-                        cur
-                    };
+                    let s = Self::walk_back_pivot(hay, start, p, *set, *skip, *hi);
                     if p.saturating_sub(s) >= *lo
                         && let Some(end) = self.match_tail(hay, 1, p)
                     {
@@ -1413,9 +1482,24 @@ fn choose_prefilter(atoms: &[AsciiAtom]) -> AsciiPrefilter {
         Some(AsciiAtom::Class { set, skip, lo, hi }) => {
             if let Some(AsciiAtom::Lit(next_bytes)) = atoms.get(1)
                 && let Some(&b) = next_bytes.first()
-                && !set.contains(b)
             {
-                return AsciiPrefilter::Pivot { byte: b, set: *set, skip: *skip, lo: *lo, hi: *hi };
+                let disjoint = !set.contains(b);
+                if next_bytes.len() >= 2 && (disjoint || next_bytes.len() >= 4) {
+                    let skip_on_fail = hi.is_none() && skip.is_some_and(|st| st.find(next_bytes).is_none());
+                    return AsciiPrefilter::PivotMemmem {
+                        finder: Box::new(memchr::memmem::Finder::new(next_bytes).into_owned()),
+                        lit_len: next_bytes.len(),
+                        set: *set,
+                        skip: *skip,
+                        lo: *lo,
+                        hi: *hi,
+                        disjoint,
+                        skip_on_fail,
+                    };
+                }
+                if disjoint {
+                    return AsciiPrefilter::Pivot { byte: b, set: *set, skip: *skip, lo: *lo, hi: *hi };
+                }
             }
             if *lo >= 1 {
                 let members = set.ascii_members();

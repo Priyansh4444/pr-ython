@@ -446,3 +446,11 @@ with tempfile.TemporaryDirectory() as gtmp:
         kept_shadow.append(str(gp.relative_to(groot)))
     any = orig_any
     print("glob_prune_shadow:", sorted(kept_shadow))
+
+# 17. PivotMemmem regex prefilter (`[^x]*literal...` including overlapping literal & bounded lo/hi).
+pm_text = "x" * 20 + "abNEEDLE_LONG_TEXTcd;aaabNEEDLE_LONG_TEXT;aaa;xNEEDLE_LONG_TEXTy;z"
+print("pm_basic:", re.findall(r"[^;]*NEEDLE_LONG_TEXT[^;]*;", pm_text))
+print("pm_overlap:", re.findall(r"[^a]*aa[a-z]", "bbaac daaae xaa"))
+print("pm_bounded:", re.findall(r"[0-9]{1,3}TAG_HIT[a-z]+", "1234TAG_HITok 5TAG_HITyes TAG_HITno"))
+# Double literal inside same negated segment + failing tail segment + start_offset semantics.
+print("pm_double:", re.findall(r"[^;]*NEEDLE_LONG[^;]*;", "a;bNEEDLE_LONGcNEEDLE_LONGd;eNEEDLE_LONGf;gNEEDLE_LONGno_end"))
