@@ -556,6 +556,11 @@ impl World<'_> {
         self.slots.get(index(key.1)).map(|slot| super::opened(slot, self.reassigned))
     }
 
+    /// Whether inner scopes share a variable. They would not see a borrowed line in it.
+    fn shares(&self, key: Key) -> bool {
+        !key.0 && matches!(self.slots.get(index(key.1)), Some(Value::Cell(_)))
+    }
+
     /// Whether `f` is the builtin `len`.
     pub fn is_len(&self, f: &Expr) -> bool {
         matches!(self.callee(f), Ok((Callee::Builtin(Builtin::Len), _)))
@@ -1665,7 +1670,7 @@ impl Typer<'_, '_> {
         if self.scope.types.contains_key(&key)
             || self.scope.kept.contains(&key)
             || self.scope.seqs.contains_key(&key)
-            || matches!(self.w.value(key), Some(Value::Cell(_)))
+            || self.w.shares(key)
         {
             return Err(Reject);
         }

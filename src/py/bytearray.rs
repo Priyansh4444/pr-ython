@@ -188,7 +188,7 @@ pub fn set_slice(interp: &mut Interp, buffer: &Buffer, slice: Stepped, value: &V
     if step != 1 {
         return match bytes.as_slice() {
             [] => delete_slice(&mut buffer, slice),
-            _ => assign_stepped(&mut buffer, slice, bytes, "bytes"),
+            _ => assign_stepped(&mut buffer, slice, bytes.into_iter(), "bytes"),
         };
     }
     let span = slice_span(buffer.len(), lo, hi)?;

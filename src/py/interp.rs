@@ -2882,7 +2882,13 @@ impl Interp {
                 let index = self.eval(index, f)?;
                 let current = self.get_item(&obj, &index)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => {
+                        let Some(text) = grow_item(&obj, &index, text, &more) else { return Ok(()) };
+                        self.binop(op, Value::Str(text), Value::Str(more))?
+                    }
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.set_item(&obj, index, result)?;
             }
             Expr::Attr(obj, name) => {
@@ -2892,7 +2898,17 @@ impl Interp {
                 let obj = self.eval(obj, f)?;
                 let current = self.read_attr(&obj, name)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => {
+                        let mut left = Some(text);
+                        if let Value::Instance(object) = &obj {
+                            object.amend(name, |held| left = left.take().and_then(|text| grow(held, text, &more)));
+                        }
+                        let Some(text) = left else { return Ok(()) };
+                        self.binop(op, Value::Str(text), Value::Str(more))?
+                    }
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.write_attr(&obj, name, result)?;
             }
             _ => return unsupported("augmented assignment target"),
@@ -2902,30 +2918,17 @@ impl Interp {
 
     /// Assigns `text + more` to `name`, which had `text`. If nothing else does, the text grows.
     fn append_text(&mut self, name: &Name, text: Text, more: Text, f: &mut Frame) -> R<()> {
-        let mut text = Some(text);
-        let mut extend = |held: &mut Value| {
-            let Value::Str(held) = held else { return false };
-            if !text.as_ref().is_some_and(|text| held.ptr_eq(text)) {
-                return false;
-            }
-            text = None;
-            let extended = held.extend(&more);
-            if !extended {
-                text = Some(held.clone());
-            }
-            extended
-        };
         let slot = match name.var.get() {
             Var::Local(slot) => f.slots.get_mut(slot_index(slot)),
             Var::Global(slot) => self.globals.get_mut(slot_index(slot)),
             Var::Free(_) | Var::Class(..) | Var::Unresolved => None,
         };
-        let extended = match slot {
-            Some(Value::Cell(cell)) => extend(&mut cell.borrow_mut()),
-            Some(held) => extend(held),
-            None => false,
+        let left = match slot {
+            Some(Value::Cell(cell)) => grow(&mut cell.borrow_mut(), text, &more),
+            Some(held) => grow(held, text, &more),
+            None => Some(text),
         };
-        if let Some(text) = text.filter(|_| !extended) {
+        if let Some(text) = left {
             let result = self.binop(BinOp::Add, Value::Str(text), Value::Str(more))?;
             self.store(name, result, f);
         }
@@ -5986,12 +5989,18 @@ impl Interp {
             return unsupported("slice assignment");
         };
         let step = Self::slice_step(step)?;
+        if step != 1
+            && let Value::List(source) = value
+            && !Rc::ptr_eq(source, l)
+        {
+            return assign_stepped(&mut l.borrow_mut(), (lo, hi, step), source.borrow().iter().cloned(), "sequence");
+        }
         let items = self
             .collect_values(value)
             .map_err(|error| super::strings::not_iterable_as(error, value, "must assign iterable to extended slice"))?;
         let mut list = l.borrow_mut();
         if step != 1 {
-            return assign_stepped(&mut list, (lo, hi, step), items, "sequence");
+            return assign_stepped(&mut list, (lo, hi, step), items.into_iter(), "sequence");
         }
         let (start, end, _) = slice_indices(list.len(), lo, hi, 1);
         list.splice(contiguous_slice(start, end)?, items);
@@ -6445,6 +6454,36 @@ fn fits_otherwise(func: &Function, args: &[Arg], bound: usize) -> bool {
     }
     let mut rest = func.defaults.iter().enumerate().skip(positional);
     rest.all(|(index, default)| default.is_some() || named & (1 << index) != 0)
+}
+
+/// Adds `more` to what `held` holds in place if that is `text`, which has no other owners. Gives
+/// the text back if it is not.
+fn grow(held: &mut Value, text: Text, more: &str) -> Option<Text> {
+    match held {
+        Value::Str(held) if held.ptr_eq(&text) => {
+            drop(text);
+            (!held.extend(more)).then(|| held.clone())
+        }
+        _ => Some(text),
+    }
+}
+
+/// [`grow`] for an item of a list or dict.
+fn grow_item(object: &Value, index: &Value, text: Text, more: &str) -> Option<Text> {
+    match (object, index) {
+        (Value::List(items), Value::Int(at)) => {
+            let mut items = items.borrow_mut();
+            let place = item_place(*at, items.len());
+            let Some(held) = place.and_then(|place| items.get_mut(place)) else { return Some(text) };
+            grow(held, text, more)
+        }
+        (Value::Dict(dict), Value::Int(_) | Value::Str(_)) => {
+            let mut dict = dict.borrow_mut();
+            let Some(held) = dict.map.get_mut(&KeyRef(index)) else { return Some(text) };
+            grow(held, text, more)
+        }
+        _ => Some(text),
+    }
 }
 
 fn write_slot(slot: &mut Value, value: Value) {
@@ -7047,17 +7086,24 @@ pub fn slice_indices(len: usize, lo: Option<i64>, hi: Option<i64>, step: i64) ->
 pub type Stepped = (Option<i64>, Option<i64>, i64);
 
 /// `items[lo:hi:step] = values` for a step that is not 1. `what` the values are is for the error.
-pub fn assign_stepped<T>(items: &mut [T], (lo, hi, step): Stepped, values: Vec<T>, what: &str) -> R<()> {
+pub fn assign_stepped<T>(
+    items: &mut [T],
+    (lo, hi, step): Stepped,
+    values: impl ExactSizeIterator<Item = T>,
+    what: &str,
+) -> R<()> {
     let (start, end, step) = slice_indices(items.len(), lo, hi, step);
     let count = range_len(start, end, step);
     if i128::try_from(values.len()) != Ok(count) {
         let message = format!("attempt to assign {what} of size {} to extended slice of size {count}", values.len());
         return Err(Interp::exc(ExcKind::ValueError, message));
     }
-    for (at, value) in slice_positions((start, end, step)).zip(values) {
-        if let Some(item) = items.get_mut(at) {
-            *item = value;
-        }
+    let (span, stride) = stepped_span((start, end, step));
+    let Some(items) = items.get_mut(span) else { return Ok(()) };
+    if step > 0 {
+        items.iter_mut().step_by(stride).zip(values).for_each(|(item, value)| *item = value);
+    } else {
+        items.iter_mut().rev().step_by(stride).zip(values).for_each(|(item, value)| *item = value);
     }
     Ok(())
 }
@@ -7078,8 +7124,13 @@ pub fn delete_slice<T>(items: &mut Vec<T>, (lo, hi, step): Stepped) -> R<()> {
     Ok(())
 }
 
-fn slice_positions((start, end, step): (i64, i64, i64)) -> impl Iterator<Item = usize> {
-    range_iter(start, end, step).filter_map(|pos| usize::try_from(pos).ok())
+/// The part of a sequence that a slice is of, which begins or ends with its first item, and how far
+/// apart its items are.
+fn stepped_span((start, end, step): (i64, i64, i64)) -> (std::ops::Range<usize>, usize) {
+    let (first, after) = if step > 0 { (start, end) } else { (end.saturating_add(1), start.saturating_add(1)) };
+    let place = |at: i64| usize::try_from(at).unwrap_or_default();
+    let stride = usize::try_from(step.unsigned_abs()).unwrap_or(usize::MAX);
+    (place(first)..place(after.max(first)), stride)
 }
 
 fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
@@ -7103,7 +7154,13 @@ pub fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, ste
     {
         return T::copies(slice);
     }
-    slice_positions(indices).filter_map(|pos| items.get(pos).cloned()).collect()
+    let (span, stride) = stepped_span(indices);
+    let items = items.get(span).unwrap_or_default();
+    if step > 0 {
+        items.iter().step_by(stride).cloned().collect()
+    } else {
+        items.iter().rev().step_by(stride).cloned().collect()
+    }
 }
 
 /// Elements of sequences, which are mostly copied in bulk.

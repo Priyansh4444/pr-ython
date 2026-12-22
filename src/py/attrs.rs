@@ -307,6 +307,16 @@ impl Instance {
         Some(())
     }
 
+    /// Changes an attribute of the instance that the class has nothing of the same name for.
+    pub fn amend<T>(&self, name: &AttrName, change: impl FnOnce(&mut Value) -> T) -> Option<T> {
+        if name.special || self.class.has_name(name) {
+            return None;
+        }
+        let mut attributes = self.dict.try_borrow_mut().ok()?;
+        let place = attributes.place(name)?;
+        attributes.entries.get_mut(place).map(|(_, value)| change(value))
+    }
+
     pub fn owns(&self, name: &AttrName) -> bool {
         self.dict.borrow().place(name).is_some()
     }
