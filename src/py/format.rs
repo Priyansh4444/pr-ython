@@ -414,6 +414,9 @@ fn float_scientific(x: f64, precision: usize, s: &Spec, upper: bool) -> R<String
     let mut body = fixed(x, decimals);
     if !s.alt {
         body.truncate(trim_fraction(&body).len());
+    } else if !body.contains('.') {
+        // The alternate form always keeps the decimal point, as `'%#.1g' % 2.5` gives `2.`.
+        body.push('.');
     }
     if repr_like && !body.contains('.') {
         body.push_str(".0");
