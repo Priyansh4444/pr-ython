@@ -9,7 +9,7 @@ use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
 use super::objects::{FileKind, FileObj, LineEnd, Obj};
 use super::shared::{Shared, Text};
-use super::value::{ExcKind, ExcObj, Key, Value};
+use super::value::{ExcKind, ExcObj, Key, StrKey, Value};
 use num_traits::AsPrimitive;
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
@@ -177,8 +177,8 @@ pub fn cwd() -> R<String> {
         .map_err(|_| Ex::Unsupported("non-UTF-8 working directory".into()))
 }
 
-pub fn path_home(_interp: &mut Interp) -> R<Value> {
-    std::env::var("HOME").map_or_else(|_| unsupported("Path.home without HOME"), |home| Ok(path_value(&home)))
+pub fn path_home(interp: &Interp) -> R<Value> {
+    Ok(path_value(&expanduser(interp, "~")?))
 }
 
 pub fn path_cwd() -> R<Value> {
@@ -247,15 +247,28 @@ pub fn realpath(p: &str) -> R<String> {
     }
 }
 
-fn expanduser(p: &str) -> String {
-    if let Some(rest) = p.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))
-        && let Ok(home) = std::env::var("HOME")
-    {
-        let home = home.trim_end_matches('/');
-        let home = if home.is_empty() { "/" } else { home };
-        return format!("{home}{rest}");
+/// `path` with a `~` or `~name` at its start replaced by that user's home directory.
+fn expanduser(interp: &Interp, path: &str) -> R<String> {
+    let Some(rest) = path.strip_prefix('~') else { return Ok(path.to_string()) };
+    let (name, rest) = rest.find('/').and_then(|end| rest.split_at_checked(end)).unwrap_or((rest, ""));
+    let home = if name.is_empty() { own_home(interp)? } else { home_of(name)? };
+    let expanded = format!("{}{rest}", home.trim_end_matches('/'));
+    Ok(if expanded.is_empty() { "/".to_string() } else { expanded })
+}
+
+fn own_home(interp: &Interp) -> R<Text> {
+    let Value::Dict(environ) = interp.environ() else { return unsupported("os.environ") };
+    match environ.borrow().map.get(&StrKey("HOME")) {
+        Some(Value::Str(home)) => Ok(home.clone()),
+        _ => unsupported("a home directory without HOME"),
     }
-    p.to_string()
+}
+
+/// The home directory of `name` in the file of users. Those a server keeps are for `CPython` to find.
+fn home_of(name: &str) -> R<Text> {
+    let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut homes = users.lines().filter_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.split(':').nth(4));
+    homes.next().map_or_else(|| unsupported("the home directory of a user without an entry"), |home| Ok(home.into()))
 }
 
 pub fn read_file(interp: &Interp, path: &str) -> R<Vec<u8>> {
@@ -1367,7 +1380,7 @@ pub fn path_method(interp: &mut Interp, p: &Text, name: &str, args: Vec<Value>, 
             }
         }
         "absolute" => Ok(path_value(&absolute(p)?)),
-        "expanduser" => Ok(path_value(&expanduser(p))),
+        "expanduser" => Ok(path_value(&expanduser(interp, p)?)),
         "is_absolute" => Ok(Value::Bool(p.starts_with('/'))),
         "as_posix" | "__str__" | "__fspath__" => Ok(Value::Str(p.clone())),
         "as_uri" if !p.starts_with('/') => {
@@ -2584,7 +2597,7 @@ pub fn os_path_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
             Ok(Value::string(normpath(&system_path(&arg, "_path_normpath")?)))
         }
         "realpath" => Ok(Value::string(realpath(&one_path(args, name)?)?)),
-        "expanduser" => Ok(Value::string(expanduser(&one_path(args, name)?))),
+        "expanduser" => Ok(Value::string(expanduser(interp, &one_path(args, name)?)?)),
         "isabs" => Ok(Value::Bool(one_path(args, name)?.starts_with('/'))),
         "getsize" | "getmtime" | "getatime" | "getctime" => {
             let [arg] = exact_args(args, name)?;
@@ -2813,7 +2826,7 @@ fn terminal_size(interp: &Interp, fallback: Option<&Value>) -> R<Value> {
     };
     let Value::Dict(environ) = interp.environ() else { return unsupported("the environment") };
     let environ = environ.borrow();
-    let given = |name: &str| match environ.map.get(&super::value::StrKey(name)) {
+    let given = |name: &str| match environ.map.get(&StrKey(name)) {
         Some(Value::Str(text)) => text.trim().parse::<i64>().ok().filter(|size| *size > 0),
         _ => None,
     };
