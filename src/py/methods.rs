@@ -572,5 +572,38 @@ pub fn has(receiver: &Value, name: &str) -> Option<bool> {
         Value::Bytes(_) => &BYTES,
         _ => return None,
     };
-    Some(names.binary_search(&name).is_ok())
+    Some(listed(names, name))
+}
+
+/// Whether sorted `names` holds `name`. A binary search compares whole strings through `memcmp` at
+/// every step; this narrows to the names with the same first byte by comparing single bytes, then
+/// compares only names of the same length.
+fn listed(names: &[&str], name: &str) -> bool {
+    let Some(&first) = name.as_bytes().first() else {
+        return names.contains(&name);
+    };
+    let start = names.partition_point(|listed| listed.as_bytes().first().is_some_and(|&b| b < first));
+    names
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|listed| listed.as_bytes().first() == Some(&first))
+        .any(|listed| listed.len() == name.len() && *listed == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BYTES, DICT, FLOAT, FROZENSET, INT, LIST, SET, STR, TUPLE, listed};
+
+    #[test]
+    fn method_names_are_sorted_and_found() {
+        let tables: [&[&str]; 9] = [&INT, &FLOAT, &STR, &LIST, &TUPLE, &DICT, &SET, &FROZENSET, &BYTES];
+        let probes = ["", "_", "__", "a", "get", "upper", "zfill", "__add__", "__zz__", "~", "é", "getx", "ge"];
+        for names in tables {
+            assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "names must be sorted and distinct");
+            for name in names.iter().copied().chain(probes) {
+                assert_eq!(listed(names, name), names.binary_search(&name).is_ok(), "{name}");
+            }
+        }
+    }
 }
