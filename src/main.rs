@@ -116,6 +116,9 @@ fn prepare_process() -> bool {
 fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
     let launcher = PathBuf::from(invocation.next().unwrap_or_default());
     let invocation: Vec<_> = invocation.collect();
+    if launcher.file_name().and_then(OsStr::to_str) == Some("uv") {
+        return launch_uv(&launcher, &invocation, intact);
+    }
     let (alias, args) = match invocation.as_slice() {
         [flag, name, rest @ ..] if flag == "--as" => match name.to_str() {
             Some("python") => (Some("python"), rest),
@@ -185,6 +188,192 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         return code;
     }
     cannot_start(&exec_python(&interpreter, args))
+}
+
+fn uv_disables_native(name: &[u8]) -> bool {
+    disables_native(name)
+        || matches!(
+            name,
+            b"UV_PROJECT"
+                | b"UV_PROJECT_ENVIRONMENT"
+                | b"UV_PYTHON"
+                | b"UV_PYTHON_PREFERENCE"
+                | b"UV_MANAGED_PYTHON"
+                | b"UV_NO_MANAGED_PYTHON"
+                | b"UV_SYSTEM_PYTHON"
+                | b"UV_VENV_CLEAR"
+                | b"UV_OFFLINE"
+                | b"UV_FROZEN"
+                | b"UV_LOCKED"
+                | b"UV_NO_CONFIG"
+                | b"UV_CONFIG_FILE"
+                | b"UV_INDEX"
+                | b"UV_INDEX_URL"
+                | b"UV_EXTRA_INDEX_URL"
+                | b"UV_FIND_LINKS"
+                | b"UV_ACTIVE"
+        )
+}
+
+fn has_uv_user_config() -> bool {
+    if Path::new("/etc/uv/uv.toml").is_file() {
+        return true;
+    }
+    let config_root = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")));
+    config_root.is_some_and(|root| root.join("uv").join("uv.toml").is_file())
+}
+
+fn uv_env_allows_native() -> bool {
+    !has_uv_user_config() && !env::vars_os().any(|(name, _)| uv_disables_native(name.as_bytes()))
+}
+
+fn has_uv_project_ancestor(start: &Path) -> bool {
+    let mut dir = start.to_path_buf();
+    loop {
+        if dir.join("pyproject.toml").is_file()
+            || dir.join("uv.lock").is_file()
+            || dir.join(".venv").is_dir()
+            || dir.join("uv.toml").is_file()
+            || dir.join(".uv").is_dir()
+        {
+            return true;
+        }
+        if !dir.pop() {
+            return false;
+        }
+    }
+}
+
+fn in_uv_project_dir(script: Option<&Path>) -> bool {
+    let Ok(cwd) = env::current_dir() else {
+        return true;
+    };
+    if has_uv_project_ancestor(&cwd) {
+        return true;
+    }
+    if let Some(script) = script {
+        let abs = if script.is_absolute() { script.to_path_buf() } else { cwd.join(script) };
+        if let Some(parent) = abs.parent()
+            && has_uv_project_ancestor(parent)
+        {
+            return true;
+        }
+        if let Ok(canon) = fs::canonicalize(&abs)
+            && let Some(parent) = canon.parent()
+            && has_uv_project_ancestor(parent)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses strictly `uv run [--no-project] [--] (python|python3|<script.py>) [ARGS...]`,
+/// declining any other subcommand, flag, or project/dependency option to the real `uv`.
+fn parse_uv_run(args: &[OsString]) -> Option<(&'static str, Vec<OsString>)> {
+    let rest = args.strip_prefix(&[OsString::from("run")])?;
+    let (no_project, rest) = match rest {
+        [flag, tail @ ..] if flag == "--no-project" => (true, tail),
+        _ => (false, rest),
+    };
+    let rest = match rest {
+        [sep, tail @ ..] if sep == "--" => tail,
+        _ => rest,
+    };
+    let (first, tail) = rest.split_first()?;
+    let cmd = first.to_str()?;
+    let script_path = (!cmd.starts_with('-')
+        && !matches!(cmd, "python" | "python3")
+        && Path::new(cmd).extension().and_then(OsStr::to_str) == Some("py"))
+    .then(|| Path::new(cmd));
+    if !no_project && in_uv_project_dir(script_path) {
+        return None;
+    }
+    match cmd {
+        "python" => Some(("python", tail.to_vec())),
+        "python3" => Some(("python3", tail.to_vec())),
+        _ if script_path.is_some() => Some(("python3", rest.to_vec())),
+        _ => None,
+    }
+}
+
+fn exec_named(launcher: &Path, name: &str, args: &[OsString]) -> io::Error {
+    let own_file = match env::current_exe().and_then(fs::metadata) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let cwd = env::current_dir().ok();
+    let absolute = |p: &Path| if p.is_absolute() { Some(p.to_path_buf()) } else { Some(cwd.as_ref()?.join(p)) };
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::<_, foldhash::fast::FixedState>::default();
+    for dir in env::split_paths(&path) {
+        if let Some(dir) = absolute(&dir) {
+            let candidate = dir.join(name);
+            if seen.insert(candidate.as_os_str().to_owned()) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if let Some(abs_launcher) = absolute(launcher)
+        && let Some(index) = candidates.iter().position(|c| *c == abs_launcher)
+    {
+        candidates.drain(..=index);
+    }
+    let mut failure = io::Error::new(io::ErrorKind::NotFound, format!("no {name} executable on PATH"));
+    for candidate in candidates {
+        let Ok(file) = fs::metadata(&candidate) else { continue };
+        if !is_other_executable(&own_file, &file) {
+            continue;
+        }
+        let error = Command::new(candidate).args(args).exec();
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {}
+            io::ErrorKind::PermissionDenied => failure = error,
+            _ => return error,
+        }
+    }
+    failure
+}
+
+fn cannot_start_uv(error: &io::Error) -> u8 {
+    eprintln!("error[PRY008]: pr-ython could not start uv: {error}");
+    if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }
+}
+
+/// Drop-in `uv` launcher: runs standalone `uv run [--no-project] (python|python3|script.py)`
+/// natively via pr-ython and forwards every other command (or any fallback) straight to `uv`.
+fn launch_uv(launcher: &Path, args: &[OsString], intact: bool) -> u8 {
+    let mut consumed = None;
+    if intact
+        && uv_env_allows_native()
+        && let Some((alias, py_args)) = parse_uv_run(args)
+        && let Some(invocation) = parse_invocation(&py_args, false)
+        && let Ok(request) = invocation.load(false, &mut consumed)
+        && !request.source.contains("# /// script")
+    {
+        let interpreter = Interpreter { launcher, alias: Some(alias) };
+        let search = py::imports::script_directory(&request.mode);
+        let external = py::leading_external_import(&request.source)
+            .is_some_and(|module| !search.is_some_and(|dir| py::imports::is_local(&dir, module)));
+        if !external {
+            let selected = reference(&interpreter);
+            if !matches!(selected, Some((_, true)))
+                && let py::Outcome::Exit(code) = py::run(py::Request { cpython: selected.map(|(p, _)| p), ..request })
+            {
+                return exit_status(code);
+            }
+        }
+    }
+    if let Some(stdin) = consumed
+        && let Err(error) = stdin.replay()
+    {
+        return cannot_start_uv(&error);
+    }
+    cannot_start_uv(&exec_named(launcher, "uv", args))
 }
 
 fn cannot_start(error: &io::Error) -> u8 {

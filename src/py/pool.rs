@@ -37,7 +37,7 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let cores = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let workers = cores.clamp(1, 4).saturating_sub(1);
+        let workers = cores.clamp(1, 6).saturating_sub(1);
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),

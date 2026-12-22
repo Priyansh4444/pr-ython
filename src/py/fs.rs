@@ -986,27 +986,137 @@ pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool)
     }
 }
 
-/// Moves the full validated UTF-8 buffer of a readable text file out for zero-copy parallel
-/// pre-scanning. Call [`restore_text_data`] once iteration finishes.
-pub(super) fn take_text_data_for_scan(obj: &Obj) -> Option<(Vec<u8>, usize)> {
+/// Read-only POSIX memory mapping with automatic `munmap` on drop.
+pub struct MappedFile {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is `PROT_READ` immutable and unmapped solely on `Drop`.
+unsafe impl Send for MappedFile {}
+// SAFETY: shared references only expose immutable `&[u8]`.
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    fn map_read_only(file: &fs::File, len: usize) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `file` is a valid open read-only regular file descriptor of length `len`.
+        let ptr =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        // SAFETY: `ptr..ptr+len` is the mapping we just created.
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+        }
+        Some(Self { ptr: ptr.cast(), len })
+    }
+
+    const fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` points to `len` valid readable bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap` call.
+        unsafe {
+            let _ = libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+/// Zero-copy backing buffer for parallel JSONL pre-scanning.
+pub enum ScanBuf {
+    Owned(Vec<u8>),
+    Mapped { map: MappedFile, file: fs::File, translate: bool },
+}
+
+impl ScanBuf {
+    pub const fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(vec) => vec.as_slice(),
+            Self::Mapped { map, .. } => map.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for ScanBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Moves the full buffer of a readable text file out for zero-copy parallel pre-scanning.
+/// Uses read-only `mmap` for large regular files (`>= 1 MB`) to skip kernel `read()` copies and
+/// zero-page faults; returns `(buf, start_pos, needs_utf8_check, reject_cr)`.
+/// Call [`restore_text_data`] once iteration finishes.
+pub(super) fn take_text_data_for_scan(obj: &Obj) -> Option<(ScanBuf, usize, bool, bool)> {
+    const MMAP_THRESHOLD: u64 = 1 << 20;
     let Obj::File(cell) = obj else { return None };
     let mut file = readable_file(cell, "iter").ok()?;
     if file.binary || file.line_end != LineEnd::Newline || file.fault.is_some() {
         return None;
     }
+    if file.pos == 0
+        && let Some(rest_box) = file.rest.take()
+    {
+        if rest_box.errors.is_none()
+            && let Ok(meta) = rest_box.file.metadata()
+            && meta.is_file()
+            && meta.len() >= MMAP_THRESHOLD
+            && let Ok(len) = usize::try_from(meta.len())
+            && let Some(map) = MappedFile::map_read_only(&rest_box.file, len)
+        {
+            let old = std::mem::take(&mut file.data);
+            recycle_read_buf(old);
+            let translate = rest_box.translate;
+            return Some((ScanBuf::Mapped { map, file: rest_box.file, translate }, 0, true, translate));
+        }
+        file.rest = Some(rest_box);
+    }
     load_rest(&mut file).ok()?;
     let pos = file.pos;
     let data = std::mem::take(&mut file.data);
     file.pos = 0;
-    Some((data, pos))
+    Some((ScanBuf::Owned(data), pos, false, false))
 }
 
 /// Restores a buffer previously moved out by [`take_text_data_for_scan`].
-pub(super) fn restore_text_data(obj: &Obj, data: Vec<u8>, pos: usize) {
+pub(super) fn restore_text_data(obj: &Obj, buf: ScanBuf, pos: usize) {
     if let Obj::File(cell) = obj {
         let mut file = cell.borrow_mut();
-        file.data = data;
-        file.pos = pos;
+        match buf {
+            ScanBuf::Owned(data) => {
+                file.data = data;
+                file.pos = pos;
+            }
+            ScanBuf::Mapped { map, file: mut raw_file, translate } => {
+                file.data.clear();
+                file.pos = 0;
+                if pos < map.len {
+                    drop(map);
+                    if raw_file.seek(SeekFrom::Start(u64::try_from(pos).unwrap_or(u64::MAX))).is_ok() {
+                        file.rest = Some(Box::new(Unread {
+                            file: raw_file,
+                            raw: Vec::new(),
+                            binary: false,
+                            errors: None,
+                            translate,
+                        }));
+                    }
+                } else {
+                    file.rest = None;
+                }
+            }
+        }
     }
 }
 
@@ -1954,6 +2064,7 @@ pub struct GlobWalk {
     stack: Vec<WalkDir>,
     queue: std::collections::VecDeque<String>,
     output: GlobOutput,
+    skip_parts: Vec<Box<[u8]>>,
 }
 
 /// Prefetches up to `max_dirs` un-scanned directories from the top of `stack` in parallel without
@@ -1982,7 +2093,7 @@ fn prefetch_glob_wave(rest: &[&str], matcher: Option<&GlobPattern>, stack: &mut 
         let mut local_found = Vec::new();
         let mut local_sub = Vec::new();
         let owned_cached = cached.map(<[String]>::to_vec);
-        match recursive_step(rest, matcher, dir, owned_cached, &mut local_found, &mut local_sub) {
+        match recursive_step(rest, matcher, dir, owned_cached, &[], &mut local_found, &mut local_sub) {
             Ok(()) => Ok((local_found, local_sub)),
             Err(Ex::Unsupported(msg)) => Err(msg),
             Err(_) => Err("glob walk error".to_string()),
@@ -1995,16 +2106,54 @@ fn prefetch_glob_wave(rest: &[&str], matcher: Option<&GlobPattern>, stack: &mut 
     }
 }
 
+fn path_has_skip_part(path: &str, skip_parts: &[Box<[u8]>]) -> bool {
+    !skip_parts.is_empty() && path.split('/').any(|seg| skip_parts.iter().any(|s| s.as_ref() == seg.as_bytes()))
+}
+
 impl GlobWalk {
+    /// Installs directory/path segment names that are guaranteed to be skipped by the caller's
+    /// `if any(seg in p.parts for seg in (...)): continue` guard, avoiding descending into them.
+    pub fn set_skip_parts(&mut self, skip_parts: Vec<Box<[u8]>>) {
+        if skip_parts.is_empty() {
+            return;
+        }
+        if self.stack.first().is_some_and(|root| path_has_skip_part(&root.path, &skip_parts)) {
+            self.queue.clear();
+            self.stack.clear();
+            return;
+        }
+        self.queue.retain(|p| !path_has_skip_part(p, &skip_parts));
+        if let Some(top) = self.stack.last_mut()
+            && let Some(cached) = top.cached.as_mut()
+        {
+            cached.retain(|name| !skip_parts.iter().any(|s| s.as_ref() == name.as_bytes()));
+        }
+        self.skip_parts = skip_parts;
+    }
+
     pub fn next_value(&mut self) -> R<Option<Value>> {
         loop {
             if let Some(path) = self.queue.pop_front() {
+                if path_has_skip_part(&path, &self.skip_parts) {
+                    continue;
+                }
                 return Ok(Some(path_obj(Text::from(self.output.finish(path)?))));
             }
             let Some(item) = self.stack.pop() else { return Ok(None) };
+            if path_has_skip_part(&item.path, &self.skip_parts) {
+                continue;
+            }
             let rest: Vec<&str> = self.rest.iter().map(String::as_str).collect();
             let mut found = Vec::new();
-            recursive_step(&rest, self.single_matcher.as_ref(), &item.path, item.cached, &mut found, &mut self.stack)?;
+            recursive_step(
+                &rest,
+                self.single_matcher.as_ref(),
+                &item.path,
+                item.cached,
+                &self.skip_parts,
+                &mut found,
+                &mut self.stack,
+            )?;
             self.queue.extend(found);
         }
     }
@@ -2044,9 +2193,15 @@ fn path_glob_iter(root: &str, pattern: &str) -> R<Iter> {
         let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
         let single_matcher = single_glob_matcher(&rest_refs)?;
         let mut first = Vec::new();
-        let cached = select_collecting_subdirs(&rest_refs, single_matcher.as_ref(), &start, false, &mut first)?;
-        let walk =
-            GlobWalk { rest, single_matcher, stack: vec![WalkDir::new(start, cached)], queue: first.into(), output };
+        let cached = select_collecting_subdirs(&rest_refs, single_matcher.as_ref(), &start, false, &[], &mut first)?;
+        let walk = GlobWalk {
+            rest,
+            single_matcher,
+            stack: vec![WalkDir::new(start, cached)],
+            queue: first.into(),
+            output,
+            skip_parts: Vec::new(),
+        };
         return Ok(Iter::Glob(Box::new(walk)));
     }
     let mut out = Vec::new();
@@ -2080,6 +2235,7 @@ fn select_collecting_subdirs(
     single_matcher: Option<&GlobPattern>,
     path: &str,
     exists: bool,
+    skip_parts: &[Box<[u8]>],
     out: &mut Vec<String>,
 ) -> R<Option<Vec<String>>> {
     if let &[part] = parts
@@ -2088,6 +2244,9 @@ fn select_collecting_subdirs(
     {
         let mut subdirs = Vec::new();
         let found = visit_dir_bytes(path, false, |name_bytes, _, is_dir_nofollow| {
+            if !skip_parts.is_empty() && skip_parts.iter().any(|s| s.as_ref() == name_bytes) {
+                return Ok(());
+            }
             let matched = match_entry_bytes(single_matcher, name_bytes)?;
             if matched || is_dir_nofollow {
                 let name =
@@ -2163,7 +2322,7 @@ fn select(parts: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<
 
 fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<String>) -> R<()> {
     let single_matcher = single_glob_matcher(rest)?;
-    let cached = select_collecting_subdirs(rest, single_matcher.as_ref(), path, exists, out)?;
+    let cached = select_collecting_subdirs(rest, single_matcher.as_ref(), path, exists, &[], out)?;
     let mut stack = vec![WalkDir::new(path.to_string(), cached)];
     while !stack.is_empty() {
         if stack.len() >= 4 && super::pool::max_threads() > 1 {
@@ -2176,7 +2335,7 @@ fn select_recursive(rest: &[&str], path: &str, exists: bool, out: &mut Vec<Strin
                 stack.extend(local_sub);
             }
             Some(Err(msg)) => return Err(Ex::Unsupported(msg)),
-            None => recursive_step(rest, single_matcher.as_ref(), &item.path, item.cached, out, &mut stack)?,
+            None => recursive_step(rest, single_matcher.as_ref(), &item.path, item.cached, &[], out, &mut stack)?,
         }
     }
     Ok(())
@@ -2188,10 +2347,14 @@ fn recursive_step(
     single_matcher: Option<&GlobPattern>,
     dir: &str,
     cached: Option<Vec<String>>,
+    skip_parts: &[Box<[u8]>],
     out: &mut Vec<String>,
     stack: &mut Vec<WalkDir>,
 ) -> R<()> {
     let mut visit_child = |name: &str, is_dir_nofollow: bool| -> R<()> {
+        if !skip_parts.is_empty() && skip_parts.iter().any(|s| s.as_ref() == name.as_bytes()) {
+            return Ok(());
+        }
         if rest.is_empty() || is_dir_nofollow {
             let mut child = os_join(dir, name);
             let child_cached = if rest.is_empty() {
@@ -2199,7 +2362,7 @@ fn recursive_step(
                 None
             } else {
                 child.push('/');
-                select_collecting_subdirs(rest, single_matcher, &child, true, out)?
+                select_collecting_subdirs(rest, single_matcher, &child, true, skip_parts, out)?
             };
             if is_dir_nofollow {
                 stack.push(WalkDir::new(child, child_cached));

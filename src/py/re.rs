@@ -405,6 +405,105 @@ fn needs_python_words(source: &str, text: &str) -> bool {
 
 /// The matcher for `text`, compiled the first time a pattern is used in this way on this kind of
 /// text.
+fn cached_is_ascii(text: &Text) -> bool {
+    thread_local! {
+        static CACHE: RefCell<Option<(Text, bool)>> = const { RefCell::new(None) };
+    }
+    if text.len() < 256 {
+        return text.is_ascii();
+    }
+    if let Some(hit) = CACHE.with_borrow(|slot| {
+        slot.as_ref().filter(|(t, _)| t.as_ptr() == text.as_ptr() && t.len() == text.len()).map(|&(_, asc)| asc)
+    }) {
+        return hit;
+    }
+    let asc = text.is_ascii();
+    CACHE.with_borrow_mut(|slot| {
+        *slot = Some((text.clone(), asc));
+    });
+    asc
+}
+
+fn cached_text_word_traits(text: &Text) -> (bool, bool) {
+    thread_local! {
+        static CACHE: RefCell<Option<(Text, bool, bool)>> = const { RefCell::new(None) };
+    }
+    let compute = || {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let mut has_diff = false;
+        let mut has_345 = false;
+        let bytes = text.as_bytes();
+        let mut i = 0_usize;
+        while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
+            if let Ok(arr) = <[u8; 8]>::try_from(chunk)
+                && (u64::from_ne_bytes(arr) & HIGH) == 0
+            {
+                i = i.saturating_add(8);
+                continue;
+            }
+            let Some(&b) = bytes.get(i) else { break };
+            if b < 0x80 {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else { break };
+            if ch == '\u{345}' {
+                has_345 = true;
+            }
+            if !has_diff && WORD_DIFF.binary_search_by(|&(lo, hi)| ch.clamp(lo, hi).cmp(&ch)).is_ok() {
+                has_diff = true;
+            }
+            if has_diff && has_345 {
+                break;
+            }
+            i = i.saturating_add(ch.len_utf8());
+        }
+        if !(has_diff && has_345) {
+            while let Some(&b) = bytes.get(i) {
+                if b < 0x80 {
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else { break };
+                if ch == '\u{345}' {
+                    has_345 = true;
+                }
+                if !has_diff && WORD_DIFF.binary_search_by(|&(lo, hi)| ch.clamp(lo, hi).cmp(&ch)).is_ok() {
+                    has_diff = true;
+                }
+                if has_diff && has_345 {
+                    break;
+                }
+                i = i.saturating_add(ch.len_utf8());
+            }
+        }
+        (has_diff, has_345)
+    };
+    if text.len() < 256 {
+        return compute();
+    }
+    if let Some(hit) = CACHE.with_borrow(|slot| {
+        slot.as_ref().filter(|(t, _, _)| t.as_ptr() == text.as_ptr() && t.len() == text.len()).map(|&(_, d, s)| (d, s))
+    }) {
+        return hit;
+    }
+    let traits = compute();
+    CACHE.with_borrow_mut(|slot| {
+        *slot = Some((text.clone(), traits.0, traits.1));
+    });
+    traits
+}
+
+fn cached_needs_python_words(source: &str, text: &Text) -> (bool, bool) {
+    if !source.as_bytes().windows(2).any(|pair| matches!(pair, b"\\w" | b"\\W" | b"\\b" | b"\\B"))
+        || cached_is_ascii(text)
+    {
+        return (false, false);
+    }
+    let (has_diff, has_345) = cached_text_word_traits(text);
+    (has_diff, has_diff && has_345)
+}
+
 fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
     // Fast path: default Unicode pattern with no \w/\d/\s/\b classes always uses Classes::Ascii.
     if p.flags & (ASCII | IGNORECASE) == 0
@@ -1015,7 +1114,7 @@ impl SimpleAscii {
     }
 
     fn find_all_spans(&self, hay: &[u8]) -> Vec<(usize, usize)> {
-        const PAR_THRESHOLD: usize = 8 << 20;
+        const PAR_THRESHOLD: usize = 1 << 20;
         let threads = super::pool::max_threads();
         if hay.len() >= PAR_THRESHOLD
             && threads > 1
@@ -2019,6 +2118,15 @@ pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &str) -> Option<bool>
     }
 }
 
+/// Zero-clone fast path for [`module_is_match`] when `interp.last_regex` already holds `pat`.
+pub fn last_regex_is_match(interp: &Interp, func: &str, pat: &str, text: &str) -> Option<bool> {
+    let (last_src, last_flags, last_pat) = interp.last_regex.as_ref()?;
+    if *last_flags != 0 || last_src.as_ref() != pat {
+        return None;
+    }
+    pattern_is_match(last_pat, func, text)
+}
+
 /// Fast boolean check for `re.search(pat, text)` / `re.match(pat, text)` / `re.fullmatch(pat, text)`.
 pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &str) -> Option<bool> {
     let anchor = match func {
@@ -2108,6 +2216,318 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
 
 fn text_span(text: &str, range: impl std::slice::SliceIndex<str, Output = str>) -> R<&str> {
     text.get(range).ok_or_else(|| Ex::Unsupported("invalid regex match boundaries".into()))
+}
+
+fn cached_find_all_spans(p: &Pattern, text: &Text, fast: &SimpleAscii) -> std::sync::Arc<[(usize, usize)]> {
+    type SpanCache = (Text, i64, Text, std::sync::Arc<[(usize, usize)]>);
+    thread_local! {
+        static CACHE: RefCell<Option<SpanCache>> = const { RefCell::new(None) };
+    }
+    let Value::Str(source) = &p.source else {
+        return std::sync::Arc::from(fast.find_all_spans(text.as_bytes()));
+    };
+    if text.len() >= 16_384
+        && let Some(hit) = CACHE.with_borrow(|slot| {
+            slot.as_ref()
+                .filter(|(cs, cf, ct, _)| {
+                    *cf == p.flags
+                        && ct.as_ptr() == text.as_ptr()
+                        && ct.len() == text.len()
+                        && cs.as_ptr() == source.as_ptr()
+                        && cs.len() == source.len()
+                })
+                .map(|(_, _, _, spans)| std::sync::Arc::clone(spans))
+        })
+    {
+        return hit;
+    }
+    let spans: std::sync::Arc<[(usize, usize)]> = std::sync::Arc::from(fast.find_all_spans(text.as_bytes()));
+    if text.len() >= 16_384 && spans.len() <= 200_000 {
+        CACHE.with_borrow_mut(|slot| {
+            *slot = Some((source.clone(), p.flags, text.clone(), std::sync::Arc::clone(&spans)));
+        });
+    }
+    spans
+}
+
+enum WorkerPred {
+    Contains(std::sync::Arc<memchr::memmem::Finder<'static>>, bool),
+    Regex(meta::Regex, usize),
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+
+impl WorkerPred {
+    fn from_match_pred(pred: &MatchPred) -> Option<Self> {
+        let mut next_idx = 0_usize;
+        Self::build(pred, &mut next_idx)
+    }
+
+    fn build(pred: &MatchPred, next_idx: &mut usize) -> Option<Self> {
+        Some(match pred {
+            MatchPred::Contains(finder, neg) => Self::Contains(std::sync::Arc::clone(finder), *neg),
+            MatchPred::Regex { matcher, .. } => match matcher.as_ref() {
+                Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) | Matcher::AltSpan(_, regex, _) => {
+                    let idx = *next_idx;
+                    *next_idx = idx.saturating_add(1);
+                    Self::Regex(regex.clone(), idx)
+                }
+                _ => return None,
+            },
+            MatchPred::Not(inner) => Self::Not(Box::new(Self::build(inner, next_idx)?)),
+            MatchPred::And(a, b) => {
+                let left = Self::build(a, next_idx)?;
+                let right = Self::build(b, next_idx)?;
+                Self::And(Box::new(left), Box::new(right))
+            }
+            MatchPred::Or(a, b) => {
+                let left = Self::build(a, next_idx)?;
+                let right = Self::build(b, next_idx)?;
+                Self::Or(Box::new(left), Box::new(right))
+            }
+        })
+    }
+
+    fn init_caches(&self) -> Vec<meta::Cache> {
+        let mut out = Vec::new();
+        self.collect_caches(&mut out);
+        out
+    }
+
+    fn collect_caches(&self, out: &mut Vec<meta::Cache>) {
+        match self {
+            Self::Contains(..) => {}
+            Self::Regex(regex, _) => out.push(regex.create_cache()),
+            Self::Not(inner) => inner.collect_caches(out),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.collect_caches(out);
+                b.collect_caches(out);
+            }
+        }
+    }
+
+    fn matches(&self, text: &str, caches: &mut [meta::Cache]) -> bool {
+        match self {
+            Self::Contains(finder, neg) => {
+                let hit = finder.find(text.as_bytes()).is_some();
+                if *neg { !hit } else { hit }
+            }
+            Self::Regex(regex, idx) => {
+                caches.get_mut(*idx).is_some_and(|c| regex.search_half_with(c, &Input::new(text)).is_some())
+            }
+            Self::Not(inner) => !inner.matches(text, caches),
+            Self::And(a, b) => a.matches(text, caches) && b.matches(text, caches),
+            Self::Or(a, b) => a.matches(text, caches) || b.matches(text, caches),
+        }
+    }
+}
+
+pub fn findall_filtered(p: &Rc<Pattern>, text: &Text, pred: &mut MatchPred) -> R<Option<Value>> {
+    if p.group_names.len() != 1 || !empty_retry_safe(p) {
+        return Ok(None);
+    }
+    let matcher = for_text_cached(p, text, None)?;
+    let Matcher::SimpleAscii(fast, _, _) = matcher.as_ref() else {
+        return Ok(None);
+    };
+    if fast.min_len < 1 || (!fast.utf8_safe && !cached_is_ascii(text)) {
+        return Ok(None);
+    }
+    let spans = cached_find_all_spans(p, text, fast);
+    if spans.is_empty() {
+        return Ok(Some(Value::list(Vec::new())));
+    }
+    let threads = super::pool::max_threads();
+    if spans.len() >= 2048
+        && threads > 1
+        && let Some(wpred) = WorkerPred::from_match_pred(pred)
+    {
+        let mut ranges = SmallVec::<[(usize, usize); 8]>::new();
+        let step = spans.len().checked_div(threads).unwrap_or(spans.len()).max(512);
+        let mut start = 0_usize;
+        while start < spans.len() {
+            let end = start.saturating_add(step).min(spans.len());
+            ranges.push((start, end));
+            start = end;
+        }
+        let all_str: &str = text;
+        let kept_chunks = super::pool::parallel_map(&ranges, |&(rs, re)| {
+            let mut caches = wpred.init_caches();
+            let mut local = Vec::new();
+            for &(a, b) in spans.get(rs..re).unwrap_or_default() {
+                if let Some(slice) = all_str.get(a..b)
+                    && wpred.matches(slice, &mut caches)
+                {
+                    local.push((a, b));
+                }
+            }
+            local
+        });
+        let total: usize = kept_chunks.iter().map(Vec::len).sum();
+        let mut items = Vec::with_capacity(total);
+        for chunk in kept_chunks {
+            for (a, b) in chunk {
+                items.push(Value::str(text_span(text, a..b)?));
+            }
+        }
+        return Ok(Some(Value::list(items)));
+    }
+    let mut items = Vec::new();
+    for &(start, end) in spans.iter() {
+        let slice = text_span(text, start..end)?;
+        if pred.matches(slice) {
+            items.push(Value::str(slice));
+        }
+    }
+    Ok(Some(Value::list(items)))
+}
+
+fn for_text_cached(p: &Pattern, text: &Text, anchor: Option<bool>) -> R<Rc<Matcher>> {
+    if p.flags & (ASCII | IGNORECASE) == 0
+        && !p.classes
+        && let Some((first_key, first)) = p.matchers.borrow().first()
+        && *first_key == (Classes::Ascii, anchor)
+    {
+        return Ok(first.clone());
+    }
+    let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
+    let text_ascii = cached_is_ascii(text);
+    let (classes, has_345) = if p.flags & ASCII != 0 {
+        if text_ascii {
+            (Classes::Flagged, false)
+        } else if p.flags & IGNORECASE != 0 {
+            return unsupported("ASCII-only case folding");
+        } else {
+            (Classes::FlaggedInAny, false)
+        }
+    } else if !p.classes || text_ascii {
+        (Classes::Ascii, false)
+    } else {
+        let (needed, has_345) = cached_needs_python_words(source, text);
+        if needed { (Classes::Python, has_345) } else { (Classes::Engine, false) }
+    };
+    if classes == Classes::Python && has_345 {
+        let mut inline = String::new();
+        let _ = leading_flags(source, &mut inline).map_err(Ex::Unsupported)?;
+        if p.flags & IGNORECASE != 0 || inline.contains('i') {
+            return unsupported("case-folded Unicode word class");
+        }
+    }
+    let key = (classes, anchor);
+    {
+        let matchers = p.matchers.borrow();
+        if let Some((first_key, first)) = matchers.first()
+            && *first_key == key
+        {
+            return Ok(first.clone());
+        }
+        if let Some((_, matcher)) = matchers.iter().skip(1).find(|(made, _)| *made == key) {
+            return Ok(matcher.clone());
+        }
+    }
+    let matcher = Rc::new(compile_source(source, p.flags, classes, anchor)?);
+    p.matchers.borrow_mut().push((key, matcher.clone()));
+    Ok(matcher)
+}
+
+pub enum MatchPred {
+    Contains(std::sync::Arc<memchr::memmem::Finder<'static>>, bool),
+    Regex { matcher: Rc<Matcher>, cache: Option<Box<meta::Cache>> },
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+
+impl MatchPred {
+    pub fn contains(needle: &str, negated: bool) -> Self {
+        Self::Contains(std::sync::Arc::new(memchr::memmem::Finder::new(needle.as_bytes()).into_owned()), negated)
+    }
+
+    pub fn and(a: Self, b: Self) -> Self {
+        if a.cost() <= b.cost() { Self::And(Box::new(a), Box::new(b)) } else { Self::And(Box::new(b), Box::new(a)) }
+    }
+
+    pub fn or(a: Self, b: Self) -> Self {
+        if a.cost() <= b.cost() { Self::Or(Box::new(a), Box::new(b)) } else { Self::Or(Box::new(b), Box::new(a)) }
+    }
+
+    pub fn compile_regex(interp: &mut Interp, pat_or_obj: &Value, func: &str, sample_text: &Text) -> Option<Self> {
+        let anchor = match func {
+            "search" => None,
+            "match" => Some(false),
+            "fullmatch" => Some(true),
+            _ => return None,
+        };
+        let pattern = match pat_or_obj {
+            Value::Str(s) => cached_pattern(interp, s, 0, anchor).ok()?,
+            Value::Obj(obj) => match obj.as_ref() {
+                Obj::Pattern(p) => p.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let matcher = for_text_cached(&pattern, sample_text, anchor).ok()?;
+        let cache = match matcher.as_ref() {
+            Matcher::Regular(..) | Matcher::SimpleAscii(..) => matcher.take_cache().map(Box::new),
+            _ => None,
+        };
+        Some(Self::Regex { matcher, cache })
+    }
+
+    pub const fn cost(&self) -> u8 {
+        match self {
+            Self::Contains(..) => 0,
+            Self::Not(inner) => inner.cost(),
+            Self::And(a, b) | Self::Or(a, b) => {
+                let ca = a.cost();
+                let cb = b.cost();
+                if ca > cb { ca } else { cb }
+            }
+            Self::Regex { .. } => 2,
+        }
+    }
+
+    pub fn matches(&mut self, text: &str) -> bool {
+        match self {
+            Self::Contains(finder, negated) => {
+                let hit = finder.find(text.as_bytes()).is_some();
+                if *negated { !hit } else { hit }
+            }
+            Self::Not(inner) => !inner.matches(text),
+            Self::And(a, b) => a.matches(text) && b.matches(text),
+            Self::Or(a, b) => a.matches(text) || b.matches(text),
+            Self::Regex { matcher, cache } => match matcher.as_ref() {
+                Matcher::AltSpan(fast, _, _) => fast.find_spans(text.as_bytes(), 0).is_some(),
+                Matcher::SimpleAscii(fast, _, _) if fast.utf8_safe || text.is_ascii() => {
+                    fast.find(text.as_bytes(), 0).is_some()
+                }
+                Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
+                    cache.as_mut().is_some_and(|c| regex.search_half_with(c, &Input::new(text)).is_some())
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Drop for MatchPred {
+    fn drop(&mut self) {
+        if let Self::Regex { matcher, cache } = self {
+            matcher.return_cache(cache.take().map(|b| *b));
+        }
+    }
+}
+
+pub fn findall_pattern_for_filter(interp: &mut Interp, pat_or_obj: &Value) -> Option<Rc<Pattern>> {
+    match pat_or_obj {
+        Value::Str(s) => cached_pattern(interp, s, 0, None).ok(),
+        Value::Obj(obj) => match obj.as_ref() {
+            Obj::Pattern(p) => Some(p.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {

@@ -345,8 +345,9 @@ fi
 ln -sf "$BIN/pr-ython" "$SHIMS/python3"
 ln -sf "$BIN/pr-ython" "$SHIMS/pr-ython"
 ln -sf "$BIN/pr-ython-uninstall" "$SHIMS/pr-ython-uninstall"
-# A `python` shim only where `python` already exists, so a missing one stays missing.
+# A `python` / `uv` shim only where each already exists, so a missing one stays missing.
 if real_python python > /dev/null; then ln -sf "$BIN/pr-ython" "$SHIMS/python"; else rm -f "$SHIMS/python"; fi
+if real_python uv > /dev/null; then ln -sf "$BIN/pr-ython" "$SHIMS/uv"; else rm -f "$SHIMS/uv"; fi
 write_uninstaller
 
 # Prove the shims work before touching any startup file.

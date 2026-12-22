@@ -1198,3 +1198,99 @@ fn merged_standard_streams_interleave_like_cpython() {
         }
     }
 }
+
+#[test]
+fn uv_shim_runs_standalone_natively_and_delegates_others() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let fake_bin = fixture.0.join("fake");
+    let shim_dir = fixture.0.join("shims");
+    let clean_dir = fixture.0.join("clean");
+    let proj_dir = fixture.0.join("proj");
+    let home_dir = fixture.0.join("home");
+    fs::create_dir(&fake_bin).unwrap();
+    fs::create_dir(&shim_dir).unwrap();
+    fs::create_dir(&clean_dir).unwrap();
+    fs::create_dir(&proj_dir).unwrap();
+    fs::create_dir(&home_dir).unwrap();
+
+    let uv_shim = shim_dir.join("uv");
+    symlink(BIN, &uv_shim).unwrap();
+
+    let fake_uv = fake_bin.join("uv");
+    let marker = fixture.0.join("delegated.txt");
+    fs::write(
+        &fake_uv,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf 'FAKE_UV:%s\\n' \"$*\"\n", marker.display()),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_uv).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_uv, perms).unwrap();
+
+    let path =
+        env::join_paths([shim_dir, fake_bin].into_iter().chain(env::split_paths(&common::reference_path()))).unwrap();
+    let run_uv = |cwd: &Path, args: &[&str]| {
+        let mut cmd = clean_command(&uv_shim);
+        cmd.current_dir(cwd)
+            .env("PATH", &path)
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+            .args(args);
+        cmd.output().unwrap()
+    };
+
+    // Standalone `uv run --no-project python3 -c ...` runs natively without invoking fake uv.
+    let out = run_uv(&clean_dir, &["run", "--no-project", "python3", "-c", "import json; print(json.dumps([1, 2]))"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"[1, 2]\n");
+    assert!(!marker.exists(), "standalone uv run should not delegate to real uv");
+
+    // Standalone `uv run script.py` outside any project runs natively.
+    let plain_script = clean_dir.join("plain.py");
+    fs::write(&plain_script, "print('hello_uv')\n").unwrap();
+    let out = run_uv(&clean_dir, &["run", plain_script.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"hello_uv\n");
+    assert!(!marker.exists(), "plain script uv run should not delegate to real uv");
+
+    // Standalone `uv run --no-project python3 -c` accessing sys.executable matches CPython.
+    let cpy_exe = clean_command("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    let out = run_uv(&clean_dir, &["run", "--no-project", "python3", "-c", "import sys; print(sys.executable)"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, cpy_exe.stdout);
+    assert!(!marker.exists(), "sys.executable should run natively without delegating to real uv");
+
+    // Unsupported Python flag (-m) delegates cleanly to real uv.
+    let out = run_uv(&clean_dir, &["run", "--no-project", "python3", "-m", "nonexistent_mod"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"));
+
+    // PEP 723 inline script metadata delegates to real uv even with --no-project.
+    let pep723 = clean_dir.join("meta.py");
+    fs::write(&pep723, "# /// script\n# dependencies = []\n# ///\nprint('meta')\n").unwrap();
+    let out = run_uv(&clean_dir, &["run", "--no-project", pep723.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"));
+
+    // Project directory (pyproject.toml) delegates unless --no-project is passed.
+    fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = 'demo'\n").unwrap();
+    let proj_script = proj_dir.join("run.py");
+    fs::write(&proj_script, "print('proj')\n").unwrap();
+    let out = run_uv(&proj_dir, &["run", proj_script.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"));
+
+    // Running a script living inside a project dir from a clean cwd also delegates.
+    let out = run_uv(&clean_dir, &["run", proj_script.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"));
+
+    // Non-run subcommands and dependency flags delegate straight to real uv.
+    for args in [["--version"].as_slice(), &["pip", "list"], &["run", "--with", "foo", "python3", "-c", "pass"]] {
+        let out = run_uv(&clean_dir, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"), "{args:?}: {out:?}");
+    }
+}

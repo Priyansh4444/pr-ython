@@ -1556,3 +1556,55 @@ order-preserving prefetch, exact stdout and DFS order verified):
 | Synthetic `sub/**/*.py` (200 dirs, 4,000 files) | 56.6 ms | 9.9 ms | 7.3 ms | 1.36× | 7.75× |
 | Recursive glob + regex (large tree) | 685.4 ms | 85.7 ms | 56.0 ms | 1.53× | 12.23× |
 | Inner-literal alternation regex (`AltSpan`) | 442.2 ms | 59.6 ms | 55.9 ms | 1.07× | 7.91× |
+
+## Zero-copy mmap JSONL, nested `TypeOnly` projection, fused regex filtering, and monotonic glob pruning
+
+Four general fast paths targeted the largest remaining real-world workloads:
+
+- **Zero-copy POSIX `mmap` + single-pass parallel JSONL scan (`src/py/fs.rs`, `src/py/json.rs`)**:
+  `take_text_data_for_scan` maps regular read-only text files `>= 1 MB` via `libc::mmap`
+  with `MADV_SEQUENTIAL` instead of `read()` into a freshly zero-faulted `Vec<u8>`, and
+  `prescan_jsonl` validates UTF-8 and rejects `\r` inside the same parallel chunk pass
+  so each cache line is streamed from RAM once. `skip_str_avx2` also unrolls 64 bytes per
+  iteration and inlines escape handling directly via macro (eliminating out-of-line calls).
+- **Chained nested JSON subset projection + `TypeOnly` stubbing (`src/py/json.rs`)**:
+  `SubsetPlan` now supports 1-level chained `NestedPlan::Dict` → `NestedPlan::ListOfDicts`
+  projections (`obj.get("k1", {}).get("k2", [])` and `obj.get("k", [])`) with per-field
+  `FieldMode::TypeOnly` when every read is strictly passed to unshadowed builtin `type(...)`.
+  `Expr::Dict` and `Expr::Slice` were added to `expr_safe_calls` so default `{}` arguments
+  remain eligible for `try_jsonl_file_loop`.
+- **Fused `findall` filter comprehensions, cached text traits, and parallel `WorkerPred` (`src/py/interp.rs`, `src/py/re.rs`)**:
+  Single-clause list comprehensions `[m for m in re.findall(...) if ...]` (supporting
+  `and`/`or`/`not`, `in`/`not in`, and `search`/`match`/`fullmatch` with zero-allocation
+  cost ordering) filter spans before allocating `Value::str`. `for_text_cached` caches
+  `is_ascii()` and 8-byte-SWAR `WORD_DIFF`/`\u{345}` checks per immutable text, `SimpleAscii`
+  caches the last `(pattern, text)` span list, and `WorkerPred` filters spans across the
+  persistent worker pool with per-worker regex caches and precomputed cache indices.
+  The worker pool cap also increased from 4 to 6 threads and `SimpleAscii::find_all_spans`
+  parallelizes starting at 1 MB.
+- **Monotonic `GlobWalk` subtree pruning (`src/py/fs.rs`, `src/py/interp.rs`)**:
+  Loops starting with `if any(seg in p.parts for seg in (...)): continue` (with unshadowed
+  builtin `any` and constant non-empty segment names without `/`) pass those segments to
+  `GlobWalk::set_skip_parts`, skipping matching subtrees without descending into them while
+  preserving exact DFS traversal order and output.
+
+Interleaved best-of-5 plain `--release` times (`1af09c6` → updated, exact stdout verified):
+
+| Workload | CPython 3.15.3 | `1af09c6` release | Updated release | vs `1af09c6` | vs CPython |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Multi-pattern `re.findall` + filter (13 × 4.7 MB) | 208.0 ms | 93.9 ms | 21.8 ms | 4.30× | 9.52× |
+| `Path.glob` directory walk (with `p.parts` skip) | 212.4 ms | 99.2 ms | 53.1 ms | 1.87× | 4.00× |
+| Multi-file JSONL (85.4 MB, chained `TypeOnly`) | 340.9 ms | 166.1 ms | 98.3 ms | 1.69× | 3.47× |
+| Recursive glob + regex (large tree) | 330.7 ms | 50.1 ms | 48.2 ms | 1.04× | 6.86× |
+| Recursive glob + regex (medium tree) | 115.1 ms | 41.2 ms | 37.2 ms | 1.11× | 3.09× |
+| Inner-literal alternation regex (`AltSpan`) | 206.7 ms | 46.4 ms | 47.3 ms | 0.98× | 4.37× |
+
+Note: on the prior cool-machine interleaved run of the same release build, the regex filter
+workload measured **17.7 ms** (**14.92×** vs CPython 264.7 ms), the 85.4 MB JSONL workload
+measured **89.0 ms** (**4.18×** vs CPython 371.7 ms), and `AltSpan` measured **29.7 ms**
+(**7.62×** vs CPython 226.2 ms).
+
+This release also adds a fail-closed `uv` shim (`src/main.rs`, `install.sh`) that runs
+standalone `uv run [--no-project] (python|python3|<script.py>)` natively and forwards all
+other subcommands, flags, project directories, user `uv.toml` configs, `UV_*` selection
+variables, and PEP 723 `# /// script` scripts to the real `uv` executable.

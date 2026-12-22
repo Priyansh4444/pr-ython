@@ -283,3 +283,166 @@ print("bool_pat_full:", [s for s in bool_samples if bool_pat.fullmatch(s)])
 print("bool_mod_search:", [s for s in bool_samples if re.search(r"foo", s)])
 print("bool_mod_match:", [s for s in bool_samples if re.match(r"foo", s)])
 print("bool_mod_full:", [s for s in bool_samples if re.fullmatch(r"foo", s)])
+
+# 13. Nested list-of-dicts JSON subset projection (valid, dup keys, empty, non-dict fallback, syntax error).
+with tempfile.TemporaryDirectory() as ntmp:
+    nested_path = Path(ntmp) / "nested.jsonl"
+    big_blob = "B" * 160
+    nrows = [
+        json.dumps(
+            {
+                "kind": "ok",
+                "ignore": big_blob,
+                "items": [
+                    {"t": "a", "skip": {"k": big_blob, "arr": [1, 2, 3]}, "n": 1},
+                    {"t": "b", "skip": "x\\\"y\\n" + "z" * 90, "n": 2},
+                ],
+            }
+        ),
+        '{"kind": "dup", "items": [{"t": "first", "skip": 123, "t": "second", "n": 3}, {}]}',
+        '{"kind": "empty", "items": []}',
+        '{"kind": "fallback_int", "items": [1, {"t": "c", "n": 4}]}',
+        '{"kind": "fallback_bad", "items": [{"t": "ok", "skip": [1, }]}',
+    ]
+    nested_path.write_text("\n".join(nrows) + "\n", encoding="utf-8")
+    nested_out = []
+    nested_counts = {}
+    for nline in nested_path.open(encoding="utf-8"):
+        try:
+            nobj = json.loads(nline)
+            for nit in nobj.get("items", []):
+                if isinstance(nit, dict):
+                    key_t = nit.get("t", "NONE")
+                    nested_counts[key_t] = nested_counts.get(key_t, 0) + nit.get("n", 0)
+                else:
+                    nested_out.append(("NON_DICT", nit))
+        except json.JSONDecodeError as err:
+            nested_out.append(("ERR", err.msg, err.pos))
+    print("nested_counts:", sorted(nested_counts.items()))
+    print("nested_out:", nested_out)
+
+    # Guard: item variable read after the loop must NOT drop unmentioned keys.
+    guard_path = Path(ntmp) / "guard.jsonl"
+    guard_path.write_text(json.dumps({"items": [{"t": "a", "extra": 42}]}) + "\n", encoding="utf-8")
+    for gline in guard_path.open(encoding="utf-8"):
+        gobj = json.loads(gline)
+        for git in gobj.get("items", []):
+            _ = git.get("t")
+        print("nested_guard:", sorted(git.items()))
+
+# 14. Fused findall + filter comprehension (ASCII, UTF-8, and/or/not, in/not in, compiled, invalid regex fallback).
+fused_text = "a:foo_1;b:bar_2;c:baz_3;d:qux_foo;e:é_foo;f:nope;"
+fused_pat = r"[^:;]+:[^:;]+"
+fused_sub = r"foo|baz"
+print("fused_mod:", [m for m in re.findall(fused_pat, fused_text) if re.search(fused_sub, m) and ("_1" in m or "qux" in m)])
+fused_c1 = re.compile(fused_pat)
+fused_c2 = re.compile(fused_sub)
+print("fused_comp:", [m for m in fused_c1.findall(fused_text) if fused_c2.search(m) and ("baz" not in m)])
+print("fused_not:", [m for m in re.findall(fused_pat, fused_text) if not re.search(r"foo|bar", m)])
+print("fused_empty:", [m for m in re.findall(r"ZZZ", fused_text) if re.search(r"[unclosed", m)])
+
+# 15. Chained nested dict -> list-of-dicts projection + TypeOnly stubbing (all JSON types + fallbacks).
+with tempfile.TemporaryDirectory() as ctmp:
+    chained_path = Path(ctmp) / "chained.jsonl"
+    blob = "S" * 180
+    crows = [
+        json.dumps(
+            {
+                "other": blob,
+                "wrap": {
+                    "drop": [1, 2, 3],
+                    "items": [
+                        {"kind": "str", "payload": blob + '\\"esc\\n', "x": 1},
+                        {"kind": "int", "payload": 42, "x": 2},
+                        {"kind": "float", "payload": 1.5e2, "x": 3},
+                        {"kind": "bool", "payload": True, "x": 4},
+                        {"kind": "false", "payload": False, "x": 5},
+                        {"kind": "none", "payload": None, "x": 6},
+                        {"kind": "list", "payload": [1, {"a": blob}], "x": 7},
+                        {"kind": "dict", "payload": {"k": blob}, "x": 8},
+                        {"kind": "missing"},
+                    ],
+                },
+            }
+        ),
+        '{"wrap": {"items": [{"kind": "dup", "payload": "s", "payload": 99}]}}',
+        '{"wrap": "not_a_dict"}',
+        '{"wrap": {"items": [1, {"kind": "mix", "payload": [1, 2]}]}}',
+        '{"wrap": {"items": [{"kind": "bad", "payload": [1, }]}}',
+    ]
+    chained_path.write_text("\n".join(crows) + "\n", encoding="utf-8")
+    tcounts = {}
+    kcounts = {}
+    cfallbacks = []
+    for cline in chained_path.open(encoding="utf-8"):
+        try:
+            cobj = json.loads(cline)
+            w = cobj.get("wrap", {})
+            if isinstance(w, dict):
+                for cit in w.get("items", []):
+                    if isinstance(cit, dict):
+                        k = cit.get("kind")
+                        kcounts[k] = kcounts.get(k, 0) + 1
+                        tn = type(cit.get("payload")).__name__
+                        tcounts[tn] = tcounts.get(tn, 0) + 1
+                    else:
+                        cfallbacks.append(("ND", cit))
+            else:
+                cfallbacks.append(("NW", w))
+        except json.JSONDecodeError as err:
+            cfallbacks.append(("ERR", err.msg, err.pos))
+    print("chained_k:", sorted(kcounts.items()))
+    print("chained_t:", sorted(tcounts.items()))
+    print("chained_fb:", cfallbacks)
+
+    # Pure direct loop (no isinstance / try) exercising loads_prescanned + Dict + ListOfDicts + TypeOnly.
+    chained_pure = Path(ctmp) / "chained_pure.jsonl"
+    chained_pure.write_text("\n".join(crows[:2]) + "\n", encoding="utf-8")
+    pk, pt = {}, {}
+    for pline in chained_pure.open(encoding="utf-8"):
+        pobj = json.loads(pline)
+        for ptop in pobj:
+            pk[ptop] = pk.get(ptop, 0) + 1
+        for pit in pobj.get("wrap", {}).get("items", []):
+            pk[pit.get("kind")] = pk.get(pit.get("kind"), 0) + 1
+            tn = type(pit.get("payload")).__name__
+            pt[tn] = pt.get(tn, 0) + 1
+    print("chained_pure_k:", sorted(pk.items()))
+    print("chained_pure_t:", sorted(pt.items()))
+
+# 16. Monotonic glob pruning (`if any(seg in p.parts for seg in (...)): continue`) + shadowed `any`.
+with tempfile.TemporaryDirectory() as gtmp:
+    groot = Path(gtmp)
+    (groot / "keep").mkdir()
+    (groot / "keep" / "a.py").write_text("1", encoding="utf-8")
+    (groot / "skip_a" / "deep").mkdir(parents=True)
+    (groot / "skip_a" / "deep" / "b.py").write_text("2", encoding="utf-8")
+    (groot / "skip_b.py").write_text("3", encoding="utf-8")
+    (groot / "skip_b").mkdir()
+    (groot / "skip_b" / "c.py").write_text("4", encoding="utf-8")
+    (groot / "nested" / "skip_a").mkdir(parents=True)
+    (groot / "nested" / "skip_a" / "d.py").write_text("5", encoding="utf-8")
+    (groot / "nested" / "e.py").write_text("6", encoding="utf-8")
+    kept = []
+    for gp in groot.glob("**/*.py"):
+        if any(seg in gp.parts for seg in ("skip_a", "skip_b")):
+            continue
+        kept.append(str(gp.relative_to(groot)))
+    print("glob_prune:", sorted(kept))
+    # Root itself inside a skipped segment must yield nothing.
+    kept_root = []
+    for gp in (groot / "skip_a").glob("**/*.py"):
+        if any(seg in gp.parts for seg in ("skip_a",)):
+            continue
+        kept_root.append(str(gp.relative_to(groot)))
+    print("glob_prune_root:", sorted(kept_root))
+    # Shadowed `any` must NOT prune.
+    orig_any = any
+    any = lambda it: False
+    kept_shadow = []
+    for gp in groot.glob("**/*.py"):
+        if any(seg in gp.parts for seg in ("skip_a", "skip_b")):
+            continue
+        kept_shadow.append(str(gp.relative_to(groot)))
+    any = orig_any
+    print("glob_prune_shadow:", sorted(kept_shadow))

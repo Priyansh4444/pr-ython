@@ -1790,10 +1790,11 @@ impl Interp {
                     LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
                     LoopSource::Iterable(value) => {
-                        if matches!(iter, Expr::Call(..))
-                            && let Some(flow) = self.try_jsonl_file_loop(stmt, target, &value, body, orelse, f)
-                        {
-                            return flow;
+                        if matches!(iter, Expr::Call(..)) {
+                            if let Some(flow) = self.try_jsonl_file_loop(stmt, target, &value, body, orelse, f) {
+                                return flow;
+                            }
+                            self.try_attach_glob_skip_parts(target, &value, body, f);
                         }
                         self.for_stmt(stmt, target, value, blocks, f)
                     }
@@ -2062,6 +2063,58 @@ impl Interp {
     /// Zero-copy, parallel pre-scanned JSONL loop for `for line in <file_call>: obj = json.loads(line); ...`.
     /// Validates skipped JSON subtrees in parallel across the persistent worker pool and avoids
     /// per-line `String`/`Text` allocation while preserving exact `CPython` output and errors.
+    /// Recognizes `if any(seg in target.parts for seg in ("a", "b", ...)): continue` as the
+    /// first statement of a `for target in path.glob(...)` loop and attaches monotonic subtree
+    /// pruning to the [`super::fs::GlobWalk`] iterator.
+    fn try_attach_glob_skip_parts(&self, target: &Expr, value: &Value, body: &[Stmt], f: &Frame) {
+        let Expr::Name(loop_var) = target else { return };
+        let Value::Iter(cell) = value else { return };
+        let Some(first) = body.first() else { return };
+        let StmtKind::If(cond, then_body, else_body) = &first.kind else { return };
+        if !else_body.is_empty() || !matches!(then_body.as_slice(), [Stmt { kind: StmtKind::Continue, .. }]) {
+            return;
+        }
+        let Expr::Call(callee, args, _) = cond else { return };
+        let Expr::Name(any_name) = callee.as_ref() else { return };
+        if any_name.id.as_ref() != "any" {
+            return;
+        }
+        if self.peek_name(any_name, f, |v| matches!(v, Value::Builtin(_)).then_some(())).is_none() {
+            return;
+        }
+        let [Arg::Pos(Expr::Comp(comp))] = args.as_slice() else { return };
+        if comp.kind != CompKind::Gen {
+            return;
+        }
+        let [clause] = comp.fors.as_slice() else { return };
+        if !clause.ifs.is_empty() {
+            return;
+        }
+        let Expr::Name(seg_var) = &clause.target else { return };
+        let Expr::Compare(left, ops) = &comp.elt else { return };
+        if !matches!(left.as_ref(), Expr::Name(n) if n.id == seg_var.id) {
+            return;
+        }
+        let [(CmpOp::In, Expr::Attr(parts_recv, parts_attr))] = ops.as_slice() else { return };
+        if parts_attr.id.as_ref() != "parts" || !matches!(parts_recv.as_ref(), Expr::Name(n) if n.id == loop_var.id) {
+            return;
+        }
+        let (Expr::List(elts) | Expr::Tuple(elts) | Expr::Set(elts)) = &clause.iter else { return };
+        let mut skip = Vec::with_capacity(elts.len());
+        for elt in elts {
+            let Expr::Const(Value::Str(s)) = elt else { return };
+            if s.is_empty() || s.contains('/') || matches!(s.as_ref(), "." | "..") {
+                return;
+            }
+            skip.push(s.as_bytes().to_vec().into_boxed_slice());
+        }
+        if let Ok(mut iter) = cell.try_borrow_mut()
+            && let Iter::Glob(walk) = &mut *iter
+        {
+            walk.set_skip_parts(skip);
+        }
+    }
+
     fn try_jsonl_file_loop(
         &mut self,
         stmt: &Stmt,
@@ -2086,8 +2139,8 @@ impl Interp {
         for builtin in &matched.safe_builtins {
             self.peek_name(builtin, f, |v| matches!(v, Value::Builtin(_)).then_some(()))?;
         }
-        let (data, start_pos) = super::fs::take_text_data_for_scan(file_obj)?;
-        let Some(chunks) = super::json::prescan_jsonl(&data, start_pos, &matched.plan) else {
+        let (data, start_pos, check_utf8, reject_cr) = super::fs::take_text_data_for_scan(file_obj)?;
+        let Some(chunks) = super::json::prescan_jsonl(&data, start_pos, &matched.plan, check_utf8, reject_cr) else {
             super::fs::restore_text_data(file_obj, data, start_pos);
             return None;
         };
@@ -3023,9 +3076,21 @@ impl Interp {
                 super::re::pattern_is_match(&pat, name, &text)
             }
             [Arg::Pos(pat_expr), Arg::Pos(text_expr)] => {
-                let is_re = self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()));
-                is_re?;
-                // Fast path: check `last_regex` cache hit first.
+                self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()))?;
+                // Zero-clone fast path when `last_regex` already matches `pat_expr`.
+                let hit = match (pat_expr, text_expr) {
+                    (Expr::Const(Value::Str(pat)), Expr::Const(Value::Str(text))) => {
+                        super::re::last_regex_is_match(self, name, pat, text)
+                    }
+                    (Expr::Const(Value::Str(pat)), _) => self.peek(text_expr, f, |v| match v {
+                        Value::Str(text) => super::re::last_regex_is_match(self, name, pat, text),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if hit.is_some() {
+                    return hit;
+                }
                 let pat = peek_str(self, pat_expr)?;
                 let text = peek_str(self, text_expr)?;
                 super::re::module_is_match(self, name, &pat, &text)
@@ -4237,6 +4302,12 @@ impl Interp {
             });
         }
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
+        if comp.kind == CompKind::List
+            && let [clause] = comp.fors.as_slice()
+            && let Some(values) = self.try_fused_findall_comp(clause, &comp.elt, f)
+        {
+            return values;
+        }
         let iterable = self.eval(&first.iter, f)?;
         if comp.kind == CompKind::List
             && let [clause] = comp.fors.as_slice()
@@ -4270,6 +4341,117 @@ impl Interp {
         }
         let mut stack = smallvec![self.cursor(iterable)?];
         self.materialize_comp(comp, &mut frame, 0, |this, frame| this.nested_comp_item(comp, frame, &mut stack))
+    }
+
+    fn try_fused_findall_comp(&mut self, clause: &CompFor, elt: &Expr, f: &Frame) -> Option<R<Value>> {
+        let Expr::Name(target) = &clause.target else { return None };
+        let Expr::Name(elt_name) = elt else { return None };
+        if elt_name.id != target.id {
+            return None;
+        }
+        let [cond] = clause.ifs.as_slice() else { return None };
+        let Expr::Call(callee, args, _) = &clause.iter else { return None };
+        let Expr::Attr(recv, attr) = callee.as_ref() else { return None };
+        if attr.id.as_ref() != "findall" {
+            return None;
+        }
+        let (pat_val, text_val) = match args.as_slice() {
+            [Arg::Pos(pat_e), Arg::Pos(text_e)] => {
+                self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()))?;
+                let pat = self.peek_pure_value(pat_e, f)?;
+                let text = self.peek_pure_value(text_e, f)?;
+                (pat, text)
+            }
+            [Arg::Pos(text_e)] => {
+                let pat = self.peek(recv, f, |v| {
+                    matches!(v, Value::Obj(o) if matches!(o.as_ref(), Obj::Pattern(_))).then(|| v.clone())
+                })?;
+                let text = self.peek_pure_value(text_e, f)?;
+                (pat, text)
+            }
+            _ => return None,
+        };
+        let Value::Str(text) = text_val else { return None };
+        let pat = super::re::findall_pattern_for_filter(self, &pat_val)?;
+        let mut pred = self.compile_match_pred(cond, &target.id, &text, f)?;
+        match super::re::findall_filtered(&pat, &text, &mut pred) {
+            Ok(Some(list)) => Some(Ok(list)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn peek_pure_value(&self, expr: &Expr, f: &Frame) -> Option<Value> {
+        match expr {
+            Expr::Const(v @ Value::Str(_)) => Some(v.clone()),
+            Expr::Name(name) => self.peek_name(name, f, |v| Some(v.clone())),
+            _ => None,
+        }
+    }
+
+    fn compile_match_pred(
+        &mut self,
+        expr: &Expr,
+        target: &Text,
+        sample_text: &Text,
+        f: &Frame,
+    ) -> Option<super::re::MatchPred> {
+        use super::re::MatchPred;
+        match expr {
+            Expr::And(a, b) => Some(MatchPred::and(
+                self.compile_match_pred(a, target, sample_text, f)?,
+                self.compile_match_pred(b, target, sample_text, f)?,
+            )),
+            Expr::Or(a, b) => Some(MatchPred::or(
+                self.compile_match_pred(a, target, sample_text, f)?,
+                self.compile_match_pred(b, target, sample_text, f)?,
+            )),
+            Expr::Unary(UnaryOp::Not, inner) => {
+                Some(MatchPred::Not(Box::new(self.compile_match_pred(inner, target, sample_text, f)?)))
+            }
+            Expr::Compare(left, ops) => {
+                let [(CmpOp::In | CmpOp::NotIn, Expr::Name(rhs))] = ops.as_slice() else { return None };
+                if rhs.id != *target {
+                    return None;
+                }
+                let negated = matches!(ops.first(), Some((CmpOp::NotIn, _)));
+                if matches!(left.as_ref(), Expr::Name(n) if n.id == *target) {
+                    return None;
+                }
+                let Value::Str(needle) = self.peek_pure_value(left, f)? else { return None };
+                Some(MatchPred::contains(&needle, negated))
+            }
+            Expr::Call(callee, args, _) => {
+                let Expr::Attr(recv, attr) = callee.as_ref() else { return None };
+                let fname = attr.id.as_ref();
+                if !matches!(fname, "search" | "match" | "fullmatch") {
+                    return None;
+                }
+                match args.as_slice() {
+                    [Arg::Pos(pat_e), Arg::Pos(Expr::Name(arg))] if arg.id == *target => {
+                        if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target)
+                            || matches!(pat_e, Expr::Name(n) if n.id == *target)
+                        {
+                            return None;
+                        }
+                        self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()))?;
+                        let pat_val = self.peek_pure_value(pat_e, f)?;
+                        MatchPred::compile_regex(self, &pat_val, fname, sample_text)
+                    }
+                    [Arg::Pos(Expr::Name(arg))] if arg.id == *target => {
+                        if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
+                            return None;
+                        }
+                        let pat_val = self.peek(recv, f, |v| {
+                            matches!(v, Value::Obj(o) if matches!(o.as_ref(), Obj::Pattern(_))).then(|| v.clone())
+                        })?;
+                        MatchPred::compile_regex(self, &pat_val, fname, sample_text)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn enumerated_comp(
