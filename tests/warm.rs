@@ -107,6 +107,14 @@ fn finish(command: &mut Command, input: &str) -> (ExitStatus, String, String) {
     (output.status, String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
 }
 
+/// The outcome of a run without the addresses in its output, which differ between any two.
+fn plain((status, stdout, stderr): (ExitStatus, String, String)) -> (ExitStatus, String, String) {
+    let mut parts = stdout.split(" at 0x");
+    let first = parts.next().unwrap().to_owned();
+    let rest = parts.map(|part| part.trim_start_matches(|c: char| c.is_ascii_hexdigit()));
+    (status, rest.fold(first, |text, part| text + " at " + part), stderr)
+}
+
 /// Warm copies refuse confined processes, which a test run in a container is, and those that
 /// were started with signals ignored, other than SIGPIPE.
 fn confined() -> bool {
@@ -135,7 +143,7 @@ const PROGRAMS: &[&str] = &[
     "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n",
     "import atexit\natexit.register(print, 'bye')\nsys.stderr.write('e\\n')\n",
     "print(sys.argv, sys.orig_argv, sys.path, sys.flags, __name__, sorted(globals()))\n",
-    "print(sorted(sys.modules), list(sys.__dict__), len(sys.path), sys.meta_path, sys.warnoptions)\n",
+    "print(list(sys.__dict__), len(sys.path), sys.warnoptions, sys.flags)\n",
     "import os\nprint(sorted(os.environ.items()), os.getcwd(), os.umask(0))\n",
     // Some builds of libffi keep the file they are in open: their own, or the interpreter's.
     "import os\nfor fd in range(3, 50):\n    try: name = os.readlink(f'/proc/self/fd/{fd}')\n    \
@@ -148,6 +156,32 @@ const PROGRAMS: &[&str] = &[
     "import helper\nprint(helper.VALUE)\n",
     "c = sqlite3.connect(':memory:')\nprint(c.execute('select 1 + 1').fetchall())\nc.execute('select nope')\n",
     "def broken(:\n",
+    // Imports that a copy has ready, however they are asked for, and modules that make others.
+    "import importlib\nprint(importlib.import_module('json').dumps([1]), importlib._bootstrap.__name__)\n",
+    "import importlib.util\nprint(importlib.util.find_spec('json'), importlib.util.find_spec('nothing_like_it'))\n",
+    "import collections, xml.dom.minidom\nprint(collections.abc, xml.dom.minidom.parseString('<a b=\"c\"/>').toxml())\n",
+    "import urllib.request\nprint(urllib.request, urllib.request.__spec__, urllib.__path__)\n",
+    "try:\n    import nothing_like_it\nexcept ImportError as error:\n    print(repr(error), error.name)\n",
+    "try: json\nexcept NameError as error: print(error)\nimport urllib\nprint(hasattr(urllib, 'request'))\n",
+    "sys.path.insert(0, 'first')\nimport json, colorsys\nprint(json.VALUE, colorsys.VALUE)\n",
+    "import warnings\nprint(warnings.filters)\nwarnings.warn('careful')\n",
+    "x = '\\('\nimport warnings\nprint(x, 1 is 1)\n",
+    // What a script leaves for the interpreter's end to do.
+    "file = open('left', 'w')\nfile.write('unwritten')\nimport atexit\natexit.register(lambda: print(len(open('left').read())))\n",
+    "def steps():\n    try: yield 1\n    finally: print('closed')\nkept = steps()\nprint(next(kept))\n",
+    "class Last:\n    def __init__(self): self.file = open('left', 'w')\nlast = Last()\nlast.file.write('x')\nprint(last.file.name)\n",
+    "import threading, time\nthreading.Thread(target=lambda: (time.sleep(0.05), print('late'))).start()\n",
+    "import tempfile, os\nkept = tempfile.TemporaryDirectory(dir='.')\nprint(os.path.isdir(kept.name))\n",
+    "sys.stdout = open('left', 'w')\nprint('elsewhere')\n",
+    "sys.stdout.close()\n",
+    "import ctypes\nctypes.CDLL(None).puts(b'from C')\n",
+    "import subprocess\nkept = subprocess.Popen(['sleep', '0'])\n",
+    "c = sqlite3.connect('base.db')\nc.execute('create table if not exists t(a)')\nc.commit()\n\
+     c.execute('insert into t values(1)')\nprint(c.execute('select count(*) from t').fetchall(), c.in_transaction)\n",
+    "import zipfile\nkept = zipfile.ZipFile('left', 'w')\nkept.writestr('name', 'text', compresslevel=1)\n",
+    "import subprocess\nkept = subprocess.Popen(['cat'], stdin=subprocess.PIPE, text=True)\nkept.stdin.write('to cat\\n')\n",
+    "sys.exit(256 + 3)\n",
+    "sys.exit([1])\n",
 ];
 
 #[test]
@@ -158,6 +192,10 @@ fn warm_copies_behave_like_a_new_interpreter() {
     let setting = Setting::new("same");
     let work = setting.0.join("work");
     fs::write(work.join("helper.py"), "VALUE = 'from beside the script'\n").unwrap();
+    fs::create_dir(work.join("first")).unwrap();
+    for module in ["json", "colorsys"] {
+        fs::write(work.join(format!("first/{module}.py")), "VALUE = 'from another directory'\n").unwrap();
+    }
     let mut failures = String::new();
     for program in PROGRAMS {
         let code = format!("import sqlite3, sys\n{program}");
@@ -171,10 +209,13 @@ fn warm_copies_behave_like_a_new_interpreter() {
             (&[path.to_str().unwrap()], "input"),
         ];
         for (args, input) in forms {
-            let expected = finish(setting.reference().args(args), input);
-            let actual = setting.warm(args, input);
-            if actual != expected {
-                writeln!(failures, "{args:?} {code}\n     warm {actual:?}\n expected {expected:?}").unwrap();
+            let expected = plain(finish(setting.reference().args(args), input));
+            let left = fs::read(work.join("left")).ok();
+            let actual = plain(setting.warm(args, input));
+            let same_file = left == fs::read(work.join("left")).ok();
+            if actual != expected || !same_file {
+                writeln!(failures, "{args:?} {code}\n     warm {actual:?} {same_file}\n expected {expected:?}")
+                    .unwrap();
             }
         }
     }
@@ -290,6 +331,66 @@ fn copies_do_not_share_random_state() {
     let ((_, first, _), (_, second, _)) = (setting.warm(&args, ""), setting.warm(&args, ""));
     assert_eq!(first.lines().count(), 4);
     assert!(first.lines().zip(second.lines()).all(|(one, other)| one != other), "{first}{second}");
+}
+
+/// Taking an interpreter apart takes longer than most scripts. No output shows whether a copy did.
+#[test]
+fn ordinary_scripts_leave_at_once() {
+    if confined() {
+        return;
+    }
+    let setting = Setting::new("leave");
+    let version = setting.reference().args(["-c", "import sys; print(sys.version_info >= (3, 14))"]).output().unwrap();
+    if version.stdout != b"True\n" {
+        eprintln!("skipped: older versions keep no exit code where a copy could find it");
+        return;
+    }
+    let programs = [
+        ("import sqlite3\nkept = sqlite3.connect(':memory:')\nprint(kept.execute('select 1').fetchone())", true),
+        ("import urllib.request\nurllib.request.urlopen('http://127.0.0.1:0/')", true),
+        ("import sqlite3, subprocess, json, pathlib\nprint(subprocess.run(['true']))\n1 / 0", true),
+        ("import sqlite3, asyncio, concurrent.futures\nasyncio.run(asyncio.sleep(0))\nraise SystemExit(3)", true),
+        ("import sqlite3, subprocess\nkept = subprocess.Popen(['sleep', '0'])", true),
+        ("import sqlite3, zipfile\nkept = zipfile.ZipFile('left.zip', 'w')", false),
+        ("import sqlite3\nkept = open('left', 'w')\nkept.write('x')", false),
+    ];
+    for (program, at_once) in programs {
+        setting.warm(&["-c", program], "");
+        let (_, _, stderr) = finish(setting.launcher().args(["-c", program]), "");
+        assert_eq!(!stderr.contains("taking the interpreter apart"), at_once, "{program}: {stderr}");
+    }
+}
+
+/// Libraries that few machines have all of, but whose scripts gain the most.
+#[test]
+fn packages_behave_like_newly_imported_ones() {
+    if confined() {
+        return;
+    }
+    let setting = Setting::new("packages");
+    let programs = [
+        "import numpy\nprint(numpy.arange(9).sum(), numpy.random.default_rng(3).random(2), numpy.random.rand() < 1)",
+        "import numpy as np\nnp.random.seed(5)\nprint(np.random.rand(3), (np.ones((90, 90)) @ np.ones((90, 90))).sum())",
+        "import numpy\nnumpy.array([1]) / 0\nprint(numpy.__spec__.origin, numpy.linalg.det([[1, 2], [3, 4]]))",
+        "from PIL import Image\nprint(Image.OPEN, Image.ID, Image.new('L', (3, 3), 7).resize((2, 2)).tobytes())",
+        "from PIL import Image\nimport io\ndata = io.BytesIO()\nImage.new('RGB', (30, 20)).save(data, 'PNG')\n\
+         print(len(data.getvalue()), Image.open(data), Image.ID)\nImage.init()\nprint(Image.ID, sorted(Image.EXTENSION))",
+        "from PIL import MpoImagePlugin, Image\nprint(Image.ID, Image.SAVE)\nImage.open('missing.png')",
+    ];
+    let mut failures = String::new();
+    for program in programs {
+        let args = ["-c", program];
+        let expected = finish(setting.reference().args(args), "");
+        if expected.2.contains("ModuleNotFoundError") {
+            eprintln!("skipped: {}", expected.2);
+            continue;
+        }
+        let (actual, expected) = (plain(setting.warm(&args, "")), plain(expected));
+        if actual != expected {
+            writeln!(failures, "{program}\n     warm {actual:?}\n expected {expected:?}").unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
 }
 
 #[test]

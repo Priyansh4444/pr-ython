@@ -188,38 +188,47 @@ python3 report.py input.json
 
 A script that uses NumPy, matplotlib, Pillow, `sqlite3` or `urllib.request` runs in CPython, and
 often spends more time importing than working. On Linux, pr-ython can keep a CPython that has
-already made those imports and run each script in a fork of it:
+these libraries loaded and run each script in a copy of it:
 
 ```sh
 pr-ython --warm on       # also: off, status
 ```
 
-| `python3 -c ...` (median of 31) | CPython 3.15 | warm |
-|---|---|---|
-| `import matplotlib.pyplot` with the Agg backend | 304 ms | 34 ms |
-| draw a four-line chart and save a PNG | 378 ms | 138 ms |
-| `import numpy`, sum an array | 87 ms | 14 ms |
-| `import urllib.request`, build a request | 40 ms | 11 ms |
-| `from PIL import Image`, save a PNG | 39 ms | 23 ms |
-| `import sqlite3`, run a query | 13 ms | 8 ms |
+| `python3 -c ...` (median of 31, laptop on battery) | CPython 3.15 | warm | |
+|---|---|---|---|
+| `import numpy`, sum an array | 92 ms | 5.0 ms | 18x |
+| `import numpy`, multiply two 200 by 200 matrices | 111 ms | 13 ms | 8.4x |
+| `import urllib.request`, build a request | 66 ms | 8.1 ms | 8.2x |
+| `import urllib.request`, connection refused | 77 ms | 12 ms | 6.3x |
+| `from PIL import Image`, resize an image | 47 ms | 9.1 ms | 5.2x |
+| `from PIL import Image`, save a PNG and open it | 71 ms | 14 ms | 5.2x |
+| `import sqlite3`, run a query | 34 ms | 8.4 ms | 4.1x |
+| `import sqlite3`, then fail with a traceback | 60 ms | 8.4 ms | 7.1x |
+| draw a chart with matplotlib and save a PNG | 425 ms | 113 ms | 3.7x |
 
-It is off unless you turn it on, because it leaves processes running: up to six, of 15 to 75 MB
-each, that exit after five minutes without use. The first script with a given set of leading
-imports runs as usual and starts one; scripts after it are fast.
+What remains is the script's own work and 3 to 5 ms around it, so a script that CPython
+finishes in 15 ms cannot get ten times faster.
 
-The fork is made before CPython reaches the program, and goes through the rest of CPython's own
-startup with the script's arguments, environment, directory and streams. Of 1,787 recorded agent
-scripts that pr-ython hands to CPython, 1,753 were compared in a warm copy, and their output,
-errors and exit codes were all the same as from a new process; the rest change from run to run,
-take too long, or were left to a new CPython. pr-ython starts CPython as usual whenever it cannot promise that: at a terminal, in
-a virtual environment or a sandbox, under other resource limits, with other environment
-variables, after an imported file has changed, when a file beside the script shadows an import,
-and for scripts that mention `gc`, `weakref` or `__del__`.
+It is off unless you turn it on, because it leaves processes running: a waiting interpreter and
+the copy it has ready take about 75 MB together. There is one pair for each set of environment
+variables, and another for scripts that use matplotlib or ReportLab, up to three pairs in all.
+They exit after five minutes without use. The first script runs as usual and starts them.
+
+The copy is made before CPython reaches the program, and goes through the rest of CPython's own
+startup with the script's arguments, environment, directory and streams. The libraries are out of
+sight until the script imports them. Of 1,319 recorded agent scripts that pr-ython hands to
+CPython, 1,286 ran in a warm copy. Two vary between runs of CPython itself and one prints how long
+a request took; the other 1,283 gave the same output, errors and exit codes as in a new process.
+Their median time, six at once, fell from 82 to 11 ms. pr-ython starts CPython as usual whenever it cannot promise that: at a terminal, in a
+virtual environment or a sandbox, under other resource limits, after an imported file has
+changed, when a file beside the script shadows an import, and for scripts that mention `gc`,
+`weakref`, `__del__` or `sys.modules`.
 
 What a script can still notice: its parent process is the waiting interpreter, it is in a process
 group and session of its own, `time` does not count its CPU use, and scripts that share an
-interpreter share its hash seed, so sets of strings have the same order in each. Some builds of
-CPython also keep one more file open.
+interpreter share its hash seed and memory addresses, so sets of strings have the same order in
+each. On CPython 3.14 and later, a copy that has nothing left to write or close ends without
+taking the interpreter apart. Some builds of CPython also keep one more file open.
 
 ## Native Python
 

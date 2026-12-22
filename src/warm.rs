@@ -1,178 +1,56 @@
 //! Copies of a `CPython` that has already made a script's imports.
 //!
 //! Starting `CPython` and importing matplotlib takes most of the time of a script that draws one
-//! chart. With `pr-ython --warm on`, the first hand-off whose script begins with such imports
-//! also starts a `CPython` that makes them and waits (warm.py). Later scripts that begin with the
-//! same imports, under the same environment, each run in a fork of it, which then goes through
-//! `CPython`'s own startup with the script's arguments, streams and directory.
+//! chart. With `pr-ython --warm on`, the first hand-off also starts a `CPython` that imports what
+//! scripts use most and waits (warm.py). Later scripts, under the same environment, each run in a
+//! fork of it, which goes through `CPython`'s own startup with the script's arguments, streams
+//! and directory. Their imports then find the modules ready.
 //!
 //! The launcher stays to pass on signals and the exit status. Whenever anything is unusual the
 //! hand-off starts `CPython` as it always does: that is never wrong, only slower.
 
-/// Modules of the standard library that import the same way whenever they are imported.
-const STDLIB: &[&str] = &[
-    "__future__",
-    "argparse",
-    "ast",
-    "base64",
-    "bisect",
-    "calendar",
-    "collections",
-    "collections.abc",
-    "contextlib",
-    "copy",
-    "csv",
-    "dataclasses",
-    "datetime",
-    "decimal",
-    "difflib",
-    "enum",
-    "errno",
-    "fnmatch",
-    "fractions",
-    "functools",
-    "glob",
-    "gzip",
-    "hashlib",
-    "heapq",
-    "hmac",
-    "html",
-    "html.parser",
-    "http.client",
-    "importlib",
-    "importlib.machinery",
-    "importlib.util",
-    "inspect",
-    "io",
-    "ipaddress",
-    "itertools",
-    "json",
-    "logging",
-    "math",
-    "operator",
-    "os",
-    "os.path",
-    "pathlib",
-    "pickle",
-    "platform",
-    "pprint",
-    "random",
-    "re",
-    "shlex",
-    "shutil",
-    "signal",
-    "socket",
-    "sqlite3",
-    "stat",
-    "statistics",
-    "string",
-    "struct",
-    "subprocess",
-    "sys",
-    "tarfile",
-    "tempfile",
-    "textwrap",
-    "time",
-    "tomllib",
-    "traceback",
-    "types",
-    "typing",
-    "unicodedata",
-    "urllib",
-    "urllib.error",
-    "urllib.parse",
-    "urllib.request",
-    "uuid",
-    "warnings",
-    "xml.etree.ElementTree",
-    "zipfile",
-    "zlib",
-];
+/// Packages that a waiting interpreter imports too when a script mentions them. It always has
+/// Pillow and `NumPy`, which take a tenth of the time and memory.
+const LARGE: [&str; 2] = ["matplotlib", "reportlab"];
 
-/// Packages checked to import the same way in a warm copy, with all their submodules.
-const PACKAGES: &[&str] = &["PIL", "matplotlib", "mpl_toolkits", "numpy", "reportlab"];
-
-/// The import statements `source` begins with that name only modules known to be safe to
-/// import early. `None` if starting `CPython` is just as good, because pr-ython provides all of
-/// them itself, or necessary, because the script could tell a warm copy from a new interpreter.
-pub fn imports(source: &str) -> Option<String> {
-    // The garbage collector leaves what a warm copy began with alone, which these can notice.
-    let noticed = |name: &str| source.match_indices(name).any(|(at, _)| is_word(source, at, name.len()));
-    if ["gc", "weakref", "__del__"].into_iter().any(noticed) {
+/// The packages a waiting interpreter needs for `source`. `None` if the script could tell a copy
+/// of it from a new interpreter.
+pub fn packages(source: &str) -> Option<String> {
+    let mentions = |name: &str| source.match_indices(name).any(|(at, _)| is_word(source, at, name.len()));
+    // The garbage collector leaves what a copy began with alone, and modules are not where the
+    // import system would keep them.
+    let noticed = [
+        "gc",
+        "weakref",
+        "__del__",
+        "__subclasses__",
+        "_ctypes",
+        "reload",
+        "meta_path",
+        "path_hooks",
+        "path_importer_cache",
+    ];
+    // These packages read the environment when they are imported, and a script can change it first.
+    let settings = ["environ", "putenv"].into_iter().any(mentions);
+    if noticed.into_iter().any(mentions)
+        || source.contains("sys.modules")
+        || settings && ["numpy", "PIL"].into_iter().chain(LARGE).any(mentions)
+    {
         return None;
     }
-    let source = without_docstring(source.strip_prefix('\u{feff}').unwrap_or(source))?;
-    let mut found = String::new();
-    let mut worthwhile = false;
-    'lines: for line in source.lines() {
-        let code = line.split_once('#').map_or(line, |(code, _)| code);
-        if code.starts_with([' ', '\t', '\x0c']) && !code.trim().is_empty() {
-            break;
-        }
-        for statement in code.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
-            let Some(modules) = known_modules(statement) else { break 'lines };
-            worthwhile |= modules.iter().any(|module| !crate::py::is_native_module(module));
-            found.push_str(statement);
-            found.push('\n');
-        }
-    }
-    worthwhile.then_some(found)
-}
-
-/// `source` after the string it may begin with; `None` if that takes a parser to find.
-fn without_docstring(source: &str) -> Option<&str> {
-    let mut code = source.trim_start_matches(['\n', '\r']);
-    while code.starts_with('#') {
-        code = code.split_once('\n')?.1.trim_start_matches(['\n', '\r']);
-    }
-    let Some(quotes) = ["\"\"\"", "'''"].into_iter().find(|quotes| code.starts_with(quotes)) else {
-        return Some(source);
-    };
-    let (text, rest) = code.strip_prefix(quotes)?.split_once(quotes)?;
-    let ends = rest.is_empty() || rest.starts_with(['\n', '\r']);
-    (ends && !text.contains('\\')).then_some(rest)
+    Some(
+        ["PIL", "numpy"]
+            .into_iter()
+            .chain(LARGE.into_iter().filter(|name| mentions(name)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn is_word(source: &str, at: usize, length: usize) -> bool {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     !source.get(..at).is_some_and(|before| before.ends_with(part))
         && !source.get(at.saturating_add(length)..).is_some_and(|after| after.starts_with(part))
-}
-
-/// The modules `statement` imports, if it imports only known ones. Choosing the matplotlib
-/// backend that needs no display counts as an import of nothing.
-fn known_modules(statement: &str) -> Option<Vec<&str>> {
-    if matches!(statement, "matplotlib.use(\"Agg\")" | "matplotlib.use('Agg')") {
-        return Some(Vec::new());
-    }
-    let known = |module: &str| {
-        let mut parts = module.split('.');
-        STDLIB.contains(&module)
-            || parts.next().is_some_and(|package| PACKAGES.contains(&package)) && parts.all(is_name)
-    };
-    let (keyword, rest) = statement.split_once(' ')?;
-    if keyword == "import" {
-        return rest.split(',').map(|item| without_alias(item).filter(|module| known(module))).collect();
-    }
-    let (module, names) = rest.split_once(" import ").filter(|_| keyword == "from")?;
-    let module = Some(module.trim()).filter(|module| known(module))?;
-    names.split(',').all(|item| without_alias(item).is_some_and(is_name)).then(|| vec![module])
-}
-
-/// The `name` of `name` or `name as alias`.
-fn without_alias(item: &str) -> Option<&str> {
-    let mut words = item.split_whitespace();
-    let name = words.next()?;
-    match (words.next(), words.next(), words.next()) {
-        (None, ..) => Some(name),
-        (Some("as"), Some(alias), None) if is_name(alias) => Some(name),
-        _ => None,
-    }
-}
-
-fn is_name(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -213,8 +91,8 @@ mod platform {
     const SERVER: &str = include_str!("warm.py");
     /// The program of a waiting `CPython`, which its startup configuration is searched for.
     const PROGRAM: &str = "'pr-ython warm copy'";
-    /// Waiting interpreters to keep. Each holds its imports in memory: 10 MB to 80 MB.
-    const KEPT: usize = 6;
+    /// Waiting interpreters to keep. Each holds its imports in memory.
+    const KEPT: usize = 3;
     /// How long starting one may take, and how long one that failed is left alone.
     const STARTING: Duration = Duration::from_secs(60);
     const FAILED: Duration = Duration::from_secs(3600);
@@ -244,9 +122,9 @@ mod platform {
         Some(parent.join("pr-ython"))
     }
 
-    /// Runs a script, given by `CPython`'s arguments and its leading `imports`, in a copy of a
+    /// Runs a script, given by `CPython`'s arguments and the `packages` it may import, in a copy of a
     /// waiting `interpreter`, if one is ready. If none is, starts one for the next script like it.
-    pub fn run(interpreter: &Path, args: &[OsString], imports: &str) -> Option<u8> {
+    pub fn run(interpreter: &Path, args: &[OsString], packages: &str) -> Option<u8> {
         if let Some(reason) = unusual_streams() {
             explain(&format!("no warm copy: {reason}"));
             return None;
@@ -255,7 +133,7 @@ mod platform {
             explain("no warm copy: XDG_RUNTIME_DIR is not a private directory");
             return None;
         };
-        let base = directory.join(key(interpreter, imports)?);
+        let base = directory.join(key(interpreter, packages)?);
         match UnixStream::connect(base.with_extension("sock")) {
             Ok(stream) => match hand_over(stream, args) {
                 Ok(code) => Some(code),
@@ -268,8 +146,8 @@ mod platform {
                 if error.kind() == io::ErrorKind::ConnectionRefused {
                     let _ = fs::remove_file(base.with_extension("sock"));
                 }
-                match prepare(&directory, &base, interpreter, imports) {
-                    Ok(()) => explain("warming a copy for the next script with these imports"),
+                match prepare(&directory, &base, interpreter, packages) {
+                    Ok(()) => explain("warming a copy for the next script"),
                     Err(error) => explain(&format!("no warm copy: {error}")),
                 }
                 None
@@ -277,9 +155,10 @@ mod platform {
         }
     }
 
+    /// Writes the line at once, since the script may be writing to the same stream.
     fn explain(note: &str) {
         if env::var_os("PR_YTHON_EXPLAIN").is_some() {
-            eprintln!("  note: {note}");
+            let _ = io::stderr().write_all(format!("  note: {note}\n").as_bytes());
         }
     }
 
@@ -305,8 +184,8 @@ mod platform {
         })
     }
 
-    /// Names the interpreter, imports and environment that a warm copy is made of.
-    fn key(interpreter: &Path, imports: &str) -> Option<String> {
+    /// Names the interpreter, packages and environment that a warm copy is made of.
+    fn key(interpreter: &Path, packages: &str) -> Option<String> {
         let mut hash = Sha1::new();
         let mut add = |part: &[u8]| {
             hash.update(part.len().to_le_bytes());
@@ -317,7 +196,7 @@ mod platform {
         add(interpreter.as_os_str().as_bytes());
         add(&info.ino().to_le_bytes());
         add(&info.mtime_nsec().wrapping_add(info.mtime()).to_le_bytes());
-        add(imports.as_bytes());
+        add(packages.as_bytes());
         let mut environment: Vec<_> = env::vars_os()
             .filter(|(name, _)| !matches!(name.as_bytes(), b"_" | b"SHLVL" | b"PWD" | b"OLDPWD"))
             .collect();
@@ -333,19 +212,19 @@ mod platform {
         fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
     }
 
-    /// Starts an interpreter that makes the imports and waits at `base`.
-    fn prepare(directory: &Path, base: &Path, interpreter: &Path, imports: &str) -> io::Result<()> {
+    /// Starts an interpreter that imports `packages` and waits at `base`.
+    fn prepare(directory: &Path, base: &Path, interpreter: &Path, packages: &str) -> io::Result<()> {
         if age(&base.with_extension("bad")).is_some_and(|age| age < FAILED) {
-            return Err(io::Error::other("these imports could not be prepared"));
+            return Err(io::Error::other("one could not be prepared"));
         }
         let boot = directory.join("boot");
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&boot)?;
-        let lock = base.with_extension("imports");
+        let lock = base.with_extension("packages");
         if age(&lock).is_some_and(|age| age > STARTING) {
             fs::remove_file(&lock)?;
         }
         // Creating it keeps two launchers from starting the same interpreter.
-        fs::OpenOptions::new().write(true).create_new(true).open(&lock)?.write_all(imports.as_bytes())?;
+        fs::OpenOptions::new().write(true).create_new(true).open(&lock)?.write_all(packages.as_bytes())?;
         make_room(directory)?;
         let server = boot.join("sitecustomize.py");
         if fs::read(&server).ok().as_deref() != Some(SERVER.as_bytes()) {
@@ -575,40 +454,21 @@ pub use platform::{command, enabled, run};
 
 #[cfg(test)]
 mod tests {
-    use super::imports;
+    use super::packages;
 
     #[test]
-    fn only_known_leading_imports_are_prepared() {
-        let prepared = |source: &str| imports(source).unwrap_or_default();
-        assert_eq!(prepared("import numpy as np\nx = 1\nimport json\n"), "import numpy as np\n");
-        assert_eq!(
-            prepared(
-                "#!/usr/bin/env python3\n\"\"\"What it does.\n\nimport os\n\"\"\"\n\nimport sys, PIL.Image  # both\n"
-            ),
-            "import sys, PIL.Image\n"
-        );
-        assert_eq!(
-            prepared("import matplotlib; matplotlib.use('Agg')\nfrom matplotlib import pyplot as plt, cm\nplt.plot()"),
-            "import matplotlib\nmatplotlib.use('Agg')\nfrom matplotlib import pyplot as plt, cm\n"
-        );
-        // Whatever follows an unknown module may depend on it.
-        assert_eq!(prepared("import sqlite3\nimport settings\nimport numpy\n"), "import sqlite3\n");
-        assert_eq!(prepared("import sqlite3\nif x:\n    import numpy\n"), "import sqlite3\n");
+    fn scripts_that_could_notice_a_copy_get_a_new_interpreter() {
+        assert_eq!(packages("import sqlite3\n").as_deref(), Some("PIL numpy"));
+        assert_eq!(packages("def f():\n    import matplotlib.pyplot\n").as_deref(), Some("PIL numpy matplotlib"));
+        assert_eq!(packages("import os\nprint(os.environ)\n").as_deref(), Some("PIL numpy"));
         for left_alone in [
-            "import numpy, gc\n",
-            "import numpy\nclass A:\n    def __del__(self): pass\n",
-            "\"\"\"one\"\"\" + x\nimport numpy\n",
-            "",
-            "import settings, numpy\n",
-            "from numpy import (\n    array)\n",
-            "from numpy import\n",
-            "from . import numpy\n",
-            "import numpy.x-y\n",
-            "import numpy as a.b\n",
-            "x = 1\nimport numpy\n",
-            "import json, sys\n",
+            "import gc\n",
+            "class A:\n    def __del__(self): pass\n",
+            "import sys\nsys.modules['json'] = None\n",
+            "import os\nos.environ['OMP_NUM_THREADS'] = '1'\nimport numpy\n",
         ] {
-            assert_eq!(imports(left_alone), None, "{left_alone}");
+            assert_eq!(packages(left_alone), None, "{left_alone}");
         }
+        assert!(packages("target = gcd(1, 2)\n").is_some());
     }
 }

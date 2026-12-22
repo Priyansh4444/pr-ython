@@ -109,11 +109,6 @@ pub enum Outcome {
     Fallback(String),
 }
 
-/// Whether scripts can import the module `name` without `CPython`.
-pub fn is_native_module(name: &str) -> bool {
-    modules::module_static(name).is_some()
-}
-
 /// A leading import of an external package can go straight to `CPython`.
 /// Continue across only complete, unaliased import lines so the scan cannot
 /// enter a multiline expression or string.
@@ -140,7 +135,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
         {
             return None;
         }
-        if module != "sqlite3" && modules::module_static(module).is_none() && !imports::is_library_file(module) {
+        if modules::module_static(module).is_none() && !imports::is_library_file(module) {
             return Some(module);
         }
         let tail = tail.trim_start_matches(space);
