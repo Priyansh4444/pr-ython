@@ -997,6 +997,38 @@ is `ae3c82a`):
 Across this series, `glob` + `json` + `os` + `re` (`06337bcf4796ac5b`) dropped
 from **171.6 ms → 26.2 ms** (**6.55× faster**, **7.80× faster than CPython**).
 
+## Lazy itertools, set algebra and integer sorts
+
+The iterators of `itertools` used to collect their sources and results before giving the first
+item. They now work out each item when it is asked for. `takewhile`, `pairwise` and `groupby` over
+`count()` end where they should, where they had taken memory until the process was aborted.
+`cycle`, `filterfalse`, `chain.from_iterable` and endless `repeat` no longer need CPython.
+
+Median of 7 launches on the slowest cores of an Intel Core Ultra 7 255H at idle priority:
+
+| Script | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| Leave a loop over `permutations(range(10))` early | 150 ms | 6,145 ms | 21 ms |
+| `sum(chain.from_iterable(...))` of three numbers | 69 ms | 76 ms | 3.6 ms |
+
+User-mode cycles per operation there, from `benchmarks/interpreter/operations.py`:
+
+| Operation | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| `sorted` of 1,000 integers | 162,408 | 123,922 | 45,913 |
+| `pow(3, p - 2, p)`, p = 2**89 - 1 | 47,778 | handed off | 17,505 |
+| `bytes.hex` of 256 bytes | 270 | 1,095 | 474 |
+| `&`, `\|`, `-` and `^` of sets of 20 | 4,984 | 11,312 | 9,132 |
+| List of 336 permutations | 25,759 | 74,408 | 46,775 |
+| List of 56 combinations | 5,323 | 14,673 | 9,280 |
+| List of a product of 64 | 5,009 | 11,487 | 7,234 |
+| `ys.extend([3, 4])` on a new list | 338 | 918 | 539 |
+| `groupby` of 8 items in 3 groups | 3,619 | 5,926 | 6,720 |
+
+`groupby` pays for being lazy: each item asks whether its group is still the current one.
+CPython still wins where many small tuples or sets are made: it reuses the result tuple of
+`combinations` while nothing else holds it.
+
 ## What the traces say
 
 | Snapshot | Tool records | Detected Python invocations | stdin | File scripts | Inline | Modules | Other |

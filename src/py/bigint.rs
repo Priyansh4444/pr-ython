@@ -5,7 +5,7 @@ use super::value::{ExcKind, Value};
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_rational::BigRational;
-use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 use std::cmp::Ordering;
 use std::ops::{Add, Mul, Neg, Shl, Shr, Sub};
 use std::rc::Rc;
@@ -69,6 +69,24 @@ pub fn integer(v: &Value) -> R<BigInt> {
         Value::Bool(b) => Ok(BigInt::from(*b)),
         _ => unsupported("expected an integer"),
     }
+}
+
+/// `pow(base, exponent, modulus)` of integers.
+pub fn modular_pow(base: &Value, exponent: &Value, modulus: &Value) -> R<Value> {
+    let (mut base, exponent, modulus) = (integer(base)?, integer(exponent)?, integer(modulus)?);
+    if modulus.is_zero() {
+        return Err(Interp::exc(ExcKind::ValueError, "pow() 3rd argument cannot be 0"));
+    }
+    if modulus.magnitude().is_one() {
+        return Ok(Value::Int(0));
+    }
+    if exponent.is_negative() {
+        let Some(inverse) = base.modinv(&modulus) else {
+            return Err(Interp::exc(ExcKind::ValueError, "base is not invertible for the given modulus"));
+        };
+        base = inverse;
+    }
+    narrow(base.modpow(&exponent.abs(), &modulus))
 }
 
 #[cold]

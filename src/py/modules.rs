@@ -7,10 +7,11 @@ pub use super::fs::{
 pub use super::re::match_group;
 
 use super::ast::{BinOp, CmpOp};
-use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
+use super::builtins::{Kw, arity, call_builtin, char_len, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
+use super::strings::encode_hex;
 use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
@@ -186,7 +187,7 @@ stdlib! { interp;
     "bisect" => [bisect, bisect_left, bisect_right, insort, insort_left, insort_right],
     "itertools" => [
         count, islice, chain, product, permutations, combinations, combinations_with_replacement, groupby, accumulate,
-        zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle,
+        zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle, filterfalse,
     ],
     "functools" => [reduce, partial, cache, lru_cache, wraps],
     "operator" => [
@@ -427,7 +428,8 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" | "zlib" | "io" => true,
+        "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
+        | "zlib" | "io" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
@@ -466,6 +468,7 @@ const KEEPS_ITEMS: &[&str] = &[
     "functools",
     "heapq",
     "itertools",
+    "itertools.chain",
     "json",
     "logging",
     "namedtuple",
@@ -547,7 +550,7 @@ fn module_function(
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
-        "itertools" => itertools_function(interp, func, args, kw),
+        "itertools" | "itertools.chain" => super::itertools::function(interp, func, &args, kw),
         "functools" => functools_function(interp, func, args, kw),
         "dataclasses" => dataclasses_function(interp, func, args, kw),
         "operator" => operator_function(interp, func, args, &kw),
@@ -1489,270 +1492,7 @@ fn statistics_mean(name: &str, data: &[Value]) -> R<Value> {
     exact_ratio_to_f64(&floats, n).map(Value::new_float)
 }
 
-// ------------------------------------------------------------------ itertools
-
-const MAX_EAGER: usize = 5_000_000;
-
-fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let items = match name {
-        "count" => {
-            let start = positional_or_keyword(&args, 0, &mut kw, "start").unwrap_or(Value::Int(0));
-            let step = positional_or_keyword(&args, 1, &mut kw, "step").unwrap_or(Value::Int(1));
-            no_kw(&kw, name)?;
-            let (Value::Int(start), Value::Int(step)) = (start, step) else { return unsupported("non-integer count") };
-            return Ok(Interp::make_iter(Iter::Count(start, step)));
-        }
-        "islice" => return islice(interp, &args, &kw),
-        "chain" => {
-            no_kw(&kw, name)?;
-            return Ok(Interp::make_iter(Iter::Chain(args, 0)));
-        }
-        "repeat" => {
-            let times = positional_or_keyword(&args, 1, &mut kw, "times");
-            no_kw(&kw, name)?;
-            let Some(times) = times else { return unsupported("infinite repeat") };
-            let n = usize::try_from(expect_int(&times, "times")?.max(0)).map_err(|_| overflow())?;
-            if n > MAX_EAGER {
-                return unsupported("huge repeat");
-            }
-            vec![arg(&args, 0)?.clone(); n]
-        }
-        "product" => product(interp, &args, kw)?,
-        "permutations" | "combinations" | "combinations_with_replacement" => combinations(interp, name, &args, kw)?,
-        "groupby" | "accumulate" => keyed_iterable(interp, name, &args, kw)?,
-        "zip_longest" => {
-            let fill = take_kw(&mut kw, "fillvalue").unwrap_or(Value::None);
-            no_kw(&kw, name)?;
-            let lists = args.iter().map(|arg| interp.collect_values(arg)).collect::<R<Vec<_>>>()?;
-            let longest = lists.iter().map(Vec::len).max().unwrap_or_default();
-            (0..longest)
-                .map(|i| Value::tuple(lists.iter().map(|list| list.get(i).unwrap_or(&fill).clone()).collect()))
-                .collect()
-        }
-        "pairwise" => {
-            no_kw(&kw, name)?;
-            let [items] = exact_args(&args, name)?;
-            interp.collect_values(items)?.windows(2).map(|w| Value::tuple(w.to_vec())).collect()
-        }
-        "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
-        _ => return unsupported(format!("itertools.{name}")),
-    };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).map_or("", |name| name))))
-}
-
-fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
-    no_kw(kw, "islice")?;
-    arity(args, 2, 4, "islice")?;
-    let index = |index, default| {
-        let Some(value) = args.get(index).filter(|v| non_none(v)) else { return Ok(default) };
-        let i = expect_int(value, "islice index")?;
-        if i < 0 {
-            return Err(Interp::exc_inexact(
-                ExcKind::ValueError,
-                "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
-            ));
-        }
-        Ok(i)
-    };
-    let (start, stop, stride) =
-        if args.len() == 2 { (0, index(1, -1)?, 1) } else { (index(1, 0)?, index(2, -1)?, index(3, 1)?) };
-    if stride == 0 {
-        return Err(Interp::exc_inexact(ExcKind::ValueError, "Step for islice() must be a positive integer or None."));
-    }
-    let iter = interp.iter_value(arg(args, 0)?)?;
-    Ok(Interp::make_iter(Iter::Islice(iter, 0, start, stop, stride)))
-}
-
-fn product(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let repeat = take_kw(&mut kw, "repeat").map(|v| expect_int(&v, "repeat")).transpose()?.unwrap_or(1);
-    no_kw(&kw, "product")?;
-    let pools = args.iter().map(|arg| interp.collect_values(arg)).collect::<R<Vec<_>>>()?;
-    let mut result = vec![Vec::new()];
-    if !pools.is_empty() {
-        for _ in 0..repeat {
-            for pool in &pools {
-                let size = result.len().saturating_mul(pool.len());
-                if size > MAX_EAGER {
-                    return unsupported("huge product");
-                }
-                if size == 0 {
-                    return Ok(Vec::new());
-                }
-                let mut next = Vec::with_capacity(size);
-                for prefix in &result {
-                    for item in pool {
-                        let mut tuple = prefix.clone();
-                        tuple.push(item.clone());
-                        next.push(tuple);
-                    }
-                }
-                result = next;
-            }
-        }
-    }
-    Ok(result.into_iter().map(Value::tuple).collect())
-}
-
-// Walk the same lexicographic search tree as the recursive algorithm, with an explicit stack.
-fn combinations(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let width = positional_or_keyword(args, 1, &mut kw, "r").filter(non_none);
-    no_kw(&kw, name)?;
-    let (permutations, replacement) = (name == "permutations", name == "combinations_with_replacement");
-    let length = |value: &Value| {
-        let r = expect_int(value, "r")?;
-        usize::try_from(r).map_err(|_| Interp::exc_inexact(ExcKind::ValueError, "r must be non-negative"))
-    };
-    // Only for permutations do the items come before `r`.
-    let (pool, r) = if permutations {
-        let pool = interp.collect_values(arg(args, 0)?)?;
-        let r = match &width {
-            None => pool.len(),
-            Some(value @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_))) => length(value)?,
-            Some(_) => return Err(Interp::exc_inexact(ExcKind::TypeError, "Expected int as r")),
-        };
-        (pool, r)
-    } else {
-        let r = length(width.as_ref().unwrap_or(&Value::None))?;
-        (interp.collect_values(arg(args, 0)?)?, r)
-    };
-    let n = pool.len();
-    if !replacement && r > n || n == 0 && r > 0 {
-        return Ok(Vec::new());
-    }
-    if r > MAX_EAGER {
-        return unsupported("huge combinatorics");
-    }
-    let mut used = if permutations { vec![false; n] } else { Vec::new() };
-    let (mut out, mut indices, mut start) = (Vec::new(), Vec::<usize>::new(), 0);
-    loop {
-        if indices.len() == r {
-            if out.len() == MAX_EAGER {
-                return unsupported("huge combinatorics");
-            }
-            let tuple = indices.iter().map(|&index| arg(&pool, index).cloned()).collect::<R<Vec<_>>>()?;
-            out.push(Value::tuple(tuple));
-        } else {
-            let end = if permutations || replacement {
-                n
-            } else {
-                n.saturating_sub(r.saturating_sub(indices.len()).saturating_sub(1))
-            };
-            if let Some(i) = (start..end).find(|&i| used.get(i) != Some(&true)) {
-                indices.push(i);
-                start = used.get_mut(i).map_or_else(
-                    || if replacement { i } else { i.saturating_add(1) },
-                    |taken| {
-                        *taken = true;
-                        0
-                    },
-                );
-                continue;
-            }
-        }
-        let Some(i) = indices.pop() else { return Ok(out) };
-        if let Some(taken) = used.get_mut(i) {
-            *taken = false;
-        }
-        start = i.saturating_add(1);
-    }
-}
-
-fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let groupby = name == "groupby";
-    let function = positional_or_keyword(args, 1, &mut kw, if groupby { "key" } else { "func" }).filter(non_none);
-    let initial = if groupby { None } else { take_kw(&mut kw, "initial").filter(non_none) };
-    no_kw(&kw, name)?;
-    let items = interp.collect_values(arg(args, 0)?)?;
-    if groupby {
-        let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
-        for item in items {
-            let key = match &function {
-                Some(f) => interp.call(f.clone(), vec![item.clone()], Vec::new())?,
-                None => item.clone(),
-            };
-            if let Some((last, values)) = groups.last_mut()
-                && interp.compare(CmpOp::Eq, last, &key)?
-            {
-                values.push(item);
-            } else {
-                groups.push((key, vec![item]));
-            }
-        }
-        return Ok(groups
-            .into_iter()
-            .map(|(key, group)| {
-                Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))])
-            })
-            .collect());
-    }
-    let mut out: Vec<Value> = initial.into_iter().collect();
-    for item in items {
-        let next = match (out.last(), &function) {
-            (None, _) => item,
-            (Some(last), Some(f)) => interp.call(f.clone(), vec![last.clone(), item], Vec::new())?,
-            (Some(last), None) => interp.binop(BinOp::Add, last.clone(), item)?,
-        };
-        out.push(next);
-    }
-    Ok(out)
-}
-
-fn itertools_binary(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let strict = name == "batched" && take_kw(&mut kw, "strict").is_some_and(|v| v.truthy());
-    no_kw(&kw, name)?;
-    let [first, second] = exact_args(args, name)?;
-    match name {
-        "batched" => {
-            let n = expect_int(second, "n")?;
-            if n < 1 {
-                return Err(Interp::exc(ExcKind::ValueError, "n must be at least one"));
-            }
-            let n = u32::try_from(n).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(overflow)?;
-            let items = interp.collect_values(first)?;
-            if strict && !items.len().is_multiple_of(n) {
-                return unsupported("batched strict error");
-            }
-            Ok(items.chunks(n).map(|chunk| Value::tuple(chunk.to_vec())).collect())
-        }
-        "compress" => {
-            let mut out = Vec::new();
-            for (value, selector) in interp.collect_values(first)?.into_iter().zip(interp.collect_values(second)?) {
-                if interp.truthy(&selector)? {
-                    out.push(value);
-                }
-            }
-            Ok(out)
-        }
-        "starmap" => interp
-            .collect_values(second)?
-            .into_iter()
-            .map(|item| {
-                let args = interp.collect_values(&item)?;
-                interp.call(first.clone(), args, Vec::new())
-            })
-            .collect(),
-        _ => {
-            let take = name == "takewhile";
-            let mut out = Vec::new();
-            for item in interp.collect_values(second)? {
-                let matched = if take || out.is_empty() {
-                    let result = interp.call(first.clone(), vec![item.clone()], Vec::new())?;
-                    interp.truthy(&result)?
-                } else {
-                    false
-                };
-                if matched != take {
-                    if take {
-                        break;
-                    }
-                    continue;
-                }
-                out.push(item);
-            }
-            Ok(out)
-        }
-    }
-}
+// ------------------------------------------------------------------ functools
 
 fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
@@ -2206,10 +1946,6 @@ fn decode_base64_tail(data: &[u8], mut at: usize, urlsafe: bool, mut out: Vec<u8
         _ => return unsupported("invalid base64 padding"),
     }
     Ok(out)
-}
-
-fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
-    super::strings::encode_hex(bytes, uppercase)
 }
 
 fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

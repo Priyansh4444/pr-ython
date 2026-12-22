@@ -142,7 +142,8 @@ pub enum Iter {
     Filter(Value, Value),
     Reversed(Rc<RefCell<Vec<Value>>>, usize),
     Deque(super::deque::Cursor),
-    Chain(Vec<Value>, usize),
+    Tool(Box<super::itertools::Tool>),
+    Picks(Box<super::itertools::Picks>),
     Count(i64, i64),
     Islice(Value, i64, i64, i64, i64),
     Lines(Rc<Obj>),
@@ -232,6 +233,13 @@ impl Iter {
                 Some(Value::Int(value))
             }
             Self::Deque(cursor) => return Some(cursor.next()),
+            Self::Picks(picks) => {
+                let item = picks.next();
+                if item.is_none() {
+                    *self = Self::Done(picks.type_name());
+                }
+                item
+            }
             Self::Done(_) | Self::GenDone => None,
             Self::Running => return Some(Err(Interp::exc(ExcKind::ValueError, "generator already executing"))),
             _ => return None,
@@ -261,7 +269,8 @@ impl Iter {
             Self::Filter(..) => "filter",
             Self::Reversed(..) => "list_reverseiterator",
             Self::Deque(cursor) => cursor.type_name(),
-            Self::Chain(..) => "itertools.chain",
+            Self::Tool(tool) => tool.type_name(),
+            Self::Picks(picks) => picks.type_name(),
             Self::Count(..) => "itertools.count",
             Self::Islice(..) => "itertools.islice",
             Self::Lines(object) | Self::Csv(object) => object.type_name(),
@@ -288,6 +297,7 @@ impl Iter {
             | Self::ByteArray(..)
             | Self::Dict(..)
             | Self::Deque(_)
+            | Self::Picks(_)
             | Self::Reversed(..) => true,
             // The count cannot run out between here and the end of a zip.
             Self::Enumerate(inner, count) => *count < i64::MAX >> 1 && is_simple(inner),
@@ -2388,11 +2398,10 @@ impl Interp {
             Value::Obj(obj) if let Obj::Context(context) = &**obj => self.enter_context(context),
             Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
-                if super::classes::has_special(manager, "__enter__")
-                    && super::classes::has_special(manager, "__exit__") =>
+                if super::classes::has_special(manager, "__exit__")
+                    && let Some(entered) = super::classes::call_special(self, manager, "__enter__", [])? =>
             {
-                let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?;
-                Ok(entered.unwrap_or(Value::None))
+                Ok(entered)
             }
             Value::Instance(_) => Err(Self::exc_inexact(
                 ExcKind::TypeError,
@@ -2427,7 +2436,7 @@ impl Interp {
                 let kind = exc.class.as_ref().map_or(Value::ExcType(exc.kind), |class| Value::Class(class.clone()));
                 self.handle(&exc);
                 self.set_line(line);
-                let details = vec![kind, Value::Exc(exc.clone()), Value::None];
+                let details = [kind, Value::Exc(exc.clone()), Value::None];
                 let suppress = super::classes::call_special(self, manager, "__exit__", details);
                 self.handling.pop();
                 let suppress = suppress?.unwrap_or(Value::None);
@@ -2441,7 +2450,7 @@ impl Interp {
             Err(other) => Err(other),
             Ok(flow) => {
                 self.set_line(line);
-                super::classes::call_special(self, manager, "__exit__", vec![Value::None, Value::None, Value::None])?;
+                super::classes::call_special(self, manager, "__exit__", [Value::None, Value::None, Value::None])?;
                 Ok(flow)
             }
         }
@@ -3665,7 +3674,7 @@ impl Interp {
         }
         // A missing method raises before arguments that could raise or act otherwise.
         if !args.iter().all(|arg| matches!(arg, Arg::Pos(Expr::Const(_) | Expr::Name(_))))
-            && super::methods::lacks(&receiver, name)
+            && super::methods::lacks(&receiver, attr)
         {
             let message = format!("'{}' object has no attribute '{name}'", receiver.type_name());
             return Err(Self::exc_inexact(ExcKind::AttributeError, message));
@@ -4854,7 +4863,7 @@ impl Interp {
                 | Iter::EnumerateOverflow(_)
                 | Iter::Map(..)
                 | Iter::Filter(..)
-                | Iter::Chain(..)
+                | Iter::Tool(_)
                 | Iter::User(_) => state,
                 _ => Iter::Done(state.type_name()),
             }
@@ -4913,17 +4922,7 @@ impl Interp {
                 }
                 Ok(None)
             }
-            Iter::Chain(iters, index) => {
-                while let Some(source) = iters.get_mut(*index) {
-                    let it = self.iter_value(source)?;
-                    if let Some(value) = self.next(&it)? {
-                        *source = it;
-                        return Ok(Some(value));
-                    }
-                    *index = index.saturating_add(1);
-                }
-                Ok(None)
-            }
+            Iter::Tool(tool) => tool.next(self),
             Iter::Islice(inner, position, next, end, step) => {
                 while *end < 0 || *next < *end {
                     let Some(value) = self.next(inner)? else {

@@ -564,30 +564,28 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
 }
 
 fn modular_pow(base: &Value, exponent: &Value, modulus: &Value) -> R<Value> {
-    let base = i128::from(expect_int(base, "base")?);
-    let mut exponent = expect_int(exponent, "exp")?;
-    let modulus = i128::from(expect_int(modulus, "mod")?);
-    if modulus == 0 {
-        return Err(Interp::exc(ExcKind::ValueError, "pow() 3rd argument cannot be 0"));
-    }
-    if exponent < 0 {
-        return unsupported("modular inverse");
-    }
-    // Reduced i64 magnitudes have enough headroom for their products in i128.
-    let reduce = |n: i128| n.checked_rem_euclid(modulus).ok_or_else(integer_overflow);
-    let mut result = reduce(1)?;
-    let mut base = reduce(base)?;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = reduce(result.wrapping_mul(base))?;
+    if let (Value::Int(base), Value::Int(exponent @ 0..), Value::Int(modulus)) = (base, exponent, modulus)
+        && *modulus != 0
+    {
+        // Reduced i64 magnitudes have enough headroom for their products in i128.
+        let modulus = i128::from(*modulus);
+        let reduce = |n: i128| n.checked_rem_euclid(modulus).ok_or_else(integer_overflow);
+        let (mut result, mut base, mut exponent) = (reduce(1)?, reduce(i128::from(*base))?, *exponent);
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                result = reduce(result.wrapping_mul(base))?;
+            }
+            base = reduce(base.wrapping_mul(base))?;
+            exponent = exponent.wrapping_shr(1);
         }
-        base = reduce(base.wrapping_mul(base))?;
-        exponent = exponent.wrapping_shr(1);
+        return py_int(if modulus < 0 && result > 0 { result.wrapping_add(modulus) } else { result });
     }
-    if modulus < 0 && result > 0 {
-        result = result.wrapping_add(modulus);
+    for (value, what) in [(base, "base"), (exponent, "exp"), (modulus, "mod")] {
+        if !matches!(value, Value::BigInt(_)) {
+            expect_int(value, what)?;
+        }
     }
-    py_int(result)
+    super::bigint::modular_pow(base, exponent, modulus)
 }
 
 fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
@@ -1234,7 +1232,7 @@ pub fn sort_values(
 ) -> R<Vec<Value>> {
     let key = key.filter(|v| !matches!(v, Value::None));
     let mut items = items;
-    if key.is_none() && sort_scalars(&mut items, |value| value, reverse) {
+    if key.is_none() && (sort_integers(&mut items, reverse) || sort_scalars(&mut items, |value| value, reverse)) {
         return Ok(items);
     }
     let mut pairs = Vec::with_capacity(items.len());
@@ -1276,6 +1274,18 @@ pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: 
         sorted.reverse();
     }
     Ok(sorted)
+}
+
+/// Sorts a list of nothing but integers, of which equal ones cannot be told apart.
+fn sort_integers(items: &mut [Value], reverse: bool) -> bool {
+    let number = |item: &Value| if let Value::Int(number) = item { Some(*number) } else { None };
+    let Some(mut numbers) = items.iter().map(number).collect::<Option<Vec<_>>>() else { return false };
+    numbers.sort_unstable();
+    if reverse {
+        numbers.reverse();
+    }
+    items.iter_mut().zip(numbers).for_each(|(item, number)| *item = Value::Int(number));
+    true
 }
 
 fn sort_scalars<T>(items: &mut [T], key: impl Fn(&T) -> &Value, reverse: bool) -> bool {
@@ -1994,6 +2004,9 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         Value::Builtin(n) if name == "__name__" && !n.contains('.') && **n != "NotImplemented" => {
             return Ok(Value::str(n));
         }
+        Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
+            return Ok(Value::Builtin(&"itertools.chain.from_iterable"));
+        }
         Value::Dict(d) if name == "default_factory" => {
             if let DictKind::Default(factory) = &d.borrow().kind {
                 return Ok(factory.clone());
@@ -2389,6 +2402,9 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         }
         Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
+        }
+        Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
+            super::itertools::function(interp, name, &args, kw)
         }
         Value::Module(module) => {
             interp.finish_lazy_import(module)?;

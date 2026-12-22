@@ -1,4 +1,4 @@
-"""User-mode CPU cycles per operation: calls, attributes, short generators, slices and sets.
+"""User-mode CPU cycles per operation: calls, attributes, generators, slices, sets and itertools.
 
 python3 operations.py PYTHON PR_YTHON... --cpu 11 [--only "method call"]
 
@@ -122,6 +122,20 @@ b("list.pop+append", "ys = [1, 2, 3]\n", "ys.append(ys.pop())")
 b("len(list)", I, "len(ys)")
 b("isinstance", C, "isinstance(p, P)")
 b("enumerate loop 4", I, "for j, c in enumerate(ys): pass")
+b("set algebra", "x = set(range(20))\ny = set(range(10, 30))\n", "x & y; x | y; x - y; x ^ y")
+b("sort 1000 ints", "ys = [i * 7919 % 1009 for i in range(1000)]\n", "sorted(ys)")
+b("sort 50 itemgetter", "from operator import itemgetter\nys = [{'n': i * 7 % 50} for i in range(50)]\n", "sorted(ys, key=itemgetter('n'))")
+b("bytes.hex 256", "d = bytes(range(256))\n", "d.hex()")
+b("list.extend display", "", "ys = [1, 2]; ys.extend([3, 4])")
+b("with", "class M:\n    def __enter__(self): return self\n    def __exit__(self, *a): return False\nm = M()\n", "with m: pass")
+T = "import itertools as it\nxs = range(8)\n"
+b("combinations 56", T, "list(it.combinations(xs, 3))")
+b("permutations 336", T, "list(it.permutations(xs, 3))")
+b("product 64", T, "list(it.product(xs, xs))")
+b("first permutation of 9", T, "next(it.permutations(range(9)))")
+b("groupby 8", T, "for k, g in it.groupby(xs, key=lambda x: x // 3): list(g)")
+b("chain 2", T, "for x in it.chain(xs, xs): pass")
+b("pow modulo 2**89-1", "p = 2**89 - 1\n", "pow(3, p - 2, p)")
 
 
 def cycles(command, cpu, event):
@@ -146,7 +160,7 @@ def main():
             path = os.path.join(directory, "case.py")
             with open(path, "w") as file:
                 file.write(source)
-            count = 4000 if "fib" in name else 60000
+            count = 4000 if any(part in name for part in ("fib", "1000", "permutation", "modulo")) else 60000
             costs = []
             for interpreter in args.interpreters:
                 command = [interpreter, *["--native"] * ("pr-ython" in interpreter), path]
