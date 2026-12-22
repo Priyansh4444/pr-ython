@@ -934,7 +934,7 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     }
     if let (Some(bytes), Value::Int(initial)) = (super::bytearray::bytes_of(source), &result) {
         let total = bytes.iter().map(|&byte| i64::from(byte)).sum::<i64>();
-        return py_int(i128::from(total).saturating_add(i128::from(*initial)));
+        return super::bigint::promote(BinOp::Add, total, *initial);
     }
     if let Some(total) = over_values!(source, items => plain_sum(items, &result)) {
         return Ok(total);

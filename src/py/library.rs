@@ -4,6 +4,7 @@
 
 use super::interp::{Ex, R};
 use super::value::ExcKind;
+use memchr::memmem;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -380,22 +381,24 @@ impl Frame {
 
     /// The line where the only copy of this statement in this function starts.
     fn locate(&self, source: &str) -> Option<usize> {
-        let lines = Vec::from_iter(source.lines().map(str::trim));
         let statement = Vec::from_iter(self.statement.lines());
+        let definition = format!("def {}(", self.function);
         let mut found = None;
-        let mut inside = false;
-        let mut before = "";
-        for (index, window) in lines.windows(statement.len()).enumerate() {
-            if let Some(definition) = window.first().and_then(|line| line.strip_prefix("def ")) {
-                inside = definition.strip_prefix(self.function).is_some_and(|rest| rest.starts_with('('));
+        for start in memmem::find_iter(source.as_bytes(), &definition) {
+            let (above, function) = source.split_at_checked(start)?;
+            if !above.rsplit('\n').next()?.trim().is_empty() {
+                continue;
             }
-            let preceded = self.before.is_empty() || self.before == before;
-            before = window.first().copied().unwrap_or_default();
-            if inside && preceded && window == statement {
-                if found.is_some() {
+            let line = memchr::memchr_iter(b'\n', above.as_bytes()).count().saturating_add(1);
+            let mut lines = function.lines().map(str::trim);
+            let body = lines.next().into_iter().chain(lines.take_while(|line| !line.starts_with("def ")));
+            let mut before = "";
+            for (index, window) in Vec::from_iter(body).windows(statement.len()).enumerate() {
+                let preceded = self.before.is_empty() || self.before == before;
+                before = window.first().copied().unwrap_or_default();
+                if preceded && window == statement && found.replace(line.saturating_add(index)).is_some() {
                     return None;
                 }
-                found = Some(index.saturating_add(1));
             }
         }
         found
