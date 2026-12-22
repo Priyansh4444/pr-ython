@@ -169,7 +169,10 @@ fn format_code(ty: char, name: &str) -> Ex {
 fn pad(body: &str, sign: &str, s: &Spec, default_align: char) -> R<String> {
     let total = if s.width == 0 { 0 } else { s.width.saturating_sub(char_len(body).saturating_add(sign.len())) };
     if total == 0 {
-        return Ok(format!("{sign}{body}"));
+        let mut out = String::with_capacity(sign.len().saturating_add(body.len()));
+        out.push_str(sign);
+        out.push_str(body);
+        return Ok(out);
     }
     let padding = match s.align.unwrap_or(default_align) {
         '<' => [0, 0, total],
@@ -288,7 +291,64 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
 
 /// Correctly rounded fixed-point text with `precision` digits after the point.
 pub fn fixed(x: f64, precision: usize) -> String {
-    format!("{x:.precision$}")
+    fixed_exact(x, precision).unwrap_or_else(|| format!("{x:.precision$}"))
+}
+
+/// Exact fixed-point rendering for finite values below 2^63 with at most 17 decimals. The double
+/// is `m * 2^e`, so `x * 10^precision` is the exact rational `m * 10^precision / 2^-e`, which fits
+/// in 128 bits. Ties round to even, as `format!` does.
+fn fixed_exact(x: f64, precision: usize) -> Option<String> {
+    const MANTISSA_BITS: u32 = 52;
+    if !x.is_finite() || precision > 17 {
+        return None;
+    }
+    let bits = x.to_bits();
+    let biased = u32::try_from((bits >> MANTISSA_BITS) & 0x7ff).ok()?;
+    let fraction = bits & ((1_u64 << MANTISSA_BITS) - 1);
+    let (mantissa, exponent) = if biased == 0 {
+        (fraction, -1074_i32)
+    } else {
+        (fraction | (1_u64 << MANTISSA_BITS), i32::try_from(biased).ok()?.checked_sub(1075)?)
+    };
+    let scale = 10_u128.checked_pow(u32::try_from(precision).ok()?)?;
+    let scaled = u128::from(mantissa).checked_mul(scale)?;
+    let quotient = if exponent >= 0 {
+        // Below 2^63: a 53-bit mantissa shifted at most 10 places.
+        if exponent > 10 {
+            return None;
+        }
+        scaled.checked_shl(exponent.unsigned_abs())?
+    } else {
+        let shift = exponent.unsigned_abs();
+        // `scaled` is below 2^110, so past that shift it is under half a unit and rounds to 0.
+        if shift > 110 {
+            0
+        } else {
+            let quotient = scaled.checked_shr(shift)?;
+            let remainder = scaled.checked_rem(1_u128.checked_shl(shift)?)?;
+            let half = 1_u128.checked_shl(shift.checked_sub(1)?)?;
+            if remainder > half || (remainder == half && quotient & 1 == 1) {
+                quotient.checked_add(1)?
+            } else {
+                quotient
+            }
+        }
+    };
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(quotient);
+    let mut out = String::with_capacity(digits.len().max(precision.saturating_add(1)).saturating_add(2));
+    if x.is_sign_negative() {
+        out.push('-');
+    }
+    if precision == 0 {
+        out.push_str(digits);
+        return Some(out);
+    }
+    // At least one digit before the point, then exactly `precision` after it.
+    out.extend(std::iter::repeat_n('0', precision.saturating_add(1).saturating_sub(digits.len())));
+    out.push_str(digits);
+    out.insert(out.len().checked_sub(precision)?, '.');
+    Some(out)
 }
 
 fn float_scientific(x: f64, precision: usize, s: &Spec, upper: bool) -> R<String> {
