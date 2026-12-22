@@ -565,7 +565,44 @@ fn is_number(value: &Value) -> R<bool> {
 }
 
 /// `join_append`: adds one field to `record`.
-fn append_field(d: &Dialect, record: &mut String, first: bool, field: &str, mut quoted: bool) -> R<()> {
+/// The ASCII characters that make a field need quoting or escaping, as bits, or `None` when one of
+/// them is outside ASCII.
+fn ascii_specials(d: &Dialect) -> Option<u128> {
+    let mut mask = 0_u128;
+    let chars = [Some(d.delimiter), d.quotechar, d.escapechar, Some('\n'), Some('\r')];
+    for c in chars.into_iter().flatten().chain(d.lineterminator.chars()) {
+        mask |= 1_u128.checked_shl(u32::from(c)).filter(|_| c.is_ascii())?;
+    }
+    Some(mask)
+}
+
+/// Whether `field` holds none of the characters in `specials`. Bytes of non-ASCII characters are
+/// all at least 0x80, so they never match an ASCII special.
+fn plain_field(field: &str, specials: Option<u128>) -> bool {
+    specials.is_some_and(|mask| {
+        !field.bytes().any(|b| b.is_ascii() && mask.checked_shr(u32::from(b)).is_some_and(|bits| bits & 1 == 1))
+    })
+}
+
+fn append_field(
+    d: &Dialect,
+    specials: Option<u128>,
+    record: &mut String,
+    first: bool,
+    field: &str,
+    mut quoted: bool,
+) -> R<()> {
+    if plain_field(field, specials) {
+        // Nothing to escape and nothing that forces quotes: the slow path below would copy it as is.
+        if !first {
+            record.push(d.delimiter);
+        }
+        let quotechar = d.quotechar.filter(|_| quoted);
+        record.extend(quotechar);
+        record.push_str(field);
+        record.extend(quotechar);
+        return Ok(());
+    }
     let special = |c: char| {
         c == d.delimiter
             || Some(c) == d.escapechar
@@ -624,6 +661,7 @@ fn writerow(interp: &mut Interp, writer: &Writer, row: &Value) -> R<Value> {
         }
         Err(e) => return Err(e),
     };
+    let specials = ascii_specials(d);
     let mut record = String::new();
     let mut fields = 0_usize;
     let mut null_field = false;
@@ -643,18 +681,18 @@ fn writerow(interp: &mut Interp, writer: &Writer, row: &Value) -> R<Value> {
         };
         null_field = matches!(field, Value::None);
         let text = match &field {
-            Value::None => String::new(),
-            Value::Str(s) => s.to_string(),
-            other => interp.str_value(other)?,
+            Value::None => std::borrow::Cow::Borrowed(""),
+            Value::Str(s) => std::borrow::Cow::Borrowed(&**s),
+            other => std::borrow::Cow::Owned(interp.str_value(other)?),
         };
-        append_field(d, &mut record, fields == 0, &text, quoted)?;
+        append_field(d, specials, &mut record, fields == 0, &text, quoted)?;
         fields = fields.saturating_add(1);
     }
     if fields > 0 && record.is_empty() {
         if d.quoting == QUOTE_NONE || (null_field && matches!(d.quoting, QUOTE_STRINGS | QUOTE_NOTNULL)) {
             return Err(error("single empty field record must be quoted"));
         }
-        append_field(d, &mut record, true, "", true)?;
+        append_field(d, specials, &mut record, true, "", true)?;
     }
     record.push_str(&d.lineterminator);
     super::modules::object_method(interp, &writer.target, "write", vec![Value::string(record)], Vec::new())
