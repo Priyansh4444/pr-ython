@@ -367,6 +367,8 @@ impl Ctx {
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
     use super::super::value::{Key, Map, Value};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     pub const SIZE: i64 = 16;
     pub const PAYLOAD: i32 = 8;
@@ -376,6 +378,31 @@ pub mod layout {
     pub const TUPLE: i64 = 8;
     pub const LEN: i32 = 8;
     pub const ITEMS: i32 = 16;
+    /// So is a string's, which says there whether it was found to be ASCII.
+    pub const TEXT: i64 = 5;
+    pub const KNOWN: i32 = 4;
+    /// A list's payload is the address of an allocation too, see [`list`].
+    pub const LIST: i64 = 7;
+
+    /// Where in the allocation of a list its cell, the address of its items and their number are.
+    pub fn list() -> Option<[i32; 3]> {
+        let mut items = Vec::with_capacity(5);
+        items.extend([const { Value::None }; 3]);
+        let data = items.as_ptr().addr();
+        let list = Rc::new(RefCell::new(items));
+        let (value, cell, vector) = (Value::List(list.clone()), Rc::as_ptr(&list).addr(), list.as_ptr());
+        // SAFETY: `Value` is `#[repr(u64)]`, so the pointer in it is its second word. A vector is
+        // three words long and made of whole ones, and nothing changes this one.
+        let (start, words) =
+            unsafe { (std::ptr::from_ref(&value).cast::<usize>().add(1).read(), vector.cast::<[usize; 3]>().read()) };
+        let place = |wanted| {
+            let at = words.iter().position(|word| *word == wanted)?.checked_mul(size_of::<usize>())?;
+            vector.addr().checked_add(at)
+        };
+        let [cell, data, len] = [Some(cell), place(data), place(3)]
+            .map(|at| at?.checked_sub(start).and_then(|offset| i32::try_from(offset).ok()));
+        Some([cell?, data?, len?])
+    }
 
     /// The size of a dict's entries, and where in them the key and the value are.
     pub fn dict() -> Option<[i32; 3]> {
@@ -390,7 +417,8 @@ pub mod layout {
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
-const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16);
+const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16 && super::shared::KNOWN == 4);
+const _: () = assert!(std::mem::size_of::<Vec<Value>>() == 24);
 
 /// The tag byte of a `Value` holding a `ty`.
 pub const fn value_tag(ty: Ty) -> i64 {
@@ -424,6 +452,9 @@ pub fn layout_ok() -> bool {
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
         && flag_byte == 1
         && tag(&tuple) == layout::TUPLE
+        && tag(&Value::str("")) == layout::TEXT
+        && tag(&Value::list(Vec::new())) == layout::LIST
+        && layout::list().is_some()
         && items.as_ptr().addr().checked_sub(allocation) == Some(super::shared::ITEMS)
 }
 
@@ -1616,7 +1647,7 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         };
         if !same {
             let fits = match (current, seq) {
-                (Value::List(_), Seq::List(_) | Seq::Items)
+                (Value::List(_), Seq::List(_) | Seq::Rows(_) | Seq::Items)
                 | (Value::Dict(_), Seq::Dict(..) | Seq::Table(_))
                 | (Value::Set(_), Seq::Set) => true,
                 (Value::Str(s), Seq::Str) => s.is_ascii(),

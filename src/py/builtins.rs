@@ -1,6 +1,7 @@
 //! Builtin functions, constructors, and methods of the core types.
 
 use super::ast::{BinOp, CmpOp};
+use super::cursors::Backwards;
 use super::interp::{Ex, GenState, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
 use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
@@ -635,32 +636,18 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
             match source {
                 _ if super::classes::has_special(source, "__reversed__") => return reversed_by_class(interp, source),
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
-                Value::Dict(dict) => {
-                    let keys = Vec::from_iter(dict.borrow().map.keys().rev().map(|key| key.0.clone()));
-                    let ordered = dict.borrow().kind.is_ordered();
-                    Iter::Values(keys.into_iter(), if ordered { "odict_iterator" } else { "dict_reversekeyiterator" })
-                }
-                Value::Tuple(_) | Value::Str(_) | Value::Range(_) | Value::Bytes(_) => {
-                    let mut items = interp.collect_values(source)?;
-                    items.reverse();
-                    let range = matches!(source, Value::Range(_));
-                    Iter::Values(items.into_iter(), if range { "range_iterator" } else { "reversed" })
-                }
+                Value::Dict(dict) => Iter::Backwards(Backwards::dict(dict, ViewKind::Keys)),
+                Value::Tuple(items) => Iter::Backwards(Backwards::Tuple(items.clone(), items.len())),
+                Value::Str(text) => Iter::Backwards(Backwards::Str(text.clone(), text.len())),
+                Value::Bytes(bytes) => Iter::Backwards(Backwards::Bytes(bytes.clone(), bytes.len())),
+                Value::Range(range) => super::cursors::range_backwards(**range)?,
                 Value::Class(class) if let Some(info) = super::enums::of(class) => {
                     let mut members = info.listed();
                     members.reverse();
                     return Ok(super::enums::iter(members));
                 }
                 Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
-                    let mut items = interp.collect_values(source)?;
-                    items.reverse();
-                    let name = match kind {
-                        _ if dict.borrow().kind.is_ordered() => "odict_iterator",
-                        ViewKind::Keys => "dict_reversekeyiterator",
-                        ViewKind::Values => "dict_reversevalueiterator",
-                        ViewKind::Items => "dict_reverseitemiterator",
-                    };
-                    Iter::Values(items.into_iter(), name)
+                    Iter::Backwards(Backwards::dict(dict, *kind))
                 }
                 Value::Instance(_) if super::classes::has_special(source, "__getitem__") => {
                     return unsupported("reversed() of an instance");
@@ -2735,7 +2722,7 @@ fn dict_method(
 fn counter_method(
     interp: &mut Interp,
     receiver: &Value,
-    dict: &RefCell<Dict>,
+    dict: &Rc<RefCell<Dict>>,
     name: &str,
     args: &[Value],
     kw: Kw,
@@ -2755,16 +2742,14 @@ fn counter_method(
         "most_common" => {
             arity(args, 0, 1, name)?;
             let dict = dict.borrow();
-            let Some(entries) = super::value::by_count(&dict.map) else {
-                return unsupported("most_common with counts that are no numbers");
-            };
             let limit = match args.first() {
-                Some(Value::None) | None => entries.len(),
+                Some(Value::None) | None => usize::MAX,
                 Some(value) => usize::try_from(expect_int(value, "n")?.max(0)).map_err(|_| integer_overflow())?,
             };
-            Ok(Value::list(
-                entries.into_iter().take(limit).map(|(key, count)| Value::pair(key.0.clone(), count.clone())).collect(),
-            ))
+            let Some(entries) = super::value::by_count(&dict.map, limit) else {
+                return unsupported("most_common with counts that are no numbers");
+            };
+            Ok(Value::list(entries.into_iter().map(|(key, count)| Value::pair(key.0.clone(), count.clone())).collect()))
         }
         "total" => {
             // Snapshot before addition can invoke user code and mutate the counter.
@@ -2772,11 +2757,8 @@ fn counter_method(
             values.into_iter().try_fold(Value::Int(0), |total, value| interp.binop(BinOp::Add, total, value))
         }
         "elements" => {
-            let mut out = Vec::new();
-            for (key, value) in &dict.borrow().map {
-                out.extend((0..as_int(value).max(0)).map(|_| key.0.clone()));
-            }
-            Ok(Interp::make_iter(Iter::Values(out.into_iter(), "itertools.chain")))
+            let items = interp.iter_value(&Value::Obj(Rc::new(Obj::DictView(ViewKind::Items, dict.clone()))))?;
+            Ok(super::itertools::repeated(items))
         }
         _ => no_method(interp, receiver, name),
     }

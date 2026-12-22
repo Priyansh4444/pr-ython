@@ -31,6 +31,7 @@ mod colorize;
 mod contextlib;
 mod counter;
 mod csv;
+mod cursors;
 mod datetime;
 mod deque;
 mod difflib;

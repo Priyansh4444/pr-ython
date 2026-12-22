@@ -2,14 +2,14 @@
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::objects::ViewKind;
-use super::super::shared::{self, Text};
+use super::super::shared::{self, ASCII, Text};
 use super::super::value::Value;
 use super::analyze::stores::{Act, act};
 use super::analyze::{
-    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Scope, Seq, Session,
-    Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view, enumerate_start,
-    fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method, unary_ty, view_item,
-    visit,
+    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Row, Scope, Seq,
+    Session, Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
+    enumerate_start, fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method,
+    unary_ty, view_item, visit,
 };
 use super::{CMPS, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
@@ -117,6 +117,14 @@ struct Cells {
     cell: Variable,
     data: Variable,
     len: Variable,
+}
+
+/// The cell, the items and the length of a list or string, as they are at one point.
+#[derive(Clone, Copy)]
+struct Place {
+    cell: Cv,
+    data: Cv,
+    len: Cv,
 }
 
 /// Helper signatures: (ctx, i64 * n) -> i64.
@@ -860,10 +868,65 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if i.ty.int_like() { Ok(i.v) } else { Err(Reject) }
     }
 
-    /// The address of element `i` of the list in `slot` when it is in range and holds a `ty`;
-    /// otherwise branches to `helper_path`.
-    fn element_at(&mut self, slot: usize, i: Cv, ty: Ty, helper_path: Block) -> Res<Cv> {
-        let (data, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+    /// Where the sequence in `slot` is now.
+    fn place_in(&mut self, slot: usize) -> Res<Place> {
+        let (cell, data) = (self.cell(slot, |c| c.cell)?, self.cell(slot, |c| c.data)?);
+        Ok(Place { cell, data, len: self.cell(slot, |c| c.len)? })
+    }
+
+    /// `rows[at]`: what it is and where. Anything else than a row of that kind is an error.
+    fn row(&mut self, target: &Expr) -> Res<(Row, Place)> {
+        let Expr::Sub(rows, at) = target else { return Err(Reject) };
+        let (Seq::Rows(row), slot) = self.slot_of(rows)? else { return Err(Reject) };
+        let i = self.index(at)?;
+        let rows = self.place_in(slot)?;
+        let (other, join) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.set_cold_block(other);
+        let load =
+            |this: &mut Self, from: Cv, at: i32| this.builder.ins().load(types::I64, MemFlagsData::trusted(), from, at);
+        let place = if matches!(row, Row::List(_)) {
+            let [cell, data, len] = layout::list().ok_or(Reject)?;
+            let at = self.element_at(rows, i, layout::LIST, other);
+            let row = load(self, at, layout::PAYLOAD);
+            let cell = self.builder.ins().iadd_imm_s(row, i64::from(cell));
+            Place { cell, data: load(self, row, data), len: load(self, row, len) }
+        } else {
+            let at = self.element_at(rows, i, layout::TEXT, other);
+            let row = load(self, at, layout::PAYLOAD);
+            let known = self.builder.ins().uload32(MemFlagsData::trusted(), row, layout::KNOWN);
+            let ascii = self.builder.ins().band_imm_u(known, i64::from(ASCII));
+            let fits = self.builder.create_block();
+            self.builder.ins().brif(ascii, fits, &[], other, &[]);
+            self.builder.switch_to_block(fits);
+            let data = self.builder.ins().iadd_imm_s(row, i64::from(layout::ITEMS));
+            Place { cell: row, data, len: load(self, row, layout::LEN) }
+        };
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(other);
+        // Nothing in a list has this type, so the helper always leaves an error.
+        let none = self.int(tag(Ty::Maybe));
+        self.helper(field::LIST_GET, &[rows.cell, i, none])?;
+        self.give_up();
+        let line = self.int(self.line);
+        self.builder.def_var(self.line_var, line);
+        self.builder.ins().jump(self.err, &[]);
+        self.builder.switch_to_block(join);
+        Ok((row, place))
+    }
+
+    /// The type of the elements of a list or a row, and where they are.
+    fn items_of(&mut self, target: &Expr) -> Res<(Ty, Place)> {
+        if let Expr::Sub(..) = target {
+            let (Row::List(ty), place) = self.row(target)? else { return Err(Reject) };
+            return Ok((ty, place));
+        }
+        let (ty, slot) = self.list(target)?;
+        Ok((ty, self.place_in(slot)?))
+    }
+
+    /// The address of element `i` of a list when it is in range and its tag is `wanted`; otherwise
+    /// branches to `helper_path`.
+    fn element_at(&mut self, Place { data, len, .. }: Place, i: Cv, wanted: i64, helper_path: Block) -> Cv {
         let wrapped = self.builder.ins().iadd(i, len);
         let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
         let k = self.builder.ins().select(negative, wrapped, i);
@@ -875,25 +938,24 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let offset = self.builder.ins().imul(k, size);
         let at = self.builder.ins().iadd(data, offset);
         let tag = self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
-        let fits = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, value_tag(ty));
+        let fits = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, wanted);
         self.builder.ins().brif(fits, fast, &[], helper_path, &[]);
         self.builder.switch_to_block(fast);
-        Ok(at)
+        at
     }
 
-    /// Element `i` of the list in `slot`, read in place; other cases go through the helper,
+    /// Element `i` of a list, read in place; other cases go through the helper,
     /// which raises the interpreter's errors.
-    fn element(&mut self, slot: usize, i: Cv, ty: Ty) -> Res<V> {
+    fn element(&mut self, list: Place, i: Cv, ty: Ty) -> Res<V> {
         let out = self.builder.declare_var(clif(ty));
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
-        let at = self.element_at(slot, i, ty, helper_path)?;
+        let at = self.element_at(list, i, value_tag(ty), helper_path);
         let v = self.payload(at, layout::PAYLOAD, ty);
         self.builder.def_var(out, v.v);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
-        let cell = self.cell(slot, |c| c.cell)?;
         let tag = self.int(tag(ty));
-        let bits = self.helper(field::LIST_GET, &[cell, i, tag])?;
+        let bits = self.helper(field::LIST_GET, &[list.cell, i, tag])?;
         self.check();
         let v = self.decode(bits, ty);
         self.builder.def_var(out, v.v);
@@ -902,11 +964,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(V { v: self.builder.use_var(out), ty })
     }
 
-    /// Stores `v` as element `i` of the list in `slot`, in place when the old element has the
+    /// Stores `v` as element `i` of a list, in place when the old element has the
     /// same type (so nothing needs dropping).
-    fn set_element(&mut self, slot: usize, i: Cv, v: V) -> Res<()> {
+    fn set_element(&mut self, list: Place, i: Cv, v: V) -> Res<()> {
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
-        let at = self.element_at(slot, i, v.ty, helper_path)?;
+        let at = self.element_at(list, i, value_tag(v.ty), helper_path);
         if v.ty == Ty::Bool {
             self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         } else {
@@ -914,9 +976,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
-        let cell = self.cell(slot, |c| c.cell)?;
         let (tag, bits) = (self.int(tag(v.ty)), self.bits(v));
-        self.helper(field::LIST_SET, &[cell, i, tag, bits])?;
+        self.helper(field::LIST_SET, &[list.cell, i, tag, bits])?;
         self.check();
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
@@ -925,24 +986,36 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (ty, slot) = self.list(target)?;
+        let (ty, list) = self.items_of(target)?;
         let i = self.index(at)?;
-        self.element(slot, i, ty)
+        self.element(list, i, ty)
     }
 
     fn list_set(&mut self, target: &Expr, at: &Expr, v: V) -> Res<()> {
-        let (ty, slot) = self.list(target)?;
+        let (ty, list) = self.items_of(target)?;
         if ty != v.ty {
             return Err(Reject);
         }
         let i = self.index(at)?;
-        self.set_element(slot, i, v)
+        self.set_element(list, i, v)
+    }
+
+    /// Whether `target` is an ASCII string that is indexed by byte.
+    fn holds_chars(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Sub(rows, _) => matches!(self.slot_of(rows), Ok((Seq::Rows(Row::Str), _))),
+            _ => matches!(self.slot_of(target), Ok((Seq::Str, _))),
+        }
     }
 
     /// A one-character string as its code point: an indexed ASCII string, read inline.
     fn char_at(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (Seq::Str, slot) = self.slot_of(target)? else { return Err(Reject) };
-        let (base, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+        let Place { data: base, len, .. } = if let Expr::Sub(..) = target {
+            self.row(target)?.1
+        } else {
+            let (Seq::Str, slot) = self.slot_of(target)? else { return Err(Reject) };
+            self.place_in(slot)?
+        };
         let i = self.index(at)?;
         let wrapped = self.builder.ins().iadd(i, len);
         let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
@@ -1304,15 +1377,17 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.is_table(seq) {
             return self.aug_table((seq, at), op, value);
         }
-        let (ty, slot) = self.list(seq)?;
+        let (ty, list) = self.items_of(seq)?;
         let i = self.index(at)?;
-        let old = self.element(slot, i, ty)?;
+        let old = self.element(list, i, ty)?;
         let b = self.expr(value)?;
         let v = self.binop(op, old, b, value)?;
         if v.ty != ty {
             return Err(Reject);
         }
-        self.set_element(slot, i, v)
+        // Evaluating `value` can have moved the items of a list in a variable, but no row's.
+        let list = if matches!(seq, Expr::Name(_)) { self.items_of(seq)?.1 } else { list };
+        self.set_element(list, i, v)
     }
 
     fn ret(&mut self, v: V) -> Res<()> {
@@ -1758,7 +1833,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             Expr::Call(callee, args, _) => self.table_get(expr).unwrap_or_else(|| self.call(callee, args)),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
-                _ if matches!(self.slot_of(target), Ok((Seq::Str, _))) => self.char_at(target, at),
+                _ if self.holds_chars(target) => self.char_at(target, at),
                 _ if self.is_table(target) => self.table_item(target, at),
                 _ => self.list_get(target, at),
             },
@@ -2147,6 +2222,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         let v = if let Ok((seq, slot)) = self.slot_of(of) {
             self.size(seq, slot)?
+        } else if let Expr::Sub(..) = of
+            && let Ok((_, row)) = self.row(of)
+        {
+            row.len
         } else {
             let x = self.expr(of)?;
             if x.ty != Ty::Char {
@@ -2445,7 +2524,7 @@ impl Emitter<'_, '_, '_> {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
-                    Seq::Items | Seq::Table(_) | Seq::Set => Err(Reject),
+                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => Err(Reject),
                 };
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),

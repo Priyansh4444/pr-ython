@@ -2,7 +2,9 @@
 
 use super::ast::BinOp;
 use super::builtins::{Kw, expect_index, no_kw, take_kw};
-use super::interp::{Ex, Interp, Iter, R, int_like, slice_items, slice_span, unsupported};
+use super::interp::{
+    Ex, Interp, Iter, R, Stepped, assign_stepped, delete_slice, int_like, slice_items, slice_span, unsupported,
+};
 use super::modules::exact_args;
 use super::objects::Obj;
 use super::shared::Shared;
@@ -169,17 +171,7 @@ pub fn slice(buffer: &Buffer, lo: Option<i64>, hi: Option<i64>, step: i64) -> Va
     wrap(slice_items(&buffer.borrow(), lo, hi, step))
 }
 
-pub fn set_slice(
-    interp: &mut Interp,
-    buffer: &Buffer,
-    lo: Option<i64>,
-    hi: Option<i64>,
-    step: Option<i64>,
-    value: &Value,
-) -> R<()> {
-    if step.is_some_and(|step| step != 1) {
-        return unsupported("extended slice assignment");
-    }
+pub fn set_slice(interp: &mut Interp, buffer: &Buffer, slice: Stepped, value: &Value) -> R<()> {
     let bytes = match bytes_of(value) {
         Some(bytes) => bytes.to_vec(),
         None if matches!(value, Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::Float(_)) => {
@@ -192,19 +184,20 @@ pub fn set_slice(
         None => return unsupported("assigning this to a slice of a bytearray"),
     };
     let mut buffer = change(buffer)?;
+    let (lo, hi, step) = slice;
+    if step != 1 {
+        return match bytes.as_slice() {
+            [] => delete_slice(&mut buffer, slice),
+            _ => assign_stepped(&mut buffer, slice, bytes, "bytes"),
+        };
+    }
     let span = slice_span(buffer.len(), lo, hi)?;
     buffer.splice(span, bytes);
     Ok(())
 }
 
-pub fn del_slice(buffer: &Buffer, lo: Option<i64>, hi: Option<i64>, step: i64) -> R<()> {
-    if step != 1 {
-        return unsupported("extended slice deletion");
-    }
-    let mut buffer = change(buffer)?;
-    let span = slice_span(buffer.len(), lo, hi)?;
-    buffer.drain(span);
-    Ok(())
+pub fn del_slice(buffer: &Buffer, slice: Stepped) -> R<()> {
+    delete_slice(&mut *change(buffer)?, slice)
 }
 
 pub fn contains(buffer: &Buffer, item: &Value) -> R<bool> {

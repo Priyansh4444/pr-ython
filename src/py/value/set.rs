@@ -85,6 +85,13 @@ impl KeySet {
         at.filter_map(|at| self.entries.get(at))
     }
 
+    /// The next member in the set's order from this slot, and the slot after it.
+    pub fn next_from(&self, slot: usize) -> Option<(usize, &Key)> {
+        let rest = self.slots.get(slot..)?;
+        let (at, position) = rest.iter().enumerate().find_map(|(at, slot)| Some((at, slot.position()?)))?;
+        Some((slot.saturating_add(at).saturating_add(1), self.entries.get(position)?))
+    }
+
     /// The members in the set's order, with their hashes, which the slots know unless one is wide.
     fn hashed(&self) -> impl Iterator<Item = (u64, &Key)> {
         self.slots.iter().filter_map(|slot| {

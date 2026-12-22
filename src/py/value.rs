@@ -823,7 +823,7 @@ impl Dict {
 
     /// The entries of a counter as it shows: by descending count, and stably so.
     pub fn ranked(&self) -> Vec<(&Key, &Value)> {
-        by_count(&self.map).unwrap_or_else(|| {
+        by_count(&self.map, usize::MAX).unwrap_or_else(|| {
             if !never_sorts(self.map.values()) {
                 mark_unreproducible("counter display order");
             }
@@ -841,12 +841,27 @@ impl Dict {
     }
 }
 
-/// The entries of a counter by descending count, as `most_common` has them, if the counts are
-/// numbers, strings, or tuples or lists of those, that compare.
-pub(super) fn by_count(map: &Map) -> Option<Vec<(&Key, &Value)>> {
+/// The first `limit` entries of a counter by descending count, as `most_common` has them, if the
+/// counts are numbers, strings, or tuples or lists of those, that compare.
+pub(super) fn by_count(map: &Map, limit: usize) -> Option<Vec<(&Key, &Value)>> {
     let entries: Vec<_> = map.iter().collect();
+    let count = |(at, (_, value)): (usize, &(&Key, &Value))| match value {
+        Value::Int(count) => Some((std::cmp::Reverse(*count), at)),
+        _ => None,
+    };
+    // Whole numbers, with the position to tell equal ones apart, need no stable sort.
+    if let Some(mut counts) = entries.iter().enumerate().map(count).collect::<Option<Vec<_>>>() {
+        if let Some(last) = limit.checked_sub(1).filter(|last| *last < counts.len()) {
+            counts.select_nth_unstable(last);
+        }
+        counts.truncate(limit);
+        counts.sort_unstable();
+        return Some(counts.into_iter().filter_map(|(_, at)| entries.get(at).copied()).collect());
+    }
     // Descending, and stable as `sorted(..., reverse=True)` is.
-    merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))
+    let mut sorted = merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))?;
+    sorted.truncate(limit);
+    Some(sorted)
 }
 
 /// Whether sorting these values certainly fails: some are of kinds that do not compare, and any

@@ -8,6 +8,7 @@ use super::ast::{
 use super::attrs::{AttrName, Quick};
 use super::bytearray::bytes_of;
 use super::classes::Attr;
+use super::cursors::{Backwards, SetCursor, dict_changed};
 use super::deque::{Side, deque};
 use super::generator::{self, Generator, Resume};
 use super::library::Trace;
@@ -15,7 +16,7 @@ use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
-    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
+    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_is_ordered,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
@@ -141,6 +142,8 @@ pub enum Iter {
     Map(Value, Vec<Value>),
     Filter(Value, Value),
     Reversed(Rc<RefCell<Vec<Value>>>, usize),
+    Backwards(Backwards),
+    Set(SetCursor),
     Deque(super::deque::Cursor),
     Tool(Box<super::itertools::Tool>),
     Picks(Box<super::itertools::Picks>),
@@ -213,7 +216,7 @@ impl Iter {
             Self::Dict(dict, index, seen, kind) => {
                 let dict = dict.borrow();
                 if dict.map.seen() != *seen {
-                    return Some(dict_changed(&dict.map, seen));
+                    return Some(dict_changed(&dict, seen));
                 }
                 let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(None)) };
                 *index = next;
@@ -233,6 +236,20 @@ impl Iter {
                 Some(Value::Int(value))
             }
             Self::Deque(cursor) => return Some(cursor.next()),
+            Self::Set(cursor) => match cursor.next() {
+                Ok(None) => {
+                    *self = Self::Done(self.type_name());
+                    None
+                }
+                next => return Some(next),
+            },
+            Self::Backwards(cursor) => match cursor.next() {
+                Ok(None) => {
+                    *self = Self::Done(self.type_name());
+                    None
+                }
+                next => return Some(next),
+            },
             Self::Picks(picks) => {
                 let item = picks.next();
                 if item.is_none() {
@@ -269,6 +286,8 @@ impl Iter {
             Self::Filter(..) => "filter",
             Self::Reversed(..) => "list_reverseiterator",
             Self::Deque(cursor) => cursor.type_name(),
+            Self::Set(_) => "set_iterator",
+            Self::Backwards(cursor) => cursor.type_name(),
             Self::Tool(tool) => tool.type_name(),
             Self::Picks(picks) => picks.type_name(),
             Self::Count(..) => "itertools.count",
@@ -297,6 +316,8 @@ impl Iter {
             | Self::ByteArray(..)
             | Self::Dict(..)
             | Self::Deque(_)
+            | Self::Set(_)
+            | Self::Backwards(_)
             | Self::Picks(_)
             | Self::Reversed(..) => true,
             // The count cannot run out between here and the end of a zip.
@@ -317,6 +338,8 @@ impl Iter {
             }
             Self::Enumerate(inner, _) => remaining(inner),
             Self::Deque(cursor) => cursor.remaining(),
+            Self::Set(cursor) => cursor.remaining(),
+            Self::Backwards(cursor) => cursor.remaining(),
             Self::Zip(iters, _) => iters.iter().map(remaining).min().unwrap_or_default(),
             _ => 0,
         }
@@ -332,7 +355,7 @@ impl Iter {
             Self::Dict(dict, index, seen, ViewKind::Items) => {
                 let dict = dict.borrow();
                 if dict.map.seen() != *seen {
-                    return Some(dict_changed(&dict.map, seen));
+                    return Some(dict_changed(&dict, seen));
                 }
                 let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(false)) };
                 *index = next;
@@ -4289,7 +4312,7 @@ impl Interp {
             LoopSource::Iterable(iterable)
                 if matches!(reduce, Some(Any | All)) && self.unordered_reduction(comp, &frame, &iterable) =>
             {
-                Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter(), "set_iterator"))
+                Cursor::Simple(Iter::Set(SetCursor::new(&iterable, false)?))
             }
             LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
@@ -4753,6 +4776,9 @@ impl Interp {
         if matches!(value, Value::Iter(_)) {
             return Ok(Cursor::Shared(value));
         }
+        if matches!(value, Value::Set(_) | Value::FrozenSet(_)) {
+            return Ok(Cursor::Simple(Iter::Set(SetCursor::new(&value, true)?)));
+        }
         Self::simple_iter(&value)
             .map_or_else(|| self.iter_value(&value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
     }
@@ -4780,8 +4806,7 @@ impl Interp {
         }
         let iter = match value {
             Value::Iter(_) => return Ok(value.clone()),
-            Value::Set(set) => set_iter(&set.borrow())?,
-            Value::FrozenSet(set) => set_iter(set)?,
+            Value::Set(_) | Value::FrozenSet(_) => Iter::Set(SetCursor::new(value, true)?),
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
                 Obj::Parents(items) => return self.iter_value(items),
@@ -5030,6 +5055,10 @@ impl Interp {
                 Ok(deque.borrow().items.iter().cloned().collect())
             }
             Value::Dict(dict) => Ok(dict.borrow().map.keys().map(|key| key.0.clone()).collect()),
+            Value::Set(_) | Value::FrozenSet(_) => {
+                SetCursor::new(value, true)?;
+                self.collect_unordered(value)
+            }
             Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
                 let map = &dict.borrow().map;
                 Ok(match kind {
@@ -5212,8 +5241,8 @@ impl Interp {
             // `argparse` makes one in case a function has no name.
             other if address_repr(other) && self.imports.in_library(self.line()) => Ok(value.repr_string()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
-            Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
-            Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
+            Value::Set(s) if !set_is_ordered(&s.borrow()) => unsupported("set display order"),
+            Value::FrozenSet(s) if !set_is_ordered(s) => unsupported("set display order"),
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Obj(_) => {
                 if contains_opaque(value, 0) {
                     return unsupported("repr() of a container with opaque objects");
@@ -5947,18 +5976,19 @@ impl Interp {
 
     fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
         if let Some(bytes) = super::bytearray::of(obj) {
-            return super::bytearray::set_slice(self, bytes, lo, hi, step, value);
+            return super::bytearray::set_slice(self, bytes, (lo, hi, Self::slice_step(step)?), value);
         }
         let Value::List(l) = obj else {
             return unsupported("slice assignment");
         };
-        if step.is_some_and(|step| step != 1) {
-            return unsupported("extended slice assignment");
-        }
+        let step = Self::slice_step(step)?;
         let items = self
             .collect_values(value)
             .map_err(|error| super::strings::not_iterable_as(error, value, "must assign iterable to extended slice"))?;
         let mut list = l.borrow_mut();
+        if step != 1 {
+            return assign_stepped(&mut list, (lo, hi, step), items, "sequence");
+        }
         let (start, end, _) = slice_indices(list.len(), lo, hi, 1);
         list.splice(contiguous_slice(start, end)?, items);
         Ok(())
@@ -6016,25 +6046,14 @@ impl Interp {
 
     fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
         if let Some(bytes) = super::bytearray::of(obj) {
-            return super::bytearray::del_slice(bytes, lo, hi, Self::slice_step(step)?);
+            return super::bytearray::del_slice(bytes, (lo, hi, Self::slice_step(step)?));
         }
         let Value::List(l) = obj else {
             return unsupported("slice deletion");
         };
         let step = Self::slice_step(step)?;
         let mut list = l.borrow_mut();
-        let indices = slice_indices(list.len(), lo, hi, step);
-        if step == 1 {
-            let (start, end, _) = indices;
-            list.drain(contiguous_slice(start, end)?);
-            return Ok(());
-        }
-        let mut remove: Vec<_> = slice_positions(indices).collect();
-        remove.sort_unstable();
-        for i in remove.into_iter().rev() {
-            list.remove(i);
-        }
-        Ok(())
+        delete_slice(&mut list, (lo, hi, step))
     }
 
     /// `get_attr` for a name spelled out in the program.
@@ -6140,8 +6159,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
                     contains_opaque(&k.0, depth.saturating_add(1)) || contains_opaque(v, depth.saturating_add(1))
                 })
         }
-        Value::Set(s) => set_order_checked(&s.borrow()).is_none(),
-        Value::FrozenSet(s) => set_order_checked(s).is_none(),
+        Value::Set(s) => !set_is_ordered(&s.borrow()),
+        Value::FrozenSet(s) => !set_is_ordered(s),
         _ => false,
     }
 }
@@ -6175,24 +6194,8 @@ fn dict_iter(dict: &Rc<RefCell<Dict>>, kind: ViewKind) -> Iter {
     Iter::Dict(dict.clone(), 0, dict.borrow().map.seen(), kind)
 }
 
-/// The answer of an iterator over a dict that is no longer as it was `seen`. With other entries
-/// in place of removed ones, `CPython` goes on where its table happens to have them.
-fn dict_changed<T>(map: &Map, seen: &mut Seen) -> R<T> {
-    if map.len() == seen.len {
-        return unsupported("dictionary keys changed during iteration");
-    }
-    *seen = Seen::NEVER;
-    Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"))
-}
-
 const fn scalar_key(value: &Value) -> bool {
     matches!(value, Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bytes(_))
-}
-
-fn set_iter(set: &KeySet) -> R<Iter> {
-    set_order_checked(set)
-        .map(|items| Iter::Values(items.into_iter(), "set_iterator"))
-        .ok_or_else(|| Ex::Unsupported("set iteration order".into()))
 }
 
 fn indexed_next<'a, T>(items: &'a [T], index: &mut usize) -> Option<&'a T> {
@@ -7034,6 +7037,41 @@ pub fn slice_indices(len: usize, lo: Option<i64>, hi: Option<i64>, step: i64) ->
         if value < 0 { value.saturating_add(len).max(lower) } else { value.min(upper) }
     };
     (lo.map_or(first, adjust), hi.map_or(last, adjust), step)
+}
+
+/// The bounds and the step of a slice as the program gives them.
+pub type Stepped = (Option<i64>, Option<i64>, i64);
+
+/// `items[lo:hi:step] = values` for a step that is not 1. `what` the values are is for the error.
+pub fn assign_stepped<T>(items: &mut [T], (lo, hi, step): Stepped, values: Vec<T>, what: &str) -> R<()> {
+    let (start, end, step) = slice_indices(items.len(), lo, hi, step);
+    let count = range_len(start, end, step);
+    if i128::try_from(values.len()) != Ok(count) {
+        let message = format!("attempt to assign {what} of size {} to extended slice of size {count}", values.len());
+        return Err(Interp::exc(ExcKind::ValueError, message));
+    }
+    for (at, value) in slice_positions((start, end, step)).zip(values) {
+        if let Some(item) = items.get_mut(at) {
+            *item = value;
+        }
+    }
+    Ok(())
+}
+
+/// `del items[lo:hi:step]`.
+pub fn delete_slice<T>(items: &mut Vec<T>, (lo, hi, step): Stepped) -> R<()> {
+    let (start, end, step) = slice_indices(items.len(), lo, hi, step);
+    if step == 1 {
+        items.drain(contiguous_slice(start, end)?);
+        return Ok(());
+    }
+    let mut at = 0_i64;
+    items.retain(|_| {
+        let keep = !range_contains(start, end, step, at);
+        at = at.saturating_add(1);
+        keep
+    });
+    Ok(())
 }
 
 fn slice_positions((start, end, step): (i64, i64, i64)) -> impl Iterator<Item = usize> {

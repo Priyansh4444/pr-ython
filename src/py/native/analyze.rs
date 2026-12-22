@@ -120,6 +120,8 @@ pub fn targets<'t, T>(target: &'t Expr, item: Item<T>, bind: &mut dyn FnMut(&'t 
 pub enum Seq {
     /// A list whose elements all had this type when the region was compiled.
     List(Ty),
+    /// A list of lists or strings of this kind, for reading and setting `rows[i][j]`.
+    Rows(Row),
     /// An ASCII string, indexed by byte.
     Str,
     /// A dict with such keys and values, for loops over it.
@@ -131,11 +133,53 @@ pub enum Seq {
     Set,
 }
 
+/// What the rows of a [`Seq::Rows`] all were when the region was compiled. Those without items fit
+/// any kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row {
+    List(Ty),
+    /// ASCII strings.
+    Str,
+}
+
+impl Row {
+    fn of(rows: &[Value]) -> Option<Self> {
+        let mut known = None;
+        for row in sample(rows) {
+            let kind = match row {
+                Value::List(row) => {
+                    let row = row.try_borrow().ok()?;
+                    if row.is_empty() {
+                        continue;
+                    }
+                    Self::List(uniform(&row)?)
+                }
+                Value::Str(row) if row.is_ascii() => Self::Str,
+                _ => return None,
+            };
+            if *known.get_or_insert(kind) != kind {
+                return None;
+            }
+        }
+        known
+    }
+
+    /// Whether the first and the last row still are of this kind.
+    fn fits(self, rows: &[Value]) -> bool {
+        [rows.first(), rows.last()].into_iter().flatten().all(|row| match (row, self) {
+            (Value::List(row), Self::List(ty)) => list_fits(row, ty),
+            (Value::Str(row), Self::Str) => row.is_ascii(),
+            _ => false,
+        })
+    }
+}
+
 impl Seq {
     /// Whether `value` still fits: element types are checked again on every access.
     pub fn fits(self, value: &Value) -> bool {
         match (value, self) {
             (Value::List(items), Self::List(ty)) => list_fits(items, ty),
+            (Value::List(rows), Self::Rows(row)) => rows.try_borrow().is_ok_and(|rows| row.fits(&rows)),
             (Value::Str(s), Self::Str) => s.is_ascii(),
             (Value::Dict(_), Self::Dict(..)) => Self::of(value) == Some(self),
             (Value::List(_), Self::Items) | (Value::Set(_), Self::Set) => true,
@@ -148,11 +192,7 @@ impl Seq {
         match value {
             Value::List(items) => {
                 let items = items.try_borrow().ok()?;
-                // A sample: every native access checks its element's type again.
-                let ty = Ty::of(items.first()?)?;
-                let tail = items.len().saturating_sub(SAMPLE).max(SAMPLE.min(items.len()));
-                let sample = items.iter().take(SAMPLE).chain(items.get(tail..).unwrap_or_default());
-                sample.into_iter().all(|v| Ty::of(v) == Some(ty)).then_some(Self::List(ty))
+                uniform(&items).map(Self::List).or_else(|| Row::of(&items).map(Self::Rows))
             }
             Value::Str(s) if s.is_ascii() => Some(Self::Str),
             Value::Dict(dict) => {
@@ -167,6 +207,18 @@ impl Seq {
             _ => None,
         }
     }
+}
+
+/// Some items from both ends of a list.
+fn sample(items: &[Value]) -> impl Iterator<Item = &Value> {
+    let tail = items.len().saturating_sub(SAMPLE).max(SAMPLE.min(items.len()));
+    items.iter().take(SAMPLE).chain(items.get(tail..).unwrap_or_default())
+}
+
+/// The type of all items of a list, going by a sample: every native access checks again.
+fn uniform(items: &[Value]) -> Option<Ty> {
+    let ty = Ty::of(items.first()?)?;
+    sample(items).all(|item| Ty::of(item) == Some(ty)).then_some(ty)
 }
 
 /// Whether a list's first and last elements have type `ty` (or it is empty).
@@ -1026,7 +1078,11 @@ impl Typer<'_, '_> {
                         _ => Ok(()),
                     };
                 }
-                let elem = t.list(seq)?;
+                let elem = t.items(seq)?;
+                // A method that is part of the region could move the items of a row meanwhile.
+                if matches!(**seq, Expr::Sub(..)) && t.inlines(value) {
+                    return Err(Reject);
+                }
                 let ty = t.expr(value)?.map(|ty| bin_ty(*op, elem, ty, value)).transpose()?;
                 t.element(seq, at, ty)
             }),
@@ -1151,6 +1207,10 @@ impl Typer<'_, '_> {
                 {
                     t.item(value)?;
                     return t.thing(key);
+                }
+                let nested = |target: &Expr| matches!(target, Expr::Sub(seq, _) if matches!(**seq, Expr::Sub(..)));
+                if targets.len() > 1 && targets.iter().any(nested) {
+                    return Err(Reject);
                 }
                 let ty = t.expr(value)?;
                 targets.iter().try_for_each(|target| match target {
@@ -1332,9 +1392,36 @@ impl Typer<'_, '_> {
         }
     }
 
+    /// The kind of `rows[at]`.
+    fn row(&mut self, target: &Expr) -> Res<Row> {
+        let Expr::Sub(rows, at) = target else { return Err(Reject) };
+        let Expr::Name(name) = &**rows else { return Err(Reject) };
+        let Seq::Rows(row) = self.seq(name)? else { return Err(Reject) };
+        self.index(at)?;
+        Ok(row)
+    }
+
+    /// The type of the elements of a list or a row.
+    fn items(&mut self, target: &Expr) -> Res<Ty> {
+        match target {
+            Expr::Sub(..) => match self.row(target)? {
+                Row::List(ty) => Ok(ty),
+                Row::Str => Err(Reject),
+            },
+            _ => self.list(target),
+        }
+    }
+
+    /// Whether `e` calls a method that is part of the region.
+    fn inlines(&mut self, e: &Expr) -> bool {
+        let mut found = false;
+        visit(e, &mut |e| found |= matches!(e, Expr::Call(..)) && self.object_call(e, false).is_some());
+        found
+    }
+
     /// `target[at] = <ty>`: the element type must stay the same.
     fn element(&mut self, target: &Expr, at: &Expr, ty: Option<Ty>) -> Res<()> {
-        let elem = self.list(target)?;
+        let elem = self.items(target)?;
         self.index(at)?;
         match ty {
             Some(ty) if ty != elem => Err(Reject),
@@ -1668,7 +1755,8 @@ impl Typer<'_, '_> {
                 let elem = match &**target {
                     Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
                     Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
-                    _ => self.list(target)?,
+                    Expr::Sub(..) if self.row(target)? == Row::Str => Ty::Char,
+                    _ => self.items(target)?,
                 };
                 self.index(at)?;
                 Some(elem)
@@ -1718,6 +1806,13 @@ impl Typer<'_, '_> {
             }
             let [Arg::Pos(of)] = args else { return Err(Reject) };
             self.store_of(of)?;
+            return Ok(Some(Ty::Int));
+        }
+        if let [Arg::Pos(row @ Expr::Sub(..))] = args
+            && self.w.is_len(f)
+            && self.attempt(|t| t.row(row)).is_ok()
+        {
+            self.guard(f)?;
             return Ok(Some(Ty::Int));
         }
         if let Some((text, method)) = text_method(f, args) {
@@ -1820,7 +1915,7 @@ impl Typer<'_, '_> {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
                     Seq::Str => one(Ty::Char),
-                    Seq::Items | Seq::Table(_) | Seq::Set => return Err(Reject),
+                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => return Err(Reject),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));

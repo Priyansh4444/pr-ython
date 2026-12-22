@@ -28,13 +28,14 @@ struct Head {
 
 /// The bits of `spare` that are room. The others say that a text was found to be ASCII, or not.
 const ROOM: u32 = (1 << 30) - 1;
-const ASCII: u32 = 1 << 30;
+pub const ASCII: u32 = 1 << 30;
 const OTHER: u32 = 1 << 31;
 /// For items that own something, the bit says that the room is taken by items that do not count as
 /// such: what a tuple of a class of its own has besides them.
 const HIDDEN: u32 = ASCII;
 
-/// Where the length and the items are from the start of an allocation.
+/// Where [`ASCII`], the length and the items are from the start of an allocation.
+pub const KNOWN: usize = std::mem::offset_of!(Head, spare);
 pub const LEN: usize = std::mem::offset_of!(Head, len);
 pub const ITEMS: usize = size_of::<Head>();
 

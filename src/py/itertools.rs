@@ -182,6 +182,13 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
     Ok(Interp::make_iter(Iter::Tool(Box::new(tool))))
 }
 
+/// The items of `pairs` of an item and how often it comes, as `Counter.elements` gives them.
+pub fn repeated(pairs: Value) -> Value {
+    let make = |tool| Interp::make_iter(Iter::Tool(Box::new(tool)));
+    let function = Value::Builtin(&"itertools.repeat");
+    make(Tool::Chain { sources: Some(make(Tool::StarMap { function, source: pairs })), current: None })
+}
+
 const fn non_none(value: &Value) -> bool {
     !matches!(value, Value::None)
 }
