@@ -1,0 +1,274 @@
+/// Sets, laid out as CPython lays them out. Ports `value/set.rs`: a set's order is that of its table,
+/// which depends on the hashes of the members, on when they came and went, and on when it grew.
+namespace pryblood
+
+/// How many slots after the first a search looks at before it jumps.
+priv const RUN: u64 = 9
+priv const SMALLEST: u64 = 8
+
+pub fn SetObj.new() -> SetObj {
+    SetObj { table: [], fill: 0, used: 0, finger: 0, frozen: false, fixed: false, random: false, unknown: false }
+}
+
+pub fn Heap.set(mut h: Heap, move set: SetObj) -> Value {
+    h.debt += 128 + set.table.len() * 24
+    .Set(h.sets.add(move set))
+}
+
+@inline
+priv fn is_free(slot: SetSlot) -> bool { slot.hash == 0 && slot.key is .Undef }
+
+/// The slot of a key and whether it is there; else the slot where it belongs: the last on the way whose
+/// member is gone, or the free one at the end.
+priv fn Heap.set_find(h: Heap, table: Vec<SetSlot>, key: Value, hash: i64) -> (u64, bool) fails { NoKey } {
+    let mask = table.len() - 1
+    let start = hash.to_u64() & mask
+    let rest = hash.to_u64()
+    let vacant = MISSING
+    while true {
+        let last = if start + RUN <= mask { start + RUN } else { start }
+        for at in start..=last {
+            let slot = table[at]
+            if slot.key is .Undef {
+                if slot.hash == 0 { return (if vacant == MISSING { at } else { vacant }, false) }
+                vacant = at
+            } else if slot.hash == hash && h.same_or_eq(slot.key, key)? {
+                return (at, true)
+            }
+        }
+        rest = rest >> 5
+        start = jump(start, rest) & mask
+    }
+    (0, false)
+}
+
+@overflow(wrap)
+priv fn jump(start: u64, rest: u64) -> u64 { start * 5 + 1 + rest }
+
+/// The first free slot for a hash.
+priv fn free_slot(table: Vec<SetSlot>, hash: i64) -> u64 {
+    let mask = table.len() - 1
+    let start = hash.to_u64() & mask
+    let rest = hash.to_u64()
+    while true {
+        let last = if start + RUN <= mask { start + RUN } else { start }
+        for at in start..=last { if is_free(table[at]) { return at } }
+        rest = rest >> 5
+        start = jump(start, rest) & mask
+    }
+    0
+}
+
+pub fn Heap.set_has(h: Heap, s: u32, key: Value, hash: i64) -> bool fails { NoKey } {
+    let table = h.sets.items[s.to_u64()].table
+    if table.len() == 0 { return false }
+    h.set_find(table, key, hash)?.1
+}
+
+priv fn Heap.note_order(h: Heap, mut set: SetObj, key: Value) {
+    match key {
+        .Str(_) => { set.random = true }
+        .Int(_) | .Bool(_) | .None => { set.fixed = true }
+        .Float(x) => { if x != x { set.unknown = true } else { set.fixed = true } }
+        .Tuple(id) => { for item in h.tuples.items[id.to_u64()] { h.note_order(mut set, item) } }
+        _ => { set.unknown = true }
+    }
+}
+
+priv fn SetObj.full(set: SetObj, more: u64) -> bool {
+    let slots = if set.table.len() == 0 { SMALLEST } else { set.table.len() }
+    (set.fill + more) * 5 >= (slots - 1) * 3
+}
+
+priv fn SetObj.grow(mut set: SetObj) { set.resize(set.used * (if set.used > 50_000 { 2 } else { 4 })) }
+
+/// Makes a table of more than `count` slots, with the members in the order of the old one.
+priv fn SetObj.resize(mut set: SetObj, count: u64) {
+    let size = SMALLEST
+    while size <= count { size *= 2 }
+    let table: Vec<SetSlot> = Vec.filled(size, SetSlot { hash: 0, key: .Undef })
+    for old in set.table {
+        if !(old.key is .Undef) {
+            let at = free_slot(table, old.hash)
+            table[at] = old
+        }
+    }
+    set.table = move table
+    set.fill = set.used
+}
+
+/// Adds a key to a set that is not on the heap yet or taken from it, and says whether it is new.
+pub fn Heap.set_insert(h: Heap, mut set: SetObj, key: Value, hash: i64) -> bool fails { NoKey } {
+    if set.table.len() == 0 { set.table = Vec.filled(SMALLEST, SetSlot { hash: 0, key: .Undef }) }
+    let (at, there) = h.set_find(set.table, key, hash)?
+    if there { return false }
+    h.note_order(mut set, key)
+    let fresh = is_free(set.table[at])
+    set.table[at] = SetSlot { hash, key }
+    set.used += 1
+    if fresh {
+        set.fill += 1
+        if set.full(0) { set.grow() }
+    }
+    true
+}
+
+pub fn Heap.set_add(mut h: Heap, s: u32, key: Value) -> bool fails { NoKey } {
+    let hash = h.hash(key)?
+    let set = std.mem.replace(mut h.sets.items[s.to_u64()], SetObj.new())
+    h.debt += 32
+    let added = try h.set_insert(mut set, key, hash)
+    h.sets.items[s.to_u64()] = move set
+    match added {
+        .Ok(new) => new
+        .Err(e) => { fail e }
+    }
+}
+
+/// Removes a key and says whether it was there.
+pub fn Heap.set_remove(h: Heap, mut set: SetObj, key: Value, hash: i64) -> bool fails { NoKey } {
+    if set.table.len() == 0 { return false }
+    let (at, there) = h.set_find(set.table, key, hash)?
+    if there {
+        set.table[at] = SetSlot { hash: -1, key: .Undef }
+        set.used -= 1
+    }
+    there
+}
+
+pub fn SetObj.pop(mut set: SetObj) -> Value {
+    if set.used == 0 { return .Undef }
+    let mask = set.table.len() - 1
+    let at = set.finger & mask
+    while set.table[at].key is .Undef { at = (at + 1) & mask }
+    let key = set.table[at].key
+    set.table[at] = SetSlot { hash: -1, key: .Undef }
+    set.used -= 1
+    set.finger = at + 1
+    key
+}
+
+/// Whether CPython can have the same order.
+pub fn SetObj.ordered(set: SetObj) -> bool { set.used <= 1 || !(set.unknown || set.random) }
+
+/// The members in the set's order.
+pub fn SetObj.members(set: SetObj) -> Vec<SetSlot> {
+    let out: Vec<SetSlot> = Vec.with_capacity(set.used)
+    for slot in set.table { if !(slot.key is .Undef) { out.push(slot) } }
+    out
+}
+
+/// Notes that the members did not get here the way they would in CPython.
+pub fn SetObj.follow(mut set: SetObj, other: SetObj) {
+    if other.unknown { set.unknown = true }
+}
+
+/// Adds the members of another set as CPython's `set_merge` does.
+pub fn Heap.set_merge(h: Heap, mut set: SetObj, other: SetObj) fails { NoKey } {
+    if other.used == 0 { return }
+    if set.full(other.used) { set.resize((set.used + other.used) * 2) }
+    if set.fill != 0 {
+        for slot in other.table {
+            if !(slot.key is .Undef) { let _ = h.set_insert(mut set, slot.key, slot.hash)? }
+        }
+        join(mut set, other)
+        return
+    }
+    join(mut set, other)
+    set.used = other.used
+    set.fill = other.used
+    let size = if set.table.len() == 0 { SMALLEST } else { set.table.len() }
+    if size == other.table.len() && other.fill == other.used {
+        set.table = other.table.clone()
+        return
+    }
+    if set.table.len() == 0 { set.table = Vec.filled(SMALLEST, SetSlot { hash: 0, key: .Undef }) }
+    for slot in other.table {
+        if !(slot.key is .Undef) {
+            let at = free_slot(set.table, slot.hash)
+            set.table[at] = slot
+        }
+    }
+}
+
+priv fn join(mut set: SetObj, other: SetObj) {
+    if other.fixed { set.fixed = true }
+    if other.random { set.random = true }
+    if other.unknown { set.unknown = true }
+}
+
+/// A copy has the order that `set.copy` gives it.
+pub fn Heap.set_copy(h: Heap, other: SetObj) -> SetObj fails { NoKey } {
+    let copy = SetObj.new()
+    h.set_merge(mut copy, other)?
+    copy
+}
+
+pub fn Heap.set_and(h: Heap, a: SetObj, b: SetObj) -> SetObj fails { NoKey } {
+    let result = SetObj.new()
+    let swap = b.used > a.used
+    for slot in (if swap { a.table } else { b.table }) {
+        if slot.key is .Undef { continue }
+        let large = if swap { b.table } else { a.table }
+        if large.len() != 0 && h.set_find(large, slot.key, slot.hash)?.1 {
+            let _ = h.set_insert(mut result, slot.key, slot.hash)?
+        }
+    }
+    result.follow(a)
+    result.follow(b)
+    result
+}
+
+/// Removes the members of another set.
+pub fn Heap.set_subtract(h: Heap, mut set: SetObj, other: SetObj) fails { NoKey } {
+    if other.used >> 3 > set.used {
+        let common = h.set_and(set, other)?
+        h.set_discard_all(mut set, common)?
+    } else {
+        h.set_discard_all(mut set, other)?
+    }
+}
+
+priv fn Heap.set_discard_all(h: Heap, mut set: SetObj, other: SetObj) fails { NoKey } {
+    for slot in other.table {
+        if !(slot.key is .Undef) { let _ = h.set_remove(mut set, slot.key, slot.hash)? }
+    }
+    if set.table.len() != 0 && set.fill - set.used > (set.table.len() - 1) / 4 { set.grow() }
+}
+
+pub fn Heap.set_minus(h: Heap, a: SetObj, b: SetObj) -> SetObj fails { NoKey } {
+    if a.used >> 2 > b.used {
+        let result = h.set_copy(a)?
+        h.set_subtract(mut result, b)?
+        return result
+    }
+    let result = SetObj.new()
+    for slot in a.table {
+        if slot.key is .Undef { continue }
+        if b.table.len() == 0 || !h.set_find(b.table, slot.key, slot.hash)?.1 {
+            let _ = h.set_insert(mut result, slot.key, slot.hash)?
+        }
+    }
+    result.follow(a)
+    result
+}
+
+/// Adds the members of `other` that are not there and removes those that are.
+pub fn Heap.set_toggle(h: Heap, mut set: SetObj, other: SetObj) fails { NoKey } {
+    join(mut set, other)
+    for slot in other.table {
+        if slot.key is .Undef { continue }
+        if !h.set_remove(mut set, slot.key, slot.hash)? {
+            let _ = h.set_insert(mut set, slot.key, slot.hash)?
+        }
+    }
+}
+
+pub fn Heap.set_within(h: Heap, a: SetObj, b: SetObj) -> bool fails { NoKey } {
+    if a.used > b.used { return false }
+    for slot in a.table {
+        if slot.key is .Undef { continue }
+        if b.table.len() == 0 || !h.set_find(b.table, slot.key, slot.hash)?.1 { return false }
+    }
+    true
+}

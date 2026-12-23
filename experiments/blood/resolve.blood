@@ -1,0 +1,680 @@
+/// Resolves names to frame slots, closure cells and global slots. Ports `resolve.rs`.
+///
+/// Rust writes the result into a `Cell` in the shared tree. Blood's tree has one owner and `match`
+/// binds copies, so this pass consumes the tree and builds it again with the names replaced.
+///
+/// Variables of list, set and dict comprehensions get slots of the frame around them, as in CPython.
+namespace pryblood
+
+@derive(Copy, Eq)
+priv enum ScopeKind { Module, Func, Class, Gen }
+
+@derive(Copy)
+priv struct Bind { sym: u32, slot: u32, comp: bool }
+
+priv struct Scope {
+    kind: ScopeKind
+    names: Vec<Bind>
+    globals: Vec<u32>
+    nonlocals: Vec<u32>
+    slots: u32
+    cells: Vec<u32>
+    free: Vec<u32>
+    captures: Vec<Capture>
+    /// Comprehensions around the current place, within the frame.
+    comps: u64
+}
+
+@derive(Copy)
+priv enum Place { Local(u32), Free(u32), Class(u32), Global }
+
+pub struct Resolver {
+    prog: Prog
+    scopes: Vec<Scope>
+    /// The global slot of each name, or `NIL`.
+    slots: Vec<u32>
+    /// The line of the statement at hand, for refusals.
+    line: u32
+}
+
+priv fn Scope.new(kind: ScopeKind) -> Scope {
+    Scope { kind, names: [], globals: [], nonlocals: [], slots: 0, cells: [], free: [], captures: [], comps: 0 }
+}
+
+pub fn resolve(mut h: Heap, move prog: Prog) -> Prog fails { Refuse } {
+    let r = Resolver { prog: move prog, scopes: [], slots: [], line: 0 }
+    r.scopes.push(Scope.new(.Module))
+    let body = std.mem.replace(mut r.prog.body, [])
+    r.prog.body = resolve_block(mut r, mut h, move body)?
+    r.prog.slots = r.scopes[0].slots
+    let out = std.mem.replace(mut r.prog, Prog.new())
+    out
+}
+
+pub fn Resolver.global_slot(mut r: Resolver, sym: u32) -> u32 {
+    while r.slots.len() <= sym.to_u64() { r.slots.push(NIL) }
+    if r.slots[sym.to_u64()] == NIL {
+        r.slots[sym.to_u64()] = r.prog.globals.len().to_u32()
+        r.prog.globals.push(sym)
+    }
+    r.slots[sym.to_u64()]
+}
+
+priv fn bind(mut s: Scope, sym: u32, comp: bool) -> u32 {
+    let slot = s.slots
+    s.slots += 1
+    s.names.push(Bind { sym, slot, comp })
+    slot
+}
+
+/// Binds a name of a function or class unless it is declared elsewhere or bound already.
+priv fn declare(mut s: Scope, sym: u32) {
+    if s.globals.contains(sym) || s.nonlocals.contains(sym) { return }
+    for b in s.names { if b.sym == sym && !b.comp { return } }
+    let _ = bind(mut s, sym, false)
+}
+
+// ------------------------------------------------------------------ what a body binds
+
+priv fn declare_target(mut s: Scope, r: Resolver, e: Expr) {
+    match e {
+        .Name(sym) => { declare(mut s, sym) }
+        .Tuple(items) | .List(items) => { for item in items { declare_target(mut s, r, item) } }
+        .Starred(inner) => { declare_target(mut s, r, inner) }
+        _ => { declare_walrus(mut s, r, e) }
+    }
+}
+
+/// Finds `:=` in an expression, also in comprehensions, whose targets belong to the frame around.
+priv fn declare_walrus(mut s: Scope, r: Resolver, e: Expr) {
+    match e {
+        .Walrus(name, value) => {
+            declare_target(mut s, r, name)
+            declare_walrus(mut s, r, value)
+        }
+        .Attr { obj, .. } => { declare_walrus(mut s, r, obj) }
+        .Sub(a, b) | .Bin(_, a, b) | .And(a, b) | .Or(a, b) | .Cmp(_, a, b) => {
+            declare_walrus(mut s, r, a)
+            declare_walrus(mut s, r, b)
+        }
+        .Slice(a, b, c) | .IfExp(a, b, c) => {
+            declare_walrus(mut s, r, a)
+            declare_walrus(mut s, r, b)
+            declare_walrus(mut s, r, c)
+        }
+        .Call(f, args) => {
+            declare_walrus(mut s, r, f)
+            for a in args { declare_walrus(mut s, r, a) }
+        }
+        .CallAttr { obj, args, .. } => {
+            declare_walrus(mut s, r, obj)
+            for a in args { declare_walrus(mut s, r, a) }
+        }
+        .CallX(f, args) => {
+            declare_walrus(mut s, r, f)
+            for a in args {
+                match a { .Pos(x) | .Star(x) | .Kw(_, x) | .StarStar(x) => { declare_walrus(mut s, r, x) } }
+            }
+        }
+        .Unary(_, a) | .Starred(a) => { declare_walrus(mut s, r, a) }
+        .Chain(a, links) => {
+            declare_walrus(mut s, r, a)
+            for l in links { declare_walrus(mut s, r, l.right) }
+        }
+        .Tuple(items) | .List(items) | .Set(items) => { for a in items { declare_walrus(mut s, r, a) } }
+        .Dict(items) => {
+            for i in items {
+                declare_walrus(mut s, r, i.key)
+                declare_walrus(mut s, r, i.value)
+            }
+        }
+        .FStr(parts) => { declare_parts(mut s, r, parts) }
+        .Comp(id) => {
+            let c = r.prog.comps[id.to_u64()]
+            declare_walrus(mut s, r, c.elt)
+            declare_walrus(mut s, r, c.value)
+            for f in c.fors {
+                declare_walrus(mut s, r, f.iter)
+                for i in f.ifs { declare_walrus(mut s, r, i) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn declare_parts(mut s: Scope, r: Resolver, parts: Vec<FPart>) {
+    for part in parts {
+        if part is .Field { expr, spec, .. } {
+            declare_walrus(mut s, r, expr)
+            declare_parts(mut s, r, spec)
+        }
+    }
+}
+
+/// `global` and `nonlocal` come first: they hold for the whole body.
+priv fn find_declarations(mut s: Scope, body: Vec<Stmt>) {
+    for stmt in body {
+        match stmt.kind {
+            .Global(names) => { for n in names { s.globals.push(n) } }
+            .Nonlocal(names) => { for n in names { s.nonlocals.push(n) } }
+            .If(_, a, b) | .While(_, a, b) | .For(_, _, a, b) => {
+                find_declarations(mut s, a)
+                find_declarations(mut s, b)
+            }
+            .With(_, a) => { find_declarations(mut s, a) }
+            .Try { body, handlers, orelse, finally } => {
+                find_declarations(mut s, body)
+                for c in handlers { find_declarations(mut s, c.body) }
+                find_declarations(mut s, orelse)
+                find_declarations(mut s, finally)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn declare_body(mut s: Scope, r: Resolver, body: Vec<Stmt>) {
+    for stmt in body {
+        match stmt.kind {
+            .Expr(e) | .Return(e) => { declare_walrus(mut s, r, e) }
+            .Assign(targets, value) => {
+                declare_walrus(mut s, r, value)
+                for t in targets { declare_target(mut s, r, t) }
+            }
+            .AugAssign(t, _, value) => {
+                declare_walrus(mut s, r, value)
+                declare_target(mut s, r, t)
+            }
+            .AnnAssign(annotated, value) => {
+                declare_walrus(mut s, r, value)
+                if annotated is .Walrus(t, _) { declare_target(mut s, r, t) }
+            }
+            .If(c, a, b) | .While(c, a, b) => {
+                declare_walrus(mut s, r, c)
+                declare_body(mut s, r, a)
+                declare_body(mut s, r, b)
+            }
+            .For(t, iter, a, b) => {
+                declare_walrus(mut s, r, iter)
+                declare_target(mut s, r, t)
+                declare_body(mut s, r, a)
+                declare_body(mut s, r, b)
+            }
+            .Raise(a, b) | .Assert(a, b) => {
+                declare_walrus(mut s, r, a)
+                declare_walrus(mut s, r, b)
+            }
+            .Try { body, handlers, orelse, finally } => {
+                declare_body(mut s, r, body)
+                for c in handlers {
+                    declare_walrus(mut s, r, c.kind)
+                    declare_target(mut s, r, c.name)
+                    declare_body(mut s, r, c.body)
+                }
+                declare_body(mut s, r, orelse)
+                declare_body(mut s, r, finally)
+            }
+            .With(items, a) => {
+                for i in items {
+                    declare_walrus(mut s, r, i.context)
+                    declare_target(mut s, r, i.target)
+                }
+                declare_body(mut s, r, a)
+            }
+            .Yield { targets, value, .. } => {
+                declare_walrus(mut s, r, value)
+                for t in targets { declare_target(mut s, r, t) }
+            }
+            .Def { name, .. } | .Class { name, .. } => { declare_target(mut s, r, name) }
+            .Import(names) => { for n in names { declare_target(mut s, r, n.bound) } }
+            .ImportFrom(_, names) => { for n in names { declare_target(mut s, r, n.bound) } }
+            .Del(targets) => { for t in targets { declare_target(mut s, r, t) } }
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------------------------ lookup
+
+priv fn find(mut r: Resolver, at: u64, sym: u32, direct: bool) -> Place {
+    let kind = r.scopes[at].kind
+    let inside = r.scopes[at].comps > 0 || !direct
+    let i = r.scopes[at].names.len()
+    while i > 0 {
+        i -= 1
+        let b = r.scopes[at].names[i]
+        if b.sym != sym { continue }
+        if b.comp || kind == ScopeKind.Func || kind == ScopeKind.Gen { return .Local(b.slot) }
+        if kind == ScopeKind.Class && !inside { return .Class(b.slot) }
+    }
+    if kind == ScopeKind.Module || r.scopes[at].globals.contains(sym) { return .Global }
+    for k in 0..r.scopes[at].free.len() {
+        if r.scopes[at].free[k] == sym { return .Free(k.to_u32()) }
+    }
+    let capture = match find(mut r, at - 1, sym, false) {
+        .Local(slot) | .Class(slot) => {
+            if !r.scopes[at - 1].cells.contains(slot) { r.scopes[at - 1].cells.push(slot) }
+            Capture { slot, free: false }
+        }
+        .Free(k) => Capture { slot: k, free: true }
+        .Global => { return .Global }
+    }
+    r.scopes[at].free.push(sym)
+    r.scopes[at].captures.push(capture)
+    .Free((r.scopes[at].free.len() - 1).to_u32())
+}
+
+priv fn name_expr(mut r: Resolver, sym: u32) -> Expr fails { Refuse } {
+    if sym == D_CLASS { fail Refuse { line: r.line, msg: "__class__ is unsupported" } }
+    let at = r.scopes.len() - 1
+    match find(mut r, at, sym, true) {
+        .Local(slot) => .Local { slot, sym }
+        .Free(k) => .Free { at: k, sym }
+        .Class(slot) => .ClassVar { slot, global: r.global_slot(sym), sym }
+        .Global => {
+            if r.scopes[at].nonlocals.contains(sym) {
+                fail Refuse { line: r.line, msg: "no binding for nonlocal name" }
+            }
+            .Global { slot: r.global_slot(sym), sym }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ expressions
+
+priv fn list_of(mut r: Resolver, mut h: Heap, move items: Vec<Expr>) -> Vec<Expr> fails { Refuse } {
+    let out: Vec<Expr> = Vec.with_capacity(items.len())
+    for item in move items { out.push(expr(mut r, mut h, move item)?) }
+    out
+}
+
+/// A tuple of constants is made once.
+priv fn constant_tuple(mut h: Heap, items: Vec<Expr>) -> Option<Value> {
+    let values: Vec<Value> = Vec.with_capacity(items.len())
+    for item in items { if item is .Const(v) { values.push(v) } else { return .None } }
+    let value = h.tuple(move values)
+    if value is .Tuple(id) { h.tuples.marks[id.to_u64()] = FOREVER }
+    .Some(value)
+}
+
+fn expr(mut r: Resolver, mut h: Heap, move e: Expr) -> Expr fails { Refuse } {
+    match move e {
+        .Missing => .Missing
+        .Const(v) => .Const(v)
+        .Name(sym) => name_expr(mut r, sym)?
+        .Attr { obj, name } => .Attr { obj: expr(mut r, mut h, move obj)?, name }
+        .Sub(a, b) => {
+            let x = expr(mut r, mut h, move a)?
+            .Sub(move x, expr(mut r, mut h, move b)?)
+        }
+        .Slice(a, b, c) => {
+            let x = expr(mut r, mut h, move a)?
+            let y = expr(mut r, mut h, move b)?
+            .Slice(move x, move y, expr(mut r, mut h, move c)?)
+        }
+        .Call(f, args) => {
+            let g = expr(mut r, mut h, move f)?
+            .Call(move g, list_of(mut r, mut h, move args)?)
+        }
+        .CallAttr { obj, name, args } => {
+            let o = expr(mut r, mut h, move obj)?
+            .CallAttr { obj: move o, name, args: list_of(mut r, mut h, move args)? }
+        }
+        .CallX(f, args) => {
+            let g = expr(mut r, mut h, move f)?
+            .CallX(move g, arguments(mut r, mut h, move args)?)
+        }
+        .Bin(op, a, b) => {
+            let x = expr(mut r, mut h, move a)?
+            .Bin(op, move x, expr(mut r, mut h, move b)?)
+        }
+        .Unary(op, a) => .Unary(op, expr(mut r, mut h, move a)?)
+        .And(a, b) => {
+            let x = expr(mut r, mut h, move a)?
+            .And(move x, expr(mut r, mut h, move b)?)
+        }
+        .Or(a, b) => {
+            let x = expr(mut r, mut h, move a)?
+            .Or(move x, expr(mut r, mut h, move b)?)
+        }
+        .Cmp(op, a, b) => {
+            let x = expr(mut r, mut h, move a)?
+            .Cmp(op, move x, expr(mut r, mut h, move b)?)
+        }
+        .Chain(a, links) => {
+            let x = expr(mut r, mut h, move a)?
+            let out: Vec<Link> = Vec.with_capacity(links.len())
+            for l in move links {
+                let Link { op, right } = move l
+                out.push(Link { op, right: expr(mut r, mut h, move right)? })
+            }
+            .Chain(move x, move out)
+        }
+        .IfExp(a, b, c) => {
+            let x = expr(mut r, mut h, move a)?
+            let y = expr(mut r, mut h, move b)?
+            .IfExp(move x, move y, expr(mut r, mut h, move c)?)
+        }
+        .Lambda(id) => {
+            function(mut r, mut h, id)?
+            .Lambda(id)
+        }
+        .Tuple(items) => {
+            let out = list_of(mut r, mut h, move items)?
+            if constant_tuple(mut h, out) is .Some(v) { return .Const(v) }
+            .Tuple(move out)
+        }
+        .List(items) => .List(list_of(mut r, mut h, move items)?)
+        .Set(items) => .Set(list_of(mut r, mut h, move items)?)
+        .Dict(items) => {
+            let out: Vec<DictItem> = Vec.with_capacity(items.len())
+            for i in move items {
+                let DictItem { key, value } = move i
+                let k = expr(mut r, mut h, move key)?
+                out.push(DictItem { key: move k, value: expr(mut r, mut h, move value)? })
+            }
+            .Dict(move out)
+        }
+        .Starred(a) => .Starred(expr(mut r, mut h, move a)?)
+        .Comp(id) => {
+            comprehension_scope(mut r, mut h, id)?
+            .Comp(id)
+        }
+        .FStr(parts) => .FStr(format_parts(mut r, mut h, move parts)?)
+        .Walrus(target_name, value) => {
+            let v = expr(mut r, mut h, move value)?
+            .Walrus(goal_of(mut r, mut h, move target_name)?, move v)
+        }
+        other => move other
+    }
+}
+
+priv fn format_parts(mut r: Resolver, mut h: Heap, move parts: Vec<FPart>) -> Vec<FPart> fails { Refuse } {
+    let out: Vec<FPart> = Vec.with_capacity(parts.len())
+    for part in move parts {
+        match move part {
+            .Lit(text) => { out.push(.Lit(move text)) }
+            .Field { expr, conversion, spec } => {
+                let e = resolved(mut r, mut h, move expr)?
+                out.push(.Field { expr: move e, conversion, spec: format_parts(mut r, mut h, move spec)? })
+            }
+        }
+    }
+    out
+}
+
+/// `expr` where a field of that name is in scope.
+priv fn resolved(mut r: Resolver, mut h: Heap, move e: Expr) -> Expr fails { Refuse } { expr(mut r, mut h, move e)? }
+
+priv fn arguments(mut r: Resolver, mut h: Heap, move args: Vec<Arg>) -> Vec<Arg> fails { Refuse } {
+    let out: Vec<Arg> = Vec.with_capacity(args.len())
+    for a in move args {
+        out.push(match move a {
+            .Pos(x) => .Pos(expr(mut r, mut h, move x)?)
+            .Star(x) => .Star(expr(mut r, mut h, move x)?)
+            .Kw(k, x) => .Kw(k, expr(mut r, mut h, move x)?)
+            .StarStar(x) => .StarStar(expr(mut r, mut h, move x)?)
+        })
+    }
+    out
+}
+
+/// What is assigned to: lists and tuples stay what they are.
+priv fn goal_of(mut r: Resolver, mut h: Heap, move e: Expr) -> Expr fails { Refuse } {
+    match move e {
+        .Tuple(items) => .Tuple(targets_of(mut r, mut h, move items)?)
+        .List(items) => .Tuple(targets_of(mut r, mut h, move items)?)
+        .Starred(inner) => .Starred(goal_of(mut r, mut h, move inner)?)
+        other => expr(mut r, mut h, move other)?
+    }
+}
+
+priv fn targets_of(mut r: Resolver, mut h: Heap, move items: Vec<Expr>) -> Vec<Expr> fails { Refuse } {
+    let out: Vec<Expr> = Vec.with_capacity(items.len())
+    for item in move items { out.push(goal_of(mut r, mut h, move item)?) }
+    out
+}
+
+priv fn bind_loop(mut s: Scope, e: Expr) {
+    match e {
+        .Name(sym) => { let _ = bind(mut s, sym, true) }
+        .Tuple(items) | .List(items) => { for item in items { bind_loop(mut s, item) } }
+        .Starred(inner) => { bind_loop(mut s, inner) }
+        _ => {}
+    }
+}
+
+priv fn comprehension_scope(mut r: Resolver, mut h: Heap, id: u32) fails { Refuse } {
+    let empty = Comp { kind: .List, elt: .Missing, value: .Missing, fors: [], first_slot: 0, slots: 0, cells: [], captures: [] }
+    let comp = std.mem.replace(mut r.prog.comps[id.to_u64()], move empty)
+    let Comp { kind, elt, value, fors, .. } = move comp
+    let iters: Vec<Expr> = []
+    let first = true
+    let clauses: Vec<CompFor> = []
+    // The first iterable belongs to the scope around.
+    for f in move fors {
+        let CompFor { target, iter, ifs } = move f
+        if first {
+            iters.push(expr(mut r, mut h, move iter)?)
+            clauses.push(CompFor { target: move target, iter: .Missing, ifs: move ifs })
+        } else {
+            clauses.push(CompFor { target: move target, iter: move iter, ifs: move ifs })
+        }
+        first = false
+    }
+    let gen = kind == CompKind.Gen
+    if gen { r.scopes.push(Scope.new(.Gen)) }
+    let at = r.scopes.len() - 1
+    let names = r.scopes[at].names.len()
+    let first_slot = r.scopes[at].slots
+    for f in clauses { bind_loop(mut r.scopes[at], f.target) }
+    let slots = r.scopes[at].slots - first_slot
+    r.scopes[at].comps += 1
+    let done: Vec<CompFor> = []
+    for f in move clauses {
+        let CompFor { target, iter, ifs } = move f
+        let source: Expr = if done.len() == 0 { iters.pop() ?? .Missing } else { expr(mut r, mut h, move iter)? }
+        let goal = goal_of(mut r, mut h, move target)?
+        done.push(CompFor { target: move goal, iter: move source, ifs: list_of(mut r, mut h, move ifs)? })
+    }
+    let e = expr(mut r, mut h, move elt)?
+    let v = expr(mut r, mut h, move value)?
+    r.scopes[at].comps -= 1
+    r.scopes[at].names.truncate(names)
+    let out = Comp { kind, elt: move e, value: move v, fors: move done, first_slot, slots, cells: [], captures: [] }
+    if gen {
+        let scope = r.scopes.pop() ?? Scope.new(.Gen)
+        let Scope { cells, captures, slots: all, .. } = move scope
+        out.cells = move cells
+        out.captures = move captures
+        out.slots = all
+    } else {
+        for c in r.scopes[at].cells {
+            if c >= first_slot && c < first_slot + slots { out.cells.push(c) }
+        }
+    }
+    r.prog.comps[id.to_u64()] = move out
+}
+
+
+// ------------------------------------------------------------------ functions and classes
+
+/// Resolves a function's defaults in the scope around, then its body in its own.
+priv fn function(mut r: Resolver, mut h: Heap, id: u32) fails { Refuse } {
+    let empty = Def {
+        name: 0, params: [], vararg: NIL, kwarg: NIL, positional: 0, pos_only: 0, body: [], slots: 0, cells: []
+        captures: [], line: 0, generator: false, lambda: false, nested: false
+    }
+    let def = std.mem.replace(mut r.prog.defs[id.to_u64()], move empty)
+    let scope = Scope.new(.Func)
+    let params: Vec<Param> = Vec.with_capacity(def.params.len())
+    let before = std.mem.replace(mut def.params, [])
+    for p in move before {
+        let Param { name, default } = move p
+        params.push(Param { name, default: expr(mut r, mut h, move default)? })
+        let _ = bind(mut scope, name, false)
+    }
+    def.params = move params
+    if def.vararg != NIL { let _ = bind(mut scope, def.vararg, false) }
+    if def.kwarg != NIL { let _ = bind(mut scope, def.kwarg, false) }
+    find_declarations(mut scope, def.body)
+    declare_body(mut scope, r, def.body)
+    def.nested = r.scopes[r.scopes.len() - 1].kind != ScopeKind.Module
+    let line = r.line
+    r.scopes.push(move scope)
+    let body = std.mem.replace(mut def.body, [])
+    def.body = resolve_block(mut r, mut h, move body)?
+    r.line = line
+    let done = r.scopes.pop() ?? Scope.new(.Func)
+    let Scope { cells, captures, slots, .. } = move done
+    def.cells = move cells
+    def.captures = move captures
+    def.slots = slots
+    r.prog.defs[id.to_u64()] = move def
+}
+
+priv fn class_body(mut r: Resolver, mut h: Heap, id: u32) fails { Refuse } {
+    let empty = ClassDef {
+        name: 0, bases: [], keywords: [], body: [], decorators: [], slots: 0, slot_names: [], cells: [], captures: []
+        fields: [], nested: false
+    }
+    let class = std.mem.replace(mut r.prog.classes[id.to_u64()], move empty)
+    let bases = std.mem.replace(mut class.bases, [])
+    class.bases = list_of(mut r, mut h, move bases)?
+    let keywords = std.mem.replace(mut class.keywords, [])
+    class.keywords = arguments(mut r, mut h, move keywords)?
+    let decorators = std.mem.replace(mut class.decorators, [])
+    class.decorators = list_of(mut r, mut h, move decorators)?
+    let scope = Scope.new(.Class)
+    find_declarations(mut scope, class.body)
+    declare_body(mut scope, r, class.body)
+    for b in scope.names { class.slot_names.push(b.sym) }
+    class.nested = r.scopes[r.scopes.len() - 1].kind != ScopeKind.Module
+    r.scopes.push(move scope)
+    let body = std.mem.replace(mut class.body, [])
+    class.body = resolve_block(mut r, mut h, move body)?
+    let done = r.scopes.pop() ?? Scope.new(.Class)
+    let Scope { cells, captures, slots, .. } = move done
+    class.cells = move cells
+    class.captures = move captures
+    class.slots = slots
+    r.prog.classes[id.to_u64()] = move class
+}
+
+// ------------------------------------------------------------------ statements
+
+priv fn resolve_block(mut r: Resolver, mut h: Heap, move body: Vec<Stmt>) -> Vec<Stmt> fails { Refuse } {
+    let out: Vec<Stmt> = Vec.with_capacity(body.len())
+    for s in move body {
+        let Stmt { line, kind } = move s
+        r.line = line
+        let k = stmt_kind(mut r, mut h, move kind)?
+        // Declarations and annotations without a value do nothing.
+        if !(k is .Pass) { out.push(Stmt { line, kind: move k }) }
+    }
+    out
+}
+
+priv fn stmt_kind(mut r: Resolver, mut h: Heap, move k: StmtKind) -> StmtKind fails { Refuse } {
+    match move k {
+        .Expr(e) => {
+            // A docstring, or some other constant.
+            if e is .Const(_) { return .Pass }
+            .Expr(expr(mut r, mut h, move e)?)
+        }
+        .Assign(targets, value) => {
+            let v = expr(mut r, mut h, move value)?
+            .Assign(targets_of(mut r, mut h, move targets)?, move v)
+        }
+        .AugAssign(t, op, value) => {
+            let goal = goal_of(mut r, mut h, move t)?
+            .AugAssign(move goal, op, expr(mut r, mut h, move value)?)
+        }
+        .AnnAssign(annotated, value) => {
+            if value is .Missing { return .Pass }
+            let v = expr(mut r, mut h, move value)?
+            let goals: Vec<Expr> = []
+            if move annotated is .Walrus(t, _) { goals.push(goal_of(mut r, mut h, move t)?) }
+            .Assign(move goals, move v)
+        }
+        .If(c, a, b) => {
+            let cond = expr(mut r, mut h, move c)?
+            let yes = resolve_block(mut r, mut h, move a)?
+            .If(move cond, move yes, resolve_block(mut r, mut h, move b)?)
+        }
+        .While(c, a, b) => {
+            let cond = expr(mut r, mut h, move c)?
+            let yes = resolve_block(mut r, mut h, move a)?
+            .While(move cond, move yes, resolve_block(mut r, mut h, move b)?)
+        }
+        .For(t, iter, a, b) => {
+            let source = expr(mut r, mut h, move iter)?
+            let goal = goal_of(mut r, mut h, move t)?
+            let body = resolve_block(mut r, mut h, move a)?
+            .For(move goal, move source, move body, resolve_block(mut r, mut h, move b)?)
+        }
+        .Break => .Break
+        .Continue => .Continue
+        .Pass | .Global(_) | .Nonlocal(_) => .Pass
+        .Return(e) => .Return(expr(mut r, mut h, move e)?)
+        .Raise(a, b) => {
+            let exc = expr(mut r, mut h, move a)?
+            .Raise(move exc, expr(mut r, mut h, move b)?)
+        }
+        .Assert(a, b) => {
+            let cond = expr(mut r, mut h, move a)?
+            .Assert(move cond, expr(mut r, mut h, move b)?)
+        }
+        .Try { body, handlers, orelse, finally } => {
+            let main = resolve_block(mut r, mut h, move body)?
+            let clauses: Vec<Handler> = Vec.with_capacity(handlers.len())
+            for c in move handlers {
+                let Handler { kind, name, body: inner } = move c
+                let caught = expr(mut r, mut h, move kind)?
+                let bound = goal_of(mut r, mut h, move name)?
+                clauses.push(Handler { kind: move caught, name: move bound, body: resolve_block(mut r, mut h, move inner)? })
+            }
+            let rest = resolve_block(mut r, mut h, move orelse)?
+            .Try { body: move main, handlers: move clauses, orelse: move rest, finally: resolve_block(mut r, mut h, move finally)? }
+        }
+        .With(items, body) => {
+            let out: Vec<WithItem> = Vec.with_capacity(items.len())
+            for i in move items {
+                let WithItem { context, target: aliased } = move i
+                let c = expr(mut r, mut h, move context)?
+                out.push(WithItem { context: move c, target: goal_of(mut r, mut h, move aliased)? })
+            }
+            .With(move out, resolve_block(mut r, mut h, move body)?)
+        }
+        .Yield { targets, value, from } => {
+            let v = expr(mut r, mut h, move value)?
+            .Yield { targets: targets_of(mut r, mut h, move targets)?, value: move v, from }
+        }
+        .Def { name, def, decorators } => {
+            let d = list_of(mut r, mut h, move decorators)?
+            function(mut r, mut h, def)?
+            .Def { name: goal_of(mut r, mut h, move name)?, def, decorators: move d }
+        }
+        .Class { name, class } => {
+            class_body(mut r, mut h, class)?
+            .Class { name: goal_of(mut r, mut h, move name)?, class }
+        }
+        .Import(names) => {
+            let out: Vec<ImportName> = Vec.with_capacity(names.len())
+            for n in move names {
+                let ImportName { module, bound, whole } = move n
+                out.push(ImportName { module: move module, bound: goal_of(mut r, mut h, move bound)?, whole })
+            }
+            .Import(move out)
+        }
+        .ImportFrom(module, names) => {
+            let out: Vec<FromName> = Vec.with_capacity(names.len())
+            for n in move names {
+                let FromName { name, bound } = move n
+                out.push(FromName { name, bound: goal_of(mut r, mut h, move bound)? })
+            }
+            .ImportFrom(move module, move out)
+        }
+        .Del(targets) => .Del(targets_of(mut r, mut h, move targets)?)
+    }
+}

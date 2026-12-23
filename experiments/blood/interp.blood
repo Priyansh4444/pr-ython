@@ -1,0 +1,1715 @@
+/// The interpreter: statements, expressions, calls. Ports the core of `interp.rs`.
+///
+/// Memory: a value is a number, so nothing keeps an object alive by holding it. `collect` runs only at
+/// `safepoint`, which function entries and loop iterations reach. Whoever holds an object across code
+/// that may get there must have put it on `it.stack`, which is a root, as are globals and `it.exc`.
+namespace pryblood
+
+pub bundle Rt = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm }
+
+/// Why evaluation stopped. The exception is in `it.exc`, the reason in `it.reason`.
+@derive(Copy)
+pub enum Ex { Py, Unsupported }
+
+/// How a statement ended. The value of a `return` is in `it.ret`.
+@derive(Copy, Eq)
+pub enum Flow { Normal, Break, Continue, Return, Yield }
+
+@derive(Copy)
+pub struct Lookup { pub class: u32, pub name: u32, pub value: Value }
+
+pub struct Interp {
+    pub h: Heap
+    /// Frames and temporaries. A frame's slots start at `base`, right behind the function called.
+    pub stack: Vec<Value>
+    pub base: u64
+    /// The function that runs, whose closure free variables come from, or `NIL`.
+    pub func: u32
+    pub depth: u64
+    pub max_depth: u64
+    pub ret: Value
+    /// Names of the keyword arguments of calls that are being made.
+    pub kwn: Vec<u32>
+    pub globals: Vec<Value>
+    /// The global slot of each name, or `NIL`.
+    pub slots: Vec<u32>
+    pub exc: Value
+    /// The exceptions being handled, innermost last.
+    pub handling: Vec<Value>
+    pub reason: str
+    /// Why `quick` returned nothing.
+    pub why: Ex
+    pub out: str
+    /// Once a file has been written or removed, or output has gone out, CPython cannot start over.
+    pub committed: bool
+    pub cache: Vec<Lookup>
+    pub shown: Vec<Value>
+    /// The qualified name of each function definition, once it is known.
+    pub qualnames: Vec<u32>
+    pub argv: Vec<str>
+    pub modules: ModuleState
+    /// The path of the generator that is being resumed or paused, innermost step last.
+    pub path: Vec<Step>
+    pub resuming: bool
+    pub collections: u64
+}
+
+/// Everything that unwinding has to put back.
+@derive(Copy)
+pub struct Mark { stack: u64, base: u64, func: u32, depth: u64, kwn: u64, shown: u64, handling: u64 }
+
+priv const CACHE: u64 = 1024
+/// More buffered output than this goes to CPython.
+priv const OUT_LIMIT: u64 = 256 << 20
+
+pub fn Interp.new(move h: Heap, p: Prog, move argv: Vec<str>) -> Interp {
+    let it = Interp {
+        h: move h, stack: [], base: 0, func: NIL, depth: 0, max_depth: 990, ret: .None, kwn: [], globals: [], slots: []
+        exc: .None, handling: [], reason: "", why: .Py, out: "", committed: false
+        cache: Vec.filled(CACHE, Lookup { class: NIL, name: NIL, value: .Undef }), shown: [], qualnames: []
+        argv: move argv, modules: ModuleState.new(), path: [], resuming: false, collections: 0
+    }
+    it.stack.reserve(4096)
+    for i in 0..p.globals.len() {
+        let sym = p.globals[i]
+        while it.slots.len() <= sym.to_u64() { it.slots.push(NIL) }
+        it.slots[sym.to_u64()] = i.to_u32()
+        it.globals.push(builtin_global(mut it, sym))
+    }
+    for _ in 0..p.slots { it.stack.push(.Undef) }
+    it
+}
+
+/// What a global name is before the program binds it.
+priv fn builtin_global(mut it: Interp, sym: u32) -> Value {
+    if sym == D_NAME { return it.h.literal("__main__") }
+    if sym == D_DOC { return .None }
+    builtin(sym)
+}
+
+// ------------------------------------------------------------------ errors
+
+pub fn Interp.raise_with(mut it: Interp, kind: u32, arg: Value) -> Ex {
+    let args: Vec<Value> = Vec.with_capacity(1)
+    args.push(arg)
+    it.exc = it.new_exc(kind, move args)
+    it.set_context()
+    Ex.Py
+}
+
+pub fn Interp.raise(mut it: Interp, kind: u32, move msg: str) -> Ex {
+    let vague = msg.contains(UNSURE)
+    let arg = it.h.string(move msg)
+    let e = it.raise_with(kind, arg)
+    if vague && it.exc is .Exc(id) { it.h.excs.items[id.to_u64()].vague = true }
+    e
+}
+
+pub fn Interp.new_exc(mut it: Interp, kind: u32, move args: Vec<Value>) -> Value {
+    it.h.debt += 160
+    .Exc(it.h.excs.add(ExcObj {
+        kind, class: NIL, args: move args, attrs: [], trace: [], context: NIL, cause: NIL, suppress: false, vague: false
+    }))
+}
+
+/// The exception being handled is the context of a new one.
+pub fn Interp.set_context(mut it: Interp) {
+    if it.handling.len() == 0 { return }
+    if it.handling[it.handling.len() - 1] is .Exc(outer) && it.exc is .Exc(id) && outer != id {
+        if it.h.excs.items[id.to_u64()].context == NIL { it.h.excs.items[id.to_u64()].context = outer }
+    }
+}
+
+pub fn Interp.type_error(mut it: Interp, move msg: str) -> Ex { it.raise(S_TYPEERROR, move msg) }
+pub fn Interp.value_error(mut it: Interp, move msg: str) -> Ex { it.raise(S_VALUEERROR, move msg) }
+
+/// One level deeper in something that is not a call. `it.depth` goes down again after it.
+pub fn Interp.enter(mut it: Interp) fails { Ex } {
+    if it.depth >= it.max_depth { fail it.unsupported("deep recursion") }
+    it.depth += 1
+}
+
+pub fn Interp.unsupported(mut it: Interp, move reason: str) -> Ex {
+    it.reason = move reason
+    Ex.Unsupported
+}
+
+/// The error for a value that cannot be a key: `place` says what it was used as.
+pub fn Interp.no_key(mut it: Interp, e: NoKey, key: Value, place: view str) -> Ex {
+    match e {
+        .Unhashable(inner) => {
+            let outer = it.type_name(key)
+            let name = it.type_name(inner)
+            if place.len() == 0 { return it.type_error("unhashable type: '$name'") }
+            let as_what = place.to_owned()
+            it.type_error("cannot use '$outer' as a $as_what (unhashable type: '$name')")
+        }
+        .User => it.unsupported("a key that Python code hashes or compares")
+    }
+}
+
+pub fn Interp.mark(it: Interp) -> Mark {
+    Mark {
+        stack: it.stack.len(), base: it.base, func: it.func, depth: it.depth, kwn: it.kwn.len()
+        shown: it.shown.len(), handling: it.handling.len()
+    }
+}
+
+/// Undoes what the frames that an exception left behind did.
+pub fn Interp.restore(mut it: Interp, m: Mark) {
+    it.stack.truncate(m.stack)
+    it.base = m.base
+    it.func = m.func
+    it.depth = m.depth
+    it.kwn.truncate(m.kwn)
+    it.shown.truncate(m.shown)
+    it.handling.truncate(m.handling)
+}
+
+@inline
+pub fn safepoint(mut it: Interp) {
+    if it.h.debt > it.h.limit { collect(mut it) }
+}
+
+/// Whether a value must be on the stack to survive a collection.
+@inline
+pub fn is_object(v: Value) -> bool {
+    match v {
+        .Undef | .None | .Bool(_) | .Int(_) | .Float(_) => false
+        _ => true
+    }
+}
+
+@inline
+pub fn Interp.pop(mut it: Interp) {
+    let n = it.stack.len()
+    it.stack.truncate(n - 1)
+}
+
+// ------------------------------------------------------------------ variables
+
+@inline(never)
+priv fn unbound(mut it: Interp, slot: Value, sym: u32, free: bool) -> Value fails { Ex } {
+    if slot is .Cell(id) {
+        let v = it.h.cells.items[id.to_u64()]
+        if !(v is .Undef) { return v }
+    }
+    let name = it.h.names.text(sym).to_owned()
+    if it.func == NIL {
+        // The variable of a comprehension of the module.
+        fail it.unsupported("an unbound variable of the module's frame")
+    }
+    if free { fail it.raise(S_NAMEERROR, "cannot access free variable '$name' where it is not associated with a value in enclosing scope") }
+    fail it.raise(S_UNBOUNDLOCALERROR, "cannot access local variable '$name' where it is not associated with a value")
+}
+
+@inline(never)
+priv fn undefined(mut it: Interp, sym: u32) -> Ex {
+    let name = it.h.names.text(sym).to_owned()
+    it.raise(S_NAMEERROR, "name '$name' is not defined")
+}
+
+@inline
+priv fn load_local(mut it: Interp, slot: u32, sym: u32) -> Value fails { Ex } {
+    let v = it.stack[it.base + slot.to_u64()]
+    match v {
+        .Undef | .Cell(_) => unbound(mut it, v, sym, false)?
+        _ => v
+    }
+}
+
+@inline(always)
+priv fn store_local(mut it: Interp, slot: u32, value: Value) {
+    let at = it.base + slot.to_u64()
+    if it.stack[at] is .Cell(id) { it.h.cells.items[id.to_u64()] = value } else { it.stack[at] = value }
+}
+
+priv fn free_cell(it: Interp, at: u32) -> u64 { it.h.funcs.items[it.func.to_u64()].closure[at.to_u64()].to_u64() }
+
+// ------------------------------------------------------------------ assignment
+
+@inline(always)
+pub fn store(mut it: Interp, p: Prog, target: Expr, value: Value) needs { Rt } fails { Ex } {
+    match target {
+        .Local { slot, .. } => { store_local(mut it, slot, value) }
+        .Global { slot, .. } => { it.globals[slot.to_u64()] = value }
+        _ => { store_other(mut it, p, target, value)? }
+    }
+}
+
+@inline(never)
+priv fn store_other(mut it: Interp, p: Prog, target: Expr, value: Value) needs { Rt } fails { Ex } {
+    match target {
+        .Free { at, .. } => {
+            let cell = free_cell(it, at)
+            it.h.cells.items[cell] = value
+        }
+        .ClassVar { slot, .. } => { store_local(mut it, slot, value) }
+        .Attr { obj, name } => {
+            it.stack.push(value)
+            let o = eval(mut it, p, obj)?
+            set_attr(mut it, p, o, name, value)?
+            it.pop()
+        }
+        .Sub(obj, index) => {
+            it.stack.push(value)
+            let o = eval(mut it, p, obj)?
+            it.stack.push(o)
+            if index is .Slice(a, b, c) {
+                let s = slice_parts(mut it, p, o, a, b, c)?
+                set_slice(mut it, p, o, s, value)?
+            } else {
+                let i = eval(mut it, p, index)?
+                set_item(mut it, p, o, i, value)?
+            }
+            let n = it.stack.len()
+            it.stack.truncate(n - 2)
+        }
+        .Tuple(items) => { unpack(mut it, p, items, value)? }
+        _ => { fail it.unsupported("an assignment target") }
+    }
+}
+
+priv fn unpack(mut it: Interp, p: Prog, items: Vec<Expr>, value: Value) needs { Rt } fails { Ex } {
+    let star = items.len()
+    for i in 0..items.len() { if items[i] is .Starred(_) { star = i } }
+    let at = it.stack.len()
+    let want = items.len()
+    // The values go on the stack first, as the targets may change what they came from.
+    match value {
+        .Tuple(_) | .List(_) => {
+            let n = it.h.items(value).len()
+            if star == want && n != want {
+                if n > want { fail it.value_error("too many values to unpack (expected $want, got $n)") }
+                fail it.value_error("not enough values to unpack (expected $want, got $n)")
+            }
+            for i in 0..n { it.stack.push(it.h.items(value)[i]) }
+        }
+        _ => {
+            if !can_iterate(it, value) {
+                let name = it.type_name(value)
+                fail it.type_error("cannot unpack non-iterable $name object")
+            }
+            it.stack.push(value)
+            let iter = iter_of(mut it, p, value)?
+            it.stack.push(iter)
+            while true {
+                let v = next(mut it, p, iter)?
+                if v is .Undef { break }
+                it.stack.push(v)
+                if star == want && it.stack.len() - at - 2 > want {
+                    if value is .Dict(id) {
+                        let n = it.h.dict_len(id)
+                        fail it.value_error("too many values to unpack (expected $want, got $n)")
+                    }
+                    fail it.value_error("too many values to unpack (expected $want)")
+                }
+            }
+            at += 2
+        }
+    }
+    let n = it.stack.len() - at
+    if star == want {
+        if n < want { fail it.value_error("not enough values to unpack (expected $want, got $n)") }
+        for i in 0..want {
+            let v = it.stack[at + i]
+            store(mut it, p, items[i], v)?
+        }
+    } else {
+        let least = want - 1
+        if n < least { fail it.value_error("not enough values to unpack (expected at least $least, got $n)") }
+        for i in 0..want {
+            if i < star {
+                let v = it.stack[at + i]
+                store(mut it, p, items[i], v)?
+            } else if i == star {
+                let rest: Vec<Value> = Vec.with_capacity(n - least)
+                for k in 0..n - least { rest.push(it.stack[at + star + k]) }
+                let list = it.h.list(move rest)
+                if items[i] is .Starred(inner) { store(mut it, p, inner, list)? }
+            } else {
+                let v = it.stack[at + n - want + i]
+                store(mut it, p, items[i], v)?
+            }
+        }
+    }
+    it.stack.truncate(if value is .Tuple(_) || value is .List(_) { at } else { at - 2 })
+}
+
+priv fn delete(mut it: Interp, p: Prog, target: Expr) needs { Rt } fails { Ex } {
+    match target {
+        .Local { slot, sym } | .ClassVar { slot, sym, .. } => {
+            if target is .ClassVar { .. } { fail it.unsupported("del in a class body") }
+            let _ = load_local(mut it, slot, sym)?
+            store_local(mut it, slot, .Undef)
+        }
+        .Free { at, .. } => {
+            let cell = free_cell(it, at)
+            it.h.cells.items[cell] = .Undef
+        }
+        .Global { slot, sym } => {
+            if it.globals[slot.to_u64()] is .Undef { fail undefined(mut it, sym) }
+            it.globals[slot.to_u64()] = builtin_global(mut it, sym)
+        }
+        .Attr { obj, name } => {
+            let o = eval(mut it, p, obj)?
+            delete_attr(mut it, p, o, name)?
+        }
+        .Sub(obj, index) => {
+            let o = eval(mut it, p, obj)?
+            it.stack.push(o)
+            if index is .Slice(a, b, c) {
+                let s = slice_parts(mut it, p, o, a, b, c)?
+                delete_slice(mut it, o, s)?
+            } else {
+                let i = eval(mut it, p, index)?
+                delete_item(mut it, p, o, i)?
+            }
+            it.pop()
+        }
+        .Tuple(items) => { for item in items { delete(mut it, p, item)? } }
+        _ => { fail it.unsupported("a target of del") }
+    }
+}
+
+// ------------------------------------------------------------------ statements
+
+pub fn run_block(mut it: Interp, p: Prog, body: Vec<Stmt>) -> Flow needs { Rt } fails { Ex } {
+    for s in body {
+        match s.kind {
+            .Expr(e) => { let _ = eval(mut it, p, e)? }
+            .Assign(targets, value) => {
+                let v = eval(mut it, p, value)?
+                if targets.len() == 1 {
+                    store(mut it, p, targets[0], v)?
+                } else {
+                    it.stack.push(v)
+                    for t in targets { store(mut it, p, t, v)? }
+                    it.pop()
+                }
+            }
+            .AugAssign(target, op, value) => { augment(mut it, p, target, op, value)? }
+            .If(cond, yes, no) => {
+                let flow = if holds(mut it, p, cond)? { run_block(mut it, p, yes)? } else { run_block(mut it, p, no)? }
+                if flow != Flow.Normal { return flow }
+            }
+            .Return(e) => {
+                it.ret = eval(mut it, p, e)?
+                return .Return
+            }
+            .While(cond, inner, orelse) => {
+                let done = true
+                while holds(mut it, p, cond)? {
+                    let flow = run_block(mut it, p, inner)?
+                    if flow == Flow.Break {
+                        done = false
+                        break
+                    }
+                    if flow == Flow.Return { return flow }
+                    safepoint(mut it)
+                }
+                if done && orelse.len() > 0 {
+                    let flow = run_block(mut it, p, orelse)?
+                    if flow != Flow.Normal { return flow }
+                }
+            }
+            .For(target, iter, inner, orelse) => {
+                let flow = for_loop(mut it, p, target, iter, inner)?
+                if flow == Flow.Return { return flow }
+                if flow == Flow.Normal && orelse.len() > 0 {
+                    let last = run_block(mut it, p, orelse)?
+                    if last != Flow.Normal { return last }
+                }
+            }
+            .Break => { return .Break }
+            .Continue => { return .Continue }
+            .Pass => {}
+            _ => {
+                let flow = statement_other(mut it, p, s)?
+                if flow != Flow.Normal { return flow }
+            }
+        }
+    }
+    .Normal
+}
+
+/// Runs a loop. `Normal` if it came to its end, `Break` if something broke out of it.
+priv fn for_loop(mut it: Interp, p: Prog, target: Expr, source: Expr, body: Vec<Stmt>) -> Flow needs { Rt } fails { Ex } {
+    let src = if source is .Set(items) { eval_set(mut it, p, items, true)? } else { eval(mut it, p, source)? }
+    match src {
+        .Range(id) => {
+            let r = it.h.ranges.items[id.to_u64()]
+            let at = r.start
+            for _ in 0..r.len() {
+                store(mut it, p, target, .Int(at))?
+                at = at.wrapping_add(r.step)
+                let flow = run_block(mut it, p, body)?
+                if flow == Flow.Break || flow == Flow.Return { return flow }
+                safepoint(mut it)
+            }
+        }
+        .List(_) | .Tuple(_) => {
+            it.stack.push(src)
+            let at: u64 = 0
+            while at < it.h.items(src).len() {
+                let v = it.h.items(src)[at]
+                at += 1
+                store(mut it, p, target, v)?
+                let flow = run_block(mut it, p, body)?
+                if flow == Flow.Break || flow == Flow.Return {
+                    it.pop()
+                    return flow
+                }
+                safepoint(mut it)
+            }
+            it.pop()
+        }
+        _ => {
+            it.stack.push(src)
+            let iter = iter_of(mut it, p, src)?
+            it.stack.push(iter)
+            let top = it.stack.len()
+            while true {
+                let v = next(mut it, p, iter)?
+                if v is .Undef { break }
+                store(mut it, p, target, v)?
+                let flow = run_block(mut it, p, body)?
+                if flow == Flow.Break || flow == Flow.Return {
+                    it.stack.truncate(top - 2)
+                    return flow
+                }
+                safepoint(mut it)
+            }
+            it.stack.truncate(top - 2)
+        }
+    }
+    .Normal
+}
+
+@inline(never)
+priv fn augment(mut it: Interp, p: Prog, target: Expr, op: BinOp, value: Expr) needs { Rt } fails { Ex } {
+    match target {
+        .Attr { obj, name } => {
+            let o = eval(mut it, p, obj)?
+            it.stack.push(o)
+            let old = get_attr(mut it, p, o, name)?
+            it.stack.push(old)
+            let v = eval(mut it, p, value)?
+            let new = change(mut it, p, op, old, v)?
+            it.stack.push(new)
+            set_attr(mut it, p, o, name, new)?
+            let n = it.stack.len()
+            it.stack.truncate(n - 3)
+        }
+        .Sub(obj, index) => {
+            if index is .Slice(_, _, _) { fail it.unsupported("augmented assignment to a slice") }
+            let o = eval(mut it, p, obj)?
+            it.stack.push(o)
+            let i = eval(mut it, p, index)?
+            it.stack.push(i)
+            let old = item(mut it, p, o, i)
+            if old is .Undef { fail it.why }
+            it.stack.push(old)
+            let v = eval(mut it, p, value)?
+            let new = change(mut it, p, op, old, v)?
+            it.stack.push(new)
+            set_item(mut it, p, o, i, new)?
+            let n = it.stack.len()
+            it.stack.truncate(n - 4)
+        }
+        _ => {
+            let old = eval(mut it, p, target)?
+            if is_object(old) {
+                it.stack.push(old)
+                let v = eval(mut it, p, value)?
+                let new = change(mut it, p, op, old, v)?
+                it.pop()
+                store(mut it, p, target, new)?
+            } else {
+                let v = eval(mut it, p, value)?
+                let new = change(mut it, p, op, old, v)?
+                store(mut it, p, target, new)?
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn statement_other(mut it: Interp, p: Prog, s: Stmt) -> Flow needs { Rt } fails { Ex } {
+    match s.kind {
+        .Raise(e, cause) => { fail raise_statement(mut it, p, e, cause)? }
+        .Try { body, handlers, orelse, finally } => { return try_statement(mut it, p, body, handlers, orelse, finally)? }
+        .With(items, body) => { return with_statement(mut it, p, items, 0, body)? }
+        .Def { name, def, decorators } => {
+            let top = it.stack.len()
+            for d in decorators {
+                let f = eval(mut it, p, d)?
+                it.stack.push(f)
+            }
+            let f = make_function(mut it, p, def)?
+            let i = decorators.len()
+            while i > 0 {
+                i -= 1
+                let wrapper = it.stack[top + i]
+                f = call1(mut it, p, wrapper, f)?
+            }
+            it.stack.truncate(top)
+            store(mut it, p, name, f)?
+        }
+        .Class { name, class } => {
+            let c = make_class(mut it, p, class)?
+            store(mut it, p, name, c)?
+        }
+        .Import(names) => {
+            for n in names {
+                let m = import_module(mut it, n.module, n.whole)?
+                store(mut it, p, n.bound, m)?
+            }
+        }
+        .ImportFrom(module, names) => {
+            for n in names {
+                let v = import_name(mut it, module, n.name)?
+                store(mut it, p, n.bound, v)?
+            }
+        }
+        .Del(targets) => { for t in targets { delete(mut it, p, t)? } }
+        .Assert(cond, message) => {
+            if !holds(mut it, p, cond)? {
+                if message is .Missing {
+                    it.exc = it.new_exc(S_ASSERTIONERROR, [])
+                    it.set_context()
+                    fail .Py
+                }
+                let v = eval(mut it, p, message)?
+                fail it.raise_with(S_ASSERTIONERROR, v)
+            }
+        }
+        _ => { fail it.unsupported("a statement") }
+    }
+    .Normal
+}
+
+priv fn raise_statement(mut it: Interp, p: Prog, e: Expr, cause: Expr) -> Ex needs { Rt } fails { Ex } {
+    if e is .Missing {
+        if it.handling.len() == 0 { return it.raise(S_RUNTIMEERROR, "No active exception to reraise") }
+        it.exc = it.handling[it.handling.len() - 1]
+        return .Py
+    }
+    let v = eval(mut it, p, e)?
+    let exc = as_exception(mut it, p, v)?
+    if exc is .Undef { return it.type_error("exceptions must derive from BaseException") }
+    if !(cause is .Missing) {
+        it.stack.push(exc)
+        let c = eval(mut it, p, cause)?
+        let from: Value = if c is .None { .None } else { as_exception(mut it, p, c)? }
+        it.pop()
+        if from is .Undef { return it.type_error("exception causes must derive from BaseException") }
+        if exc is .Exc(id) {
+            it.h.excs.items[id.to_u64()].suppress = true
+            it.h.excs.items[id.to_u64()].cause = if from is .Exc(k) { k } else { NIL }
+        }
+    }
+    it.exc = exc
+    it.set_context()
+    .Py
+}
+
+/// The exception that `raise v` raises, or `Undef` if `v` is none.
+priv fn as_exception(mut it: Interp, p: Prog, v: Value) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .Exc(_) => v
+        .ExcType(kind) => it.new_exc(kind, [])
+        .Class(id) => {
+            if it.h.classes[id.to_u64()].exc_base == NIL { return .Undef }
+            call0(mut it, p, v)?
+        }
+        _ => .Undef
+    }
+}
+
+priv fn try_statement(mut it: Interp, p: Prog, body: Vec<Stmt>, handlers: Vec<Handler>, orelse: Vec<Stmt>, finally: Vec<Stmt>) -> Flow needs { Rt } fails { Ex } {
+    let m = it.mark()
+    let result = try guarded(mut it, p, body, handlers, orelse)
+    if finally.len() == 0 { return result? }
+    match result {
+        .Ok(flow) => {
+            it.stack.push(it.ret)
+            let last = run_block(mut it, p, finally)?
+            if last != Flow.Normal { return last }
+            it.ret = it.stack[m.stack]
+            it.stack.truncate(m.stack)
+            flow
+        }
+        .Err(e) => {
+            if e is .Unsupported { fail e }
+            it.restore(m)
+            let pending = it.exc
+            it.stack.push(pending)
+            it.handling.push(pending)
+            let last = run_block(mut it, p, finally)?
+            it.restore(m)
+            if last != Flow.Normal { return last }
+            it.exc = pending
+            fail .Py
+        }
+    }
+}
+
+priv fn guarded(mut it: Interp, p: Prog, body: Vec<Stmt>, handlers: Vec<Handler>, orelse: Vec<Stmt>) -> Flow needs { Rt } fails { Ex } {
+    let m = it.mark()
+    match (try run_block(mut it, p, body)) {
+        .Ok(flow) => {
+            if flow != Flow.Normal || orelse.len() == 0 { return flow }
+            run_block(mut it, p, orelse)?
+        }
+        .Err(e) => {
+            if e is .Unsupported { fail e }
+            it.restore(m)
+            let exc = it.exc
+            it.stack.push(exc)
+            it.handling.push(exc)
+            for c in handlers {
+                let caught = c.kind is .Missing
+                if !caught {
+                    let kind = eval(mut it, p, c.kind)?
+                    caught = catches(mut it, exc, kind)?
+                }
+                if caught {
+                    let named = !(c.name is .Missing)
+                    if named { store(mut it, p, c.name, exc)? }
+                    let result = try run_block(mut it, p, c.body)
+                    if result is .Err(inner) {
+                        // The frames of the body are still there: only the name goes.
+                        if inner is .Unsupported { fail inner }
+                        it.restore(Mark { stack: m.stack + 1, handling: m.handling, ..m })
+                        if named { unset(mut it, c.name) }
+                        fail inner
+                    }
+                    if named { unset(mut it, c.name) }
+                    it.handling.truncate(m.handling)
+                    it.stack.truncate(m.stack)
+                    return result?
+                }
+            }
+            it.restore(m)
+            it.exc = exc
+            fail .Py
+        }
+    }
+}
+
+/// Deletes the name of an `except` clause, which may be gone.
+priv fn unset(mut it: Interp, target: Expr) {
+    match target {
+        .Local { slot, .. } | .ClassVar { slot, .. } => { store_local(mut it, slot, .Undef) }
+        .Global { slot, sym } => { it.globals[slot.to_u64()] = builtin_global(mut it, sym) }
+        .Free { at, .. } => {
+            let cell = free_cell(it, at)
+            it.h.cells.items[cell] = .Undef
+        }
+        _ => {}
+    }
+}
+
+/// Whether an `except` clause for `kind` catches an exception.
+priv fn catches(mut it: Interp, exc: Value, kind: Value) -> bool fails { Ex } {
+    match kind {
+        .Tuple(id) => {
+            for i in 0..it.h.tuples.items[id.to_u64()].len() {
+                let one = it.h.tuples.items[id.to_u64()][i]
+                if catches(mut it, exc, one)? { return true }
+            }
+            false
+        }
+        .ExcType(_) => is_instance_of(it, exc, kind)
+        .Class(id) if it.h.classes[id.to_u64()].exc_base != NIL => is_instance_of(it, exc, kind)
+        _ => { fail it.type_error("catching classes that do not inherit from BaseException is not allowed") }
+    }
+}
+
+priv fn with_statement(mut it: Interp, p: Prog, items: Vec<WithItem>, at: u64, body: Vec<Stmt>) -> Flow needs { Rt } fails { Ex } {
+    if at == items.len() { return run_block(mut it, p, body)? }
+    let manager = eval(mut it, p, items[at].context)?
+    it.stack.push(manager)
+    if manager is .File(_) {
+        if !(items[at].target is .Missing) { store(mut it, p, items[at].target, manager)? }
+        let m = it.mark()
+        let result = try with_statement(mut it, p, items, at + 1, body)
+        if result is .Err(e) && e is .Unsupported { fail e }
+        close_file(mut it, manager)?
+        if result is .Ok(_) { it.stack.truncate(m.stack - 1) }
+        return result?
+    }
+    let .Inst(_) = manager else { fail it.unsupported("a context manager") }
+    let exit = special(mut it, manager, D_EXIT)
+    let enter = special(mut it, manager, D_ENTER)
+    if exit is .Undef || enter is .Undef { fail it.unsupported("not a context manager") }
+    let entered = call1(mut it, p, enter, manager)?
+    if !(items[at].target is .Missing) { store(mut it, p, items[at].target, entered)? }
+    let m = it.mark()
+    match (try with_statement(mut it, p, items, at + 1, body)) {
+        .Ok(flow) => {
+            it.stack.push(it.ret)
+            let _ = call_exit(mut it, p, exit, manager, .None, .None)?
+            it.ret = it.stack[m.stack]
+            it.stack.truncate(m.stack - 1)
+            flow
+        }
+        .Err(e) => {
+            if e is .Unsupported { fail e }
+            it.restore(m)
+            let exc = it.exc
+            it.stack.push(exc)
+            it.handling.push(exc)
+            let kind = type_of(it, exc)
+            let r = call_exit(mut it, p, exit, manager, kind, exc)?
+            let swallowed = truthy(mut it, p, r)?
+            it.restore(m)
+            it.stack.truncate(m.stack - 1)
+            if swallowed { return .Normal }
+            it.exc = exc
+            fail .Py
+        }
+    }
+}
+
+priv fn call_exit(mut it: Interp, p: Prog, exit: Value, manager: Value, kind: Value, exc: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(exit)
+    it.stack.push(manager)
+    it.stack.push(kind)
+    it.stack.push(exc)
+    // The traceback: nothing here can show it.
+    it.stack.push(if exc is .None { .None } else { .NotImplemented })
+    let r = call(mut it, p, exit, top + 1, 4, 0)?
+    it.stack.truncate(top)
+    r
+}
+
+// ------------------------------------------------------------------ expressions
+
+/// The truth of an expression, without making a value of a comparison.
+@inline
+priv fn holds(mut it: Interp, p: Prog, e: Expr) -> bool needs { Rt } fails { Ex } {
+    if e is .Cmp(op, a, b) {
+        let x = eval(mut it, p, a)?
+        let y = second(mut it, p, x, b)?
+        if x is .Int(i) && y is .Int(j) {
+            match op {
+                .Eq => { return i == j }
+                .Ne => { return i != j }
+                .Lt => { return i < j }
+                .Le => { return i <= j }
+                .Gt => { return i > j }
+                .Ge => { return i >= j }
+                _ => {}
+            }
+        }
+        let v = compare(mut it, p, op, x, y)?
+        if v is .Bool(r) { return r }
+        return truthy(mut it, p, v)?
+    }
+    let v = eval(mut it, p, e)?
+    if v is .Bool(r) { return r }
+    truthy(mut it, p, v)?
+}
+
+@inline
+priv fn second(mut it: Interp, p: Prog, x: Value, e: Expr) -> Value needs { Rt } fails { Ex } {
+    let y = operand(mut it, p, x, e)
+    if y is .Undef { fail it.why }
+    y
+}
+
+/// Evaluates an expression.
+@inline
+pub fn eval(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } fails { Ex } {
+    let v = quick(mut it, p, e)
+    if v is .Undef { fail it.why }
+    v
+}
+
+/// The common arithmetic of numbers, or `Undef` if it is not that.
+@inline(always)
+priv fn arith(op: BinOp, x: Value, y: Value) -> Value {
+    if x is .Int(i) && y is .Int(j) {
+        match op {
+            .Add => {
+                let r = i.wrapping_add(j)
+                if (i ^ r) & (j ^ r) >= 0 { return .Int(r) }
+            }
+            .Sub => {
+                let r = i.wrapping_sub(j)
+                if (i ^ j) & (i ^ r) >= 0 { return .Int(r) }
+            }
+            .Mul => { if (try i.checked_mul(j)) is .Ok(r) { return .Int(r) } }
+            .BitAnd => { return .Int(i & j) }
+            .Mod => { if i >= 0 && j > 0 { return .Int(i % j) } }
+            .FloorDiv => { if i >= 0 && j > 0 { return .Int(i / j) } }
+            _ => {}
+        }
+    }
+    if x is .Float(i) && y is .Float(j) {
+        match op {
+            .Add => { return .Float(i + j) }
+            .Sub => { return .Float(i - j) }
+            .Mul => { return .Float(i * j) }
+            _ => {}
+        }
+    }
+    .Undef
+}
+
+/// `x op= y`.
+@inline
+priv fn change(mut it: Interp, p: Prog, op: BinOp, x: Value, y: Value) -> Value needs { Rt } fails { Ex } {
+    let v = arith(op, x, y)
+    if !(v is .Undef) { return v }
+    in_place(mut it, p, op, x, y)?
+}
+
+@inline(always)
+priv fn settle(mut it: Interp, move r: Result<Value, Ex>) -> Value {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            it.why = e
+            .Undef
+        }
+    }
+}
+
+/// Evaluates an expression. `Undef` means that it failed, for the reason in `it.why`: a plain `Value`
+/// comes back in two registers, but a `Value fails { Ex }` by way of memory, written in pieces and read
+/// as a whole, which costs a stall at every node. What is not common is elsewhere, to keep the frame small.
+priv fn quick(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } {
+    match e {
+        .Const(v) => v
+        .Local { slot, .. } => {
+            let v = it.stack[it.base + slot.to_u64()]
+            match v {
+                .Undef | .Cell(_) => local_slow(mut it, e, v)
+                _ => v
+            }
+        }
+        .Global { slot, .. } => {
+            let v = it.globals[slot.to_u64()]
+            if v is .Undef { return quick_other(mut it, p, e) }
+            v
+        }
+        .Bin(op, a, b) => {
+            let x = quick(mut it, p, a)
+            if x is .Undef { return x }
+            let y = operand(mut it, p, x, b)
+            if y is .Undef { return y }
+            let v = arith(op, x, y)
+            if !(v is .Undef) { return v }
+            binary_slow(mut it, p, op, x, y)
+        }
+        .Cmp(op, a, b) => {
+            let x = quick(mut it, p, a)
+            if x is .Undef { return x }
+            let y = operand(mut it, p, x, b)
+            if y is .Undef { return y }
+            if x is .Int(i) && y is .Int(j) {
+                match op {
+                    .Eq => { return .Bool(i == j) }
+                    .Ne => { return .Bool(i != j) }
+                    .Lt => { return .Bool(i < j) }
+                    .Le => { return .Bool(i <= j) }
+                    .Gt => { return .Bool(i > j) }
+                    .Ge => { return .Bool(i >= j) }
+                    _ => {}
+                }
+            }
+            compare_slow(mut it, p, op, x, y)
+        }
+        .Sub(a, b) => {
+            if b is .Slice(_, _, _) { return quick_other(mut it, p, e) }
+            let x = quick(mut it, p, a)
+            if x is .Undef { return x }
+            let y = operand(mut it, p, x, b)
+            if y is .Undef { return y }
+            item(mut it, p, x, y)
+        }
+        .Attr { obj, name } => {
+            let o = quick(mut it, p, obj)
+            if o is .Undef { return o }
+            if o is .Inst(id) {
+                let i = it.h.insts.items[id.to_u64()]
+                if !it.h.classes[i.class.to_u64()].descriptors {
+                    for a in i.attrs { if a.name == name { return a.value } }
+                }
+            }
+            attr_slow(mut it, p, o, name)
+        }
+        .Call(f, args) => {
+            let g = quick(mut it, p, f)
+            if g is .Undef { return g }
+            let top = it.stack.len()
+            it.stack.push(g)
+            for a in args {
+                let v = quick(mut it, p, a)
+                if v is .Undef { return v }
+                it.stack.push(v)
+            }
+            let r = if g is .Func(id) { run_function(mut it, p, id, top + 1, args.len()) } else { call_slow(mut it, p, g, top + 1, args.len()) }
+            if !(r is .Undef) { it.stack.truncate(top) }
+            r
+        }
+        .CallAttr { obj, name, args } => quick_method(mut it, p, obj, name, args)
+        _ => quick_other(mut it, p, e)
+    }
+}
+
+/// Evaluates the second operand of something whose first is `x`.
+@inline
+priv fn operand(mut it: Interp, p: Prog, x: Value, e: Expr) -> Value needs { Rt } {
+    match e {
+        .Const(v) => v
+        _ => {
+            if is_object(x) && !(e is .Local { .. }) {
+                it.stack.push(x)
+                let y = quick(mut it, p, e)
+                if !(y is .Undef) { it.pop() }
+                y
+            } else {
+                quick(mut it, p, e)
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn local_slow(mut it: Interp, e: Expr, v: Value) -> Value {
+    let .Local { sym, .. } = e else { return .Undef }
+    let r = try unbound(mut it, v, sym, false)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn binary_slow(mut it: Interp, p: Prog, op: BinOp, x: Value, y: Value) -> Value needs { Rt } {
+    let r = try binary_op(mut it, p, op, x, y)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn compare_slow(mut it: Interp, p: Prog, op: CmpOp, x: Value, y: Value) -> Value needs { Rt } {
+    let r = try compare(mut it, p, op, x, y)
+    settle(mut it, r)
+}
+
+/// `x[y]`, or `Undef` with `it.why`.
+@inline(always)
+priv fn item(mut it: Interp, p: Prog, x: Value, y: Value) -> Value needs { Rt } {
+    if x is .List(id) && y is .Int(i) {
+        let items = it.h.lists.items[id.to_u64()]
+        let at = if i < 0 { i + items.len().to_i64() } else { i }
+        if at >= 0 && at.to_u64() < items.len() { return items[at.to_u64()] }
+    }
+    item_slow(mut it, p, x, y)
+}
+
+@inline(never)
+priv fn item_slow(mut it: Interp, p: Prog, x: Value, y: Value) -> Value needs { Rt } {
+    let r = try get_item(mut it, p, x, y)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn attr_slow(mut it: Interp, p: Prog, o: Value, name: u32) -> Value needs { Rt } {
+    let r = try get_attr(mut it, p, o, name)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn call_slow(mut it: Interp, p: Prog, g: Value, at: u64, count: u64) -> Value needs { Rt } {
+    let r = try call(mut it, p, g, at, count, 0)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn quick_other(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } {
+    let r = try eval_rare(mut it, p, e)
+    settle(mut it, r)
+}
+
+priv fn eval_rare(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } fails { Ex } {
+    match e {
+        .Global { sym, .. } => { fail undefined(mut it, sym) }
+        .Sub(a, b) => {
+            let x = eval(mut it, p, a)?
+            eval_slice(mut it, p, x, b)?
+        }
+        .And(a, b) => {
+            let x = eval(mut it, p, a)?
+            if truthy(mut it, p, x)? { eval(mut it, p, b)? } else { x }
+        }
+        .Or(a, b) => {
+            let x = eval(mut it, p, a)?
+            if is_object(x) {
+                it.stack.push(x)
+                let yes = truthy(mut it, p, x)?
+                it.pop()
+                if yes { x } else { eval(mut it, p, b)? }
+            } else {
+                if truthy(mut it, p, x)? { x } else { eval(mut it, p, b)? }
+            }
+        }
+        .Unary(op, a) => {
+            if op == UnaryOp.Not { return .Bool(!holds(mut it, p, a)?) }
+            let x = eval(mut it, p, a)?
+            unary(mut it, p, op, x)?
+        }
+        .IfExp(cond, yes, no) => if holds(mut it, p, cond)? { eval(mut it, p, yes)? } else { eval(mut it, p, no)? }
+        .Free { at, sym } => {
+            let v = it.h.cells.items[free_cell(it, at)]
+            if v is .Undef { return unbound(mut it, v, sym, true)? }
+            v
+        }
+        _ => eval_other(mut it, p, e)?
+    }
+}
+
+/// A method call: the receiver goes first among the arguments of a function, and no bound method is made.
+priv fn quick_method(mut it: Interp, p: Prog, obj: Expr, name: u32, args: Vec<Expr>) -> Value needs { Rt } {
+    let o = quick(mut it, p, obj)
+    if o is .Undef { return o }
+    let top = it.stack.len()
+    if o is .Inst(_) {
+        let f = method_of(mut it, o, name)
+        if f is .Func(id) {
+            it.stack.push(f)
+            it.stack.push(o)
+            for a in args {
+                let v = quick(mut it, p, a)
+                if v is .Undef { return v }
+                it.stack.push(v)
+            }
+            let r = run_function(mut it, p, id, top + 1, args.len() + 1)
+            if !(r is .Undef) { it.stack.truncate(top) }
+            return r
+        }
+    }
+    let r = try eval_method(mut it, p, o, name, args)
+    settle(mut it, r)
+}
+
+@inline(never)
+priv fn eval_method(mut it: Interp, p: Prog, o: Value, name: u32, args: Vec<Expr>) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    if has_methods(o) && (args.len() == 0 || o is .File(_) || type_has(type_sym(it.h, o), name)) {
+        it.stack.push(o)
+        for a in args {
+            let v = eval(mut it, p, a)?
+            it.stack.push(v)
+        }
+        let r = call_method(mut it, p, o, name, top + 1, args.len(), 0)?
+        it.stack.truncate(top)
+        return r
+    }
+    let f = get_attr(mut it, p, o, name)?
+    it.stack.push(f)
+    for a in args {
+        let v = eval(mut it, p, a)?
+        it.stack.push(v)
+    }
+    let r = call(mut it, p, f, top + 1, args.len(), 0)?
+    it.stack.truncate(top)
+    r
+}
+
+@inline(never)
+priv fn eval_other(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    match e {
+        .ClassVar { slot, global, sym } => {
+            let v = it.stack[it.base + slot.to_u64()]
+            if v is .Cell(id) { v = it.h.cells.items[id.to_u64()] }
+            if !(v is .Undef) { return v }
+            let g = it.globals[global.to_u64()]
+            if g is .Undef { fail undefined(mut it, sym) }
+            g
+        }
+        .CallX(f, args) => {
+            let g = eval(mut it, p, f)?
+            it.stack.push(g)
+            let names = it.kwn.len()
+            for a in args { argument(mut it, p, a, top, names)? }
+            let kws = it.kwn.len() - names
+            let r = call(mut it, p, g, top + 1, it.stack.len() - top - 1 - kws, kws)?
+            it.stack.truncate(top)
+            it.kwn.truncate(names)
+            r
+        }
+        .Chain(first, links) => {
+            let x = eval(mut it, p, first)?
+            for i in 0..links.len() {
+                let l = links[i]
+                it.stack.push(x)
+                let y = eval(mut it, p, l.right)?
+                it.stack.push(y)
+                let r = compare(mut it, p, l.op, x, y)?
+                if i + 1 == links.len() || !truthy(mut it, p, r)? {
+                    it.stack.truncate(top)
+                    return r
+                }
+                it.stack.truncate(top)
+                x = y
+            }
+            x
+        }
+        .Lambda(def) => make_function(mut it, p, def)?
+        .Tuple(items) => {
+            push_items(mut it, p, items)?
+            let v = it.h.tuple(it.stack.slice(top, it.stack.len()))
+            it.stack.truncate(top)
+            v
+        }
+        .List(items) => {
+            push_items(mut it, p, items)?
+            let v = it.h.list(it.stack.slice(top, it.stack.len()))
+            it.stack.truncate(top)
+            v
+        }
+        .Set(items) => eval_set(mut it, p, items, false)?
+        .Dict(items) => {
+            let d = it.h.dict()
+            it.stack.push(d)
+            let .Dict(id) = d else { fail it.unsupported("no dict") }
+            for item in items {
+                if item.key is .Missing {
+                    let from = eval(mut it, p, item.value)?
+                    if !(from is .Dict(_)) { fail it.unsupported("** of something else than a dict") }
+                    dict_update(mut it, p, id, from)?
+                    continue
+                }
+                let k = eval(mut it, p, item.key)?
+                it.stack.push(k)
+                let v = eval(mut it, p, item.value)?
+                it.pop()
+                dict_store(mut it, id, k, v)?
+            }
+            it.stack.truncate(top)
+            d
+        }
+        .Comp(id) => eval_comp(mut it, p, id)?
+        .FStr(parts) => {
+            let out: str = ""
+            format_parts_of(mut it, p, parts, mut out)?
+            it.h.string(move out)
+        }
+        .Walrus(name, value) => {
+            let v = eval(mut it, p, value)?
+            store(mut it, p, name, v)?
+            v
+        }
+        _ => { fail it.unsupported("an expression") }
+    }
+}
+
+/// Whether CPython's compiler makes a constant of an expression: 0 no, 1 perhaps, 2 surely.
+priv fn is_constant(e: Expr) -> u8 {
+    match e {
+        .Const(_) => 2
+        .Tuple(items) => {
+            let least: u8 = 2
+            for i in items { least = std.num.min(least, is_constant(i)) }
+            least
+        }
+        .Unary(_, a) => std.num.min(1, is_constant(a))
+        .Bin(_, a, b) => std.num.min(1, std.num.min(is_constant(a), is_constant(b)))
+        _ => 0
+    }
+}
+
+/// A set display. CPython makes a frozen set of one with constants only, which a loop goes over
+/// (`direct`) and anything else copies, so that it may have another order.
+priv fn eval_set(mut it: Interp, p: Prog, items: Vec<Expr>, direct: bool) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    push_items(mut it, p, items)?
+    let set = SetObj.new()
+    for i in top..it.stack.len() {
+        let v = it.stack[i]
+        add_to_set(mut it, mut set, v)?
+    }
+    it.stack.truncate(top)
+    if items.len() >= 5 && items.len() <= 30 {
+        let least: u8 = 2
+        for i in items { least = std.num.min(least, is_constant(i)) }
+        if least == 1 { set.unknown = true }
+        if least == 2 && !direct {
+            let copy = it.h.set_copy(set) ?? { fail it.unsupported("a set of such members") }
+            return it.h.set(move copy)
+        }
+    }
+    it.h.set(move set)
+}
+
+priv fn push_items(mut it: Interp, p: Prog, items: Vec<Expr>) needs { Rt } fails { Ex } {
+    for item in items {
+        if item is .Starred(inner) {
+            let v = eval(mut it, p, inner)?
+            if !can_iterate(it, v) {
+                let name = it.type_name(v)
+                fail it.type_error("Value after * must be an iterable, not $name")
+            }
+            push_all(mut it, p, v)?
+        } else {
+            let v = eval(mut it, p, item)?
+            it.stack.push(v)
+        }
+    }
+}
+
+priv fn argument(mut it: Interp, p: Prog, a: Arg, top: u64, names: u64) needs { Rt } fails { Ex } {
+    match a {
+        .Pos(e) => {
+            let v = eval(mut it, p, e)?
+            it.stack.push(v)
+        }
+        .Star(e) => {
+            if it.kwn.len() > names { fail it.unsupported("* behind a keyword argument") }
+            let v = eval(mut it, p, e)?
+            if !can_iterate(it, v) {
+                let name = it.type_name(v)
+                fail it.type_error("Value after * must be an iterable, not $name")
+            }
+            push_all(mut it, p, v)?
+        }
+        .Kw(name, e) => {
+            let v = eval(mut it, p, e)?
+            it.stack.push(v)
+            it.kwn.push(name)
+        }
+        .StarStar(e) => {
+            let v = eval(mut it, p, e)?
+            let .Dict(id) = v else {
+                let name = it.type_name(v)
+                if v is .Inst(_) { fail it.unsupported("** of an instance") }
+                fail it.type_error("Value after ** must be a mapping, not $name")
+            }
+            for entry in it.h.entries(id) {
+                let .Str(s) = entry.key else { fail it.type_error("keywords must be strings") }
+                let name = it.h.intern(s)
+                for i in names..it.kwn.len() {
+                    if it.kwn[i] == name { fail it.unsupported("a keyword argument given twice") }
+                }
+                it.stack.push(entry.value)
+                it.kwn.push(name)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ comprehensions
+
+priv fn eval_comp(mut it: Interp, p: Prog, id: u32) -> Value needs { Rt } fails { Ex } {
+    let c = p.comps[id.to_u64()]
+    let top = it.stack.len()
+    let source = eval(mut it, p, c.fors[0].iter)?
+    if c.kind == CompKind.Gen {
+        it.stack.push(source)
+        let first = iter_of(mut it, p, source)?
+        it.stack.push(first)
+        let func = NIL
+        if c.captures.len() > 0 {
+            let closure: Vec<u32> = []
+            capture(mut it, c.captures, mut closure)
+            func = it.h.funcs.add(Func { def: NIL, name: S_LAMBDA, defaults: [], closure: move closure, owner: NIL, qualname: S_LAMBDA, attrs: [] })
+        }
+        let slots: Vec<Value> = Vec.filled(c.slots.to_u64(), .Undef)
+        for cell in c.cells { slots[cell.to_u64()] = .Cell(it.h.cells.add(.Undef)) }
+        let inner: Vec<Value> = Vec.with_capacity(c.fors.len())
+        inner.push(first)
+        let v = it.h.iter(.Gen { comp: id, func, slots: move slots, inner: move inner, state: 0 })
+        it.stack.truncate(top)
+        return v
+    }
+    it.stack.push(source)
+    for i in 0..c.slots { it.stack[it.base + (c.first_slot + i).to_u64()] = .Undef }
+    for cell in c.cells { it.stack[it.base + cell.to_u64()] = .Cell(it.h.cells.add(.Undef)) }
+    let out = match c.kind {
+        .Dict => it.h.dict()
+        .Set => it.h.set(SetObj.new())
+        _ => it.h.list([])
+    }
+    it.stack.push(out)
+    comp_loop(mut it, p, c, 0, source, out)?
+    it.stack.truncate(top)
+    out
+}
+
+/// Runs the clauses from `at` on, over `source`, and adds what comes out of the last.
+priv fn comp_loop(mut it: Interp, p: Prog, c: Comp, at: u64, source: Value, out: Value) needs { Rt } fails { Ex } {
+    let clause = c.fors[at]
+    if source is .Range(id) {
+        let r = it.h.ranges.items[id.to_u64()]
+        let n = r.start
+        for _ in 0..r.len() {
+            store(mut it, p, clause.target, .Int(n))?
+            n = n.wrapping_add(r.step)
+            comp_step(mut it, p, c, at, out)?
+        }
+        return
+    }
+    if source is .List(_) || source is .Tuple(_) {
+        let i: u64 = 0
+        while i < it.h.items(source).len() {
+            let v = it.h.items(source)[i]
+            i += 1
+            store(mut it, p, clause.target, v)?
+            comp_step(mut it, p, c, at, out)?
+        }
+        return
+    }
+    let iter = iter_of(mut it, p, source)?
+    it.stack.push(iter)
+    while true {
+        let v = next(mut it, p, iter)?
+        if v is .Undef { break }
+        store(mut it, p, clause.target, v)?
+        comp_step(mut it, p, c, at, out)?
+    }
+    it.pop()
+}
+
+@inline
+priv fn comp_step(mut it: Interp, p: Prog, c: Comp, at: u64, out: Value) needs { Rt } fails { Ex } {
+    safepoint(mut it)
+    for cond in c.fors[at].ifs { if !holds(mut it, p, cond)? { return } }
+    if at + 1 < c.fors.len() {
+        let source = eval(mut it, p, c.fors[at + 1].iter)?
+        it.stack.push(source)
+        comp_loop(mut it, p, c, at + 1, source, out)?
+        it.pop()
+        return
+    }
+    let v = eval(mut it, p, c.elt)?
+    match out {
+        .List(id) => {
+            it.h.lists.items[id.to_u64()].push(v)
+            it.h.debt += 16
+        }
+        .Dict(id) => {
+            it.stack.push(v)
+            let value = eval(mut it, p, c.value)?
+            it.pop()
+            dict_store(mut it, id, v, value)?
+        }
+        .Set(id) => {
+            set_store(mut it, id, v)?
+        }
+        _ => {}
+    }
+}
+
+// ------------------------------------------------------------------ functions
+
+/// The cells a function made here closes over.
+pub fn capture(mut it: Interp, captures: Vec<Capture>, mut out: Vec<u32>) {
+    for c in captures {
+        if c.free {
+            out.push(it.h.funcs.items[it.func.to_u64()].closure[c.slot.to_u64()])
+        } else {
+            let at = it.base + c.slot.to_u64()
+            if it.stack[at] is .Cell(id) {
+                out.push(id)
+            } else {
+                // The slot of a frame that has not run its cells yet.
+                let id = it.h.cells.add(it.stack[at])
+                it.stack[at] = .Cell(id)
+                out.push(id)
+            }
+        }
+    }
+}
+
+priv fn make_function(mut it: Interp, p: Prog, def: u32) -> Value needs { Rt } fails { Ex } {
+    let d = p.defs[def.to_u64()]
+    let top = it.stack.len()
+    let any = false
+    for param in d.params {
+        if param.default is .Missing {
+            it.stack.push(.Undef)
+        } else {
+            any = true
+            let v = eval(mut it, p, param.default)?
+            it.stack.push(v)
+        }
+    }
+    let defaults: Vec<Value> = if any { it.stack.slice(top, it.stack.len()) } else { [] }
+    it.stack.truncate(top)
+    let closure: Vec<u32> = Vec.with_capacity(d.captures.len())
+    capture(mut it, d.captures, mut closure)
+    let qualname = qualified(mut it, def, d.name)
+    it.h.debt += 160
+    .Func(it.h.funcs.add(Func { def, name: d.name, defaults: move defaults, closure: move closure, owner: NIL, qualname, attrs: [] }))
+}
+
+/// The qualified name of a function defined in the frame at hand.
+priv fn qualified(mut it: Interp, def: u32, name: u32) -> u32 {
+    while it.qualnames.len() <= def.to_u64() { it.qualnames.push(NIL) }
+    if it.qualnames[def.to_u64()] != NIL { return it.qualnames[def.to_u64()] }
+    let q = qualify(mut it, name)
+    it.qualnames[def.to_u64()] = q
+    q
+}
+
+pub fn qualify(mut it: Interp, name: u32) -> u32 {
+    if it.func == NIL { return name }
+    let f = it.h.funcs.items[it.func.to_u64()]
+    let text = it.h.names.text(f.qualname).to_owned()
+    text.push(if f.def == NIL { "." } else { ".<locals>." })
+    text.push(it.h.names.text(name))
+    it.h.names.intern(text)
+}
+
+/// Calls a Python function whose arguments are on the stack from `at` on, first the positional ones.
+/// The caller takes them off again.
+pub fn call_function(mut it: Interp, p: Prog, id: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let d = p.defs[it.h.funcs.items[id.to_u64()].def.to_u64()]
+    let wanted = d.params.len()
+    if kws != 0 || count != wanted || d.positional.to_u64() != wanted || d.vararg != NIL || d.kwarg != NIL {
+        bind_arguments(mut it, d, id, at, count, kws)?
+    }
+    let v = run_bound(mut it, p, d, id, at, it.stack.len() - at)
+    if v is .Undef { fail it.why }
+    v
+}
+
+/// The same without keywords, giving `Undef` with `it.why` when it fails.
+priv fn run_function(mut it: Interp, p: Prog, id: u32, at: u64, count: u64) -> Value needs { Rt } {
+    let d = p.defs[it.h.funcs.items[id.to_u64()].def.to_u64()]
+    if count == d.params.len() && d.positional.to_u64() == count && d.vararg == NIL && d.kwarg == NIL {
+        return run_bound(mut it, p, d, id, at, count)
+    }
+    function_slow(mut it, p, id, at, count)
+}
+
+@inline(never)
+priv fn function_slow(mut it: Interp, p: Prog, id: u32, at: u64, count: u64) -> Value needs { Rt } {
+    let r = try call_function(mut it, p, id, at, count, 0)
+    settle(mut it, r)
+}
+
+/// Runs a function whose parameters are in place.
+@inline
+priv fn run_bound(mut it: Interp, p: Prog, d: Def, id: u32, at: u64, filled: u64) -> Value needs { Rt } {
+    for _ in filled..d.slots.to_u64() { it.stack.push(.Undef) }
+    for c in d.cells {
+        let slot = at + c.to_u64()
+        it.stack[slot] = .Cell(it.h.cells.add(it.stack[slot]))
+    }
+    if d.generator || it.depth >= it.max_depth {
+        it.why = if d.generator { it.unsupported("a generator function") } else { it.unsupported("deep recursion") }
+        return .Undef
+    }
+    safepoint(mut it)
+    let base = it.base
+    let func = it.func
+    it.base = at
+    it.func = id
+    it.depth += 1
+    match (try run_block(mut it, p, d.body)) {
+        .Ok(flow) => {
+            it.depth -= 1
+            it.base = base
+            it.func = func
+            if flow == Flow.Return { it.ret } else { .None }
+        }
+        .Err(e) => {
+            it.why = e
+            .Undef
+        }
+    }
+}
+
+fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// Puts arguments where the parameters expect them, with defaults, `*args` and `**kwargs`.
+@inline(never)
+priv fn bind_arguments(mut it: Interp, d: Def, id: u32, at: u64, count: u64, kws: u64) fails { Ex } {
+    let who = it.h.names.text(it.h.funcs.items[id.to_u64()].qualname).to_owned()
+    let wanted = d.params.len()
+    let positional = d.positional.to_u64()
+    let values: Vec<Value> = Vec.with_capacity(wanted + 2)
+    for i in 0..wanted { values.push(if i < count && i < positional { it.stack[at + i] } else { .Undef }) }
+    let names = it.kwn.len() - kws
+    let extra = NIL
+    if d.kwarg != NIL { extra = it.h.new_dict(.Plain) }
+    for k in 0..kws {
+        let name = it.kwn[names + k]
+        let value = it.stack[at + count + k]
+        let place = wanted
+        for i in 0..wanted { if d.params[i].name == name { place = i } }
+        if place < d.pos_only.to_u64() { fail it.unsupported("a positional-only argument by its name") }
+        if place == wanted {
+            if extra != NIL {
+                let key = it.h.name_str(name)
+                dict_store(mut it, extra, key, value)?
+                continue
+            }
+            if count > positional { fail it.unsupported("a call with several errors") }
+            let text = it.h.names.text(name).to_owned()
+            // CPython suggests similar names, but not in the message.
+            fail it.type_error("$who() got an unexpected keyword argument '$text'")
+        }
+        if !(values[place] is .Undef) {
+            let text = it.h.names.text(name).to_owned()
+            fail it.type_error("$who() got multiple values for argument '$text'")
+        }
+        values[place] = value
+    }
+    let rest: Vec<Value> = []
+    if count > positional {
+        if d.vararg == NIL {
+            let defaults: u64 = 0
+            let missing: u64 = 0
+            let f = it.h.funcs.items[id.to_u64()]
+            let by_name: u64 = 0
+            for i in 0..wanted {
+                if i < positional && i < f.defaults.len() && !(f.defaults[i] is .Undef) { defaults += 1 }
+                if i >= positional && !(values[i] is .Undef) { by_name += 1 }
+            }
+            let were = if count == 1 { "was" } else { "were" }
+            let least = positional - defaults
+            let takes = if defaults > 0 { "from $least to $positional positional arguments" } else { "$positional positional argument${plural(positional)}" }
+            if by_name > 0 {
+                fail it.type_error("$who() takes $takes but $count positional argument${plural(count)} (and $by_name keyword-only argument${plural(by_name)}) were given")
+            }
+            fail it.type_error("$who() takes $takes but $count $were given")
+        }
+        for i in positional..count { rest.push(it.stack[at + i]) }
+    }
+    let lacking: Vec<u32> = []
+    let lacking_names: Vec<u32> = []
+    for i in 0..wanted {
+        if !(values[i] is .Undef) { continue }
+        let f = it.h.funcs.items[id.to_u64()]
+        if i < f.defaults.len() && !(f.defaults[i] is .Undef) {
+            values[i] = f.defaults[i]
+        } else if i < positional {
+            lacking.push(d.params[i].name)
+        } else {
+            lacking_names.push(d.params[i].name)
+        }
+    }
+    if lacking.len() > 0 { fail it.missing_arguments(who, "positional", lacking) }
+    if lacking_names.len() > 0 { fail it.missing_arguments(who, "keyword-only", lacking_names) }
+    if d.vararg != NIL { values.push(it.h.tuple(move rest)) }
+    if d.kwarg != NIL { values.push(.Dict(extra)) }
+    it.stack.truncate(at)
+    it.stack.append_copy(values)
+}
+
+priv fn Interp.missing_arguments(mut it: Interp, who: str, kind: str, names: Vec<u32>) -> Ex {
+    let n = names.len()
+    let list: str = ""
+    for i in 0..n {
+        if i > 0 { list.push(if n == 2 { " and " } else if i + 1 == n { ", and " } else { ", " }) }
+        list.push("'")
+        list.push(it.h.names.text(names[i]))
+        list.push("'")
+    }
+    it.type_error("$who() missing $n required $kind argument${plural(n)}: $list")
+}
+
+/// Calls anything. The callee is on the stack before its arguments, of which the last `kws` have the
+/// names that are last in `it.kwn`. The caller takes all that off again.
+pub fn call(mut it: Interp, p: Prog, f: Value, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    match f {
+        .Func(id) => call_function(mut it, p, id, at, count, kws)?
+        .Bound(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            insert_at(mut it, at, pair.b)
+            call(mut it, p, pair.a, at, count + 1, kws)?
+        }
+        .Method(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            let .Int(name) = pair.b else { fail it.unsupported("a method without a name") }
+            call_method(mut it, p, pair.a, name.to_u32(), at, count, kws)?
+        }
+        .Builtin(sym) => call_builtin(mut it, p, sym, at, count, kws)?
+        .Type(sym) => call_type(mut it, p, sym, at, count, kws)?
+        .ExcType(sym) => {
+            if kws > 0 { fail it.unsupported("keyword arguments for an exception") }
+            make_exception(mut it, sym, NIL, at, count)?
+        }
+        .Class(id) => instantiate(mut it, p, id, at, count, kws)?
+        .Inst(_) => {
+            let method = special(mut it, f, D_CALL)
+            if method is .Undef {
+                let name = it.type_name(f)
+                fail it.type_error("'$name' object is not callable")
+            }
+            insert_at(mut it, at, f)
+            call(mut it, p, method, at, count + 1, kws)?
+        }
+        .ModFunc(id) => call_module(mut it, p, id, at, count, kws)?
+        .Wrapped(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            if pair.a is .Bool(true) { fail it.unsupported("calling a classmethod object") }
+            call(mut it, p, pair.b, at, count, kws)?
+        }
+        _ => {
+            let name = it.type_name(f)
+            fail it.type_error("'$name' object is not callable")
+        }
+    }
+}
+
+/// Puts a receiver before the arguments that start at `at`.
+pub fn insert_at(mut it: Interp, at: u64, v: Value) {
+    it.stack.push(v)
+    let i = it.stack.len() - 1
+    while i > at {
+        it.stack[i] = it.stack[i - 1]
+        i -= 1
+    }
+    it.stack[at] = v
+}
+
+pub fn call0(mut it: Interp, p: Prog, f: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(f)
+    let r = call(mut it, p, f, top + 1, 0, 0)?
+    it.stack.truncate(top)
+    r
+}
+
+pub fn call1(mut it: Interp, p: Prog, f: Value, a: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(f)
+    it.stack.push(a)
+    let r = call(mut it, p, f, top + 1, 1, 0)?
+    it.stack.truncate(top)
+    r
+}
+
+pub fn call2(mut it: Interp, p: Prog, f: Value, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(f)
+    it.stack.push(a)
+    it.stack.push(b)
+    let r = call(mut it, p, f, top + 1, 2, 0)?
+    it.stack.truncate(top)
+    r
+}
+
+pub fn call3(mut it: Interp, p: Prog, f: Value, a: Value, b: Value, c: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(f)
+    it.stack.push(a)
+    it.stack.push(b)
+    it.stack.push(c)
+    let r = call(mut it, p, f, top + 1, 3, 0)?
+    it.stack.truncate(top)
+    r
+}
+
+/// Appends text to the output, all of which may still be taken back.
+pub fn Interp.write(mut it: Interp, text: view str) fails { Ex } {
+    if it.out.len() > OUT_LIMIT { fail it.unsupported("too much output to hold back") }
+    it.out.push(text)
+}

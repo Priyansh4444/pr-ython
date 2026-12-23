@@ -1,0 +1,8 @@
+/// Generator functions.
+namespace pryblood
+
+pub fn start_generator(mut it: Interp, id: u32, at: u64) -> Value fails { Ex } { fail it.unsupported("generator functions") }
+
+pub fn resume(mut it: Interp, p: Prog, i: u64, sent: Value) -> Value needs { Rt } fails { Ex } { fail it.unsupported("generator functions") }
+
+pub fn generator_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u64, count: u64) -> Value needs { Rt } fails { Ex } { fail it.unsupported("methods of generators") }

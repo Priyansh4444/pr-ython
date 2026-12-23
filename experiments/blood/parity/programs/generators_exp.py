@@ -1,0 +1,11 @@
+def tri(n): return sum(i for i in range(n + 1))
+print(tri(100), sum(x * y for x in range(5) for y in range(x)), max(len(w) for w in ["a", "bbb"]))
+g = (a + b for a in "xy" for b in "12" if b != a)
+for v in g: print(v, end=" ")
+print(sorted((x for x in [3, 1, 2]), reverse=True), ",".join(str(c) for c in (1, 2)), list(zip((x for x in range(2)), (y for y in "ab"))))
+print(all(x < 5 for x in range(5)), any(x > 5 for x in range(5)), tuple(i for i in range(3)), set(i % 2 for i in range(5)))
+def pipeline(xs):
+    evens = (x for x in xs if x % 2 == 0)
+    sq = (x * x for x in evens)
+    return sum(sq)
+print(pipeline(range(20)))

@@ -1,0 +1,446 @@
+/// Iterators. Rust has a `trait object`-like enum too; what differs is that an iterator is taken out
+/// of the heap while it runs Python code, and that what it holds goes on the stack meanwhile.
+namespace pryblood
+
+pub fn can_iterate(it: Interp, v: Value) -> bool {
+    match v {
+        .List(_) | .Tuple(_) | .Str(_) | .Dict(_) | .Set(_) | .Range(_) | .View(_) | .Iter(_) | .File(_) => true
+        .Inst(id) => {
+            let c = it.h.classes[it.h.insts.items[id.to_u64()].class.to_u64()]
+            for k in c.mro {
+                let attrs = it.h.classes[k.to_u64()].attrs
+                if !(attr_of(attrs, D_ITER) is .Undef) || !(attr_of(attrs, D_GETITEM) is .Undef) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn iter_of(mut it: Interp, p: Prog, v: Value) -> Value needs { Rt } fails { Ex } {
+    let iter: Iter = match v {
+        .List(id) => .List { list: id, at: 0 }
+        .Tuple(id) => .Tuple { tuple: id, at: 0 }
+        .Str(id) => .Str { string: id, at: 0 }
+        .Range(id) => {
+            let r = it.h.ranges.items[id.to_u64()]
+            .Range { at: r.start, left: r.len(), step: r.step }
+        }
+        .Dict(id) => dict_iter(it, id, 0)
+        .View(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            let .Dict(d) = pair.a else { fail it.unsupported("a view of that") }
+            dict_iter(it, d, if pair.b is .Int(kind) { kind.to_u8() } else { 0 })
+        }
+        .Set(id) => {
+            let set = it.h.sets.items[id.to_u64()]
+            if !set.ordered() { fail it.unsupported("the order of a set of strings") }
+            let values: Vec<Value> = Vec.with_capacity(set.used)
+            for m in set.members() { values.push(m.key) }
+            .Values { values: move values, at: 0, set: id, used: set.used }
+        }
+        .Iter(_) => { return v }
+        .File(id) => .Lines { file: id }
+        .Inst(_) => {
+            let f = special(mut it, v, D_ITER)
+            if f is .Undef {
+                if special(mut it, v, D_GETITEM) is .Undef { fail not_iterable(mut it, v) }
+                fail it.unsupported("iterating through __getitem__")
+            }
+            let r = call1(mut it, p, f, v)?
+            if r is .Iter(_) { return r }
+            if !(r is .Inst(_)) || special(mut it, r, D_NEXT) is .Undef {
+                let name = it.type_name(r)
+                if r is .Class(_) || r is .Exc(_) || r is .File(_) { fail it.unsupported("a strange iterator") }
+                fail it.type_error("iter() returned non-iterator of type '$name'")
+            }
+            .User(r)
+        }
+        _ => { fail not_iterable(mut it, v) }
+    }
+    it.h.iter(move iter)
+}
+
+pub fn dict_iter(it: Interp, id: u32, kind: u8) -> Iter {
+    .Dict { dict: id, at: 0, kind, len: it.h.dict_len(id), removals: it.h.dicts.items[id.to_u64()].removals }
+}
+
+priv fn not_iterable(mut it: Interp, v: Value) -> Ex {
+    if v is .Type(_) || v is .Class(_) || v is .ModFunc(_) || v is .Module(_) { return it.unsupported("iterating over that") }
+    let name = it.type_name(v)
+    it.type_error("'$name' object is not iterable")
+}
+
+/// The next value of an iterator, or `Undef` at its end.
+pub fn next(mut it: Interp, p: Prog, iter: Value) -> Value needs { Rt } fails { Ex } {
+    let .Iter(id) = iter else { fail it.unsupported("no iterator") }
+    let i = id.to_u64()
+    match it.h.iters.items[i] {
+        .List { list, at } => {
+            let items = it.h.lists.items[list.to_u64()]
+            if at < items.len() {
+                let v = items[at]
+                it.h.iters.items[i] = .List { list, at: at + 1 }
+                return v
+            }
+            it.h.iters.items[i] = .Done
+            .Undef
+        }
+        .Tuple { tuple, at } => {
+            let items = it.h.tuples.items[tuple.to_u64()]
+            if at < items.len() {
+                let v = items[at]
+                it.h.iters.items[i] = .Tuple { tuple, at: at + 1 }
+                return v
+            }
+            it.h.iters.items[i] = .Done
+            .Undef
+        }
+        .Str { string, at } => {
+            let text = it.h.text(string)
+            if at >= text.len() {
+                it.h.iters.items[i] = .Done
+                return .Undef
+            }
+            let b = text.byte(at)
+            if b < 128 {
+                it.h.iters.items[i] = .Str { string, at: at + 1 }
+                return .Str(b.to_u32())
+            }
+            let c = std.text.decode_char(text, at)
+            it.h.iters.items[i] = .Str { string, at: at + c.len }
+            it.h.string(std.text.from_scalar(c.c))
+        }
+        .Range { at, left, step } => {
+            if left == 0 { return .Undef }
+            it.h.iters.items[i] = .Range { at: at.wrapping_add(step), left: left - 1, step }
+            .Int(at)
+        }
+        .Dict { dict, at, kind, len, removals } => {
+            let d = it.h.dicts.items[dict.to_u64()]
+            if it.h.dict_len(dict) != len { fail it.raise(S_RUNTIMEERROR, "dictionary changed size during iteration") }
+            if d.removals != removals { fail it.unsupported("a dict whose keys change during iteration") }
+            let place = it.h.dict_next(dict, at)
+            if place == MISSING {
+                it.h.iters.items[i] = .Done
+                return .Undef
+            }
+            let e = d.entries[place]
+            it.h.iters.items[i] = .Dict { dict, at: place + 1, kind, len, removals }
+            match kind {
+                0 => e.key
+                1 => e.value
+                _ => it.h.pair(e.key, e.value)
+            }
+        }
+        .Values { values, at, set, used } => {
+            if set != NIL && it.h.sets.items[set.to_u64()].used != used { fail it.raise(S_RUNTIMEERROR, "Set changed size during iteration") }
+            if at >= values.len() {
+                it.h.iters.items[i] = .Done
+                return .Undef
+            }
+            let v = values[at]
+            let taken = std.mem.replace(mut it.h.iters.items[i], .Done)
+            if move taken is .Values { values: rest, .. } {
+                it.h.iters.items[i] = .Values { values: move rest, at: at + 1, set, used }
+            }
+            v
+        }
+        .Reversed { items, left } => {
+            if left == 0 { return .Undef }
+            it.h.iters.items[i] = .Reversed { items, left: left - 1 }
+            if items is .Str(s) { return char_at(mut it.h, s, left - 1) }
+            let all = it.h.items(items)
+            if left > all.len() {
+                it.h.iters.items[i] = .Done
+                return .Undef
+            }
+            all[left - 1]
+        }
+        .Done => .Undef
+        _ => next_other(mut it, p, iter, i)?
+    }
+}
+
+@inline(never)
+priv fn next_other(mut it: Interp, p: Prog, iter: Value, i: u64) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(iter)
+    let r: Value = match it.h.iters.items[i] {
+        .Enumerate { inner, count } => {
+            let v = next(mut it, p, inner)?
+            if v is .Undef {
+                .Undef
+            } else {
+                it.h.iters.items[i] = .Enumerate { inner, count: count + 1 }
+                it.h.pair(.Int(count), v)
+            }
+        }
+        .Zip { inner, strict } => {
+            let sources = inner.clone()
+            let checked = strict
+            zip_next(mut it, p, sources, checked)?
+        }
+        .Map { func, inner } => {
+            let f = func
+            let sources = inner.clone()
+            it.stack.push(f)
+            let at = it.stack.len()
+            for s in sources {
+                let v = next(mut it, p, s)?
+                if v is .Undef {
+                    it.stack.truncate(top)
+                    return .Undef
+                }
+                it.stack.push(v)
+            }
+            call(mut it, p, f, at, sources.len(), 0)?
+        }
+        .Filter { func, inner } => {
+            let (f, source) = (func, inner)
+            let found: Value = .Undef
+            while true {
+                let v = next(mut it, p, source)?
+                if v is .Undef { break }
+                it.stack.push(v)
+                let r = if f is .None { v } else { call1(mut it, p, f, v)? }
+                let yes = truthy(mut it, p, r)?
+                it.pop()
+                if yes {
+                    found = v
+                    break
+                }
+            }
+            found
+        }
+        .User(object) => {
+            let o = object
+            let f = special(mut it, o, D_NEXT)
+            let m = it.mark()
+            match (try call1(mut it, p, f, o)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if e is .Unsupported || !is_instance_of(it, it.exc, .ExcType(S_STOPITERATION)) { fail e }
+                    it.restore(m)
+                    it.exc = .None
+                    .Undef
+                }
+            }
+        }
+        .Call { func, until } => {
+            let (f, stop) = (func, until)
+            let v = call0(mut it, p, f)?
+            it.stack.push(v)
+            if same(mut it, p, v, stop)? {
+                it.h.iters.items[i] = .Done
+                .Undef
+            } else {
+                v
+            }
+        }
+        .Gen { .. } => comp_next(mut it, p, i)?
+        .Coro { .. } => resume(mut it, p, i, .None)?
+        .Chain { inner, at } => {
+            let sources = inner.clone()
+            let k = at
+            let found: Value = .Undef
+            while k < sources.len() {
+                let source = iter_of(mut it, p, sources[k])?
+                it.stack.push(source)
+                found = next(mut it, p, source)?
+                if !(found is .Undef) {
+                    sources[k] = source
+                    break
+                }
+                k += 1
+            }
+            it.h.iters.items[i] = .Chain { inner: move sources, at: k }
+            found
+        }
+        .Slice { inner, next: wanted, stop, step, at } => {
+            let (source, target, end, by, place) = (inner, wanted, stop, step, at)
+            if target >= end {
+                // The rest up to the end is consumed.
+                while place < end {
+                    let v = next(mut it, p, source)?
+                    if v is .Undef { break }
+                    place += 1
+                }
+                it.h.iters.items[i] = .Done
+                it.stack.truncate(top)
+                return .Undef
+            }
+            let v: Value = .None
+            while place <= target {
+                v = next(mut it, p, source)?
+                if v is .Undef { break }
+                place += 1
+            }
+            if v is .Undef {
+                it.h.iters.items[i] = .Done
+            } else {
+                it.h.iters.items[i] = .Slice { inner: source, next: target + by, stop: end, step: by, at: place }
+            }
+            v
+        }
+        .Count { at, step } => {
+            let n = at
+            let by = step
+            it.h.iters.items[i] = .Count { at: n.checked_add(by) ?? { fail it.unsupported("an integer beyond 64 bits") }, step: by }
+            .Int(n)
+        }
+        .Lines { file } => {
+            let f = file
+            read_line(mut it, f)?
+        }
+        .Cycle { inner, saved, at, looping } => {
+            let (source, again, k) = (inner, looping, at)
+            let kept = saved.clone()
+            let v: Value = .Undef
+            if !again {
+                v = next(mut it, p, source)?
+                if v is .Undef { again = true } else { kept.push(v) }
+            }
+            if again && kept.len() > 0 {
+                v = kept[k % kept.len()]
+                k += 1
+            }
+            it.h.iters.items[i] = .Cycle { inner: source, saved: move kept, at: k, looping: again }
+            v
+        }
+        _ => .Undef
+    }
+    it.stack.truncate(top)
+    r
+}
+
+priv fn zip_next(mut it: Interp, p: Prog, inner: Vec<Value>, strict: bool) -> Value needs { Rt } fails { Ex } {
+    if inner.len() == 0 { return .Undef }
+    let at = it.stack.len()
+    for k in 0..inner.len() {
+        let v = next(mut it, p, inner[k])?
+        if v is .Undef {
+            if strict {
+                let n = k + 1
+                if k > 0 {
+                    let who = if k == 1 { "argument 1" } else { "arguments 1-$k" }
+                    fail it.value_error("zip() argument $n is shorter than $who")
+                }
+                for j in 1..inner.len() {
+                    if !(next(mut it, p, inner[j])? is .Undef) {
+                        let who = if j == 1 { "argument 1" } else { "arguments 1-$j" }
+                        fail it.value_error("zip() argument ${j + 1} is longer than $who")
+                    }
+                }
+            }
+            return .Undef
+        }
+        it.stack.push(v)
+    }
+    it.h.tuple(it.stack.slice(at, it.stack.len()))
+}
+
+/// Pushes everything an iterable has on the stack.
+pub fn push_all(mut it: Interp, p: Prog, v: Value) needs { Rt } fails { Ex } {
+    match v {
+        .List(_) | .Tuple(_) => { for i in 0..it.h.items(v).len() { it.stack.push(it.h.items(v)[i]) } }
+        _ => {
+            // The iterator goes below what it gives, and out from there at the end.
+            let at = it.stack.len()
+            it.stack.push(v)
+            let iter = iter_of(mut it, p, v)?
+            it.stack[at] = iter
+            it.stack.push(v)
+            while true {
+                let x = next(mut it, p, iter)?
+                if x is .Undef { break }
+                it.stack.push(x)
+            }
+            let n = it.stack.len() - at - 2
+            for i in 0..n { it.stack[at + i] = it.stack[at + 2 + i] }
+            it.stack.truncate(at + n)
+        }
+    }
+}
+
+/// Everything an iterable has. `any_order` if the order of a set does not matter.
+pub fn gather(mut it: Interp, p: Prog, v: Value, any_order: bool) -> Vec<Value> needs { Rt } fails { Ex } {
+    match v {
+        .List(_) | .Tuple(_) => {
+            let out: Vec<Value> = Vec.with_capacity(it.h.items(v).len())
+            for x in it.h.items(v) { out.push(x) }
+            out
+        }
+        .Set(id) if any_order => {
+            let out: Vec<Value> = Vec.with_capacity(it.h.sets.items[id.to_u64()].used)
+            for m in it.h.sets.items[id.to_u64()].members() { out.push(m.key) }
+            out
+        }
+        _ => {
+            let at = it.stack.len()
+            push_all(mut it, p, v)?
+            let out = it.stack.slice(at, it.stack.len())
+            it.stack.truncate(at)
+            out
+        }
+    }
+}
+
+/// The next value of a generator expression. Its variables are a frame only while it runs.
+priv fn comp_next(mut it: Interp, p: Prog, i: u64) -> Value needs { Rt } fails { Ex } {
+    let taken = std.mem.replace(mut it.h.iters.items[i], .Done)
+    let .Gen { comp, func, slots, inner, state } = move taken else { return .Undef }
+    let c = p.comps[comp.to_u64()]
+    if it.depth >= it.max_depth { fail it.unsupported("deep recursion") }
+    let at = it.stack.len()
+    let count = slots.len()
+    it.stack.append_copy(slots)
+    if func != NIL { it.stack.push(.Func(func)) } else { it.stack.push(.None) }
+    // The iterators of the clauses that run follow the variables.
+    let first = it.stack.len()
+    it.stack.append_copy(inner)
+    let (base, outer) = (it.base, it.func)
+    it.base = at
+    it.func = func
+    it.depth += 1
+    let result: Value = .Undef
+    while it.stack.len() > first {
+        let k = it.stack.len() - first - 1
+        let source = it.stack[it.stack.len() - 1]
+        let v = next(mut it, p, source)?
+        if v is .Undef {
+            it.pop()
+            continue
+        }
+        store(mut it, p, c.fors[k].target, v)?
+        let passes = true
+        for cond in c.fors[k].ifs {
+            let x = eval(mut it, p, cond)?
+            if !truthy(mut it, p, x)? {
+                passes = false
+                break
+            }
+        }
+        safepoint(mut it)
+        if !passes { continue }
+        if k + 1 < c.fors.len() {
+            let more = eval(mut it, p, c.fors[k + 1].iter)?
+            it.stack.push(more)
+            let iter = iter_of(mut it, p, more)?
+            it.stack[it.stack.len() - 1] = iter
+            continue
+        }
+        result = eval(mut it, p, c.elt)?
+        break
+    }
+    it.depth -= 1
+    it.base = base
+    it.func = outer
+    if !(result is .Undef) {
+        for k in 0..count { slots[k] = it.stack[at + k] }
+        inner = it.stack.slice(first, it.stack.len())
+        it.h.iters.items[i] = .Gen { comp, func, slots: move slots, inner: move inner, state }
+    }
+    it.stack.truncate(at)
+    result
+}

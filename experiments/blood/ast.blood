@@ -1,0 +1,204 @@
+/// Syntax tree for the supported Python subset. Ports `ast.rs`.
+///
+/// Recursive enums need no box. What the runtime refers to by number (functions, comprehensions,
+/// classes) lives in the tables of `Prog`, where Rust shares an `Rc`. The resolver replaces `Name`s,
+/// where Rust writes into a `Cell`: here an enum with a cell in it cannot be matched.
+namespace pryblood
+
+@derive(Copy, Eq)
+pub enum BinOp { Add, Sub, Mul, Div, FloorDiv, Mod, Pow, LShift, RShift, BitAnd, BitOr, BitXor, MatMul }
+
+@derive(Copy, Eq)
+pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, Is, IsNot }
+
+@derive(Copy, Eq)
+pub enum UnaryOp { Neg, Pos, Invert, Not }
+
+@derive(Copy, Eq)
+pub enum CompKind { List, Set, Dict, Gen }
+
+pub enum Arg {
+    Pos(Expr)
+    Star(Expr)
+    Kw(u32, Expr)
+    StarStar(Expr)
+}
+
+pub enum FPart {
+    /// Literal text, which includes that of the `=` debugging form.
+    Lit(str)
+    /// `conversion` is 0 or the letter behind `!`.
+    Field { expr: Expr, conversion: u8, spec: Vec<FPart> }
+}
+
+pub enum Expr {
+    /// An absent part of a slice, or the key of `**mapping` in a dict display.
+    Missing
+    Const(Value)
+    /// Only between parser and resolver.
+    Name(u32)
+    /// A frame slot. It may hold a cell when an inner scope captures it.
+    Local { slot: u32, sym: u32 }
+    /// A captured cell from the function's closure.
+    Free { at: u32, sym: u32 }
+    Global { slot: u32, sym: u32 }
+    /// What a class body reads: its slot, or the global while nothing is in there.
+    ClassVar { slot: u32, global: u32, sym: u32 }
+    Attr { obj: Expr, name: u32 }
+    Sub(Expr, Expr)
+    Slice(Expr, Expr, Expr)
+    /// A call with positional arguments only.
+    Call(Expr, Vec<Expr>)
+    /// The same of an attribute, which need not make a bound method.
+    CallAttr { obj: Expr, name: u32, args: Vec<Expr> }
+    CallX(Expr, Vec<Arg>)
+    Bin(BinOp, Expr, Expr)
+    Unary(UnaryOp, Expr)
+    And(Expr, Expr)
+    Or(Expr, Expr)
+    Cmp(CmpOp, Expr, Expr)
+    Chain(Expr, Vec<Link>)
+    IfExp(Expr, Expr, Expr)
+    Lambda(u32)
+    Tuple(Vec<Expr>)
+    List(Vec<Expr>)
+    Set(Vec<Expr>)
+    Dict(Vec<DictItem>)
+    Starred(Expr)
+    Comp(u32)
+    FStr(Vec<FPart>)
+    /// The target is a name.
+    Walrus(Expr, Expr)
+}
+
+pub struct Link { pub op: CmpOp, pub right: Expr }
+pub struct DictItem { pub key: Expr, pub value: Expr }
+
+pub struct CompFor {
+    pub target: Expr
+    pub iter: Expr
+    pub ifs: Vec<Expr>
+}
+
+pub struct Comp {
+    pub kind: CompKind
+    pub elt: Expr
+    /// The value of a dict comprehension.
+    pub value: Expr
+    pub fors: Vec<CompFor>
+    /// Its variables. They lie in the frame around it, except those of a generator expression.
+    pub first_slot: u32
+    pub slots: u32
+    pub cells: Vec<u32>
+    pub captures: Vec<Capture>
+}
+
+/// Where a closure cell comes from in the defining scope: a slot, or its own closure.
+@derive(Copy)
+pub struct Capture { pub slot: u32, pub free: bool }
+
+pub struct Param {
+    pub name: u32
+    pub default: Expr
+}
+
+pub struct Def {
+    pub name: u32
+    pub params: Vec<Param>
+    /// Names of `*args` and `**kwargs`, or `NIL`. Their slots follow those of the parameters.
+    pub vararg: u32
+    pub kwarg: u32
+    /// Leading parameters that can be passed positionally.
+    pub positional: u32
+    /// Parameters that only can be: calls that name one are unsupported.
+    pub pos_only: u32
+    pub body: Vec<Stmt>
+    pub slots: u32
+    pub cells: Vec<u32>
+    pub captures: Vec<Capture>
+    pub line: u32
+    pub generator: bool
+    pub lambda: bool
+    pub nested: bool
+}
+
+pub struct ClassDef {
+    pub name: u32
+    pub bases: Vec<Expr>
+    pub keywords: Vec<Arg>
+    pub body: Vec<Stmt>
+    pub decorators: Vec<Expr>
+    pub slots: u32
+    /// The names of the slots.
+    pub slot_names: Vec<u32>
+    pub cells: Vec<u32>
+    pub captures: Vec<Capture>
+    /// Annotated names in order.
+    pub fields: Vec<AnnField>
+    pub nested: bool
+}
+
+@derive(Copy)
+pub struct AnnField { pub name: u32, pub classvar: bool }
+
+pub struct Handler {
+    pub kind: Expr
+    /// `Missing` without `as`.
+    pub name: Expr
+    pub body: Vec<Stmt>
+}
+
+pub struct WithItem { pub context: Expr, pub target: Expr }
+pub struct ImportName { pub module: str, pub bound: Expr, pub whole: bool }
+pub struct FromName { pub name: u32, pub bound: Expr }
+
+pub enum StmtKind {
+    Expr(Expr)
+    Assign(Vec<Expr>, Expr)
+    AugAssign(Expr, BinOp, Expr)
+    /// Without a value it only declares the name.
+    AnnAssign(Expr, Expr)
+    If(Expr, Vec<Stmt>, Vec<Stmt>)
+    While(Expr, Vec<Stmt>, Vec<Stmt>)
+    For(Expr, Expr, Vec<Stmt>, Vec<Stmt>)
+    Break
+    Continue
+    Pass
+    Return(Expr)
+    Raise(Expr, Expr)
+    Try { body: Vec<Stmt>, handlers: Vec<Handler>, orelse: Vec<Stmt>, finally: Vec<Stmt> }
+    With(Vec<WithItem>, Vec<Stmt>)
+    /// `yield value` or `yield from value`, whose result goes to the targets.
+    Yield { targets: Vec<Expr>, value: Expr, from: bool }
+    /// The name, the function and the decorators, outermost first.
+    Def { name: Expr, def: u32, decorators: Vec<Expr> }
+    Class { name: Expr, class: u32 }
+    Import(Vec<ImportName>)
+    ImportFrom(str, Vec<FromName>)
+    Global(Vec<u32>)
+    Nonlocal(Vec<u32>)
+    Del(Vec<Expr>)
+    Assert(Expr, Expr)
+}
+
+pub struct Stmt {
+    pub line: u32
+    pub kind: StmtKind
+}
+
+/// A parsed program.
+pub struct Prog {
+    pub body: Vec<Stmt>
+    pub defs: Vec<Def>
+    pub comps: Vec<Comp>
+    pub classes: Vec<ClassDef>
+    /// Slots of the module's frame, which only comprehensions use.
+    pub slots: u32
+    pub cells: Vec<u32>
+    /// The names of the global slots.
+    pub globals: Vec<u32>
+}
+
+pub fn Prog.new() -> Prog {
+    Prog { body: [], defs: [], comps: [], classes: [], slots: 0, cells: [], globals: [] }
+}

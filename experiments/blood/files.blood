@@ -1,0 +1,90 @@
+/// The standard streams. Ports the part of `fs.rs` that programs in a pipe need; `open` is unsupported.
+///
+/// Standard input is read whole when first asked for and kept, so that CPython can start over with it.
+namespace pryblood
+
+pub fn standard_file(name: str, move mode: str, std_kind: u8) -> FileObj {
+    FileObj {
+        path: "", name: .Undef, mode, data: std.bytes.Bytes.new(), at: 0, reading: std_kind == 0, writing: std_kind != 0
+        append: false, open: true, std: std_kind
+    }
+}
+
+pub fn open_file(mut it: Interp, at: u64, count: u64, kws: u64) -> Value fails { Ex } { fail it.unsupported("open") }
+
+pub fn close_file(mut it: Interp, v: Value) fails { Ex } { fail it.unsupported("closing a standard stream") }
+
+pub fn write_file(mut it: Interp, id: u32, text: view str) fails { Ex } {
+    if id == 1 { return it.write(text)? }
+    if id != 2 { fail it.unsupported("writing to standard input") }
+    it.h.files[2].data.push_str(text)
+}
+
+/// Reads all of standard input unless that is done.
+priv fn fill(mut it: Interp, id: u32) needs { Rt } fails { Ex } {
+    if id != 0 { fail it.unsupported("reading an output stream") }
+    if !it.h.files[0].reading { return }
+    if std.sys.Stdio.is_tty(0) { fail it.unsupported("reading from a terminal") }
+    let ok = true
+    while true {
+        let n = std.sys.Stdio.read_in(mut it.h.files[0].data) ?? {
+            ok = false
+            0
+        }
+        if n == 0 { break }
+    }
+    it.h.files[0].reading = false
+    if !ok { fail it.unsupported("an error of standard input") }
+    let bytes: [u8] = it.h.files[0].data.view_of()
+    let plain = std.bytes.is_valid_utf8(bytes) && std.bytes.find_byte(bytes, 0, bytes.len(), '\r') == bytes.len()
+    if !plain { fail it.unsupported("standard input that is not plain UTF-8") }
+}
+
+/// The next line with its end, or `Undef`.
+pub fn read_line(mut it: Interp, id: u32) -> Value needs { Rt } fails { Ex } {
+    fill(mut it, id)?
+    let at = it.h.files[0].at
+    let size = it.h.files[0].data.len()
+    if at >= size { return .Undef }
+    let end = std.bytes.find_byte(it.h.files[0].data.view_of(), at, size, '\n')
+    if end < size { end += 1 }
+    it.h.files[0].at = end
+    let line = std.text.from_utf8_slice(it.h.files[0].data.view_of()[at..end]) ?? { fail it.unsupported("broken text") }
+    it.h.string(move line)
+}
+
+pub fn file_method(mut it: Interp, p: Prog, id: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    if kws > 0 { fail it.unsupported("keyword arguments of a stream's method") }
+    match name {
+        S_WRITE if count == 1 => {
+            let .Str(s) = it.stack[at] else { fail it.unsupported("writing something else than a string") }
+            let text = it.h.text(s).to_owned()
+            write_file(mut it, id, text)?
+            return .Int(it.h.str_len(s).to_i64())
+        }
+        S_FLUSH if count == 0 && id != 0 => { return .None }
+        S_READLINE if count == 0 => {
+            let line = read_line(mut it, id)?
+            return if line is .Undef { .Str(EMPTY) } else { line }
+        }
+        S_READ if count == 0 => {
+            fill(mut it, id)?
+            let from = it.h.files[0].at
+            let size = it.h.files[0].data.len()
+            it.h.files[0].at = size
+            let rest = std.text.from_utf8_slice(it.h.files[0].data.view_of()[from..size]) ?? { fail it.unsupported("broken text") }
+            return it.h.string(move rest)
+        }
+        S_READLINES if count == 0 => {
+            let lines: Vec<Value> = []
+            while true {
+                let line = read_line(mut it, id)?
+                if line is .Undef { break }
+                lines.push(line)
+            }
+            return it.h.list(move lines)
+        }
+        _ => {}
+    }
+    fail it.unsupported("such a call of a stream's method")
+}

@@ -1,0 +1,10 @@
+from collections import Counter, defaultdict, OrderedDict
+c = Counter("mississippi")
+print(c, c["s"], c["zz"], c.most_common(2), sum(c.values()), dict(c), len(c))
+c.update("miss"); c["q"] += 1; print(c.most_common(), list(c.elements())[:6])
+d = defaultdict(list)
+for i, w in enumerate(["a", "b", "a"]): d[w].append(i)
+print(d, dict(d), d["new"], len(d), "zz" in d, d.get("zz"))
+n = defaultdict(int); n["x"] += 5; print(n["x"], n["y"], n)
+o = OrderedDict([("a", 1), ("b", 2)]); o["c"] = 3; o.move_to_end("a"); print(o, list(o), o.popitem(last=False) if False else o.popitem())
+print(Counter(a=1, b=2) + Counter(a=3) if False else Counter([1, 1, 2]))
