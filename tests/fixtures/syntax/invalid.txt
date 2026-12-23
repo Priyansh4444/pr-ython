@@ -1,0 +1,912 @@
+def f():
+  print(x)
+  global x
+%%
+def f():
+  x=1
+  global x
+%%
+def f(x):
+  global x
+%%
+def f():
+  y=1
+  def g():
+    y
+    nonlocal y
+%%
+def f(y):
+  def g(y):
+    nonlocal y
+%%
+def f():
+  nonlocal q
+%%
+nonlocal q
+%%
+x=1
+global x
+%%
+def f():
+  global x
+  nonlocal x
+%%
+def f():
+  for x in []: pass
+  global x
+%%
+def f():
+  def x(): pass
+  global x
+%%
+class A:
+  x=1
+  global x
+%%
+import os
+from __future__ import annotations
+%%
+"doc"
+"two"
+from __future__ import annotations
+%%
+from __future__ import nope
+%%
+if 1:
+  from __future__ import division
+%%
+def f():
+  from __future__ import division
+%%
+from __future__ import braces
+%%
+try: pass
+except: pass
+except ValueError: pass
+%%
+def f(*, **k): pass
+%%
+def f(*): pass
+%%
+def f(*,): pass
+%%
+f=lambda *: 1
+%%
+f=lambda *,**k: 1
+%%
+def f(a,/,b,/): pass
+%%
+def f(/,a): pass
+%%
+def f(*a,/): pass
+%%
+def f(a,*,/): pass
+%%
+def f(a=1,/,b): pass
+%%
+def f(*a,*b): pass
+%%
+def f(*a,*,b): pass
+%%
+def f(a,*a): pass
+%%
+def f(a,**a): pass
+%%
+def f(*a,**a): pass
+%%
+def f(*a,a): pass
+%%
+def f(*a=1): pass
+%%
+def f(**a=1): pass
+%%
+def f(**k,a): pass
+%%
+def f(**k,*a): pass
+%%
+def f((a,b)): pass
+%%
+f=lambda a,a: 1
+%%
+f(a=1,a=2)
+%%
+f(a=1,2)
+%%
+f(**k,1)
+%%
+f(**{},*[])
+%%
+break
+%%
+continue
+%%
+return 1
+%%
+def f():
+  for x in y:
+    pass
+  break
+%%
+for x in []:
+  def g():
+    continue
+%%
+for x in []:
+  class g:
+    break
+%%
+for x in []: pass
+else: break
+%%
+class A:
+  return 1
+%%
+x+1=2
+%%
+f()=1
+%%
+1=x
+%%
+None=1
+%%
+True=1
+%%
+...=1
+%%
+"a"=1
+%%
+f"a"=1
+%%
+del f()
+%%
+del 1
+%%
+del x+1
+%%
+del None
+%%
+for 1 in x: pass
+%%
+for f() in x: pass
+%%
+for None in x: pass
+%%
+[1 for 1 in x]
+%%
+[1 for None in x]
+%%
+x=1 if 2
+%%
+a,b+=1
+%%
+[a]+=1
+%%
+(a,b): int = 1
+%%
+[a]: int
+%%
+x:int=y:int
+%%
+f(): int
+%%
+*a=1
+%%
+*a,*b=[1]
+%%
+a=*b
+%%
+*[1]
+%%
+print(x for x in [], 1)
+%%
+print(1, x for x in [])
+%%
+print(a=x for x in [])
+%%
+(x:=1)=2
+%%
+x:=1
+%%
+(x.y:=1)
+%%
+(x[0]:=1)
+%%
+print(a=b:=1)
+%%
+def f():
+  yield=1
+%%
+def f():
+  yield x = 1
+%%
+class A:
+  yield 1
+%%
+yield 1
+%%
+[(yield) for x in y]
+%%
+def f():
+  [(yield) for x in y]
+%%
+[x:=1 for x in y]
+%%
+[(x:=1) for x in y]
+%%
+class A:
+  [(q:=1) for x in y]
+%%
+[x for x in (y:=[1])]
+%%
+{1:2,3}
+%%
+{1,2:3}
+%%
+{1:2 for x in [], 3}
+%%
+{1:*a}
+%%
+f"{}"
+%%
+f"{ }"
+%%
+f"{a b}"
+%%
+f"{a!z}"
+%%
+f"{a!}"
+%%
+f"}"
+%%
+f"{"
+%%
+f"{a"
+%%
+f"{*a}"
+%%
+f"{lambda x:1}"
+%%
+f"{1:{}}"
+%%
+f"{a=b}"
+%%
+f"{yield}"
+%%
+"a" b"b"
+%%
+0777
+%%
+1_
+%%
+1__0
+%%
+0x
+%%
+0b2
+%%
+0o8
+%%
+1.e
+%%
+1e
+%%
+1e_1
+%%
+x = 5a
+%%
+x = 1if 1else 2
+%%
+x = 0xfor 1
+%%
+x = 1or 2
+%%
+1.real
+%%
+import a.b as c.d
+%%
+import a,
+%%
+import a as
+%%
+from x import *, y
+%%
+def f():
+  from sys import *
+%%
+from x import
+%%
+from x import a,
+%%
+from x import ()
+%%
+with a as 1: pass
+%%
+with a as f(): pass
+%%
+with a as None: pass
+%%
+with (a, b) as 1: pass
+%%
+with: pass
+%%
+assert (1,2)
+%%
+assert
+%%
+x=1
+x is 1
+%%
+x=1
+x is not 1
+%%
+x=1
+x is "a"
+%%
+x=1
+x is ()
+%%
+1 is None
+%%
+x=0
+if x:
+  1()
+%%
+x=0
+if x:
+  1[0]
+%%
+x=0
+if x:
+  "a"()
+%%
+x=0
+if x:
+  "a"["b"]
+%%
+x=0
+if x:
+  [1]["b"]
+%%
+x=0
+if x:
+  [1,2](3)
+%%
+x=0
+if x:
+  (1,2)[1.0]
+%%
+x=0
+if x:
+  {}()
+%%
+x=0
+if x:
+  f"a"()
+%%
+x=0
+if x:
+  f"a"["a"]
+%%
+x=0
+if x:
+  [(1,2) (3,4)]
+%%
+x=0
+if x:
+  None()
+%%
+x=0
+if x:
+  None[0]
+%%
+x=0
+if x:
+  {1}[0]
+%%
+x=0
+if x:
+  (x for x in [])()
+%%
+x=0
+if x:
+  (lambda: 1)[0]
+%%
+x=0
+if x:
+  [1][None]
+%%
+try: pass
+%%
+try: pass
+finally: pass
+except: pass
+%%
+try: pass
+else: pass
+%%
+try: pass
+else: pass
+finally: pass
+%%
+try: pass
+except: pass
+finally: pass
+else: pass
+%%
+if 1:
+pass
+%%
+ x=1
+%%
+if 1:
+  x=1
+ y=1
+%%
+if 1:
+	x=1
+        y=1
+%%
+if 1:
+  x=1
+    y=1
+%%
+match 1:
+  case x: pass
+  case y: pass
+%%
+match 1:
+  case a|b: pass
+%%
+match 1:
+  case a|1: pass
+%%
+match 1:
+  case (1 as a)|2: pass
+%%
+match 1:
+  case [a,a]: pass
+%%
+match 1:
+  case {1:a,1:b}: pass
+%%
+match 1:
+  case {1:a,1.0:b}: pass
+%%
+match 1:
+  case {**a,1:b}: pass
+%%
+match 1:
+  case {**_}: pass
+%%
+match 1:
+  case {a:1}: pass
+%%
+match 1:
+  case int(real=1,real=2): pass
+%%
+match 1:
+  case int(real=1,2): pass
+%%
+match 1:
+  case [*a,*b]: pass
+%%
+match 1:
+  case 1 as _: pass
+%%
+match 1:
+  case 1 as a.b: pass
+%%
+match 1:
+  case 1+1: pass
+%%
+match 1:
+  case 1j+1: pass
+%%
+match 1:
+  case -a: pass
+%%
+match 1:
+  case f"a": pass
+%%
+match 1:
+  case _: pass
+  case 1: pass
+%%
+match 1:
+  case (a): pass
+  case 1: pass
+%%
+match 1:
+  case *a: pass
+%%
+match 1:
+  pass
+%%
+match 1:
+%%
+def f():
+  try: pass
+  finally:
+    return 1
+%%
+for x in []:
+  try: pass
+  finally:
+    break
+%%
+for x in []:
+  try: pass
+  finally:
+    continue
+%%
+raise from x
+%%
+a = b = 
+%%
+print 1
+%%
+exec "x"
+%%
+x = (1,
+%%
+x = "a
+%%
+x = '''a
+%%
+x = [1)
+%%
+x = 1)
+%%
+x = {1]
+%%
+await x
+%%
+def f():
+  await x
+%%
+[x async for x in y]
+%%
+@x
+y=1
+%%
+@
+def f(): pass
+%%
+class A(x=1,x=2): pass
+%%
+class A(x for x in y): pass
+%%
+"\400"
+%%
+b"\400"
+%%
+"\N{nope}"
+%%
+"\x1"
+%%
+"\u12"
+%%
+"\U00110000"
+%%
+b"é"
+%%
+b"\x1"
+%%
+x = $
+%%
+x = a?b
+%%
+x = 1 \ 2
+%%
+def None(): pass
+%%
+class True: pass
+%%
+class None: pass
+%%
+import None
+%%
+import a as None
+%%
+from a import None
+%%
+from a import b as True
+%%
+f(None=1)
+%%
+f(True=1)
+%%
+def f(None): pass
+%%
+def f(*None): pass
+%%
+lambda True: 1
+%%
+x.None
+%%
+x.None=1
+%%
+x.if
+%%
+f(a.b=1)
+%%
+f((a)=1)
+%%
+f(1=2)
+%%
+global a.b
+%%
+global a,
+%%
+__debug__=1
+%%
+def f(__debug__): pass
+%%
+import sys
+sys.__debug__=1
+%%
+f(__debug__=1)
+%%
+import __debug__
+%%
+def __debug__(): pass
+%%
+class __debug__: pass
+%%
+for __debug__ in []: pass
+%%
+del __debug__
+%%
+not = 1
+%%
+1 not 2
+%%
+1 <> 2
+%%
+1++
+%%
+else: pass
+%%
+elif 1: pass
+%%
+if 1: pass
+else: pass
+else: pass
+%%
+if 1: pass
+else: pass
+elif 1: pass
+%%
+while 1: break
+elif 1: pass
+%%
+x = [1,,2]
+%%
+f(,)
+%%
+(,)
+%%
+[,]
+%%
+{,}
+%%
+def f():
+%%
+def f(): 
+%%
+def f() pass
+%%
+def f: pass
+%%
+def f(): pass pass
+%%
+if 1: if 1: pass
+%%
+if x = 1: pass
+%%
+while x = 1: pass
+%%
+x = 1 y = 2
+%%
+x = 1;; y = 2
+%%
+; x = 1
+%%
+x=[1];del *x
+%%
+x=[1];del *x,
+%%
+(a, b) += 1
+%%
+return
+%%
+x = return
+%%
+x = yield
+%%
+x = pass
+%%
+x = {**{}, *[]}
+%%
+x={1:2};x[*[1]:1]
+%%
+x={};x[1:2:3:4]
+%%
+x={};x[]
+%%
+try: pass
+except ValueError, TypeError as c: pass
+%%
+try: pass
+except ValueError as a.b: pass
+%%
+try: pass
+except ValueError as None: pass
+%%
+try: pass
+except* ValueError: pass
+except TypeError: pass
+%%
+try: pass
+except*: pass
+%%
+def f() -> : pass
+%%
+def f(a:): pass
+%%
+def f(a:=1): pass
+%%
+def f(a: int = 1, b): pass
+%%
+def f(a: *int): pass
+%%
+x = lambda a: int: 1
+%%
+x = lambda: pass
+%%
+x = lambda (a): 1
+%%
+x = not
+%%
+x = 1 +
+%%
+x = 1 if 1 else
+%%
+x = 1 if 1 else 2 if 3
+%%
+x = 1 < > 2
+%%
+x = 1 + not 1
+%%
+x = 1 == not 1
+%%
+x = -not 1
+%%
+x = 2 ** not 1
+%%
+x = lambda: 1 + lambda: 2
+%%
+x = 1 + lambda: 2
+%%
+x = (1 for x in 1, 2)
+%%
+x = [x for x in 1, 2]
+%%
+x = [x for x in [1], ]
+%%
+x = [x for x in [1] if x else 2]
+%%
+x = [x for x in lambda: 1, 2]
+%%
+x = [for x in y]
+%%
+x = ()()
+%%
+"""a
+%%
+a.1
+%%
+a.b.1
+%%
+1.a
+%%
+x = 1 1
+%%
+x = "a" 1
+%%
+x = "a" x
+%%
+x = a"b"
+%%
+x = ur"b"
+%%
+x = bf"b"
+%%
+nonlocal x
+%%
+if 1:
+  x = 1
+  global x
+%%
+def f():
+  if 0:
+    x = 1
+  global x
+%%
+def f():
+  [y for y in x]
+  global x
+%%
+def f():
+  lambda x=x: 1
+  global x
+%%
+def f():
+  x.y = 1
+  global x
+%%
+def f():
+  x: int
+  global x
+%%
+def f():
+  global x
+  x: int
+%%
+class A:
+  x: int
+  nonlocal x
+%%
+def f():
+  print(f"{x}")
+  global x
+%%
+def f():
+  for i in []:
+    print(x)
+    global x
+%%
+def f():
+  try: pass
+  except ValueError as x: pass
+  global x
+%%
+def f():
+  with a as x: pass
+  global x
+%%
+def f():
+  @x
+  def g(): pass
+  global x
+%%
+def f():
+  class g(x): pass
+  global x
+%%
+def f():
+  def g(a=x): pass
+  global x
+%%
+def f():
+  del x
+  global x
+%%
+def f():
+  x += 1
+  global x
+%%
+def f():
+  print(x:=1)
+  global x
+%%
+def f():
+  match 1:
+    case x: pass
+  global x
+%%
+def f():
+  x = 1
+  def g():
+    x = 2
+    nonlocal x

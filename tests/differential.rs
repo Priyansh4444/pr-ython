@@ -353,6 +353,16 @@ fn python3_errors_match_cpython() {
     }
 }
 
+/// The programs in the file are syntax errors for `CPython`, or it warns about their syntax.
+#[test]
+fn invalid_programs_never_run_natively() {
+    let fixture = Fixture::new();
+    for program in include_str!("fixtures/syntax/invalid.txt").split("%%\n") {
+        let output = fixture.output(true, true, &["-c", program]);
+        assert!(!output.status.success() && output.stdout.is_empty(), "{program}: {output:?}");
+    }
+}
+
 #[test]
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
