@@ -246,6 +246,7 @@ fn truncate(body: &str, precision: Option<usize>) -> &str {
 fn format_str(text: &str, s: &Spec) -> R<String> {
     let error = match s.ty {
         Some(t) if t != 's' => return Err(format_code(t, "str")),
+        _ if s.sign == ' ' => "Space not allowed in string format specifier",
         _ if s.sign != '\0' => "Sign not allowed in string format specifier",
         _ if s.alt => "Alternate form (#) not allowed in string format specifier",
         _ if s.align == Some('=') => "'=' alignment not allowed in string format specifier",
