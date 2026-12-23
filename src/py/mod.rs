@@ -44,6 +44,7 @@ mod fs;
 mod generator;
 mod heapq;
 mod html;
+mod http;
 mod identity;
 pub mod imports;
 mod interp;
@@ -161,6 +162,7 @@ pub fn attr_supported(name: &str) -> bool {
         || logging::ATTRS.contains(&name)
         || sqlite::ATTRS.contains(&name)
         || pillow::ATTRS.contains(&name)
+        || http::ATTRS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
@@ -483,7 +485,9 @@ fn format_exception(
     let markers = frame_markers(interp, exc, program);
     let mut markers = markers.iter();
     let frames = exc.traceback.borrow();
-    if !frames.is_empty() {
+    // One that the library handled itself has no frames of the program.
+    let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library)).unwrap_or_default();
+    if !frames.is_empty() || !below.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
         // A frame the same as the one above is shown three times, then counted.
         for group in frames.chunk_by(|above, below| above == below) {
@@ -512,8 +516,7 @@ fn format_exception(
                     writeln!(out, "  [Previous line repeated {more} more time{}]", if more == 1 { "" } else { "s" });
             }
         }
-        let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library));
-        out.push_str(&below.unwrap_or_default());
+        out.push_str(&below);
     }
     let message = match interp.str_value(&Value::Exc(exc.clone())) {
         Ok(message) => message,

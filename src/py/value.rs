@@ -370,6 +370,9 @@ exc_kinds! {
     SqliteIntegrity => "sqlite3.IntegrityError", Some(ExcKind::SqliteDatabase);
     SqliteData => "sqlite3.DataError", Some(ExcKind::SqliteDatabase);
     SqliteNotSupported => "sqlite3.NotSupportedError", Some(ExcKind::SqliteDatabase);
+    GaiError => "socket.gaierror", Some(ExcKind::OSError);
+    UrlError => "urllib.error.URLError", Some(ExcKind::OSError);
+    HttpError => "urllib.error.HTTPError", Some(ExcKind::UrlError);
     StructError => "struct.error", Some(ExcKind::Exception);
     TomlDecodeError => "tomllib.TOMLDecodeError", Some(ExcKind::ValueError);
     BadZipFile => "zipfile.BadZipFile", Some(ExcKind::Exception);

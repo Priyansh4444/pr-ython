@@ -240,11 +240,8 @@ impl Interp {
                     }
                     return unsupported(format!("{name}.{member} is not provided natively"));
                 }
-                // Without a member, it has its submodules only if another import loaded those.
-                let submodule = |attr: &Text| super::modules::submodule(name, attr).is_some();
-                if name == "urllib" && import.member.is_none()
-                    || name == "PIL" && import.member.is_none() && resolved.attrs.iter().any(submodule)
-                {
+                // It has no `parse` unless another import loaded that.
+                if name == "urllib" && import.member.is_none() {
                     return unsupported(format!("module {name} is not provided natively"));
                 }
             } else if !self.require(import, features)? {

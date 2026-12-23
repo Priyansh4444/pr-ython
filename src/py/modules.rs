@@ -344,7 +344,14 @@ stdlib! { interp;
     "html" => [escape, unescape],
     "urllib" => [] {
         "parse" => Value::Module(&"urllib.parse"),
+        "error" => Value::Module(&"urllib.error"),
+        "request" => Value::Module(&"urllib.request"),
     },
+    "urllib.error" => [] {
+        "URLError" => Value::ExcType(ExcKind::UrlError),
+        "HTTPError" => Value::ExcType(ExcKind::HttpError),
+    },
+    "urllib.request" => [urlopen, Request],
     "urllib.parse" => [
         quote, quote_plus, unquote, unquote_plus, unquote_to_bytes, urlencode, parse_qs, parse_qsl,
     ],
@@ -386,6 +393,8 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
     match (module, name) {
         ("os", "path") => Some("os.path"),
         ("urllib", "parse") => Some("urllib.parse"),
+        ("urllib", "error") => Some("urllib.error"),
+        ("urllib", "request") => Some("urllib.request"),
         ("PIL", "Image") => Some("PIL.Image"),
         ("PIL", "ImageChops") => Some("PIL.ImageChops"),
         ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
@@ -655,6 +664,7 @@ fn module_function(
         "tomllib" => super::toml::function(func, &args, kw),
         "html" => super::html::function(interp, func, &args, kw),
         "urllib.parse" => super::urls::function(interp, func, args, kw),
+        "urllib.request" => super::http::function(interp, func, args, kw),
         "zipfile" => super::archive::zipfile_function(func, &args, &kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
         "zlib" => super::archive::zlib_function(func, &args, &kw),

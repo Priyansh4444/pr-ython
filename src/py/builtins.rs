@@ -2171,6 +2171,13 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
                 format!("'{}' object has no attribute '{name}'", error.short_name()),
             ))
         }
+        "errno" | "strerror" | "filename" | "filename2"
+            if error.kind.is_subclass(ExcKind::OSError)
+                && error.attr(name).is_none()
+                && error.args.borrow().len() < 2 =>
+        {
+            Ok(Value::None)
+        }
         _ => error
             .attr(if name == "output" { "stdout" } else { name })
             .ok_or_else(|| Ex::Unsupported(format!("exception attribute {name}"))),
@@ -2383,6 +2390,9 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
                 [_] => unsupported("with_traceback()"),
                 _ => Err(Interp::exc_inexact(ExcKind::TypeError, "with_traceback() takes exactly one argument")),
             }
+        }
+        Value::Exc(error) if error.kind == ExcKind::HttpError && error.class.is_none() => {
+            super::http::error_method(interp, error, name, args, kw)
         }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),

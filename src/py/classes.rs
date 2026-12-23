@@ -990,6 +990,11 @@ pub fn exception_repr(interp: &mut Interp, v: &Value, e: &Rc<ExcObj>) -> R<Strin
     if has_special(v, "__repr__") {
         return repr(interp, v);
     }
+    if e.kind == ExcKind::HttpError
+        && let (Some(code), Some(message)) = (e.attr("code"), e.attr("msg"))
+    {
+        return Ok(format!("<HTTPError {}: {}>", interp.repr(&code)?, interp.repr(&message)?));
+    }
     let mut out = format!("{}(", e.short_name());
     let args = e.args.borrow().clone();
     for (index, arg) in args.iter().enumerate() {

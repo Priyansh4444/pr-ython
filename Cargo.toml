@@ -30,6 +30,7 @@ sha1 = "0.10.7"
 sha2 = "0.10.9"
 # A port of the zlib-ng in Pillow's own builds, which compresses to the same bytes.
 zlib-rs = "0.6.9"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 crc32fast = "1.5"
 # isle-split-match generates Cranelift's largest function, the rewrite rules, in pieces. LLVM

@@ -347,7 +347,7 @@ fn ordinary_scripts_leave_at_once() {
     }
     let programs = [
         ("import sqlite3.dbapi2\nkept = sqlite3.connect(':memory:')\nprint(kept.execute('select 1').fetchone())", true),
-        ("import urllib.request\nurllib.request.urlopen('http://127.0.0.1:0/')", true),
+        ("import urllib.request\nurllib.request.urlopen('ftp://127.0.0.1:0/')", true),
         ("import sqlite3.dbapi2, subprocess, json, pathlib\nprint(subprocess.run(['true']))\n1 / 0", true),
         (
             "import sqlite3.dbapi2, asyncio, concurrent.futures\nasyncio.run(asyncio.sleep(0))\nraise SystemExit(3)",

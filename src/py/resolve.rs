@@ -108,6 +108,17 @@ pub struct Import {
     pub member: Option<Text>,
 }
 
+impl Import {
+    /// Whether it loads this submodule of a package.
+    fn loads(&self, submodule: &str) -> bool {
+        let member = self.member.as_ref().and_then(|member| super::modules::submodule(&self.module, member));
+        let loads = |module: &str| {
+            module == submodule || module == "urllib.request" && matches!(submodule, "urllib.parse" | "urllib.error")
+        };
+        loads(&self.module) || member.is_some_and(loads)
+    }
+}
+
 struct Scope<'a> {
     names: HashMap<Text, u32>,
     info: &'a ScopeInfo,
@@ -219,17 +230,22 @@ impl<'a> Modules<'a> {
         self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
     }
 
-    fn missing(&self) -> Option<String> {
+    fn missing(&self, imports: &[Import]) -> Option<String> {
         if self.calls_vars && self.rebound.contains("vars") {
             return Some("a function called vars".into());
         }
+        // These packages have a submodule only once an import has loaded it.
+        let unloaded = |module: &str, attr: &str| {
+            let submodule = super::modules::submodule(module, attr).filter(|_| matches!(module, "urllib" | "PIL"));
+            submodule.is_some_and(|submodule| !imports.iter().any(|import| import.loads(submodule)))
+        };
         let changed = self.changed.iter().find_map(|object| self.module(object));
         changed.map(|module| format!("assignment to an attribute of module {module}")).or_else(|| {
             self.reads.iter().find_map(|(expr, attr)| {
                 let module = self.module(expr);
                 let module = module.as_deref().or_else(|| (*attr == SEARCH_PATH).then_some("another object's path"))?;
                 let missing = if super::modules::module_static(module).is_some() && !is_library_file(module) {
-                    !super::modules::has_attr(module, attr)
+                    !super::modules::has_attr(module, attr) || unloaded(module, attr)
                 } else {
                     attr.starts_with("__") && !matches!(*attr, "__name__" | "__file__" | "__doc__")
                         || *attr == SEARCH_PATH
@@ -267,7 +283,7 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
         .collect();
     let logs = resolver.imports.iter().any(|import| &*import.module == "logging");
     Ok(Resolved {
-        missing: resolver.modules.missing(),
+        missing: resolver.modules.missing(&resolver.imports),
         assigned: resolver.modules.changed.iter().flat_map(|object| resolver.modules.candidates(object)).collect(),
         from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),

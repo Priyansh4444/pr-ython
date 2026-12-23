@@ -1698,6 +1698,11 @@ impl Interp {
         })
     }
 
+    /// The exception being handled, which is the context of one raised now.
+    pub(super) fn handled(&self) -> Option<Rc<ExcObj>> {
+        self.handling.last().cloned()
+    }
+
     /// Records where a new exception was raised and which one was being handled then.
     pub(super) fn record(&self, exc: &Rc<ExcObj>) {
         if !exc.traceback.borrow().is_empty() {
@@ -4230,6 +4235,8 @@ impl Interp {
                         | ExcKind::JSONDecodeError
                         | ExcKind::TomlDecodeError
                         | ExcKind::UnicodeDecodeError
+                        | ExcKind::UrlError
+                        | ExcKind::HttpError
                 ) || kind.is_subclass(ExcKind::OSError) && args.len() > 1
                     || kind == ExcKind::SyntaxError && args.len() != 1
                 {
@@ -5259,7 +5266,9 @@ impl Interp {
     pub fn repr(&mut self, value: &Value) -> R<String> {
         match value {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
+            Value::Exc(e) if e.class.is_some() || e.holds_objects() || e.kind == ExcKind::HttpError => {
+                super::classes::exception_repr(self, value, e)
+            }
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
             Value::Module(module) => self.module_repr(module),
             Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
@@ -5768,6 +5777,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::Extension(object) => object.holds(item),
                 Obj::ByteArray(bytes) => super::bytearray::contains(bytes, item),
                 Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),

@@ -61,6 +61,11 @@ pub trait Extension: Debug + Any {
         unsupported(format!("item assignment on {}", self.type_name()))
     }
 
+    /// `item in x`.
+    fn holds(&self, _item: &Value) -> R<bool> {
+        unsupported(format!("membership in {}", self.type_name()))
+    }
+
     /// `x[lo:hi:step]`.
     fn slice(&self, _lo: Option<i64>, _hi: Option<i64>, _step: i64) -> R<Value> {
         unsupported(format!("slicing {}", self.type_name()))
