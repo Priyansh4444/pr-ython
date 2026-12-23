@@ -1,5 +1,5 @@
-"""Measure repeated Linux library calls in an isolated home. Requires CPython, Matplotlib,
-NumPy and Pillow.
+"""Measure repeated Linux library calls in an isolated home. Requires CPython, Matplotlib
+and NumPy. Libraries that need no CPython are in native_libraries.py.
 
 Run python3 warm_libraries.py PATH_TO_PR_YTHON. The warm worker must actually
 serve each timed request. Cold imports and worker startup are excluded.
@@ -33,13 +33,6 @@ buf = io.BytesIO()
 fig.savefig(buf, format='png')
 print(hashlib.sha256(buf.getvalue()).hexdigest())
 """,
-    "sqlite3": """import sqlite3
-conn = sqlite3.connect(':memory:')
-conn.execute('CREATE TABLE items (a INT)')
-conn.executemany('INSERT INTO items VALUES (?)', [(i,) for i in range(100)])
-print(conn.execute('SELECT sum(a) FROM items').fetchone())
-conn.close()
-""",
     "numpy": """import numpy as np
 print(np.arange(1000).sum(), np.linalg.norm(np.ones(9)))
 """,
@@ -47,27 +40,7 @@ print(np.arange(1000).sum(), np.linalg.norm(np.ones(9)))
 a = np.random.default_rng(0).random((200, 200))
 print((a @ a).sum())
 """,
-    "pillow": """from PIL import Image
-im = Image.new('RGB', (400, 300), (1, 2, 3)).resize((100, 75))
-print(im.size, im.getpixel((5, 5)))
-""",
-    "pillow_png": """from PIL import Image
-import io
-data = io.BytesIO()
-Image.new('RGB', (400, 300), (1, 2, 3)).save(data, 'PNG')
-print(Image.open(data).size)
-""",
-    "urllib": """import urllib.request
-request = urllib.request.Request('http://localhost/x', headers={'a': 'b'})
-print(request.full_url, request.headers)
-""",
-    "urllib_refused": """import urllib.request
-try:
-    urllib.request.urlopen('http://127.0.0.1:9/', timeout=2)
-except OSError as error:
-    print(error)
-""",
-    "error": """import sqlite3
+    "error": """import numpy
 try:
     print(open('/nothing/here'))
 finally:

@@ -499,8 +499,8 @@ column compares the two pr-ython medians. Negative means faster.
 The [harness](benchmarks/interpreter/agent_files.py) runs ordinary Python
 files in automatic mode, checks stdout and stderr on every run and requires
 success. It separately verifies native execution with Python removed from
-PATH. SQLite uses the selected CPython interpreter. All other cases in this
-suite ran natively. The scripts include 100,000 log lines, 30,000 JSON
+PATH. SQLite used the selected CPython interpreter at the time. All other cases in
+this suite ran natively. The scripts include 100,000 log lines, 30,000 JSON
 records and two previously slow files from the generated corpus. These are
 targeted workloads. Machine load varied during the experiment, so compare
 within a row and treat small changes cautiously.
@@ -626,12 +626,40 @@ taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --roun
 python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
+## Native sqlite3, Pillow and urllib.request
+
+Scripts with these libraries went to CPython, where importing them takes longer than most of the
+work. They now run without it: SQLite is built in, and the parts of Pillow and `urllib.request`
+that recorded scripts use are written in Rust. The [benchmark](benchmarks/interpreter/native_libraries.py)
+compares every output and file, and its [results](benchmarks/interpreter/native_libraries.csv)
+are in the README.
+
+How far this is from a program that does the same in Rust, in ms (median of 21, one core). The
+Rust programs use the `image` and `rusqlite` crates:
+
+| | CPython | pr-ython | Rust |
+|---|---:|---:|---:|
+| shrink a photo of 4000 by 2250 to 400 pixels, save as JPEG | 52.3 | 30.9 | 70.1 |
+| open, convert, crop, shrink and save a PNG | 44.9 | 9.7 | 11.5 |
+| group the rows of a SQLite file | 12.3 | 2.0 | 1.3 |
+| insert 100,000 rows into SQLite and read them | 75.6 | 43.6 | 24.3 |
+
+The photo is faster than in Rust because the `image` crate decodes all of it, and Pillow, like
+pr-ython here, only what a thumbnail needs. The inserts show what Python costs: a generator resumed
+and a string made for each row.
+
+libjpeg-turbo's transforms are assembly. Here they are written once over eight numbers of 32 bits,
+which are an AVX2 register or, on other CPUs, an array. The compiler had turned the array version
+into scalar moves even with AVX2 allowed. The register version took the 211,000 blocks of the photo
+from 52 to 23 ms to save and from 35 to 20 to open, and the whole script from 130 to 62 ms against
+82 in CPython. All files and pixels are those that Pillow makes.
+
 ## Libraries in a warm CPython
 
 `pr-ython --warm on` runs scripts that need CPython in a copy of one that has their libraries
 loaded. The [benchmark](benchmarks/interpreter/warm_libraries.py) checks every output and exit
 code, and that each timed request ran in a copy. Medians of
-[31 rounds](benchmarks/interpreter/warm_libraries.csv), on battery, are in the README.
+[31 rounds](benchmarks/interpreter/warm_libraries.csv) are in the README.
 
 The script's own work was the smaller part of a warm run. This was the rest:
 
@@ -1083,8 +1111,10 @@ chains of generators.
 Of 1,479 sampled agent scripts, the 1,305 that run natively take a median of 42.1 ms in CPython and
 1.4 ms here. An empty script takes 0.62 ms here, and an empty static C program 0.35 ms in the same
 sandbox (minimum of 40). Starting a process is most of what remains, so no interpreter can make
-such scripts 100 times faster. The other 174 go to CPython and take as long as before, mostly for
-PIL, `urllib.request`, `sqlite3` and numpy.
+such scripts 100 times faster. The other 174 went to CPython, mostly for PIL, `urllib.request`,
+`sqlite3` and numpy. All but the last have since become native in part. Of the
+recorded scripts with `urllib.request`, 127 of 156 now run without CPython, 34 before. Of those with
+PIL it is 71 of 220, 56 before; most others need `ImageDraw`, numpy or files that are gone.
 
 ## What the traces say
 
