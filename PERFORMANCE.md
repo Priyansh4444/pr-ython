@@ -614,16 +614,11 @@ print-only median rose from 0.747 to 0.817 ms. In a
 from 0.747 to 0.754 ms, and the JSON and string script went from 1.107
 to 1.143 ms. The process measurements include launch and collection.
 
-The separate [Linux library benchmark](benchmarks/interpreter/warm_libraries.py)
-compares fresh CPython against the opt-in warm mode, described
-[below](#libraries-in-a-warm-cpython).
-
 Run these commands with CPython 3.15 and paths to the two release binaries.
 
 ```sh
 taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 41
 taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 501 --only startup short_json
-python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
 ## A suite of 109 programs
@@ -696,28 +691,6 @@ which are an AVX2 register or, on other CPUs, an array. The compiler had turned 
 into scalar moves even with AVX2 allowed. The register version took the 211,000 blocks of the photo
 from 52 to 23 ms to save and from 35 to 20 to open, and the whole script from 130 to 62 ms against
 82 in CPython. All files and pixels are those that Pillow makes.
-
-## Libraries in a warm CPython
-
-`pr-ython --warm on` runs scripts that need CPython in a copy of one that has their libraries
-loaded. The [benchmark](benchmarks/interpreter/warm_libraries.py) checks every output and exit
-code, and that each timed request ran in a copy. Medians of
-[31 rounds](benchmarks/interpreter/warm_libraries.csv) are in the README.
-
-The script's own work was the smaller part of a warm run. This was the rest:
-
-| What a copy spent its time on | before | now |
-|---|---|---|
-| taking the interpreter apart at the end | 15 to 20 ms | 0.2 ms: it ends at once if nothing would notice |
-| waiting for `fork` | 1.5 ms | none: a copy stands by, and the next is made after the script |
-| asking for the state of 400 imported files | 1.2 ms | 0.1 ms: inotify reports changes |
-| 800 page faults, 3.5 µs each | 2.8 ms | a dozen: trial runs show which pages scripts use, and the copy that stands by gets them first |
-| Pillow's formats, `numpy.random`, TLS certificates on first use | 3 to 9 ms | loaded, and out of sight until imported |
-| loading what shows a traceback | 13 ms | 1 ms |
-
-The last one matters because recorded scripts often fail. Over 1,284 of them, six at once, the
-time fell from 140 to 40 seconds and the median from 82 to 11 ms. An unknown module still takes
-CPython 20 ms to report, since it looks through every directory for a similar name.
 
 ## Items, keys and characters
 

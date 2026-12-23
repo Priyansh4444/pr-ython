@@ -3,7 +3,6 @@
 mod alloc;
 mod py;
 mod replay;
-mod warm;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -135,26 +134,15 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         [flag] if flag == "--cpython-path" => return print_cpython_path(&interpreter),
         [flag, paths @ ..] if flag == "--check" => return check_files(&interpreter, paths),
         [flag, rest @ ..] if flag == "--native" => return run_native_strict(&interpreter, rest),
-        [flag, rest @ ..] if flag == "--warm" => return warm::command(rest),
         _ => {}
     }
     // Program text read from stdin, which CPython must receive again on hand-off.
     let mut consumed = None;
-    let mut packages = None;
     if let Some(invocation) = parse_invocation(args, false)
         && intact
         && native_environment()
         && let Ok(request) = invocation.load(false, &mut consumed)
     {
-        // Few scripts without an import need CPython, and those would gain little. Bound the
-        // negative check so large scripts still take the normal switch probe.
-        // A warm CPython started with its own settings, so it takes no PYTHON variable.
-        if (request.source.len() > 4096 || memchr::memmem::find(request.source.as_bytes(), b"import ").is_some())
-            && warm::enabled()
-            && !env::vars_os().any(|(name, _)| name.as_bytes().starts_with(b"PYTHON"))
-        {
-            packages = warm::packages(&request.source);
-        }
         let search = py::imports::script_directory(&request.mode);
         if let Some(module) = py::leading_external_import(&request.source)
             && !search.is_some_and(|directory| py::imports::is_local(&directory, module))
@@ -180,12 +168,6 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         && let Err(error) = stdin.replay()
     {
         return cannot_start(&error);
-    }
-    if let Some(packages) = packages
-        && let Some((path, false)) = reference(&interpreter)
-        && let Some(code) = warm::run(&path, args, &packages)
-    {
-        return code;
     }
     cannot_start(&exec_python(&interpreter, args))
 }
