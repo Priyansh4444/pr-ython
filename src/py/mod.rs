@@ -69,6 +69,7 @@ mod re;
 mod resolve;
 mod sets;
 mod shared;
+mod signals;
 mod sort;
 mod sqlite;
 mod strindex;
@@ -164,6 +165,7 @@ pub fn attr_supported(name: &str) -> bool {
         || sqlite::ATTRS.contains(&name)
         || pillow::ATTRS.contains(&name)
         || http::ATTRS.contains(&name)
+        || process::ATTRS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }

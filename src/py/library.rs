@@ -224,6 +224,7 @@ pub fn spawn(function: &str) -> Frames {
         shown: Shown::Call("Popen("),
     };
     match function {
+        "Popen" => &[POPEN, EXECUTE],
         "run" => &[RUN, POPEN, EXECUTE],
         "check_output" => &[CHECK_OUTPUT, RUN, POPEN, EXECUTE],
         "call" => &[CALL, POPEN, EXECUTE],
@@ -507,6 +508,7 @@ impl Frame {
         match (self.function, self.file) {
             ("__init__", "zipfile/__init__.py") => "ZipFile",
             ("__init__", "gzip.py") => "GzipFile",
+            ("__init__", SUBPROCESS) => "Popen",
             _ => self.function,
         }
     }

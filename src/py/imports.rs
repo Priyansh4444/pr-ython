@@ -766,6 +766,12 @@ impl Interp {
         path.map_or_else(|| unsupported("sys.executable"), |path| Ok(Value::str(path)))
     }
 
+    /// Whether the interpreter that would run the program otherwise finds a source valid.
+    pub fn asks_cpython(&self, source: &str, parses: bool) -> bool {
+        let cpython = self.imports.cpython.as_deref();
+        cpython.is_some_and(|cpython| super::syntax::compiles(cpython, source, parses).unwrap_or(false))
+    }
+
     /// `sys.version_info` and `sys.hexversion`.
     pub fn version(&self) -> R<(Value, Value)> {
         let version = self.imports.version.get_or_init(|| super::named::version(self.imports.library()?));

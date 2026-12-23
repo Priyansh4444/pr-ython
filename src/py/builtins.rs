@@ -197,6 +197,7 @@ builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
+    "compile" => super::syntax::check(interp, name, &args, kw),
     "getattr" | "hasattr" | "setattr" | "delattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
     "__import__" => {

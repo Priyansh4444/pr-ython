@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 // Static checks and attribute lookup share the registry.
 macro_rules! stdlib {
-    ($interp:ident; $($module:literal => [$($function:ident),* $(,)?]
+    ($interp:ident, $name:ident; $($module:literal => [$($function:ident),* $(,)?]
         $({ $($($attr:literal)|+ => $value:expr),+ $(,)? })?),+ $(,)?) => {
         pub const MODULES: &[&str] = &[$($module),+];
 
@@ -51,20 +51,20 @@ macro_rules! stdlib {
             }
         }
 
-        pub fn module_attr($interp: &Interp, module: &'static str, name: &str) -> R<Value> {
-            if let Some(full) = function_name(module, name) {
+        pub fn module_attr($interp: &Interp, module: &'static str, $name: &str) -> R<Value> {
+            if let Some(full) = function_name(module, $name) {
                 return Ok(Value::Builtin(full));
             }
             match module {
-                $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
+                $($($module => match $name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, name) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, $name) }
         }
     };
 }
 
-stdlib! { interp;
+stdlib! { interp, name;
     "sys" => [exit, getrecursionlimit] {
         "argv" => interp.argv.clone(),
         // `sys.path`, where its library entries cannot be seen.
@@ -128,7 +128,14 @@ stdlib! { interp;
         "Path" => Value::Type(TypeKind::Path),
         "PosixPath" => Value::Type(TypeKind::PosixPath),
     },
-    "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput] {
+    "signal" => [] {
+        "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGILL" | "SIGTRAP" | "SIGABRT" | "SIGBUS" | "SIGFPE" | "SIGKILL"
+        | "SIGUSR1" | "SIGSEGV" | "SIGUSR2" | "SIGPIPE" | "SIGALRM" | "SIGTERM" | "SIGCHLD" | "SIGCONT"
+        | "SIGSTOP" | "SIGTSTP" | "SIGTTIN" | "SIGTTOU" | "SIGURG" | "SIGXCPU" | "SIGXFSZ" | "SIGVTALRM"
+        | "SIGPROF" | "SIGWINCH" | "SIGIO" | "SIGSYS" => super::signals::member(name)?,
+    },
+    "ast" => [parse],
+    "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput, Popen] {
         "PIPE" => Value::Int(super::process::PIPE),
         "STDOUT" => Value::Int(super::process::STDOUT),
         "DEVNULL" => Value::Int(super::process::DEVNULL),
@@ -656,6 +663,7 @@ fn module_function(
         "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
         "tempfile" => super::tempfile::function(interp, func, args, kw),
+        "ast" => super::syntax::check(interp, func, &args, kw),
         "shlex" => super::strings::shlex_function(interp, func, args, kw),
         "difflib" => super::difflib::function(interp, func, args, kw),
         "heapq" => super::heapq::function(interp, func, &args, kw),

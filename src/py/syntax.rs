@@ -1,10 +1,18 @@
 //! Report syntax errors as `CPython` does, where its tokenizer stops a program it has read without
 //! complaint so far. It reads tokens as its parser asks for them, so an error further on is the
 //! one it reports only if everything before it is a valid beginning.
+//!
+//! Also `ast.parse` and `compile` for programs that only want to know whether a source is valid.
 
+use super::builtins::{Kw, no_kw, take_kw};
+use super::extension::{Extension, wrap};
+use super::interp::{Interp, R, unsupported};
 use super::lexer::{Stop, StrTok, Tok, Token, tokenize_until};
 use super::parser::{parse_fstring, reach};
+use super::value::Value;
+use std::io::Write as _;
 use std::ops::Range;
+use std::process::{Command, Stdio};
 
 /// Where in the source an error is, and its message.
 type Found = (usize, String);
@@ -233,4 +241,62 @@ fn in_fstring(literal: &str, body: &str) -> Option<Found> {
         }
     }
     None
+}
+
+/// What a valid source gives. All that a program can do with it here is to drop it.
+#[derive(Debug)]
+struct Valid(&'static str);
+
+impl Extension for Valid {
+    fn type_name(&self) -> &'static str {
+        self.0
+    }
+
+    fn attr(&self, _interp: &mut Interp, name: &str) -> R<Option<Value>> {
+        unsupported(format!("{}.{name}", self.0))
+    }
+}
+
+/// `ast.parse(source, filename)` and `compile(source, filename, "exec")`.
+pub fn check(interp: &Interp, name: &'static str, args: &[Value], mut kw: Kw) -> R<Value> {
+    let parses = name == "parse";
+    let file = take_kw(&mut kw, "filename");
+    no_kw(&kw, name)?;
+    let source = match (args, file) {
+        ([Value::Str(source)], None | Some(Value::Str(_))) if parses => source,
+        ([Value::Str(source), Value::Str(_)], None) if parses => source,
+        ([Value::Str(source), Value::Str(_), Value::Str(mode)], None) if !parses && **mode == *"exec" => source,
+        _ => return unsupported(format!("the arguments of {name}()")),
+    };
+    if !is_valid(source) {
+        if !interp.out.committed() {
+            return unsupported("a source that may not be valid");
+        }
+        // Too late to hand over the program, but not this question.
+        if !interp.asks_cpython(source, parses) {
+            return unsupported("a source that is not valid");
+        }
+    }
+    Ok(wrap(Valid(if parses { "ast.Module" } else { "code" })))
+}
+
+/// Whether `CPython` certainly compiles the source without a warning.
+fn is_valid(source: &str) -> bool {
+    let module = super::parser::parse_module(source);
+    super::lexer::take_warnings().is_empty() && module.is_ok_and(|module| super::resolve::resolve(&module).is_ok())
+}
+
+/// Whether the interpreter at this path compiles the source, or parses it, without a warning.
+pub fn compiles(cpython: &std::path::Path, source: &str, parses: bool) -> std::io::Result<bool> {
+    const CHECK: &str = "import sys; compile(sys.stdin.buffer.read().decode(), 'x', 'exec', int(sys.argv[1]))";
+    // `ast.PyCF_ONLY_AST`
+    let flags = if parses { "1024" } else { "0" };
+    let mut command = Command::new(cpython);
+    command.args(["-I", "-c", CHECK, flags]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(source.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    Ok(output.status.success() && output.stderr.is_empty())
 }
