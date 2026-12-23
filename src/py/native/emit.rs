@@ -2355,7 +2355,23 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let fits = self.builder.ins().band(above, below);
                 (self.builder.ins().icmp_imm_s(IntCC::Equal, fits, 0), rounded)
             }
-            _ => return self.call_value(value, args, ret),
+            _ => {
+                let Some(curve) = super::CURVES.iter().position(|(known, _)| *known == name) else {
+                    return self.call_value(value, args, ret);
+                };
+                let float = V { v: self.float(x), ty: Ty::Float };
+                let args = [self.int(i64::try_from(curve).map_err(|_| Reject)?), self.bits(float)];
+                let bits = self.helper(field::CURVE, &args)?;
+                let result = self.decode(bits, Ty::Float).v;
+                // What is not finite, or could not be converted exactly, is left to the interpreter.
+                let zeroed = self.builder.ins().fsub(result, result);
+                let mut bad = self.builder.ins().fcmp(FloatCC::Unordered, zeroed, zeroed);
+                if x.ty.int_like() {
+                    let inexact = self.inexact(x);
+                    bad = self.builder.ins().bor(bad, inexact);
+                }
+                (bad, result)
+            }
         };
         let out = self.builder.declare_var(clif(ret));
         let (slow, quick, join) =

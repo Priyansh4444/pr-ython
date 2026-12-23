@@ -151,6 +151,7 @@ pub struct Ctx {
     same: Help5,
     /// The next line of a string, or the last line written back into a frame slot.
     span: Help4,
+    curve: Pow,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -211,7 +212,8 @@ pub mod field {
     pub const UNPACK: i32 = 264;
     pub const SAME: i32 = 272;
     pub const SPAN: i32 = 280;
-    pub const FIELDS: i32 = 288;
+    pub const CURVE: i32 = 288;
+    pub const FIELDS: i32 = 296;
 }
 
 const _: () = {
@@ -229,7 +231,7 @@ const _: () = {
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
     assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
-    assert!(offset_of!(Ctx, fields) == 288);
+    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, fields) == 296);
 };
 
 /// The result of a comprehension as it grows.
@@ -311,6 +313,7 @@ impl Ctx {
             unpack: stores::h_unpack,
             same: stores::h_same,
             span: h_span,
+            curve: h_curve,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -1409,6 +1412,25 @@ const extern "C" fn h_trunc(value: f64) -> f64 {
 extern "C" fn h_pow(_: *mut Ctx, base: i64, exponent: i64) -> i64 {
     let [base, exponent] = [base, exponent].map(|bits| f64::from_bits(bits.cast_unsigned()));
     base.powf(exponent).to_bits().cast_signed()
+}
+
+/// The functions of `math` that regions call without the interpreter.
+type Curve = (&'static str, fn(f64) -> f64);
+
+pub const CURVES: &[Curve] = &[
+    ("sin", f64::sin),
+    ("cos", f64::cos),
+    ("tan", f64::tan),
+    ("atan", f64::atan),
+    ("exp", f64::exp),
+    ("log", f64::ln),
+    ("log2", f64::log2),
+    ("log10", f64::log10),
+];
+
+extern "C" fn h_curve(_: *mut Ctx, curve: i64, x: i64) -> i64 {
+    let curve = usize::try_from(curve).ok().and_then(|index| CURVES.get(index));
+    curve.map_or(f64::NAN, |(_, curve)| curve(f64::from_bits(x.cast_unsigned()))).to_bits().cast_signed()
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {

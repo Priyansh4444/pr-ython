@@ -642,9 +642,8 @@ impl World<'_> {
                     "floor" => ("floor", Ty::Int),
                     "ceil" => ("ceil", Ty::Int),
                     "trunc" => ("trunc", Ty::Int),
-                    "sin" | "cos" | "tan" | "atan" | "exp" | "log" | "log2" | "log10" => ("", Ty::Float),
-                    "isqrt" => ("", Ty::Int),
-                    _ => return Err(Reject),
+                    "isqrt" => ("isqrt", Ty::Int),
+                    name => (super::CURVES.iter().find(|(known, _)| *known == name).ok_or(Reject)?.0, Ty::Float),
                 };
                 let value = super::super::modules::module_attr(self.interp, "math", &attr.id).map_err(|_| Reject)?;
                 Ok((Callee::Math(value, ret, name), Guard::Module(slot, "math")))
