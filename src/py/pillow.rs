@@ -1,10 +1,12 @@
 //! Pillow's images: `PIL.Image` and `PIL.ImageChops`, ported from Pillow 13.
 //!
 //! Only where the interpreter that a program would run on has this Pillow is it used, see
-//! [`installed`]. PNG files are read and written here. Whatever else Pillow does hands the program
+//! [`installed`]. PNG and JPEG files are read and written here. Whatever else Pillow does hands the program
 //! to `CPython`.
 
 mod colours;
+mod files;
+mod jpeg;
 mod png;
 mod raster;
 mod resample;
@@ -15,8 +17,8 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{FileKind, Obj};
 use super::shared::Text;
 use super::value::{ExcKind, Value};
+use files::{Info, Problem};
 use num_traits::AsPrimitive;
-use png::{Header, Info, Problem};
 use raster::{Mode, Palette, Pixel, Raster, Source};
 use resample::Filter;
 use std::cell::{Cell, RefCell};
@@ -72,6 +74,14 @@ type Core = Rc<RefCell<Raster>>;
 /// The colours of an image, how many of them there are and whether some are transparent.
 type Colours = Rc<(Box<Palette>, usize)>;
 
+/// The formats of files, and what the start of a file in each says.
+#[derive(Debug)]
+enum Header {
+    Png(png::Header),
+    /// With how many pixels in each direction become one, once that is settled.
+    Jpeg(Box<jpeg::Header>, Option<usize>),
+}
+
 /// A file whose pixels are not needed yet.
 #[derive(Debug)]
 struct Unread {
@@ -94,6 +104,7 @@ pub struct Image {
     opaque: Cell<bool>,
     /// The name of the file it was opened from, which is empty for one without a name.
     filename: Option<Value>,
+    format: Option<&'static str>,
 }
 
 /// The pixels of an image as a sequence, or by their coordinates.
@@ -296,10 +307,27 @@ fn unreadable(_: std::io::Error) -> Ex {
     declined(&Problem::Short)
 }
 
+impl Header {
+    fn new(data: &[u8]) -> Result<Self, Problem> {
+        if data.starts_with(b"\xFF\xD8\xFF") {
+            jpeg::header(data).map(|header| Self::Jpeg(Box::new(header), None))
+        } else {
+            png::header(data).map(Self::Png)
+        }
+    }
+
+    const fn parts(&self) -> (Mode, (usize, usize), &Info) {
+        match self {
+            Self::Png(header) => (header.mode, (header.width, header.height), &header.info),
+            Self::Jpeg(header, _) => (header.mode, (header.width, header.height), &header.info),
+        }
+    }
+}
+
 impl Unread {
     /// Reads the start of a file, and more if that does not say what is in it.
     fn new(data: Vec<u8>, file: Option<std::fs::File>) -> R<Self> {
-        match png::header(&data) {
+        match Header::new(&data) {
             Ok(header) => Ok(Self { header, data, file }),
             Err(Problem::Short) if let Some(mut file) = file => {
                 let mut data = data;
@@ -316,7 +344,11 @@ impl Unread {
             self.data.reserve_exact(left.as_());
             file.read_to_end(&mut self.data).map_err(unreadable)?;
         }
-        self.header.pixels(&self.data, info).map_err(|problem| declined(&problem))
+        let raster = match &self.header {
+            Header::Png(header) => header.pixels(&self.data, info),
+            Header::Jpeg(header, scale) => header.pixels(&self.data, scale.unwrap_or(1)),
+        };
+        raster.map_err(|problem| declined(&problem))
     }
 }
 
@@ -350,21 +382,23 @@ fn open(args: Vec<Value>, kw: Kw) -> R<Value> {
             (Unread::new(data, Some(file))?, Value::string(path))
         }
     };
-    let header = &unread.header;
-    let size = (header.width, header.height);
+    let (mode, size, info) = unread.header.parts();
     if size.0.saturating_mul(size.1) > MOST_PIXELS {
         return unsupported("an image of that many pixels");
     }
-    let info = &header.info;
     let mut entries = super::value::Map::default();
     for (name, value) in &info.entries {
         entries.insert(Interp::key(Value::str(name))?, value.clone());
     }
     Ok(wrap(Image {
-        mode: Cell::new(header.mode),
+        mode: Cell::new(mode),
         size: Cell::new(size),
         core: RefCell::new(None),
-        colours: header.palette.clone().map(Rc::new),
+        colours: match &unread.header {
+            Header::Png(header) => header.palette.clone().map(Rc::new),
+            Header::Jpeg(..) => None,
+        },
+        format: Some(if matches!(unread.header, Header::Png(_)) { "PNG" } else { "JPEG" }),
         info: Value::dict(entries),
         opaque: Cell::new(info.opaque),
         filename: Some(filename),
@@ -396,6 +430,7 @@ impl Image {
             info,
             opaque: self.opaque.clone(),
             filename: None,
+            format: None,
         })
     }
 
@@ -409,6 +444,7 @@ impl Image {
             info: Value::dict(super::value::Map::default()),
             opaque: Cell::new(false),
             filename: None,
+            format: None,
         }
     }
 
@@ -547,6 +583,20 @@ impl Image {
         })
     }
 
+    /// `JpegImageFile.draft`: has pixels that are not needed left out when the file is read. Returns
+    /// where the whole image is among those that are left.
+    fn draft(&self, [across, down]: [usize; 2]) -> Option<[f64; 4]> {
+        let mut unread = self.unread.borrow_mut();
+        let Header::Jpeg(_, scale @ None) = &mut unread.as_mut()?.header else { return None };
+        let (width, height) = self.size.get();
+        let most = width.checked_div(across)?.min(height.checked_div(down)?);
+        let chosen = [8, 4, 2].into_iter().find(|scale| *scale <= most).unwrap_or(1);
+        *scale = Some(chosen);
+        self.size.set((width.div_ceil(chosen), height.div_ceil(chosen)));
+        let part = |length: usize| -> f64 { AsPrimitive::<f64>::as_(length) / AsPrimitive::<f64>::as_(chosen) };
+        Some([0.0, 0.0, part(width), part(height)])
+    }
+
     /// `Image.thumbnail`, which changes the image itself.
     fn thumbnail(&self, wanted: [f64; 2], filter: Filter, gap: Option<f64>) -> R<()> {
         let [mut x, mut y] = wanted.map(f64::floor);
@@ -570,8 +620,9 @@ impl Image {
             y = round(x / aspect, &|number| if number == 0.0 { 0.0 } else { (aspect - x / number).abs() });
         }
         let size = (x.as_(), y.as_());
-        if size != (width, height) {
-            let small = self.resize(size, filter, None, gap)?;
+        let area = gap.and_then(|gap| self.draft(wanted.map(|side| AsPrimitive::<usize>::as_(side * gap))));
+        if size != self.size.get() {
+            let small = self.resize(size, filter, area, gap)?;
             self.core.replace(small.core.take());
             self.size.set(size);
         }
@@ -663,22 +714,35 @@ impl Image {
         self.derive(|raster| Ok(raster.point(&table)))
     }
 
-    /// `Image.save` of a PNG file.
-    fn save(&self, interp: &mut Interp, target: &Value, format: Option<&Value>, mut kw: Kw) -> R<()> {
+    /// `Image.save`.
+    fn save(&self, interp: &mut Interp, target: &Value, format: Option<&Value>, kw: Kw) -> R<()> {
         let path = match target {
             Value::Obj(object) if matches!(&**object, Obj::File(_)) => None,
             _ => Some(super::fs::fspath(target)?),
         };
-        let png = match (format, &path) {
-            (Some(Value::Str(format)), _) => format.eq_ignore_ascii_case("png"),
-            (None, Some(path)) => Path::new(path).extension().is_some_and(|ending| ending.eq_ignore_ascii_case("png")),
-            _ => false,
+        let format = match (format, &path) {
+            (Some(Value::Str(format)), _) => format.to_ascii_lowercase(),
+            (None, Some(path)) => {
+                Path::new(path).extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
+            }
+            _ => String::new(),
         };
-        if !png {
-            return unsupported("saving an image of another format than PNG");
-        }
         let core = self.load()?;
         let raster = core.borrow();
+        let data = match &*format {
+            "png" => self.png(&raster, kw)?,
+            "jpeg" => self.jpeg(&raster, kw)?,
+            "jpg" | "jpe" | "jfif" if path.is_some() => self.jpeg(&raster, kw)?,
+            _ => return unsupported("saving an image of another format than PNG and JPEG"),
+        };
+        let Some(path) = path else { return write_to_object(target, &data) };
+        let mut file =
+            interp.commit_after(|| std::fs::File::create(&path).map_err(|error| Interp::os_error(&error, &path)))?;
+        file.write_all(&data).map_err(|error| Interp::os_error_bare(&error))
+    }
+
+    /// The image as a PNG file.
+    fn png(&self, raster: &Raster, mut kw: Kw) -> R<Vec<u8>> {
         let optimize = take_kw(&mut kw, "optimize").is_some_and(|value| value.truthy());
         let level = match take_kw(&mut kw, "compress_level") {
             None => -1,
@@ -699,16 +763,69 @@ impl Image {
         if self.info_entry("icc_profile").is_some() {
             return unsupported("saving an image with a colour profile");
         }
-        let clear = self.info_entry("transparency").map_or(Ok(None), |value| transparent(&raster, &value))?;
+        let clear = self.info_entry("transparency").map_or(Ok(None), |value| transparent(raster, &value))?;
         let palette = self.colours.as_ref().map(|colours| (&*colours.0, colours.1));
         let options = png::Options { optimize, level, dots, bits: 8, clear };
-        let Some(data) = png::write(&raster, palette, &options) else {
-            return unsupported("saving an image of this mode as PNG");
+        png::write(raster, palette, &options)
+            .ok_or_else(|| Ex::Unsupported("saving an image of this mode as PNG".into()))
+    }
+
+    /// The image as a JPEG file.
+    fn jpeg(&self, raster: &Raster, mut kw: Kw) -> R<Vec<u8>> {
+        let mut options = jpeg::Options {
+            quality: match take_kw(&mut kw, "quality") {
+                None | Some(Value::Int(-1)) => None,
+                Some(Value::Int(quality)) => Some(quality),
+                Some(_) => return unsupported("this quality of an image"),
+            },
+            sampling: match take_kw(&mut kw, "subsampling") {
+                None | Some(Value::Int(-1)) => None,
+                Some(Value::Int(0)) => Some((1, 1)),
+                Some(Value::Int(1)) => Some((2, 1)),
+                Some(Value::Int(2)) => Some((2, 2)),
+                Some(Value::Str(name)) if *name == *"4:4:4" => Some((1, 1)),
+                Some(Value::Str(name)) if *name == *"4:2:2" => Some((2, 1)),
+                Some(Value::Str(name)) if *name == *"4:2:0" => Some((2, 2)),
+                Some(_) => return unsupported("this subsampling of an image"),
+            },
+            optimize: take_kw(&mut kw, "optimize").is_some_and(|value| value.truthy()),
+            ..jpeg::Options::default()
         };
-        let Some(path) = path else { return write_to_object(target, &data) };
-        let mut file =
-            interp.commit_after(|| std::fs::File::create(&path).map_err(|error| Interp::os_error(&error, &path)))?;
-        file.write_all(&data).map_err(|error| Interp::os_error_bare(&error))
+        if let Some(dots) = take_kw(&mut kw, "dpi") {
+            let [x, y] = numbers::<2>(&dots)?.map(f64::round_ties_even);
+            if x.max(y) > f64::from(u16::MAX) {
+                return unsupported("this resolution of an image");
+            }
+            options.dots = (x > 0.0 && y > 0.0).then(|| (x.as_(), y.as_()));
+        }
+        let mut bytes = |name: &str, inherited: Option<Value>| match take_kw(&mut kw, name).or(inherited) {
+            None | Some(Value::None) => Ok(None),
+            Some(Value::Bytes(bytes)) => Ok(Some(bytes.to_vec()).filter(|bytes| !bytes.is_empty())),
+            Some(_) => unsupported(format!("this {name} of an image")),
+        };
+        if let Some(exif) = bytes("exif", None)? {
+            options.segments.push((jpeg::marker::EXIF, exif));
+        }
+        if let Some(profile) = bytes("icc_profile", None)? {
+            let parts = jpeg::profile(&profile);
+            options.segments.extend(parts.ok_or_else(|| Ex::Unsupported("a colour profile of that size".into()))?);
+        }
+        if let Some(comment) = bytes("comment", self.info_entry("comment"))? {
+            options.segments.push((jpeg::marker::COMMENT, comment));
+        }
+        if take_kw(&mut kw, "progressive").is_some_and(|value| value.truthy()) {
+            return unsupported("saving a progressive image");
+        }
+        no_kw(&kw, "save").map_err(|_| Ex::Unsupported("saving an image with these arguments".into()))?;
+        let data = jpeg::write(raster, &options);
+        let data = data.ok_or_else(|| Ex::Unsupported("saving an image of this mode as JPEG".into()))?;
+        // An optimized one has to fit in memory of this size.
+        let better = options.quality.is_none_or(|quality| quality >= 95);
+        let room = raster.width.saturating_mul(raster.height).saturating_mul(if better { 2 } else { 1 });
+        if options.optimize && data.len().saturating_add(2048) > room.max(1 << 16) {
+            return unsupported("saving an image of this size optimized");
+        }
+        Ok(data)
     }
 
     fn rotated(&self, angle: &Value, expand: bool) -> R<Self> {
@@ -821,7 +938,11 @@ fn filter_argument(value: Option<&Value>) -> R<Filter> {
 
 impl Extension for Image {
     fn type_name(&self) -> &'static str {
-        if self.filename.is_some() { "PIL.PngImagePlugin.PngImageFile" } else { "PIL.Image.Image" }
+        match self.format {
+            Some("PNG") => "PIL.PngImagePlugin.PngImageFile",
+            Some(_) => "PIL.JpegImagePlugin.JpegImageFile",
+            None => "PIL.Image.Image",
+        }
     }
 
     fn in_python(&self) -> bool {
@@ -855,7 +976,7 @@ impl Extension for Image {
             "width" => length(width),
             "height" => length(height),
             "mode" => Value::str(self.mode.get().name()),
-            "format" => self.filename.as_ref().map_or(Value::None, |_| Value::str("PNG")),
+            "format" => self.format.map_or(Value::None, Value::str),
             "filename" if let Some(filename) = &self.filename => filename.clone(),
             "info" if !self.opaque.get() => self.info.clone(),
             "info" => return unsupported("the info of this image"),

@@ -1,6 +1,8 @@
 //! PNG files: `PngImagePlugin.py`, `ZipDecode.c` and `ZipEncode.c`. zlib-rs is a port of the
 //! zlib-ng that Pillow's own builds have, and compresses to the same bytes.
 
+use super::files::Info;
+use super::files::Problem::{self, Foreign, Short};
 use super::raster::{Mode, Palette, Raster, vectorised};
 use crate::py::value::Value;
 use num_traits::AsPrimitive;
@@ -29,24 +31,6 @@ pub struct Header {
     /// Where the chunk of the first pixels starts.
     pixels: usize,
 }
-
-/// `Image.info`.
-#[derive(Debug, Clone, Default)]
-pub struct Info {
-    pub entries: Vec<(String, Value)>,
-    /// Whether there is something in it that has no equivalent here.
-    pub opaque: bool,
-}
-
-#[derive(Debug)]
-pub enum Problem {
-    /// The file goes on after what was given.
-    Short,
-    /// It is broken, or needs what is not ported.
-    Foreign,
-}
-
-use Problem::{Foreign, Short};
 
 fn number(data: &[u8]) -> Option<(u32, &[u8])> {
     data.split_first_chunk().map(|(number, rest)| (u32::from_be_bytes(*number), rest))
@@ -92,13 +76,6 @@ fn latin(bytes: &[u8]) -> String {
 }
 
 impl Info {
-    fn set(&mut self, name: &str, value: Value) {
-        match self.entries.iter_mut().find(|(known, _)| known == name) {
-            Some((_, old)) => *old = value,
-            None => self.entries.push((name.into(), value)),
-        }
-    }
-
     /// Adds what a chunk says that holds neither pixels nor colours.
     fn add(&mut self, name: [u8; 4], data: &[u8], mode: Mode) -> Option<()> {
         let hundred_thousandths = |data| number(data).map(|(value, _)| f64::from(value) / 100_000.0);
