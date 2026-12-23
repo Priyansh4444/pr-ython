@@ -125,6 +125,8 @@ pub struct ScopeInfo {
     pub slots: Cell<u32>,
     /// Slots that hold cells because an inner scope captures them.
     pub cells: RefCell<Vec<u32>>,
+    /// Whether an inner scope assigns any of them.
+    pub reassigned: Cell<bool>,
     /// Where each closure cell comes from in the defining scope.
     pub captures: RefCell<Vec<Var>>,
     /// Whether it calls `super()`, so that its frames need the class that defines the method.
@@ -206,6 +208,8 @@ pub struct FuncDef {
     pub vararg: Option<Name>,
     /// Number of leading params that can be passed positionally.
     pub positional: usize,
+    /// Number of leading params that no keyword argument can name.
+    pub unnamed: usize,
     pub kwarg: Option<Name>,
     pub body: Body,
     /// Whether it yields, so that calls only make a generator.
@@ -233,9 +237,11 @@ impl FuncDef {
         self.vararg.is_some() || self.kwarg.is_some()
     }
 
-    /// The index of the parameter `name`, which is also that of its slot.
+    /// The index of the parameter that a keyword argument `name` is for, which is also that of its
+    /// slot.
     pub fn parameter(&self, name: &Text) -> Option<usize> {
-        self.params.iter().position(|param| Text::ptr_eq(&param.name.id, name) || param.name.id == *name)
+        let index = self.params.iter().position(|param| Text::ptr_eq(&param.name.id, name) || param.name.id == *name);
+        index.filter(|index| *index >= self.unnamed)
     }
 }
 

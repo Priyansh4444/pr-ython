@@ -97,16 +97,14 @@ fn replace_one_byte(bytes: &[u8], old: u8, new: u8, limit: usize) -> Vec<u8> {
 
 /// Lowercase or uppercase hexadecimal encoding using a lookup table.
 pub(super) fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    let digits = if uppercase { UPPER } else { LOWER };
-    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        let hi = digits.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
-        let lo = digits.get(usize::from(byte & 0xf)).copied().unwrap_or(b'0');
-        out.extend_from_slice(&[hi, lo]);
+    // Without a table, the compiler turns this into code for many bytes at once.
+    let ten = if uppercase { b'A' } else { b'a' };
+    let digit = |half: u8| if half < 10 { half | b'0' } else { half.wrapping_sub(10).wrapping_add(ten) };
+    let mut out = vec![0; bytes.len().saturating_mul(2)];
+    for (pair, byte) in out.as_chunks_mut().0.iter_mut().zip(bytes) {
+        *pair = [digit(byte >> 4), digit(byte & 0xf)];
     }
-    // SAFETY: every byte pushed comes from ASCII hex digits.
+    // SAFETY: every byte is an ASCII hex digit.
     unsafe { String::from_utf8_unchecked(out) }
 }
 

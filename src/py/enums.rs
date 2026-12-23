@@ -646,6 +646,25 @@ fn make(
     Ok(Value::Class(class))
 }
 
+/// An `IntEnum` of the library, whose members count from 1.
+pub fn numbers(name: &str, module: &'static str, members: &[&str]) -> Value {
+    MIXED.with(|mixed| mixed.set(true));
+    let info = Rc::new(Enumeration::new(Some(TypeKind::Int), true, None));
+    let mro = ["IntEnum", "ReprEnum", "Enum"].map(base).to_vec();
+    let name = intern(name);
+    let layout = Layout::Enum(info.clone());
+    let class = Rc::new(ClassObj::new(name.clone(), module, Some(name), mro, AttrMap::default(), layout));
+    for (name, number) in members.iter().zip(1..) {
+        let (name, number) = (intern(name), Value::Int(number));
+        let member = Value::Instance(blank_member(&class, &name, &number, Some(number.clone())));
+        class.set(&name, member.clone());
+        info.names.borrow_mut().push(name.clone());
+        info.members.borrow_mut().map.insert(Key(Value::Str(name)), member.clone());
+        info.record(number, member);
+    }
+    Value::Class(class)
+}
+
 /// The plain value a new member of a class with a data type has.
 fn convert(interp: &mut Interp, class: &Rc<ClassObj>, kind: TypeKind, value: &Value) -> R<Value> {
     if matches!(value, Value::Tuple(_)) {
@@ -663,18 +682,7 @@ fn add_member(interp: &mut Interp, class: &Rc<ClassObj>, info: &Enumeration, nam
     let args = if let Value::Tuple(items) = &value { items.to_vec() } else { vec![value.clone()] };
     let plain = info.mixin.map(|kind| through_library(convert(interp, class, kind, &value))).transpose()?;
     let value = plain.clone().unwrap_or(value);
-    let inst = super::classes::blank_instance(class);
-    let own = [
-        (PLAIN, plain),
-        ("_value_", Some(value.clone())),
-        ("_name_", Some(Value::Str(name.clone()))),
-        ("__objclass__", Some(Value::Class(class.clone()))),
-    ];
-    for (name, value) in own {
-        if let Some(value) = value {
-            inst.dict.borrow_mut().insert(&intern(name), value);
-        }
-    }
+    let inst = blank_member(class, name, &value, plain);
     let mut member = Value::Instance(inst.clone());
     if let Some(init) = class.lookup("__init__") {
         through_library(super::classes::run_init(interp, init, &member, args, Vec::new()))?;
@@ -700,6 +708,23 @@ fn add_member(interp: &mut Interp, class: &Rc<ClassObj>, info: &Enumeration, nam
         info.record(value, member);
     }
     Ok(())
+}
+
+/// A member that the class does not know yet.
+fn blank_member(class: &Rc<ClassObj>, name: &Text, value: &Value, plain: Option<Value>) -> Rc<Instance> {
+    let inst = super::classes::blank_instance(class);
+    let own = [
+        (PLAIN, plain),
+        ("_value_", Some(value.clone())),
+        ("_name_", Some(Value::Str(name.clone()))),
+        ("__objclass__", Some(Value::Class(class.clone()))),
+    ];
+    for (name, value) in own {
+        if let Some(value) = value {
+            inst.dict.borrow_mut().insert(&intern(name), value);
+        }
+    }
+    inst
 }
 
 // ------------------------------------------------------------------ the class as a container

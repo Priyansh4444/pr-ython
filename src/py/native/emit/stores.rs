@@ -406,7 +406,7 @@ impl Emitter<'_, '_, '_> {
     fn resized(&mut self, slot: usize, now: impl Fn(&mut Self, usize) -> Res<(Cv, Cv)>) -> Res<()> {
         let cell = self.cell(slot, |c| c.cell)?;
         for (i, cells) in self.cells.clone().into_iter().enumerate() {
-            if self.seqs.get(i).is_some_and(|(_, seq)| !matches!(seq, Seq::List(_) | Seq::Items)) {
+            if self.seqs.get(i).is_some_and(|(_, seq)| !matches!(seq, Seq::List(_) | Seq::Rows(_) | Seq::Items)) {
                 continue;
             }
             let (mut data, mut len) = now(self, i)?;

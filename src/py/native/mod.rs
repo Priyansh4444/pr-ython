@@ -101,6 +101,7 @@ type Pow = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Find = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Emit = extern "C" fn(*mut Ctx) -> i64;
+type Rounding = extern "C" fn(f64) -> f64;
 type Help1 = extern "C" fn(*mut Ctx, i64) -> i64;
 type Help2 = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Help3 = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
@@ -150,6 +151,7 @@ pub struct Ctx {
     same: Help5,
     /// The next line of a string, or the last line written back into a frame slot.
     span: Help4,
+    curve: Pow,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -210,7 +212,8 @@ pub mod field {
     pub const UNPACK: i32 = 264;
     pub const SAME: i32 = 272;
     pub const SPAN: i32 = 280;
-    pub const FIELDS: i32 = 288;
+    pub const CURVE: i32 = 288;
+    pub const FIELDS: i32 = 296;
 }
 
 const _: () = {
@@ -228,7 +231,7 @@ const _: () = {
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
     assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
-    assert!(offset_of!(Ctx, fields) == 288);
+    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, fields) == 296);
 };
 
 /// The result of a comprehension as it grows.
@@ -310,6 +313,7 @@ impl Ctx {
             unpack: stores::h_unpack,
             same: stores::h_same,
             span: h_span,
+            curve: h_curve,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -367,6 +371,8 @@ impl Ctx {
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
     use super::super::value::{Key, Map, Value};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     pub const SIZE: i64 = 16;
     pub const PAYLOAD: i32 = 8;
@@ -376,6 +382,31 @@ pub mod layout {
     pub const TUPLE: i64 = 8;
     pub const LEN: i32 = 8;
     pub const ITEMS: i32 = 16;
+    /// So is a string's, which says there whether it was found to be ASCII.
+    pub const TEXT: i64 = 5;
+    pub const KNOWN: i32 = 4;
+    /// A list's payload is the address of an allocation too, see [`list`].
+    pub const LIST: i64 = 7;
+
+    /// Where in the allocation of a list its cell, the address of its items and their number are.
+    pub fn list() -> Option<[i32; 3]> {
+        let mut items = Vec::with_capacity(5);
+        items.extend([const { Value::None }; 3]);
+        let data = items.as_ptr().addr();
+        let list = Rc::new(RefCell::new(items));
+        let (value, cell, vector) = (Value::List(list.clone()), Rc::as_ptr(&list).addr(), list.as_ptr());
+        // SAFETY: `Value` is `#[repr(u64)]`, so the pointer in it is its second word. A vector is
+        // three words long and made of whole ones, and nothing changes this one.
+        let (start, words) =
+            unsafe { (std::ptr::from_ref(&value).cast::<usize>().add(1).read(), vector.cast::<[usize; 3]>().read()) };
+        let place = |wanted| {
+            let at = words.iter().position(|word| *word == wanted)?.checked_mul(size_of::<usize>())?;
+            vector.addr().checked_add(at)
+        };
+        let [cell, data, len] = [Some(cell), place(data), place(3)]
+            .map(|at| at?.checked_sub(start).and_then(|offset| i32::try_from(offset).ok()));
+        Some([cell?, data?, len?])
+    }
 
     /// The size of a dict's entries, and where in them the key and the value are.
     pub fn dict() -> Option<[i32; 3]> {
@@ -390,7 +421,8 @@ pub mod layout {
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
-const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16);
+const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16 && super::shared::KNOWN == 4);
+const _: () = assert!(std::mem::size_of::<Vec<Value>>() == 24);
 
 /// The tag byte of a `Value` holding a `ty`.
 pub const fn value_tag(ty: Ty) -> i64 {
@@ -424,6 +456,9 @@ pub fn layout_ok() -> bool {
         && f64::from_ne_bytes(word(&float)).to_bits() == (-2.5f64).to_bits()
         && flag_byte == 1
         && tag(&tuple) == layout::TUPLE
+        && tag(&Value::str("")) == layout::TEXT
+        && tag(&Value::list(Vec::new())) == layout::LIST
+        && layout::list().is_some()
         && items.as_ptr().addr().checked_sub(allocation) == Some(super::shared::ITEMS)
 }
 
@@ -493,7 +528,19 @@ fn from_bits(bits: i64, ty: Option<Ty>) -> Value {
 fn read<'a>(globals: &'a [Value], frame: &'a Frame, key: Key) -> &'a Value {
     let slot = index(key.1);
     let value = if key.0 { globals.get(slot) } else { frame.slots.get(slot) };
-    value.unwrap_or(&Value::Undef)
+    value.map_or(&Value::Undef, |value| opened(value, frame.reassigned))
+}
+
+/// What a slot holds, also where inner scopes share the variable. They read it only while the
+/// interpreter runs, which has the region's variables then. If they may assign it, the region
+/// has to leave the variable alone, so its cell stays closed.
+fn opened(slot: &Value, reassigned: bool) -> &Value {
+    match slot {
+        // SAFETY: what is behind the reference is only looked at or copied before anything else
+        // runs that could assign the variable.
+        Value::Cell(cell) if !reassigned => unsafe { &*cell.as_ptr() },
+        slot => slot,
+    }
 }
 
 fn write(interp: &mut Interp, frame: &mut Frame, key: Key, value: Value) {
@@ -634,7 +681,15 @@ impl Jit {
             }
             let isa = cranelift_native::builder().map_err(|_| Reject)?;
             let isa = isa.finish(settings::Flags::new(flags)).map_err(|_| Reject)?;
-            self.module = Some(JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names())));
+            let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+            // Processors from before SSE4.1 have no instruction for these, and a static binary has
+            // no table of symbols to find them in.
+            let rounding: [(&str, Rounding); 3] = [("floor", h_floor), ("ceil", h_ceil), ("trunc", h_trunc)];
+            for (name, function) in rounding {
+                // SAFETY: both are the address of the function's code.
+                builder.symbol(name, unsafe { std::mem::transmute_copy(&function) });
+            }
+            self.module = Some(JITModule::new(builder));
         }
         self.module.as_mut().ok_or(Reject)
     }
@@ -726,7 +781,7 @@ impl Jit {
         sample: Option<Value>,
     ) -> Res<Rc<Region>> {
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &frame.slots, sample };
+        let world = World { interp, consts: &consts, slots: &frame.slots, reassigned: frame.reassigned, sample };
         let mut session = Session::default();
         let reduce = if let Body::Comp(_, which) = body { which } else { None };
         let mut scope = Scope { module_level, is_loop: true, shape, ..Scope::default() };
@@ -762,7 +817,7 @@ impl Jit {
             return Err(Reject);
         }
         let consts = self.consts.clone();
-        let world = World { interp, consts: &consts, slots: &[], sample: None };
+        let world = World { interp, consts: &consts, slots: &[], reassigned: false, sample: None };
         let mut session = Session::default();
         session.plan(&func.def, sig, &self.known);
         session.solve(&world, None, &self.known)?;
@@ -1170,6 +1225,9 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
         return None;
     }
     let def = addr(&*func.def);
+    if args.len() > func.def.positional {
+        return None;
+    }
     // Parameters the call leaves out take their numeric default values.
     let missing = func.defaults.get(args.len()..).unwrap_or_default();
     let mut sig = Signature::new();
@@ -1339,9 +1397,40 @@ extern "C" fn h_new_nan(_: *mut Ctx, bits: i64) -> i64 {
     super::value::fresh_nan(f64::from_bits(bits.cast_unsigned())).to_bits().cast_signed()
 }
 
+const extern "C" fn h_floor(value: f64) -> f64 {
+    value.floor()
+}
+
+const extern "C" fn h_ceil(value: f64) -> f64 {
+    value.ceil()
+}
+
+const extern "C" fn h_trunc(value: f64) -> f64 {
+    value.trunc()
+}
+
 extern "C" fn h_pow(_: *mut Ctx, base: i64, exponent: i64) -> i64 {
     let [base, exponent] = [base, exponent].map(|bits| f64::from_bits(bits.cast_unsigned()));
     base.powf(exponent).to_bits().cast_signed()
+}
+
+/// The functions of `math` that regions call without the interpreter.
+type Curve = (&'static str, fn(f64) -> f64);
+
+pub const CURVES: &[Curve] = &[
+    ("sin", f64::sin),
+    ("cos", f64::cos),
+    ("tan", f64::tan),
+    ("atan", f64::atan),
+    ("exp", f64::exp),
+    ("log", f64::ln),
+    ("log2", f64::log2),
+    ("log10", f64::log10),
+];
+
+extern "C" fn h_curve(_: *mut Ctx, curve: i64, x: i64) -> i64 {
+    let curve = usize::try_from(curve).ok().and_then(|index| CURVES.get(index));
+    curve.map_or(f64::NAN, |(_, curve)| curve(f64::from_bits(x.cast_unsigned()))).to_bits().cast_signed()
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
@@ -1616,7 +1705,7 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         };
         if !same {
             let fits = match (current, seq) {
-                (Value::List(_), Seq::List(_) | Seq::Items)
+                (Value::List(_), Seq::List(_) | Seq::Rows(_) | Seq::Items)
                 | (Value::Dict(_), Seq::Dict(..) | Seq::Table(_))
                 | (Value::Set(_), Seq::Set) => true,
                 (Value::Str(s), Seq::Str) => s.is_ascii(),

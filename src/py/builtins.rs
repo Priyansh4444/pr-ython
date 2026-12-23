@@ -1,6 +1,7 @@
 //! Builtin functions, constructors, and methods of the core types.
 
 use super::ast::{BinOp, CmpOp};
+use super::cursors::Backwards;
 use super::interp::{Ex, GenState, Interp, Iter, R, as_float, as_int, floor_divmod, unsupported};
 use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
@@ -196,6 +197,7 @@ builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
+    "compile" => super::syntax::check(interp, name, &args, kw),
     "getattr" | "hasattr" | "setattr" | "delattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
     "__import__" => {
@@ -309,7 +311,10 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
     let found = if &*attr == "__name__" {
         name_of(interp, target)
     } else if !matches!(target, Value::Tuple(items) if items.class().is_some())
-        && !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
+        && !matches!(
+            target,
+            Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_) | Value::Func(_)
+        )
         || attr.starts_with("__")
     {
         unsupported(format!("{name}() on {}", target.type_name()))
@@ -564,30 +569,28 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
 }
 
 fn modular_pow(base: &Value, exponent: &Value, modulus: &Value) -> R<Value> {
-    let base = i128::from(expect_int(base, "base")?);
-    let mut exponent = expect_int(exponent, "exp")?;
-    let modulus = i128::from(expect_int(modulus, "mod")?);
-    if modulus == 0 {
-        return Err(Interp::exc(ExcKind::ValueError, "pow() 3rd argument cannot be 0"));
-    }
-    if exponent < 0 {
-        return unsupported("modular inverse");
-    }
-    // Reduced i64 magnitudes have enough headroom for their products in i128.
-    let reduce = |n: i128| n.checked_rem_euclid(modulus).ok_or_else(integer_overflow);
-    let mut result = reduce(1)?;
-    let mut base = reduce(base)?;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = reduce(result.wrapping_mul(base))?;
+    if let (Value::Int(base), Value::Int(exponent @ 0..), Value::Int(modulus)) = (base, exponent, modulus)
+        && *modulus != 0
+    {
+        // Reduced i64 magnitudes have enough headroom for their products in i128.
+        let modulus = i128::from(*modulus);
+        let reduce = |n: i128| n.checked_rem_euclid(modulus).ok_or_else(integer_overflow);
+        let (mut result, mut base, mut exponent) = (reduce(1)?, reduce(i128::from(*base))?, *exponent);
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                result = reduce(result.wrapping_mul(base))?;
+            }
+            base = reduce(base.wrapping_mul(base))?;
+            exponent = exponent.wrapping_shr(1);
         }
-        base = reduce(base.wrapping_mul(base))?;
-        exponent = exponent.wrapping_shr(1);
+        return py_int(if modulus < 0 && result > 0 { result.wrapping_add(modulus) } else { result });
     }
-    if modulus < 0 && result > 0 {
-        result = result.wrapping_add(modulus);
+    for (value, what) in [(base, "base"), (exponent, "exp"), (modulus, "mod")] {
+        if !matches!(value, Value::BigInt(_)) {
+            expect_int(value, what)?;
+        }
     }
-    py_int(result)
+    super::bigint::modular_pow(base, exponent, modulus)
 }
 
 fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
@@ -598,7 +601,7 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
         let ([source], _) = positional(args, 1, name)?;
         let items = interp.collect_unordered(source)?;
         let from_set = matches!(source, Value::Set(_) | Value::FrozenSet(_));
-        return sort_values(interp, items, key, reverse, from_set).map(Value::list);
+        return super::sort::sort_values(interp, items, key, reverse, from_set).map(Value::list);
     }
     no_kw(&kw, name)?;
     let ([source], _) = positional(args, 1, name)?;
@@ -637,32 +640,18 @@ fn iterator_builtin(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: K
             match source {
                 _ if super::classes::has_special(source, "__reversed__") => return reversed_by_class(interp, source),
                 Value::List(list) => Iter::Reversed(list.clone(), list.borrow().len()),
-                Value::Dict(dict) => {
-                    let keys = Vec::from_iter(dict.borrow().map.keys().rev().map(|key| key.0.clone()));
-                    let ordered = dict.borrow().kind.is_ordered();
-                    Iter::Values(keys.into_iter(), if ordered { "odict_iterator" } else { "dict_reversekeyiterator" })
-                }
-                Value::Tuple(_) | Value::Str(_) | Value::Range(_) | Value::Bytes(_) => {
-                    let mut items = interp.collect_values(source)?;
-                    items.reverse();
-                    let range = matches!(source, Value::Range(_));
-                    Iter::Values(items.into_iter(), if range { "range_iterator" } else { "reversed" })
-                }
+                Value::Dict(dict) => Iter::Backwards(Backwards::dict(dict, ViewKind::Keys)),
+                Value::Tuple(items) => Iter::Backwards(Backwards::Tuple(items.clone(), items.len())),
+                Value::Str(text) => Iter::Backwards(Backwards::Str(text.clone(), text.len())),
+                Value::Bytes(bytes) => Iter::Backwards(Backwards::Bytes(bytes.clone(), bytes.len())),
+                Value::Range(range) => super::cursors::range_backwards(**range)?,
                 Value::Class(class) if let Some(info) = super::enums::of(class) => {
                     let mut members = info.listed();
                     members.reverse();
                     return Ok(super::enums::iter(members));
                 }
                 Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
-                    let mut items = interp.collect_values(source)?;
-                    items.reverse();
-                    let name = match kind {
-                        _ if dict.borrow().kind.is_ordered() => "odict_iterator",
-                        ViewKind::Keys => "dict_reversekeyiterator",
-                        ViewKind::Values => "dict_reversevalueiterator",
-                        ViewKind::Items => "dict_reverseitemiterator",
-                    };
-                    Iter::Values(items.into_iter(), name)
+                    Iter::Backwards(Backwards::dict(dict, *kind))
                 }
                 Value::Instance(_) if super::classes::has_special(source, "__getitem__") => {
                     return unsupported("reversed() of an instance");
@@ -720,10 +709,6 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
             Err(Ex::Py(error)) if error.kind == ExcKind::StopIteration => default.cloned().ok_or(Ex::Py(error)),
             Err(error) => Err(error),
         };
-    }
-    let file = matches!(source, Value::Obj(obj) if matches!(&**obj, Obj::File(_)));
-    if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
-        return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
     }
     advance(interp, source, default)
 }
@@ -804,6 +789,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
             Obj::Deque(deque) => deque.borrow().items.len(),
             Obj::ByteArray(bytes) => bytes.borrow().len(),
             Obj::Parents(items) => length(interp, items)?,
+            Obj::Extension(object) => object.len()?,
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
         other => {
@@ -946,6 +932,10 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     }
     if let Some(total) = Interp::with_generator(source, |items| sum_at_once(interp, items, &result)) {
         return total;
+    }
+    if let (Some(bytes), Value::Int(initial)) = (super::bytearray::bytes_of(source), &result) {
+        let total = bytes.iter().map(|&byte| i64::from(byte)).sum::<i64>();
+        return super::bigint::promote(BinOp::Add, total, *initial);
     }
     if let Some(total) = over_values!(source, items => plain_sum(items, &result)) {
         return Ok(total);
@@ -1220,140 +1210,17 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
     best.map(|(_, item)| item).or(default).ok_or_else(empty)
 }
 
-fn sort_key(interp: &mut Interp, key: Option<&Value>, item: &Value) -> R<Value> {
+pub(super) fn sort_key(interp: &mut Interp, key: Option<&Value>, item: &Value) -> R<Value> {
     key.map_or_else(|| Ok(item.clone()), |function| interp.call_one(function.clone(), item.clone()))
 }
 
-/// Stable merge sort using only `<`, matching `CPython`'s sort for consistent orders.
-pub fn sort_values(
-    interp: &mut Interp,
-    items: Vec<Value>,
-    key: Option<Value>,
-    reverse: bool,
-    from_set: bool,
-) -> R<Vec<Value>> {
-    let key = key.filter(|v| !matches!(v, Value::None));
-    let mut items = items;
-    if key.is_none() && sort_scalars(&mut items, |value| value, reverse) {
-        return Ok(items);
-    }
-    let mut pairs = Vec::with_capacity(items.len());
-    for item in items {
-        let key = sort_key(interp, key.as_ref(), &item)?;
-        if has_nan(&key) {
-            return unsupported("sorting NaN values");
-        }
-        pairs.push((key, item));
-    }
-    let sorted = sort_pairs(interp, pairs, reverse)?;
-    if from_set && key.is_some() {
-        // Equal keys normally expose the set's internal order. Distinct NaNs
-        // have address-dependent order and identical repr. Keep every object.
-        for ((left, a), (right, b)) in sorted.iter().zip(sorted.iter().skip(1)) {
-            if matches!(key, Some(Value::Builtin(&"repr")))
-                && matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
-            {
-                continue;
-            }
-            if !interp.compare(CmpOp::Lt, left, right)? && !interp.compare(CmpOp::Lt, right, left)? {
-                return unsupported("sorting a set with tied keys");
-            }
-        }
-    }
-    Ok(sorted.into_iter().map(|(_, value)| value).collect())
-}
-
-/// Sorts items by their keys, those with equal keys staying in order.
-pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: bool) -> R<Vec<(Value, Value)>> {
-    if sort_scalars(&mut pairs, |(key, _)| key, reverse) {
-        return Ok(pairs);
-    }
-    if reverse {
-        pairs.reverse();
-    }
-    let mut sorted = merge_sort(interp, pairs, true)?;
-    if reverse {
-        sorted.reverse();
-    }
-    Ok(sorted)
-}
-
-fn sort_scalars<T>(items: &mut [T], key: impl Fn(&T) -> &Value, reverse: bool) -> bool {
-    let order = |order: Ordering| if reverse { order.reverse() } else { order };
-    match items.first().map(&key) {
-        None => {}
-        Some(Value::Int(_)) if items.iter().all(|item| matches!(key(item), Value::Int(_))) => {
-            items.sort_by(|a, b| order(as_int(key(a)).cmp(&as_int(key(b)))));
-        }
-        Some(Value::Float(_)) if items.iter().all(|item| matches!(key(item), Value::Float(f) if !f.is_nan())) => {
-            items.sort_by(|a, b| {
-                let (Value::Float(a), Value::Float(b)) = (key(a), key(b)) else { return Ordering::Equal };
-                order(a.partial_cmp(b).unwrap_or(Ordering::Equal))
-            });
-        }
-        Some(Value::Str(_)) if items.iter().all(|item| matches!(key(item), Value::Str(_))) => {
-            items.sort_by(|a, b| {
-                let (Value::Str(a), Value::Str(b)) = (key(a), key(b)) else { return Ordering::Equal };
-                order(a.cmp(b))
-            });
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn has_nan(v: &Value) -> bool {
+pub(super) fn has_nan(v: &Value) -> bool {
     match v {
         Value::Float(f) => f.is_nan(),
         Value::Tuple(t) => t.iter().any(has_nan),
         Value::List(l) => l.borrow().iter().any(has_nan),
         _ => false,
     }
-}
-
-/// What a comparison raised that `CPython`, going through the items in another order, would do with
-/// another pair of them.
-#[cold]
-fn other_pair(error: Ex) -> Ex {
-    match error {
-        Ex::Py(exc) if exc.kind == ExcKind::TypeError && exc.class.is_none() => {
-            Interp::exc_inexact(ExcKind::TypeError, exc.text())
-        }
-        error => error,
-    }
-}
-
-/// `first` says that these are the first items of the whole.
-fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>, first: bool) -> R<Vec<(Value, Value)>> {
-    let len = items.len();
-    if len <= 16 {
-        // As long as the items are in order, their neighbours are compared, as by `CPython`.
-        let mut in_order = first;
-        for index in 1..len {
-            let mut right = index;
-            while let (Some(left), Some((right_key, _))) = (right.checked_sub(1), items.get(right)) {
-                let Some((left_key, _)) = items.get(left) else { break };
-                if !interp.less(right_key, left_key).map_err(|e| if in_order { e } else { other_pair(e) })? {
-                    break;
-                }
-                in_order = false;
-                items.swap(left, right);
-                right = left;
-            }
-        }
-        return Ok(items);
-    }
-    let right = items.split_off(len.wrapping_div(2));
-    let mut left = merge_sort(interp, items, first)?.into_iter().peekable();
-    let mut right = merge_sort(interp, right, false)?.into_iter().peekable();
-    let mut sorted = Vec::with_capacity(len);
-    while let (Some((left_key, _)), Some((right_key, _))) = (left.peek(), right.peek()) {
-        let next = if interp.less(right_key, left_key).map_err(other_pair)? { right.next() } else { left.next() };
-        sorted.extend(next);
-    }
-    sorted.extend(left);
-    sorted.extend(right);
-    Ok(sorted)
 }
 
 pub fn isinstance(_interp: &mut Interp, v: &Value, t: &Value) -> R<bool> {
@@ -1958,6 +1825,11 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
             let Value::Func(f) = &function else {
                 return unsupported("functools.wraps on a non-function");
             };
+            if let Value::Func(wrapped) = wrapped
+                && !Rc::ptr_eq(f, wrapped)
+            {
+                f.attrs.borrow_mut().update(&wrapped.attrs.borrow());
+            }
             *f.wrapped.borrow_mut() = Some(wrapped.clone());
             Ok(function)
         }
@@ -1993,6 +1865,9 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         }
         Value::Builtin(n) if name == "__name__" && !n.contains('.') && **n != "NotImplemented" => {
             return Ok(Value::str(n));
+        }
+        Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
+            return Ok(Value::Builtin(&"itertools.chain.from_iterable"));
         }
         Value::Dict(d) if name == "default_factory" => {
             if let DictKind::Default(factory) = &d.borrow().kind {
@@ -2033,6 +1908,11 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
                 Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
                 Obj::Logging(object) => return super::logging::attr(obj, object, name),
+                Obj::Extension(object) => {
+                    if let Some(value) = object.attr(interp, name)? {
+                        return Ok(value);
+                    }
+                }
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);
@@ -2157,10 +2037,21 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "value" if error.kind == ExcKind::StopIteration => {
             Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
         }
-        _ if error.class.is_some() && !name.starts_with("__") => Err(Interp::exc(
-            ExcKind::AttributeError,
-            format!("'{}' object has no attribute '{name}'", error.short_name()),
-        )),
+        _ if (error.class.is_some() || name.starts_with("sqlite_") && error.attr(name).is_none())
+            && !name.starts_with("__") =>
+        {
+            Err(Interp::exc(
+                ExcKind::AttributeError,
+                format!("'{}' object has no attribute '{name}'", error.short_name()),
+            ))
+        }
+        "errno" | "strerror" | "filename" | "filename2"
+            if error.kind.is_subclass(ExcKind::OSError)
+                && error.attr(name).is_none()
+                && error.args.borrow().len() < 2 =>
+        {
+            Ok(Value::None)
+        }
         _ => error
             .attr(if name == "output" { "stdout" } else { name })
             .ok_or_else(|| Ex::Unsupported(format!("exception attribute {name}"))),
@@ -2168,6 +2059,16 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
 }
 
 fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &str) -> R<Value> {
+    if !name.starts_with("__") {
+        if let Some(value) = function.attrs.borrow().get(name) {
+            return Ok(value.clone());
+        }
+        if !matches!(&*function.wrapped.borrow(), None | Some(Value::Func(_))) {
+            return unsupported("an attribute that functools.wraps may have copied");
+        }
+        let message = format!("'function' object has no attribute '{name}'");
+        return Err(Interp::exc(ExcKind::AttributeError, message));
+    }
     if !matches!(name, "__name__" | "__qualname__" | "__doc__" | "__wrapped__" | "__module__") {
         return unsupported(format!("function attribute {name}"));
     }
@@ -2204,6 +2105,10 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
             super::named::set_attr(interp, obj, class, name, value)
         }
         Value::Exc(e) => super::classes::set_exception_attr(e, name, value),
+        Value::Func(function) if !name.starts_with("__") => {
+            function.attrs.borrow_mut().insert(name, value);
+            Ok(())
+        }
         Value::Obj(o) => match &**o {
             Obj::Namespace(fields) => {
                 let mut fields = fields.borrow_mut();
@@ -2214,6 +2119,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
                 Ok(())
             }
             Obj::Logging(object) => super::logging::set_attr(object, name, &value),
+            Obj::Extension(object) => object.set_attr(interp, name, value),
             _ => unsupported("attribute assignment on library objects"),
         },
         Value::None
@@ -2373,6 +2279,9 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
                 _ => Err(Interp::exc_inexact(ExcKind::TypeError, "with_traceback() takes exactly one argument")),
             }
         }
+        Value::Exc(error) if error.kind == ExcKind::HttpError && error.class.is_none() => {
+            super::http::error_method(interp, error, name, args, kw)
+        }
         Value::Exc(_) if name == "check_returncode" => unsupported("exception method"),
         Value::Iter(_) if name == "__next__" && args.is_empty() => advance(interp, &receiver, None),
         Value::Iter(entries)
@@ -2389,6 +2298,9 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         }
         Value::None if !name.starts_with("__") => {
             Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
+        }
+        Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
+            super::itertools::function(interp, name, &args, kw)
         }
         Value::Module(module) => {
             interp.finish_lazy_import(module)?;
@@ -2571,7 +2483,7 @@ fn list_method(
                 return Err(Interp::type_error("sort() takes no positional arguments"));
             }
             let items = std::mem::take(&mut *list.borrow_mut());
-            match sort_values(interp, items.clone(), key, reverse, false) {
+            match super::sort::sort_values(interp, items.clone(), key, reverse, false) {
                 Ok(sorted) => *list.borrow_mut() = sorted,
                 Err(error) => {
                     *list.borrow_mut() = items;
@@ -2719,7 +2631,7 @@ fn dict_method(
 fn counter_method(
     interp: &mut Interp,
     receiver: &Value,
-    dict: &RefCell<Dict>,
+    dict: &Rc<RefCell<Dict>>,
     name: &str,
     args: &[Value],
     kw: Kw,
@@ -2739,16 +2651,14 @@ fn counter_method(
         "most_common" => {
             arity(args, 0, 1, name)?;
             let dict = dict.borrow();
-            let Some(entries) = super::value::by_count(&dict.map) else {
-                return unsupported("most_common with counts that are no numbers");
-            };
             let limit = match args.first() {
-                Some(Value::None) | None => entries.len(),
+                Some(Value::None) | None => usize::MAX,
                 Some(value) => usize::try_from(expect_int(value, "n")?.max(0)).map_err(|_| integer_overflow())?,
             };
-            Ok(Value::list(
-                entries.into_iter().take(limit).map(|(key, count)| Value::pair(key.0.clone(), count.clone())).collect(),
-            ))
+            let Some(entries) = super::value::by_count(&dict.map, limit) else {
+                return unsupported("most_common with counts that are no numbers");
+            };
+            Ok(Value::list(entries.into_iter().map(|(key, count)| Value::pair(key.0.clone(), count.clone())).collect()))
         }
         "total" => {
             // Snapshot before addition can invoke user code and mutate the counter.
@@ -2756,11 +2666,8 @@ fn counter_method(
             values.into_iter().try_fold(Value::Int(0), |total, value| interp.binop(BinOp::Add, total, value))
         }
         "elements" => {
-            let mut out = Vec::new();
-            for (key, value) in &dict.borrow().map {
-                out.extend((0..as_int(value).max(0)).map(|_| key.0.clone()));
-            }
-            Ok(Interp::make_iter(Iter::Values(out.into_iter(), "itertools.chain")))
+            let items = interp.iter_value(&Value::Obj(Rc::new(Obj::DictView(ViewKind::Items, dict.clone()))))?;
+            Ok(super::itertools::repeated(items))
         }
         _ => no_method(interp, receiver, name),
     }

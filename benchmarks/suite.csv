@@ -1,0 +1,110 @@
+area,script,cpython_ms,pr_ython_ms,whole,work,cpython_mb,pr_ython_mb,handed_over
+containers,list_append_index,32.033,5.639,5.68,4.738,21.879,14.555,
+containers,comprehensions,24.668,13.751,1.794,1.29,17.242,13.43,
+containers,sort_with_key,124.235,63.937,1.943,1.839,29.062,24.266,
+containers,sort_plain,92.027,30.072,3.06,2.854,21.227,15.852,
+containers,dict_count,48.579,14.748,3.294,2.874,10.66,10.305,
+containers,dict_of_lists,53.568,23.657,2.264,1.985,18.785,14.93,
+containers,counter,44.533,31.851,1.398,1.179,21.43,27.336,
+containers,sets,39.621,20.254,1.956,1.622,36.031,24.582,
+containers,deque_and_heap,42.601,26.179,1.627,1.364,13.473,10.93,
+containers,tuples_and_zip,50.871,18.698,2.721,2.377,29.613,22.762,
+containers,slices,20.279,15.78,1.285,0.832,10.242,9.555,
+containers,itertools,29.915,33.105,0.904,0.686,10.953,8.055,
+containers,graph_search,48.015,42.142,1.139,0.971,15.078,13.293,
+containers,list_insert_pop_front,48.825,62.977,0.775,0.661,10.961,10.055,
+data,json_load,49.862,12.408,4.019,3.545,23.984,20.738,
+data,json_dump,86.824,31.092,2.792,2.589,32.914,29.5,
+data,json_lines,50.64,9.204,5.502,4.935,11.77,10.488,
+data,csv_dict_reader,47.712,24.786,1.925,1.652,23.016,21.988,
+data,csv_write,58.816,28.859,2.038,1.806,13.055,14.738,
+data,dates,68.693,25.354,2.709,2.458,12.164,10.68,
+data,hashing,16.878,9.213,1.832,1.068,18.504,15.305,
+data,compress,176.554,177.389,0.995,0.955,17.496,17.52,gzip.compress is not provided natively
+data,toml,40.209,2.646,15.198,15.008,15.906,8.555,
+data,xml,30.049,30.336,0.991,0.754,17.004,16.977,module xml.etree.ElementTree is not provided natively
+data,html,43.688,44.173,0.989,0.827,12.281,12.242,module html.parser is not provided natively
+data,ast_walk,63.429,62.986,1.007,0.894,34.078,33.973,ast.walk is not provided natively
+data,pickle,48.212,47.356,1.018,0.868,30.797,30.828,module pickle is not provided natively
+data,unicodedata,11.983,12.269,0.977,0.377,11.176,11.172,module unicodedata is not provided natively
+files,read_lines,12.902,6.696,1.927,0.862,10.383,8.113,
+files,write_lines,45.242,23.959,1.888,1.605,10.492,10.055,
+files,read_binary_chunks,9.14,1.643,5.564,1.366,10.332,8.305,
+files,glob_and_read,18.554,2.078,8.93,6.847,12.863,6.805,
+files,os_walk,8.958,1.731,5.173,1.125,10.391,7.113,
+files,edit_files,22.498,2.532,8.884,7.25,12.859,7.555,
+files,path_operations,102.741,24.781,4.146,3.916,11.016,10.18,
+files,temporary_directory,29.377,4.659,6.305,5.212,13.938,6.93,
+files,archives,34.494,34.845,0.99,0.784,14.773,14.816,module tarfile is not provided natively
+files,tar_archive,98.95,98.769,1.002,0.93,16.57,16.52,module tarfile is not provided natively
+files,subprocess_run,34.851,14.28,2.44,1.978,12.59,6.613,
+functions,recursion,17.129,2.432,7.043,4.885,10.188,9.305,
+functions,keyword_calls,19.68,1.847,10.655,8.809,10.246,9.68,
+functions,star_calls,31.423,28.72,1.094,0.845,10.211,9.43,
+functions,closures,23.497,15.788,1.488,1.042,10.242,9.805,
+functions,lru_cache,24.193,12.668,1.91,1.365,15.414,11.555,
+functions,decorator,24.684,25.01,0.987,0.699,10.828,10.914,attribute assignment
+functions,generator_pipeline,22.079,34.781,0.635,0.424,10.25,5.93,
+functions,yield_from,37.969,34.457,1.102,0.895,17.082,10.805,
+functions,exceptions,35.761,19.632,1.822,1.473,11.035,7.805,
+functions,with_blocks,32.854,9.705,3.385,2.741,14.129,8.93,
+functions,match_statement,25.751,28.253,0.911,0.656,10.41,6.305,
+functions,async_tasks,59.114,58.619,1.008,0.887,24.75,24.816,module asyncio is not provided natively
+functions,threads,36.401,37.76,0.964,0.774,16.09,16.16,module concurrent.futures is not provided natively
+libraries,sqlite_insert_select,42.734,21.13,2.022,1.704,14.051,9.605,
+libraries,sqlite_many_queries,23.58,7.266,3.245,2.36,12.812,11.855,
+libraries,pillow_png,78.828,19.858,3.97,3.677,22.703,10.172,
+libraries,pillow_jpeg,59.502,28.298,2.103,1.867,23.895,12.305,
+libraries,pillow_pixels,74.907,17.603,4.255,3.932,22.578,10.375,
+libraries,pillow_draw,29.746,32.09,0.927,0.702,18.492,18.598,PIL.ImageDraw is not provided natively
+libraries,numpy_arrays,70.883,70.534,1.005,0.904,43.184,43.32,module numpy is not provided natively
+libraries,numpy_small,65.586,62.493,1.049,0.936,27.352,27.234,module numpy is not provided natively
+libraries,urllib_request,53.256,1.637,32.524,39.115,26.648,6.934,
+libraries,urllib_many,61.013,9.869,6.182,5.689,26.496,6.809,
+numbers,int_loop,81.341,3.059,26.592,28.493,10.285,10.055,
+numbers,float_loop,32.817,3.948,8.311,7.265,10.262,10.055,
+numbers,nested_loops,14.737,2.421,6.087,3.688,10.461,10.305,
+numbers,while_collatz,84.857,4.984,17.025,17.123,10.211,10.18,
+numbers,sieve,12.904,2.625,4.916,2.489,11.137,7.18,
+numbers,big_integers,14.985,5.748,2.607,1.411,10.328,9.805,
+numbers,matrix,23.981,5.103,4.699,3.548,10.789,10.055,
+numbers,math_functions,32.501,5.003,6.496,5.505,10.496,10.555,
+numbers,statistics,42.609,43.493,0.98,0.815,13.645,13.828,statistics.stdev is not provided natively
+numbers,random_numbers,23.042,7.756,2.971,2.128,10.875,6.555,
+numbers,bits,48.754,43.361,1.124,0.961,10.27,10.18,
+numbers,decimal,22.372,21.564,1.037,0.703,11.188,11.191,module decimal is not provided natively
+numbers,fractions,14.03,14.703,0.954,0.456,11.785,11.711,module fractions is not provided natively
+objects,plain_class,27.197,27.953,0.973,0.715,10.207,9.738,
+objects,properties_and_inheritance,20.581,18.933,1.087,0.706,10.387,6.613,
+objects,dataclass,55.895,60.083,0.93,0.811,16.078,16.117,dataclasses.replace is not provided natively
+objects,operators,25.947,27.216,0.953,0.688,10.41,10.371,special method __hash__
+objects,iterator_protocol,15.781,13.809,1.143,0.618,10.281,6.363,
+objects,enum_and_namedtuple,39.998,19.132,2.091,1.739,19.734,17.988,
+objects,typed_dict_records,48.464,28.712,1.688,1.449,26.66,26.805,
+objects,getattr_dispatch,29.768,32.05,0.929,0.704,10.379,7.113,
+programs,log_report,41.603,18.128,2.295,1.929,12.301,9.363,
+programs,tokenizer_and_parser,36.411,50.076,0.727,0.582,11.527,7.797,
+programs,n_queens,10.82,1.767,6.124,2.53,10.207,10.055,
+programs,nbody,26.231,24.972,1.05,0.763,10.676,10.305,
+programs,edit_distance,22.446,3.008,7.461,5.87,10.375,10.055,
+programs,life,20.824,13.092,1.591,1.053,10.75,10.43,
+programs,markdown_table,43.246,27.29,1.585,1.331,17.523,13.398,
+programs,dependency_order,17.822,6.11,2.917,1.823,13.336,11.93,
+startup,empty,8.567,0.535,16.016,16.016,10.277,4.68,
+startup,print,8.882,0.613,14.489,14.489,10.234,5.055,
+startup,common_imports,27.559,1.881,14.653,14.653,17.211,7.363,
+startup,rarer_imports,40.658,40.554,1.003,1.003,16.949,16.879,module concurrent.futures is not provided natively
+startup,argparse,21.648,3.554,6.091,6.091,13.219,9.238,
+startup,traceback,29.234,31.66,0.923,0.923,14.266,14.262,module traceback is not provided natively
+text,string_building,83.786,44.565,1.88,1.729,27.16,24.555,
+text,concatenate,2193.612,7.097,309.077,329.787,11.539,10.055,
+text,string_methods,40.93,38.61,1.06,0.876,10.289,9.805,
+text,characters,44.924,7.003,6.415,5.722,22.258,15.012,
+text,regex_findall,53.281,28.686,1.857,1.621,23.078,19.613,
+text,regex_sub_function,39.532,23.752,1.664,1.374,20.605,17.719,
+text,regex_match_lines,49.697,32.793,1.515,1.304,11.676,9.664,
+text,regex_backtracking,19.513,5.62,3.472,2.325,12.453,10.508,
+text,unicode,19.255,15.895,1.211,0.76,12.758,7.082,
+text,bytes_and_struct,24.831,19.364,1.282,0.915,18.742,13.188,
+text,textwrap_and_difflib,43.607,17.84,2.444,2.076,14.453,13.117,
+text,split_and_join,39.049,26.351,1.482,1.218,29.039,25.863,

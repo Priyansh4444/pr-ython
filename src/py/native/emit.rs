@@ -2,14 +2,14 @@
 
 use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, Stmt, StmtKind, UnaryOp, Var};
 use super::super::objects::ViewKind;
-use super::super::shared::{self, Text};
+use super::super::shared::{self, ASCII, Text};
 use super::super::value::Value;
 use super::analyze::stores::{Act, act};
 use super::analyze::{
-    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Scope, Seq, Session,
-    Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view, enumerate_start,
-    fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method, unary_ty, view_item,
-    visit,
+    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Row, Scope, Seq,
+    Session, Shape, Ty, World, addr, arranged, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
+    enumerate_start, fields, index, literal, own_captures, reduce_ty, reducible, seq_key, single_for, targets,
+    text_method, unary_ty, view_item, visit,
 };
 use super::{CMPS, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
@@ -117,6 +117,14 @@ struct Cells {
     cell: Variable,
     data: Variable,
     len: Variable,
+}
+
+/// The cell, the items and the length of a list or string, as they are at one point.
+#[derive(Clone, Copy)]
+struct Place {
+    cell: Cv,
+    data: Cv,
+    len: Cv,
 }
 
 /// Helper signatures: (ctx, i64 * n) -> i64.
@@ -461,7 +469,9 @@ impl Emitter<'_, '_, '_> {
             }
             StmtKind::For(_, _, body, orelse) => self.pure(body) && self.pure(orelse),
             StmtKind::Assign(targets, value) => match targets.as_slice() {
-                [Expr::Tuple(_)] => matches!(value, Expr::Tuple(_)),
+                [Expr::Tuple(names)] => {
+                    matches!(value, Expr::Tuple(_)) && names.iter().all(|name| matches!(name, Expr::Name(_)))
+                }
                 targets => {
                     let ours = |name: &Name| self.key(name).is_some_and(|key| self.slots.contains_key(&key));
                     targets.iter().all(|target| matches!(target, Expr::Name(name) if ours(name)))
@@ -860,10 +870,65 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if i.ty.int_like() { Ok(i.v) } else { Err(Reject) }
     }
 
-    /// The address of element `i` of the list in `slot` when it is in range and holds a `ty`;
-    /// otherwise branches to `helper_path`.
-    fn element_at(&mut self, slot: usize, i: Cv, ty: Ty, helper_path: Block) -> Res<Cv> {
-        let (data, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+    /// Where the sequence in `slot` is now.
+    fn place_in(&mut self, slot: usize) -> Res<Place> {
+        let (cell, data) = (self.cell(slot, |c| c.cell)?, self.cell(slot, |c| c.data)?);
+        Ok(Place { cell, data, len: self.cell(slot, |c| c.len)? })
+    }
+
+    /// `rows[at]`: what it is and where. Anything else than a row of that kind is an error.
+    fn row(&mut self, target: &Expr) -> Res<(Row, Place)> {
+        let Expr::Sub(rows, at) = target else { return Err(Reject) };
+        let (Seq::Rows(row), slot) = self.slot_of(rows)? else { return Err(Reject) };
+        let i = self.index(at)?;
+        let rows = self.place_in(slot)?;
+        let (other, join) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.set_cold_block(other);
+        let load =
+            |this: &mut Self, from: Cv, at: i32| this.builder.ins().load(types::I64, MemFlagsData::trusted(), from, at);
+        let place = if matches!(row, Row::List(_)) {
+            let [cell, data, len] = layout::list().ok_or(Reject)?;
+            let at = self.element_at(rows, i, layout::LIST, other);
+            let row = load(self, at, layout::PAYLOAD);
+            let cell = self.builder.ins().iadd_imm_s(row, i64::from(cell));
+            Place { cell, data: load(self, row, data), len: load(self, row, len) }
+        } else {
+            let at = self.element_at(rows, i, layout::TEXT, other);
+            let row = load(self, at, layout::PAYLOAD);
+            let known = self.builder.ins().uload32(MemFlagsData::trusted(), row, layout::KNOWN);
+            let ascii = self.builder.ins().band_imm_u(known, i64::from(ASCII));
+            let fits = self.builder.create_block();
+            self.builder.ins().brif(ascii, fits, &[], other, &[]);
+            self.builder.switch_to_block(fits);
+            let data = self.builder.ins().iadd_imm_s(row, i64::from(layout::ITEMS));
+            Place { cell: row, data, len: load(self, row, layout::LEN) }
+        };
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(other);
+        // Nothing in a list has this type, so the helper always leaves an error.
+        let none = self.int(tag(Ty::Maybe));
+        self.helper(field::LIST_GET, &[rows.cell, i, none])?;
+        self.give_up();
+        let line = self.int(self.line);
+        self.builder.def_var(self.line_var, line);
+        self.builder.ins().jump(self.err, &[]);
+        self.builder.switch_to_block(join);
+        Ok((row, place))
+    }
+
+    /// The type of the elements of a list or a row, and where they are.
+    fn items_of(&mut self, target: &Expr) -> Res<(Ty, Place)> {
+        if let Expr::Sub(..) = target {
+            let (Row::List(ty), place) = self.row(target)? else { return Err(Reject) };
+            return Ok((ty, place));
+        }
+        let (ty, slot) = self.list(target)?;
+        Ok((ty, self.place_in(slot)?))
+    }
+
+    /// The address of element `i` of a list when it is in range and its tag is `wanted`; otherwise
+    /// branches to `helper_path`.
+    fn element_at(&mut self, Place { data, len, .. }: Place, i: Cv, wanted: i64, helper_path: Block) -> Cv {
         let wrapped = self.builder.ins().iadd(i, len);
         let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
         let k = self.builder.ins().select(negative, wrapped, i);
@@ -875,25 +940,24 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let offset = self.builder.ins().imul(k, size);
         let at = self.builder.ins().iadd(data, offset);
         let tag = self.builder.ins().uload8(types::I64, MemFlagsData::trusted(), at, 0);
-        let fits = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, value_tag(ty));
+        let fits = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, wanted);
         self.builder.ins().brif(fits, fast, &[], helper_path, &[]);
         self.builder.switch_to_block(fast);
-        Ok(at)
+        at
     }
 
-    /// Element `i` of the list in `slot`, read in place; other cases go through the helper,
+    /// Element `i` of a list, read in place; other cases go through the helper,
     /// which raises the interpreter's errors.
-    fn element(&mut self, slot: usize, i: Cv, ty: Ty) -> Res<V> {
+    fn element(&mut self, list: Place, i: Cv, ty: Ty) -> Res<V> {
         let out = self.builder.declare_var(clif(ty));
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
-        let at = self.element_at(slot, i, ty, helper_path)?;
+        let at = self.element_at(list, i, value_tag(ty), helper_path);
         let v = self.payload(at, layout::PAYLOAD, ty);
         self.builder.def_var(out, v.v);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
-        let cell = self.cell(slot, |c| c.cell)?;
         let tag = self.int(tag(ty));
-        let bits = self.helper(field::LIST_GET, &[cell, i, tag])?;
+        let bits = self.helper(field::LIST_GET, &[list.cell, i, tag])?;
         self.check();
         let v = self.decode(bits, ty);
         self.builder.def_var(out, v.v);
@@ -902,11 +966,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(V { v: self.builder.use_var(out), ty })
     }
 
-    /// Stores `v` as element `i` of the list in `slot`, in place when the old element has the
+    /// Stores `v` as element `i` of a list, in place when the old element has the
     /// same type (so nothing needs dropping).
-    fn set_element(&mut self, slot: usize, i: Cv, v: V) -> Res<()> {
+    fn set_element(&mut self, list: Place, i: Cv, v: V) -> Res<()> {
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
-        let at = self.element_at(slot, i, v.ty, helper_path)?;
+        let at = self.element_at(list, i, value_tag(v.ty), helper_path);
         if v.ty == Ty::Bool {
             self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         } else {
@@ -914,9 +978,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
-        let cell = self.cell(slot, |c| c.cell)?;
         let (tag, bits) = (self.int(tag(v.ty)), self.bits(v));
-        self.helper(field::LIST_SET, &[cell, i, tag, bits])?;
+        self.helper(field::LIST_SET, &[list.cell, i, tag, bits])?;
         self.check();
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
@@ -925,24 +988,36 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (ty, slot) = self.list(target)?;
+        let (ty, list) = self.items_of(target)?;
         let i = self.index(at)?;
-        self.element(slot, i, ty)
+        self.element(list, i, ty)
     }
 
     fn list_set(&mut self, target: &Expr, at: &Expr, v: V) -> Res<()> {
-        let (ty, slot) = self.list(target)?;
+        let (ty, list) = self.items_of(target)?;
         if ty != v.ty {
             return Err(Reject);
         }
         let i = self.index(at)?;
-        self.set_element(slot, i, v)
+        self.set_element(list, i, v)
+    }
+
+    /// Whether `target` is an ASCII string that is indexed by byte.
+    fn holds_chars(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Sub(rows, _) => matches!(self.slot_of(rows), Ok((Seq::Rows(Row::Str), _))),
+            _ => matches!(self.slot_of(target), Ok((Seq::Str, _))),
+        }
     }
 
     /// A one-character string as its code point: an indexed ASCII string, read inline.
     fn char_at(&mut self, target: &Expr, at: &Expr) -> Res<V> {
-        let (Seq::Str, slot) = self.slot_of(target)? else { return Err(Reject) };
-        let (base, len) = (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?);
+        let Place { data: base, len, .. } = if let Expr::Sub(..) = target {
+            self.row(target)?.1
+        } else {
+            let (Seq::Str, slot) = self.slot_of(target)? else { return Err(Reject) };
+            self.place_in(slot)?
+        };
         let i = self.index(at)?;
         let wrapped = self.builder.ins().iadd(i, len);
         let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
@@ -1264,11 +1339,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             && names.len() == values.len()
         {
             let values = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
-            for (name, v) in names.iter().zip(values) {
-                let Expr::Name(name) = name else { return Err(Reject) };
-                self.store(name, v)?;
-            }
-            return Ok(());
+            return self.settle(names, values);
         }
         if let [Expr::Sub(dict, key)] = targets
             && self.is_table(dict)
@@ -1296,6 +1367,36 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, v) } else { Err(Reject) })
     }
 
+    /// Gives variables and items of lists their values, from the first to the last. Everything that
+    /// could make the interpreter start again comes before that. Only an index out of range is left.
+    fn settle(&mut self, targets: &[Expr], values: Vec<V>) -> Res<()> {
+        let mut places = Vec::with_capacity(targets.len());
+        for target in targets {
+            places.push(if let Expr::Sub(list, at) = target {
+                let (ty, slot) = self.list(list)?;
+                self.present(slot)?;
+                Some((ty, self.index(at)?, self.place_in(slot)?))
+            } else {
+                None
+            });
+        }
+        let state = (self.err, self.clean);
+        for ((target, place), v) in targets.iter().zip(places).zip(values) {
+            match (target, place) {
+                (Expr::Name(name), None) => self.store(name, v)?,
+                (_, Some((ty, i, list))) if ty == v.ty => {
+                    self.set_element(list, i, v)?;
+                    (self.err, self.clean) = state;
+                }
+                _ => return Err(Reject),
+            }
+        }
+        if targets.iter().any(|target| matches!(target, Expr::Sub(..))) {
+            self.commit();
+        }
+        Ok(())
+    }
+
     /// `seq[at] op= value` on a list, read and written in place.
     fn aug_element(&mut self, s: &Stmt, (seq, at): (&Expr, &Expr), op: BinOp, value: &Expr) -> Res<()> {
         if self.scope.callouts.contains(&addr(s)) {
@@ -1304,15 +1405,17 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.is_table(seq) {
             return self.aug_table((seq, at), op, value);
         }
-        let (ty, slot) = self.list(seq)?;
+        let (ty, list) = self.items_of(seq)?;
         let i = self.index(at)?;
-        let old = self.element(slot, i, ty)?;
+        let old = self.element(list, i, ty)?;
         let b = self.expr(value)?;
         let v = self.binop(op, old, b, value)?;
         if v.ty != ty {
             return Err(Reject);
         }
-        self.set_element(slot, i, v)
+        // Evaluating `value` can have moved the items of a list in a variable, but no row's.
+        let list = if matches!(seq, Expr::Name(_)) { self.items_of(seq)?.1 } else { list };
+        self.set_element(list, i, v)
     }
 
     fn ret(&mut self, v: V) -> Res<()> {
@@ -1758,7 +1861,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             Expr::Call(callee, args, _) => self.table_get(expr).unwrap_or_else(|| self.call(callee, args)),
             Expr::Sub(target, at) => match &**target {
                 Expr::Name(name) if self.sh.world.const_tuple(name).is_some() => self.tuple_get(name, at),
-                _ if matches!(self.slot_of(target), Ok((Seq::Str, _))) => self.char_at(target, at),
+                _ if self.holds_chars(target) => self.char_at(target, at),
                 _ if self.is_table(target) => self.table_item(target, at),
                 _ => self.list_get(target, at),
             },
@@ -1840,7 +1943,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn binop(&mut self, op: BinOp, left: V, right: V, rhs: &Expr) -> Res<V> {
-        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, Mod, Mul, Pow, Sub};
+        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, LShift, Mod, Mul, Pow, RShift, Sub};
         let ty = bin_ty(op, left.ty, right.ty, rhs)?;
         if left.ty.int_like() && right.ty.int_like() {
             let (lhs, rhs_value) = (left.v, right.v);
@@ -1889,6 +1992,18 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 BitAnd => return Ok(V { v: self.builder.ins().band(lhs, rhs_value), ty }),
                 BitOr => return Ok(V { v: self.builder.ins().bor(lhs, rhs_value), ty }),
                 BitXor => return Ok(V { v: self.builder.ins().bxor(lhs, rhs_value), ty }),
+                LShift | RShift => {
+                    let wide = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, rhs_value, 63);
+                    if op == RShift {
+                        let result = self.builder.ins().sshr(lhs, rhs_value);
+                        return self.guarded(wide, op, left, right, ty, |_| result);
+                    }
+                    let result = self.builder.ins().ishl(lhs, rhs_value);
+                    let back = self.builder.ins().sshr(result, rhs_value);
+                    let lost = self.builder.ins().icmp(IntCC::NotEqual, back, lhs);
+                    let bad = self.builder.ins().bor(wide, lost);
+                    return self.guarded(bad, op, left, right, ty, |_| result);
+                }
                 Pow => {
                     if let Expr::Const(Value::Int(n @ 0..=4)) = rhs {
                         let mut acc = V { v: self.int(1), ty: Ty::Int };
@@ -1907,7 +2022,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                     return self
                         .guarded(bad, op, left, right, ty, |emitter| emitter.builder.ins().fdiv(dividend, divisor));
                 }
-                _ => {}
+                BinOp::MatMul => {}
             }
         } else {
             let (lhs, rhs_value) = (self.float(left), self.float(right));
@@ -1975,20 +2090,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(self.builder.use_var(out))
     }
 
-    /// The arguments of a positional call, then the literal defaults of parameters it leaves out.
+    /// The arguments of a call, with those of a function in the order of its parameters.
     fn call_args(&mut self, callee: &Callee, args: &[Arg]) -> Res<Vec<V>> {
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let Arg::Pos(e) = arg else { return Err(Reject) };
-            values.push(self.expr(e)?);
-        }
         if let Callee::Func(def) = callee {
-            for param in super::analyze::literal_defaults(def, values.len())? {
-                let Some(default) = &param.default else { return Err(Reject) };
-                values.push(self.expr(default)?);
-            }
+            return arranged(def, args, |e| self.expr(e));
         }
-        Ok(values)
+        args.iter().map(|arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) }).collect()
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
@@ -2147,6 +2254,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         let v = if let Ok((seq, slot)) = self.slot_of(of) {
             self.size(seq, slot)?
+        } else if let Expr::Sub(..) = of
+            && let Ok((_, row)) = self.row(of)
+        {
+            row.len
         } else {
             let x = self.expr(of)?;
             if x.ty != Ty::Char {
@@ -2218,10 +2329,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     /// `math` functions on floats run inline; errors and other cases go through the library.
     fn math(&mut self, value: Value, args: &[V], ret: Ty, name: &str) -> Res<V> {
         let [x] = args else { return Err(Reject) };
-        if x.ty != Ty::Float {
-            return self.call_value(value, args, ret);
-        }
-        let x = *x;
+        let x = match name {
+            "floor" | "ceil" | "trunc" if x.ty.int_like() => return Ok(V { v: x.v, ty: Ty::Int }),
+            "sqrt" | "fabs" => V { v: self.float(*x), ty: Ty::Float },
+            _ => *x,
+        };
         let zero = self.builder.ins().f64const(0.0);
         let (bad, fast) = match name {
             "fabs" => {
@@ -2243,7 +2355,23 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let fits = self.builder.ins().band(above, below);
                 (self.builder.ins().icmp_imm_s(IntCC::Equal, fits, 0), rounded)
             }
-            _ => return self.call_value(value, args, ret),
+            _ => {
+                let Some(curve) = super::CURVES.iter().position(|(known, _)| *known == name) else {
+                    return self.call_value(value, args, ret);
+                };
+                let float = V { v: self.float(x), ty: Ty::Float };
+                let args = [self.int(i64::try_from(curve).map_err(|_| Reject)?), self.bits(float)];
+                let bits = self.helper(field::CURVE, &args)?;
+                let result = self.decode(bits, Ty::Float).v;
+                // What is not finite, or could not be converted exactly, is left to the interpreter.
+                let zeroed = self.builder.ins().fsub(result, result);
+                let mut bad = self.builder.ins().fcmp(FloatCC::Unordered, zeroed, zeroed);
+                if x.ty.int_like() {
+                    let inexact = self.inexact(x);
+                    bad = self.builder.ins().bor(bad, inexact);
+                }
+                (bad, result)
+            }
         };
         let out = self.builder.declare_var(clif(ret));
         let (slow, quick, join) =
@@ -2431,21 +2559,31 @@ impl Emitter<'_, '_, '_> {
     fn source(&mut self, iter: &Expr) -> Res<Source> {
         let (f, args) = match iter {
             Expr::Name(name) => {
-                let zero = self.int(0);
-                let at = self.var(zero);
                 if let Some((items, ty)) = self.sh.world.const_tuple(name) {
                     self.unpacks = true;
-                    let items = items.clone();
-                    let (data, len) = self.tuple_data(items)?;
-                    let base = Base::Fixed(data, self.int(len));
-                    return Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }));
+                    return self.fixed(items.clone(), ty);
                 }
+                let zero = self.int(0);
+                let at = self.var(zero);
                 let (seq, slot) = self.running_slot(iter)?;
                 return match seq {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
-                    Seq::Items | Seq::Table(_) | Seq::Set => Err(Reject),
+                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => Err(Reject),
+                };
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                self.unpacks = true;
+                return match literal(iter)? {
+                    Item::One((items, ty)) => self.fixed(items.into(), ty),
+                    Item::Many(columns) => {
+                        let column = |column| match column {
+                            Item::One((items, ty)) => self.fixed(Vec::into(items), ty),
+                            Item::Many(_) => Err(Reject),
+                        };
+                        Ok(Source::Zip(columns.into_iter().map(column).collect::<Res<_>>()?, false))
+                    }
                 };
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
@@ -2478,6 +2616,15 @@ impl Emitter<'_, '_, '_> {
             }
             _ => Err(Reject),
         }
+    }
+
+    /// The items of a tuple that never changes, all of them numbers of type `ty`.
+    fn fixed(&mut self, items: shared::Shared<Value>, ty: Ty) -> Res<Source> {
+        let zero = self.int(0);
+        let at = self.var(zero);
+        let (data, len) = self.tuple_data(items)?;
+        let base = Base::Fixed(data, self.int(len));
+        Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }))
     }
 
     /// The sequence under `name` and the slot to iterate over it in: a loop's own, or else the

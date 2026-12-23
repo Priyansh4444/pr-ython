@@ -120,6 +120,8 @@ pub fn targets<'t, T>(target: &'t Expr, item: Item<T>, bind: &mut dyn FnMut(&'t 
 pub enum Seq {
     /// A list whose elements all had this type when the region was compiled.
     List(Ty),
+    /// A list of lists or strings of this kind, for reading and setting `rows[i][j]`.
+    Rows(Row),
     /// An ASCII string, indexed by byte.
     Str,
     /// A dict with such keys and values, for loops over it.
@@ -131,11 +133,53 @@ pub enum Seq {
     Set,
 }
 
+/// What the rows of a [`Seq::Rows`] all were when the region was compiled. Those without items fit
+/// any kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row {
+    List(Ty),
+    /// ASCII strings.
+    Str,
+}
+
+impl Row {
+    fn of(rows: &[Value]) -> Option<Self> {
+        let mut known = None;
+        for row in sample(rows) {
+            let kind = match row {
+                Value::List(row) => {
+                    let row = row.try_borrow().ok()?;
+                    if row.is_empty() {
+                        continue;
+                    }
+                    Self::List(uniform(&row)?)
+                }
+                Value::Str(row) if row.is_ascii() => Self::Str,
+                _ => return None,
+            };
+            if *known.get_or_insert(kind) != kind {
+                return None;
+            }
+        }
+        known
+    }
+
+    /// Whether the first and the last row still are of this kind.
+    fn fits(self, rows: &[Value]) -> bool {
+        [rows.first(), rows.last()].into_iter().flatten().all(|row| match (row, self) {
+            (Value::List(row), Self::List(ty)) => list_fits(row, ty),
+            (Value::Str(row), Self::Str) => row.is_ascii(),
+            _ => false,
+        })
+    }
+}
+
 impl Seq {
     /// Whether `value` still fits: element types are checked again on every access.
     pub fn fits(self, value: &Value) -> bool {
         match (value, self) {
             (Value::List(items), Self::List(ty)) => list_fits(items, ty),
+            (Value::List(rows), Self::Rows(row)) => rows.try_borrow().is_ok_and(|rows| row.fits(&rows)),
             (Value::Str(s), Self::Str) => s.is_ascii(),
             (Value::Dict(_), Self::Dict(..)) => Self::of(value) == Some(self),
             (Value::List(_), Self::Items) | (Value::Set(_), Self::Set) => true,
@@ -148,11 +192,7 @@ impl Seq {
         match value {
             Value::List(items) => {
                 let items = items.try_borrow().ok()?;
-                // A sample: every native access checks its element's type again.
-                let ty = Ty::of(items.first()?)?;
-                let tail = items.len().saturating_sub(SAMPLE).max(SAMPLE.min(items.len()));
-                let sample = items.iter().take(SAMPLE).chain(items.get(tail..).unwrap_or_default());
-                sample.into_iter().all(|v| Ty::of(v) == Some(ty)).then_some(Self::List(ty))
+                uniform(&items).map(Self::List).or_else(|| Row::of(&items).map(Self::Rows))
             }
             Value::Str(s) if s.is_ascii() => Some(Self::Str),
             Value::Dict(dict) => {
@@ -167,6 +207,18 @@ impl Seq {
             _ => None,
         }
     }
+}
+
+/// Some items from both ends of a list.
+fn sample(items: &[Value]) -> impl Iterator<Item = &Value> {
+    let tail = items.len().saturating_sub(SAMPLE).max(SAMPLE.min(items.len()));
+    items.iter().take(SAMPLE).chain(items.get(tail..).unwrap_or_default())
+}
+
+/// The type of all items of a list, going by a sample: every native access checks again.
+fn uniform(items: &[Value]) -> Option<Ty> {
+    let ty = Ty::of(items.first()?)?;
+    sample(items).all(|item| Ty::of(item) == Some(ty)).then_some(ty)
 }
 
 /// Whether a list's first and last elements have type `ty` (or it is empty).
@@ -486,6 +538,8 @@ pub struct World<'a> {
     /// Globals bound exactly once, by a top-level statement.
     pub consts: &'a [bool],
     pub slots: &'a [Value],
+    /// Whether an inner scope assigns any of those.
+    pub reassigned: bool,
     /// An item that a comprehension goes over.
     pub sample: Option<Value>,
 }
@@ -496,7 +550,15 @@ impl World<'_> {
     }
 
     fn value(&self, key: Key) -> Option<&Value> {
-        if key.0 { self.global(key.1) } else { self.slots.get(index(key.1)) }
+        if key.0 {
+            return self.global(key.1);
+        }
+        self.slots.get(index(key.1)).map(|slot| super::opened(slot, self.reassigned))
+    }
+
+    /// Whether inner scopes share a variable. They would not see a borrowed line in it.
+    fn shares(&self, key: Key) -> bool {
+        !key.0 && matches!(self.slots.get(index(key.1)), Some(Value::Cell(_)))
     }
 
     /// Whether `f` is the builtin `len`.
@@ -580,9 +642,8 @@ impl World<'_> {
                     "floor" => ("floor", Ty::Int),
                     "ceil" => ("ceil", Ty::Int),
                     "trunc" => ("trunc", Ty::Int),
-                    "sin" | "cos" | "tan" | "atan" | "exp" | "log" | "log2" | "log10" => ("", Ty::Float),
-                    "isqrt" => ("", Ty::Int),
-                    _ => return Err(Reject),
+                    "isqrt" => ("isqrt", Ty::Int),
+                    name => (super::CURVES.iter().find(|(known, _)| *known == name).ok_or(Reject)?.0, Ty::Float),
                 };
                 let value = super::super::modules::module_attr(self.interp, "math", &attr.id).map_err(|_| Reject)?;
                 Ok((Callee::Math(value, ret, name), Guard::Module(slot, "math")))
@@ -594,11 +655,77 @@ impl World<'_> {
 
 pub fn eligible(func: &Function) -> bool {
     let def = &func.def;
-    func.closure.cells().is_empty()
-        && func.owner.borrow().is_none()
-        && def.vararg.is_none()
-        && def.kwarg.is_none()
-        && def.positional == def.params.len()
+    func.closure.cells().is_empty() && func.owner.borrow().is_none() && def.vararg.is_none() && def.kwarg.is_none()
+}
+
+/// The arguments of a call in the order of the parameters, each of them given by `eval`, which is
+/// called in the order that they are written in. Parameters without one get their defaults.
+pub fn arranged<T>(def: &FuncDef, args: &[Arg], mut eval: impl FnMut(&Expr) -> Res<T>) -> Res<Vec<T>> {
+    let mut slots = Vec::from_iter(def.params.iter().map(|_| None));
+    for (at, arg) in args.iter().enumerate() {
+        let (at, value) = match arg {
+            Arg::Pos(value) if at < def.positional => (at, value),
+            Arg::Kw(name, value) => (def.parameter(name).ok_or(Reject)?, value),
+            _ => return Err(Reject),
+        };
+        if slots.get_mut(at).ok_or(Reject)?.replace(eval(value)?).is_some() {
+            return Err(Reject);
+        }
+    }
+    let values = slots.into_iter().zip(&def.params).map(|(slot, param)| match slot {
+        Some(value) => Ok(value),
+        None => eval(literal_default(param)?),
+    });
+    values.collect()
+}
+
+/// Whether it is known before the first of these targets has its value where all of them are: the
+/// items of lists among them have indices that neither raise anything nor use an earlier target.
+fn settled(targets: &[Expr]) -> bool {
+    fn plain(at: &Expr, before: &[Expr]) -> bool {
+        match at {
+            Expr::Const(Value::Int(_)) => true,
+            Expr::Name(name) => !before.iter().any(|it| matches!(it, Expr::Name(it) if it.id == name.id)),
+            Expr::Unary(UnaryOp::Neg, inner) => plain(inner, before),
+            Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) => plain(a, before) && plain(b, before),
+            _ => false,
+        }
+    }
+    targets.iter().enumerate().all(|(i, target)| match target {
+        Expr::Sub(list, at) => {
+            let before = targets.get(..i).unwrap_or_default();
+            matches!(**list, Expr::Name(_)) && plain(list, before) && plain(at, before)
+        }
+        _ => true,
+    })
+}
+
+/// The items of a tuple or list of numbers that stands in the program, or of the tuples of equal
+/// length in it, a column after the other.
+pub fn literal(rows: &Expr) -> Res<Item<(Vec<Value>, Ty)>> {
+    let (Expr::Tuple(rows) | Expr::List(rows)) = rows else { return Err(Reject) };
+    let column = |items: &[&Expr]| {
+        let number = |item: &&Expr| match item {
+            Expr::Const(value) => Ok(value.clone()),
+            Expr::Unary(UnaryOp::Neg, inner) => match &**inner {
+                Expr::Const(Value::Int(n)) => n.checked_neg().map(Value::Int).ok_or(Reject),
+                Expr::Const(Value::Float(x)) => Ok(Value::Float(-x)),
+                _ => Err(Reject),
+            },
+            _ => Err(Reject),
+        };
+        let values = items.iter().map(number).collect::<Res<Vec<_>>>()?;
+        let ty = values.first().and_then(Ty::of).filter(|ty| !ty.text()).ok_or(Reject)?;
+        if values.iter().all(|value| Ty::of(value) == Some(ty)) { Ok(Item::One((values, ty))) } else { Err(Reject) }
+    };
+    let Some(Expr::Tuple(first)) = rows.first() else { return column(&Vec::from_iter(rows)) };
+    let parts = rows.iter().map(|row| if let Expr::Tuple(parts) = row { Ok(parts) } else { Err(Reject) });
+    let parts = parts.collect::<Res<Vec<_>>>()?;
+    if first.is_empty() || parts.iter().any(|row| row.len() != first.len()) {
+        return Err(Reject);
+    }
+    let columns = (0..first.len()).map(|at| column(&Vec::from_iter(parts.iter().filter_map(|row| row.get(at)))));
+    columns.collect::<Res<_>>().map(Item::Many)
 }
 
 /// The parameters a positional call with `given` arguments leaves to their defaults. Only
@@ -606,13 +733,15 @@ pub fn eligible(func: &Function) -> bool {
 /// so the guard on `def` covers them.
 pub fn literal_defaults(def: &FuncDef, given: usize) -> Res<&[super::super::ast::Param]> {
     let rest = def.params.get(given..).ok_or(Reject)?;
+    rest.iter().try_for_each(|param| literal_default(param).map(drop))?;
+    Ok(rest)
+}
+
+fn literal_default(param: &super::super::ast::Param) -> Res<&Expr> {
+    let default = param.default.as_ref().ok_or(Reject)?;
     let literal = |e: &Expr| matches!(e, Expr::Const(Value::Int(_) | Value::Float(_) | Value::Bool(_)));
-    let numeric = |p: &super::super::ast::Param| match &p.default {
-        Some(Expr::Unary(UnaryOp::Neg, inner)) => literal(inner),
-        Some(e) => literal(e),
-        None => false,
-    };
-    if rest.iter().all(numeric) { Ok(rest) } else { Err(Reject) }
+    let number = if let Expr::Unary(UnaryOp::Neg, inner) = default { inner } else { default };
+    if literal(number) { Ok(default) } else { Err(Reject) }
 }
 
 pub fn addr<T>(value: &T) -> usize {
@@ -1001,10 +1130,25 @@ impl Typer<'_, '_> {
         body.iter().try_for_each(|s| self.stmt(s))
     }
 
+    /// A statement that gives a variable a value of a known type, or that the interpreter runs.
+    fn typed_or_rebound(
+        &mut self,
+        s: &Stmt,
+        target: &Expr,
+        value: &Expr,
+        store: impl FnOnce(&mut Self) -> Res<()>,
+    ) -> Res<()> {
+        let target = std::slice::from_ref(target);
+        if self.scope.callouts.contains(&addr(s)) {
+            return self.rebind(s, target, value);
+        }
+        self.attempt(store).or_else(|Reject| self.rebind(s, target, value))
+    }
+
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
-            StmtKind::AugAssign(Expr::Name(name), op, value) => {
+            StmtKind::AugAssign(target @ Expr::Name(name), op, value) => {
                 if self.gathers(name, *op)? {
                     if binds_expr(value) {
                         return Err(Reject);
@@ -1012,11 +1156,13 @@ impl Typer<'_, '_> {
                     self.changed |= self.scope.callouts.insert(addr(s));
                     return Ok(());
                 }
-                let ty = match (self.load(name)?, self.expr(value)?) {
-                    (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
-                    _ => None,
-                };
-                self.store(name, ty)
+                self.typed_or_rebound(s, target, value, |t| {
+                    let ty = match (t.load(name)?, t.expr(value)?) {
+                        (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
+                        _ => None,
+                    };
+                    t.store(name, ty)
+                })
             }
             StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.tentative(s, |t| {
                 if t.is_table(seq) {
@@ -1026,7 +1172,11 @@ impl Typer<'_, '_> {
                         _ => Ok(()),
                     };
                 }
-                let elem = t.list(seq)?;
+                let elem = t.items(seq)?;
+                // A method that is part of the region could move the items of a row meanwhile.
+                if matches!(**seq, Expr::Sub(..)) && t.inlines(value) {
+                    return Err(Reject);
+                }
                 let ty = t.expr(value)?.map(|ty| bin_ty(*op, elem, ty, value)).transpose()?;
                 t.element(seq, at, ty)
             }),
@@ -1038,14 +1188,10 @@ impl Typer<'_, '_> {
                 }
             }),
             StmtKind::AnnAssign(target @ Expr::Name(name), Some(value), _) => {
-                if self.scope.callouts.contains(&addr(s)) {
-                    return self.rebind(s, std::slice::from_ref(target), value);
-                }
-                let typed = self.attempt(|t| {
+                self.typed_or_rebound(s, target, value, |t| {
                     let ty = t.expr(value)?;
                     t.store(name, ty)
-                });
-                typed.or_else(|Reject| self.rebind(s, std::slice::from_ref(target), value))
+                })
             }
             StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
                 self.test(cond)?;
@@ -1152,6 +1298,10 @@ impl Typer<'_, '_> {
                     t.item(value)?;
                     return t.thing(key);
                 }
+                let nested = |target: &Expr| matches!(target, Expr::Sub(seq, _) if matches!(**seq, Expr::Sub(..)));
+                if targets.len() > 1 && targets.iter().any(nested) {
+                    return Err(Reject);
+                }
                 let ty = t.expr(value)?;
                 targets.iter().try_for_each(|target| match target {
                     Expr::Name(n) => t.store(n, ty),
@@ -1166,11 +1316,14 @@ impl Typer<'_, '_> {
         self.attempt(|t| t.assign_names(targets, value)).or_else(|Reject| self.rebind(s, targets, value))
     }
 
-    /// An assignment of numbers to variables.
+    /// An assignment of numbers to variables, or of a tuple of them to variables and items of lists.
     fn assign_names(&mut self, targets: &[Expr], value: &Expr) -> Res<()> {
         if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
             && names.len() == values.len()
         {
+            if !settled(names) {
+                return Err(Reject);
+            }
             let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
             return names.iter().zip(tys).try_for_each(|(name, ty)| self.assign_name(name, ty));
         }
@@ -1182,7 +1335,11 @@ impl Typer<'_, '_> {
     }
 
     fn assign_name(&mut self, target: &Expr, ty: Option<Ty>) -> Res<()> {
-        if let Expr::Name(name) = target { self.store(name, ty) } else { Err(Reject) }
+        match target {
+            Expr::Name(name) => self.store(name, ty),
+            Expr::Sub(list, at) => self.element(list, at, ty),
+            _ => Err(Reject),
+        }
     }
 
     /// Leaves an assignment to the interpreter. A variable that is a number now has to stay one of
@@ -1218,6 +1375,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         let native = match targets {
+            _ if matches!(s.kind, StmtKind::AugAssign(..)) => false,
             [Expr::Name(name)] => self.keeps(name) && self.attempt(|t| t.item(value)).is_ok(),
             [Expr::Tuple(names)] => self.unpacks(names, value),
             _ => false,
@@ -1332,9 +1490,36 @@ impl Typer<'_, '_> {
         }
     }
 
+    /// The kind of `rows[at]`.
+    fn row(&mut self, target: &Expr) -> Res<Row> {
+        let Expr::Sub(rows, at) = target else { return Err(Reject) };
+        let Expr::Name(name) = &**rows else { return Err(Reject) };
+        let Seq::Rows(row) = self.seq(name)? else { return Err(Reject) };
+        self.index(at)?;
+        Ok(row)
+    }
+
+    /// The type of the elements of a list or a row.
+    fn items(&mut self, target: &Expr) -> Res<Ty> {
+        match target {
+            Expr::Sub(..) => match self.row(target)? {
+                Row::List(ty) => Ok(ty),
+                Row::Str => Err(Reject),
+            },
+            _ => self.list(target),
+        }
+    }
+
+    /// Whether `e` calls a method that is part of the region.
+    fn inlines(&mut self, e: &Expr) -> bool {
+        let mut found = false;
+        visit(e, &mut |e| found |= matches!(e, Expr::Call(..)) && self.object_call(e, false).is_some());
+        found
+    }
+
     /// `target[at] = <ty>`: the element type must stay the same.
     fn element(&mut self, target: &Expr, at: &Expr, ty: Option<Ty>) -> Res<()> {
-        let elem = self.list(target)?;
+        let elem = self.items(target)?;
         self.index(at)?;
         match ty {
             Some(ty) if ty != elem => Err(Reject),
@@ -1573,7 +1758,7 @@ impl Typer<'_, '_> {
         if self.scope.types.contains_key(&key)
             || self.scope.kept.contains(&key)
             || self.scope.seqs.contains_key(&key)
-            || matches!(self.w.value(key), Some(Value::Cell(_)))
+            || self.w.shares(key)
         {
             return Err(Reject);
         }
@@ -1592,8 +1777,7 @@ impl Typer<'_, '_> {
         if !self.scope.is_loop || self.scope.entry.contains_key(&key) {
             return Ok(());
         }
-        let value = if key.0 { self.w.global(key.1) } else { self.w.slots.get(index(key.1)) };
-        let ty = match value {
+        let ty = match self.w.value(key) {
             Some(Value::Undef) => None,
             Some(v) => Some(Ty::held(v).ok_or(Reject)?),
             None => return Err(Reject),
@@ -1668,7 +1852,8 @@ impl Typer<'_, '_> {
                 let elem = match &**target {
                     Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
                     Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
-                    _ => self.list(target)?,
+                    Expr::Sub(..) if self.row(target)? == Row::Str => Ty::Char,
+                    _ => self.items(target)?,
                 };
                 self.index(at)?;
                 Some(elem)
@@ -1720,6 +1905,13 @@ impl Typer<'_, '_> {
             self.store_of(of)?;
             return Ok(Some(Ty::Int));
         }
+        if let [Arg::Pos(row @ Expr::Sub(..))] = args
+            && self.w.is_len(f)
+            && self.attempt(|t| t.row(row)).is_ok()
+        {
+            self.guard(f)?;
+            return Ok(Some(Ty::Int));
+        }
         if let Some((text, method)) = text_method(f, args) {
             let ty = if matches!(method, "lower" | "upper") {
                 Ty::Char
@@ -1732,27 +1924,18 @@ impl Typer<'_, '_> {
                 None => Ok(None),
             };
         }
-        let mut tys = Vec::with_capacity(args.len());
-        for arg in args {
-            let Arg::Pos(e) = arg else { return Err(Reject) };
-            if let Some(t) = self.expr(e)? {
-                tys.push(t);
-            }
-        }
-        let callee = self.guard(f)?;
-        if tys.len() != args.len() {
-            return Ok(None);
-        }
-        match callee {
+        match self.guard(f)? {
             Callee::Func(def) => {
-                for param in literal_defaults(&def, tys.len())? {
-                    let Some(default) = &param.default else { return Err(Reject) };
-                    tys.push(self.expr(default)?.ok_or(Reject)?);
-                }
+                let tys = arranged(&def, args, |e| self.expr(e))?;
+                let Some(tys) = tys.into_iter().collect() else { return Ok(None) };
                 let i = self.session.plan(&def, tys, self.known);
                 Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
             }
-            other => call_ty(&other, &tys),
+            other => {
+                let ty = |arg: &Arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) };
+                let tys: Option<Vec<_>> = args.iter().map(ty).collect::<Res<_>>()?;
+                tys.map_or(Ok(None), |tys| call_ty(&other, &tys))
+            }
         }
     }
 }
@@ -1820,10 +2003,21 @@ impl Typer<'_, '_> {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
                     Seq::Str => one(Ty::Char),
-                    Seq::Items | Seq::Table(_) | Seq::Set => return Err(Reject),
+                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => return Err(Reject),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                let part = |(_, ty)| one(ty);
+                let item = match literal(iter)? {
+                    Item::One(column) => part(column),
+                    Item::Many(columns) => {
+                        let part = |column| if let Item::One(column) = column { Ok(part(column)) } else { Err(Reject) };
+                        Item::Many(columns.into_iter().map(part).collect::<Res<_>>()?)
+                    }
+                };
+                return Ok((item, true));
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
             _ => return Err(Reject),

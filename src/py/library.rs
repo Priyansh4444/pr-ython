@@ -4,6 +4,7 @@
 
 use super::interp::{Ex, R};
 use super::value::ExcKind;
+use memchr::memmem;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -223,6 +224,7 @@ pub fn spawn(function: &str) -> Frames {
         shown: Shown::Call("Popen("),
     };
     match function {
+        "Popen" => &[POPEN, EXECUTE],
         "run" => &[RUN, POPEN, EXECUTE],
         "check_output" => &[CHECK_OUTPUT, RUN, POPEN, EXECUTE],
         "call" => &[CALL, POPEN, EXECUTE],
@@ -256,6 +258,138 @@ output=stdout, stderr=stderr)",
         "check_output" => &[CHECK_OUTPUT, RAISE],
         "check_call" => &[RAISE_CALL],
         _ => &[],
+    }
+}
+
+const REQUEST: &str = "urllib/request.py";
+const CLIENT: &str = "http/client.py";
+const SOCKET: &str = "socket.py";
+
+const fn within(file: &'static str, function: &'static str, statement: &'static str, shown: Shown) -> Frame {
+    Frame { file, function, before: "", statement, shown }
+}
+
+const URLOPEN: Frame =
+    within(REQUEST, "urlopen", "return opener.open(url, data, timeout)", Shown::Call("opener.open("));
+const CALL_CHAIN: Frame = within(REQUEST, "_call_chain", "result = func(*args)", Shown::Statement);
+
+/// `urllib.request.urlopen` when the server's first answer is an error.
+pub const PAGE_ERROR: Frames = &[
+    URLOPEN,
+    within(REQUEST, "open", "response = meth(req, response)", Shown::Statement),
+    within(
+        REQUEST,
+        "http_response",
+        "response = self.parent.error(\n'http', request, response, code, msg, hdrs)",
+        Shown::Lines("response = self.parent.error(\n    'http', request, response, code, msg, hdrs)"),
+    ),
+    within(REQUEST, "error", "return self._call_chain(*args)", Shown::Call("self._call_chain(")),
+    CALL_CHAIN,
+    within(REQUEST, "http_error_default", "raise HTTPError(req.full_url, code, msg, hdrs, fp)", Shown::Statement),
+];
+
+/// `urllib.request.urlopen` when it cannot connect, over TLS or not.
+pub const fn no_connection(secure: bool) -> Frames {
+    const OPEN: Frame = within(REQUEST, "open", "response = self._open(req, data)", Shown::Statement);
+    const DISPATCH: Frame = within(
+        REQUEST,
+        "_open",
+        "result = self._call_chain(self.handle_open, protocol, protocol +\n'_open', req)",
+        Shown::Lines(
+            "result = self._call_chain(self.handle_open, protocol, protocol +
+                          '_open', req)",
+        ),
+    );
+    const HTTP_OPEN: Frame = within(
+        REQUEST,
+        "http_open",
+        "return self.do_open(http.client.HTTPConnection, req)",
+        Shown::Call("self.do_open("),
+    );
+    const HTTPS_OPEN: Frame = within(
+        REQUEST,
+        "https_open",
+        "return self.do_open(http.client.HTTPSConnection, req,\ncontext=self._context)",
+        Shown::Lines(
+            "return self.do_open(http.client.HTTPSConnection, req,
+       ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    context=self._context)
+                    ^^^^^^^^^^^^^^^^^^^^^^",
+        ),
+    );
+    const RAISE: Frame = within(REQUEST, "do_open", "raise URLError(err)", Shown::Statement);
+    if secure {
+        &[URLOPEN, OPEN, DISPATCH, CALL_CHAIN, HTTPS_OPEN, RAISE]
+    } else {
+        &[URLOPEN, OPEN, DISPATCH, CALL_CHAIN, HTTP_OPEN, RAISE]
+    }
+}
+
+/// Where that connection fails: at the server's name or at its address.
+pub const fn connecting(secure: bool, named: bool) -> Frames {
+    const START: Frame = within(
+        REQUEST,
+        "do_open",
+        "h.request(req.get_method(), req.selector, req.data, headers,
+encode_chunked=req.has_header('Transfer-encoding'))",
+        Shown::Lines(
+            "h.request(req.get_method(), req.selector, req.data, headers,
+~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+          encode_chunked=req.has_header('Transfer-encoding'))
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        ),
+    );
+    const ASK: Frame = within(
+        CLIENT,
+        "request",
+        "self._send_request(method, url, body, headers, encode_chunked)",
+        Shown::Call("self._send_request("),
+    );
+    const SEND_REQUEST: Frame = within(
+        CLIENT,
+        "_send_request",
+        "self.endheaders(body, encode_chunked=encode_chunked)",
+        Shown::Call("self.endheaders("),
+    );
+    const END_HEADERS: Frame = within(
+        CLIENT,
+        "endheaders",
+        "self._send_output(message_body, encode_chunked=encode_chunked)",
+        Shown::Call("self._send_output("),
+    );
+    const SEND_OUTPUT: Frame = within(CLIENT, "_send_output", "self.send(msg)", Shown::Call("self.send("));
+    const SEND: Frame = within(CLIENT, "send", "self.connect()", Shown::Call("self.connect("));
+    const SECURE: Frame = within(CLIENT, "connect", "super().connect()", Shown::Call("super().connect("));
+    const CONNECT: Frame = within(
+        CLIENT,
+        "connect",
+        "self.sock = self._create_connection(\n(self.host,self.port), self.timeout, self.source_address)",
+        Shown::Lines(
+            "self.sock = self._create_connection(
+            ~~~~~~~~~~~~~~~~~~~~~~~^
+    (self.host,self.port), self.timeout, self.source_address)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        ),
+    );
+    const RAISE: Frame = within(SOCKET, "create_connection", "raise exceptions[0]", Shown::Statement);
+    const REACH: Frame = within(SOCKET, "create_connection", "sock.connect(sa)", Shown::Call("sock.connect("));
+    const NAME: Frame = within(
+        SOCKET,
+        "create_connection",
+        "for res in getaddrinfo(host, port, 0, SOCK_STREAM):",
+        Shown::Call("getaddrinfo("),
+    );
+    const LOOK_UP: Frame = within(
+        SOCKET,
+        "getaddrinfo",
+        "for res in _socket.getaddrinfo(host, port, family, type, proto, flags):",
+        Shown::Call("_socket.getaddrinfo("),
+    );
+    match (secure, named) {
+        (false, true) => &[START, ASK, SEND_REQUEST, END_HEADERS, SEND_OUTPUT, SEND, CONNECT, RAISE, REACH],
+        (true, true) => &[START, ASK, SEND_REQUEST, END_HEADERS, SEND_OUTPUT, SEND, SECURE, CONNECT, RAISE, REACH],
+        (false, false) => &[START, ASK, SEND_REQUEST, END_HEADERS, SEND_OUTPUT, SEND, CONNECT, NAME, LOOK_UP],
+        (true, false) => &[START, ASK, SEND_REQUEST, END_HEADERS, SEND_OUTPUT, SEND, SECURE, CONNECT, NAME, LOOK_UP],
     }
 }
 
@@ -374,28 +508,31 @@ impl Frame {
         match (self.function, self.file) {
             ("__init__", "zipfile/__init__.py") => "ZipFile",
             ("__init__", "gzip.py") => "GzipFile",
+            ("__init__", SUBPROCESS) => "Popen",
             _ => self.function,
         }
     }
 
     /// The line where the only copy of this statement in this function starts.
     fn locate(&self, source: &str) -> Option<usize> {
-        let lines = Vec::from_iter(source.lines().map(str::trim));
         let statement = Vec::from_iter(self.statement.lines());
+        let definition = format!("def {}(", self.function);
         let mut found = None;
-        let mut inside = false;
-        let mut before = "";
-        for (index, window) in lines.windows(statement.len()).enumerate() {
-            if let Some(definition) = window.first().and_then(|line| line.strip_prefix("def ")) {
-                inside = definition.strip_prefix(self.function).is_some_and(|rest| rest.starts_with('('));
+        for start in memmem::find_iter(source.as_bytes(), &definition) {
+            let (above, function) = source.split_at_checked(start)?;
+            if !above.rsplit('\n').next()?.trim().is_empty() {
+                continue;
             }
-            let preceded = self.before.is_empty() || self.before == before;
-            before = window.first().copied().unwrap_or_default();
-            if inside && preceded && window == statement {
-                if found.is_some() {
+            let line = memchr::memchr_iter(b'\n', above.as_bytes()).count().saturating_add(1);
+            let mut lines = function.lines().map(str::trim);
+            let body = lines.next().into_iter().chain(lines.take_while(|line| !line.starts_with("def ")));
+            let mut before = "";
+            for (index, window) in Vec::from_iter(body).windows(statement.len()).enumerate() {
+                let preceded = self.before.is_empty() || self.before == before;
+                before = window.first().copied().unwrap_or_default();
+                if preceded && window == statement && found.replace(line.saturating_add(index)).is_some() {
                     return None;
                 }
-                found = Some(index.saturating_add(1));
             }
         }
         found
@@ -432,6 +569,13 @@ pub fn directory(interpreter: &Path) -> Option<PathBuf> {
     let name = program.file_name().filter(|name| *name == "python3.15")?;
     let library = program.parent()?.parent()?.join("lib").join(name);
     library.join("os.py").is_file().then_some(library)
+}
+
+/// The directories in which the `CPython` with this library directory finds installed packages, in
+/// the order it searches them. Programs in virtual environments do not run natively.
+pub fn packages(library: &Path) -> Vec<PathBuf> {
+    let user = std::env::home_dir().map(|home| home.join(".local/lib/python3.15"));
+    user.iter().map(PathBuf::as_path).chain([library]).map(|directory| directory.join("site-packages")).collect()
 }
 
 /// `frames` as a traceback shows them, or `None` when the library has other code.

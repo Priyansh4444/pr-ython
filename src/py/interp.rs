@@ -8,6 +8,7 @@ use super::ast::{
 use super::attrs::{AttrName, Quick};
 use super::bytearray::bytes_of;
 use super::classes::Attr;
+use super::cursors::{Backwards, SetCursor, dict_changed};
 use super::deque::{Side, deque};
 use super::generator::{self, Generator, Resume};
 use super::library::Trace;
@@ -15,7 +16,7 @@ use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
-    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_order_checked,
+    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_is_ordered,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
@@ -107,12 +108,14 @@ pub struct Frame {
     /// The list, set or dict comprehension this is for, which `CPython` runs in the frame of
     /// the enclosing function.
     pub inlined: Option<Rc<Comp>>,
+    /// Whether an inner scope assigns variables of this one.
+    pub reassigned: bool,
 }
 
 impl Frame {
     #[inline]
     pub fn new(closure: Closure) -> Self {
-        Self { slots: Slots::new(), closure, owner: None, inlined: None }
+        Self { slots: Slots::new(), closure, owner: None, inlined: None, reassigned: false }
     }
 
     pub fn empty() -> Self {
@@ -141,8 +144,11 @@ pub enum Iter {
     Map(Value, Vec<Value>),
     Filter(Value, Value),
     Reversed(Rc<RefCell<Vec<Value>>>, usize),
+    Backwards(Backwards),
+    Set(SetCursor),
     Deque(super::deque::Cursor),
-    Chain(Vec<Value>, usize),
+    Tool(Box<super::itertools::Tool>),
+    Picks(Box<super::itertools::Picks>),
     Count(i64, i64),
     Islice(Value, i64, i64, i64, i64),
     Lines(Rc<Obj>),
@@ -212,7 +218,7 @@ impl Iter {
             Self::Dict(dict, index, seen, kind) => {
                 let dict = dict.borrow();
                 if dict.map.seen() != *seen {
-                    return Some(dict_changed(&dict.map, seen));
+                    return Some(dict_changed(&dict, seen));
                 }
                 let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(None)) };
                 *index = next;
@@ -232,6 +238,27 @@ impl Iter {
                 Some(Value::Int(value))
             }
             Self::Deque(cursor) => return Some(cursor.next()),
+            Self::Set(cursor) => match cursor.next() {
+                Ok(None) => {
+                    *self = Self::Done(self.type_name());
+                    None
+                }
+                next => return Some(next),
+            },
+            Self::Backwards(cursor) => match cursor.next() {
+                Ok(None) => {
+                    *self = Self::Done(self.type_name());
+                    None
+                }
+                next => return Some(next),
+            },
+            Self::Picks(picks) => {
+                let item = picks.next();
+                if item.is_none() {
+                    *self = Self::Done(picks.type_name());
+                }
+                item
+            }
             Self::Done(_) | Self::GenDone => None,
             Self::Running => return Some(Err(Interp::exc(ExcKind::ValueError, "generator already executing"))),
             _ => return None,
@@ -261,7 +288,10 @@ impl Iter {
             Self::Filter(..) => "filter",
             Self::Reversed(..) => "list_reverseiterator",
             Self::Deque(cursor) => cursor.type_name(),
-            Self::Chain(..) => "itertools.chain",
+            Self::Set(_) => "set_iterator",
+            Self::Backwards(cursor) => cursor.type_name(),
+            Self::Tool(tool) => tool.type_name(),
+            Self::Picks(picks) => picks.type_name(),
             Self::Count(..) => "itertools.count",
             Self::Islice(..) => "itertools.islice",
             Self::Lines(object) | Self::Csv(object) => object.type_name(),
@@ -288,6 +318,9 @@ impl Iter {
             | Self::ByteArray(..)
             | Self::Dict(..)
             | Self::Deque(_)
+            | Self::Set(_)
+            | Self::Backwards(_)
+            | Self::Picks(_)
             | Self::Reversed(..) => true,
             // The count cannot run out between here and the end of a zip.
             Self::Enumerate(inner, count) => *count < i64::MAX >> 1 && is_simple(inner),
@@ -307,6 +340,8 @@ impl Iter {
             }
             Self::Enumerate(inner, _) => remaining(inner),
             Self::Deque(cursor) => cursor.remaining(),
+            Self::Set(cursor) => cursor.remaining(),
+            Self::Backwards(cursor) => cursor.remaining(),
             Self::Zip(iters, _) => iters.iter().map(remaining).min().unwrap_or_default(),
             _ => 0,
         }
@@ -322,7 +357,7 @@ impl Iter {
             Self::Dict(dict, index, seen, ViewKind::Items) => {
                 let dict = dict.borrow();
                 if dict.map.seen() != *seen {
-                    return Some(dict_changed(&dict.map, seen));
+                    return Some(dict_changed(&dict, seen));
                 }
                 let Some((next, key, value)) = dict.map.next_from(*index) else { return Some(Ok(false)) };
                 *index = next;
@@ -825,6 +860,8 @@ pub struct Interp {
     lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
     writers: Vec<std::rc::Weak<Obj>>,
     temp_dirs: Vec<std::rc::Weak<super::objects::Obj>>,
+    /// Every connection to a database.
+    pub connections: Vec<std::rc::Weak<super::objects::Obj>>,
 }
 
 enum ModuleDefs {
@@ -878,6 +915,7 @@ impl Interp {
             lazy_files: Vec::new(),
             writers: Vec::new(),
             temp_dirs: Vec::new(),
+            connections: Vec::new(),
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -929,6 +967,11 @@ impl Interp {
             {
                 self.out
                     .stderr_unchecked(format!("Exception ignored while closing {:?}: {error}\n", file.path).as_bytes());
+            }
+        }
+        for connection in std::mem::take(&mut self.connections) {
+            if let Some(connection) = connection.upgrade() {
+                super::sqlite::close_at_exit(&connection);
             }
         }
         for dir in std::mem::take(&mut self.temp_dirs) {
@@ -1653,6 +1696,11 @@ impl Interp {
             let Value::Dict(dict) = object else { return None };
             self.with_key(index, f, |key| dict.borrow_mut().map.remove(key)).map(|_| ())
         })
+    }
+
+    /// The exception being handled, which is the context of one raised now.
+    pub(super) fn handled(&self) -> Option<Rc<ExcObj>> {
+        self.handling.last().cloned()
     }
 
     /// Records where a new exception was raised and which one was being handled then.
@@ -2386,13 +2434,13 @@ impl Interp {
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
             Value::Obj(obj) if let Obj::CatchWarnings(catch) = &**obj => self.catch_warnings(catch),
             Value::Obj(obj) if let Obj::Context(context) = &**obj => self.enter_context(context),
+            Value::Obj(obj) if let Obj::Extension(object) = &**obj => object.enter().map(|()| manager.clone()),
             Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
-                if super::classes::has_special(manager, "__enter__")
-                    && super::classes::has_special(manager, "__exit__") =>
+                if super::classes::has_special(manager, "__exit__")
+                    && let Some(entered) = super::classes::call_special(self, manager, "__enter__", [])? =>
             {
-                let entered = super::classes::call_special(self, manager, "__enter__", Vec::new())?;
-                Ok(entered.unwrap_or(Value::None))
+                Ok(entered)
             }
             Value::Instance(_) => Err(Self::exc_inexact(
                 ExcKind::TypeError,
@@ -2419,6 +2467,11 @@ impl Interp {
                     result
                 }
                 Obj::Context(context) => self.leave_context(context, result, line),
+                Obj::Extension(object) => {
+                    self.set_line(line);
+                    object.leave(self, result.is_err())?;
+                    result
+                }
                 _ => Self::leave_file(manager, result),
             };
         }
@@ -2427,7 +2480,7 @@ impl Interp {
                 let kind = exc.class.as_ref().map_or(Value::ExcType(exc.kind), |class| Value::Class(class.clone()));
                 self.handle(&exc);
                 self.set_line(line);
-                let details = vec![kind, Value::Exc(exc.clone()), Value::None];
+                let details = [kind, Value::Exc(exc.clone()), Value::None];
                 let suppress = super::classes::call_special(self, manager, "__exit__", details);
                 self.handling.pop();
                 let suppress = suppress?.unwrap_or(Value::None);
@@ -2441,7 +2494,7 @@ impl Interp {
             Err(other) => Err(other),
             Ok(flow) => {
                 self.set_line(line);
-                super::classes::call_special(self, manager, "__exit__", vec![Value::None, Value::None, Value::None])?;
+                super::classes::call_special(self, manager, "__exit__", [Value::None, Value::None, Value::None])?;
                 Ok(flow)
             }
         }
@@ -2486,6 +2539,7 @@ impl Interp {
             closure,
             owner: RefCell::new(None),
             wrapped: RefCell::new(None),
+            attrs: RefCell::default(),
         })))
     }
 
@@ -2514,13 +2568,15 @@ impl Interp {
 
     pub fn new_frame(scope: &ScopeInfo, closure: Closure) -> Frame {
         let mut frame = Frame::new(closure);
-        Self::fill_slots(scope, &mut frame.slots);
+        Self::fill_slots(scope, &mut frame);
         frame
     }
 
     /// Adds the variables without a value yet, and moves those that inner scopes capture to cells.
     #[inline]
-    fn fill_slots(scope: &ScopeInfo, slots: &mut Slots) {
+    fn fill_slots(scope: &ScopeInfo, frame: &mut Frame) {
+        frame.reassigned = scope.reassigned.get();
+        let slots = &mut frame.slots;
         for _ in slots.len()..slot_index(scope.slots.get()) {
             slots.push(Value::Undef);
         }
@@ -2604,7 +2660,7 @@ impl Interp {
         if def.scope.calls_super.get() {
             frame.owner = func.owner.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
-        Self::fill_slots(&def.scope, &mut frame.slots);
+        Self::fill_slots(&def.scope, frame);
         if def.generator {
             let frame = std::mem::replace(frame, Frame::empty());
             return Ok(Self::make_iter(Iter::Function(Box::new(Generator::new(func.def.clone(), frame)))));
@@ -2846,7 +2902,13 @@ impl Interp {
                 let index = self.eval(index, f)?;
                 let current = self.get_item(&obj, &index)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => {
+                        let Some(text) = grow_item(&obj, &index, text, &more) else { return Ok(()) };
+                        self.binop(op, Value::Str(text), Value::Str(more))?
+                    }
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.set_item(&obj, index, result)?;
             }
             Expr::Attr(obj, name) => {
@@ -2856,7 +2918,17 @@ impl Interp {
                 let obj = self.eval(obj, f)?;
                 let current = self.read_attr(&obj, name)?;
                 let rhs = self.eval(value, f)?;
-                let result = self.inplace(op, current, rhs)?;
+                let result = match (op, current, rhs) {
+                    (BinOp::Add, Value::Str(text), Value::Str(more)) => {
+                        let mut left = Some(text);
+                        if let Value::Instance(object) = &obj {
+                            object.amend(name, |held| left = left.take().and_then(|text| grow(held, text, &more)));
+                        }
+                        let Some(text) = left else { return Ok(()) };
+                        self.binop(op, Value::Str(text), Value::Str(more))?
+                    }
+                    (_, current, rhs) => self.inplace(op, current, rhs)?,
+                };
                 self.write_attr(&obj, name, result)?;
             }
             _ => return unsupported("augmented assignment target"),
@@ -2866,30 +2938,17 @@ impl Interp {
 
     /// Assigns `text + more` to `name`, which had `text`. If nothing else does, the text grows.
     fn append_text(&mut self, name: &Name, text: Text, more: Text, f: &mut Frame) -> R<()> {
-        let mut text = Some(text);
-        let mut extend = |held: &mut Value| {
-            let Value::Str(held) = held else { return false };
-            if !text.as_ref().is_some_and(|text| held.ptr_eq(text)) {
-                return false;
-            }
-            text = None;
-            let extended = held.extend(&more);
-            if !extended {
-                text = Some(held.clone());
-            }
-            extended
-        };
         let slot = match name.var.get() {
             Var::Local(slot) => f.slots.get_mut(slot_index(slot)),
             Var::Global(slot) => self.globals.get_mut(slot_index(slot)),
             Var::Free(_) | Var::Class(..) | Var::Unresolved => None,
         };
-        let extended = match slot {
-            Some(Value::Cell(cell)) => extend(&mut cell.borrow_mut()),
-            Some(held) => extend(held),
-            None => false,
+        let left = match slot {
+            Some(Value::Cell(cell)) => grow(&mut cell.borrow_mut(), text, &more),
+            Some(held) => grow(held, text, &more),
+            None => Some(text),
         };
-        if let Some(text) = text.filter(|_| !extended) {
+        if let Some(text) = left {
             let result = self.binop(BinOp::Add, Value::Str(text), Value::Str(more))?;
             self.store(name, result, f);
         }
@@ -3665,7 +3724,7 @@ impl Interp {
         }
         // A missing method raises before arguments that could raise or act otherwise.
         if !args.iter().all(|arg| matches!(arg, Arg::Pos(Expr::Const(_) | Expr::Name(_))))
-            && super::methods::lacks(&receiver, name)
+            && super::methods::lacks(&receiver, attr)
         {
             let message = format!("'{}' object has no attribute '{name}'", receiver.type_name());
             return Err(Self::exc_inexact(ExcKind::AttributeError, message));
@@ -4177,6 +4236,8 @@ impl Interp {
                         | ExcKind::JSONDecodeError
                         | ExcKind::TomlDecodeError
                         | ExcKind::UnicodeDecodeError
+                        | ExcKind::UrlError
+                        | ExcKind::HttpError
                 ) || kind.is_subclass(ExcKind::OSError) && args.len() > 1
                     || kind == ExcKind::SyntaxError && args.len() != 1
                 {
@@ -4280,7 +4341,7 @@ impl Interp {
             LoopSource::Iterable(iterable)
                 if matches!(reduce, Some(Any | All)) && self.unordered_reduction(comp, &frame, &iterable) =>
             {
-                Cursor::Simple(Iter::Values(self.collect_unordered(&iterable)?.into_iter(), "set_iterator"))
+                Cursor::Simple(Iter::Set(SetCursor::new(&iterable, false)?))
             }
             LoopSource::Iterable(iterable) => self.cursor(iterable)?,
         };
@@ -4744,6 +4805,9 @@ impl Interp {
         if matches!(value, Value::Iter(_)) {
             return Ok(Cursor::Shared(value));
         }
+        if matches!(value, Value::Set(_) | Value::FrozenSet(_)) {
+            return Ok(Cursor::Simple(Iter::Set(SetCursor::new(&value, true)?)));
+        }
         Self::simple_iter(&value)
             .map_or_else(|| self.iter_value(&value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
     }
@@ -4771,8 +4835,7 @@ impl Interp {
         }
         let iter = match value {
             Value::Iter(_) => return Ok(value.clone()),
-            Value::Set(set) => set_iter(&set.borrow())?,
-            Value::FrozenSet(set) => set_iter(set)?,
+            Value::Set(_) | Value::FrozenSet(_) => Iter::Set(SetCursor::new(value, true)?),
             Value::Obj(obj) => match &**obj {
                 Obj::DictView(kind, dict) => dict_iter(dict, *kind),
                 Obj::Parents(items) => return self.iter_value(items),
@@ -4781,6 +4844,7 @@ impl Interp {
                     Iter::Lines(obj.clone())
                 }
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
+                Obj::Extension(object) => return object.iterate(self, obj),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
                 Obj::Match(_) | Obj::Completed(_) => {
                     return Err(Self::type_error(format!("'{}' object is not iterable", obj.type_name())));
@@ -4823,6 +4887,9 @@ impl Interp {
                 if matches!(&**obj, Obj::File(_)) {
                     return super::modules::file_readline(obj);
                 }
+                if let Obj::Extension(object) = &**obj {
+                    return object.next(self, obj);
+                }
             }
             return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
         };
@@ -4854,7 +4921,7 @@ impl Interp {
                 | Iter::EnumerateOverflow(_)
                 | Iter::Map(..)
                 | Iter::Filter(..)
-                | Iter::Chain(..)
+                | Iter::Tool(_)
                 | Iter::User(_) => state,
                 _ => Iter::Done(state.type_name()),
             }
@@ -4913,17 +4980,7 @@ impl Interp {
                 }
                 Ok(None)
             }
-            Iter::Chain(iters, index) => {
-                while let Some(source) = iters.get_mut(*index) {
-                    let it = self.iter_value(source)?;
-                    if let Some(value) = self.next(&it)? {
-                        *source = it;
-                        return Ok(Some(value));
-                    }
-                    *index = index.saturating_add(1);
-                }
-                Ok(None)
-            }
+            Iter::Tool(tool) => tool.next(self),
             Iter::Islice(inner, position, next, end, step) => {
                 while *end < 0 || *next < *end {
                     let Some(value) = self.next(inner)? else {
@@ -5031,6 +5088,10 @@ impl Interp {
                 Ok(deque.borrow().items.iter().cloned().collect())
             }
             Value::Dict(dict) => Ok(dict.borrow().map.keys().map(|key| key.0.clone()).collect()),
+            Value::Set(_) | Value::FrozenSet(_) => {
+                SetCursor::new(value, true)?;
+                self.collect_unordered(value)
+            }
             Value::Obj(object) if let Obj::DictView(kind, dict) = &**object => {
                 let map = &dict.borrow().map;
                 Ok(match kind {
@@ -5100,7 +5161,7 @@ impl Interp {
             Value::Dict(dict) => {
                 Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
             }
-            Value::Instance(_) if super::classes::has_special(value, "keys") => self.mapping_items(value),
+            _ if has_keys(value) => self.mapping_items(value),
             Value::Instance(_) => unsupported("** of a user mapping"),
             _ if is_mapping_class(value) => unsupported("** of a class with a method keys"),
             _ => Err(Self::type_error(message())),
@@ -5140,7 +5201,7 @@ impl Interp {
             self.mapping_items(value)?.into_iter().for_each(|(key, value)| add(key, value));
             return Ok(());
         }
-        if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
+        if has_keys(value) {
             return self.items_by_keys(value, add);
         }
         if is_mapping_class(value) {
@@ -5206,15 +5267,17 @@ impl Interp {
     pub fn repr(&mut self, value: &Value) -> R<String> {
         match value {
             Value::Exc(e) if !e.exact => unsupported("repr of an approximated exception"),
-            Value::Exc(e) if e.class.is_some() || e.holds_objects() => super::classes::exception_repr(self, value, e),
+            Value::Exc(e) if e.class.is_some() || e.holds_objects() || e.kind == ExcKind::HttpError => {
+                super::classes::exception_repr(self, value, e)
+            }
             Value::Instance(_) | Value::Class(_) | Value::Bound(_) => super::classes::repr(self, value),
             Value::Module(module) => self.module_repr(module),
             Value::Builtin(name) if **name == "NotImplemented" => Ok("NotImplemented".into()),
             // `argparse` makes one in case a function has no name.
             other if address_repr(other) && self.imports.in_library(self.line()) => Ok(value.repr_string()),
             other if address_repr(other) => unsupported("repr() of an object with an address"),
-            Value::Set(s) if set_order_checked(&s.borrow()).is_none() => unsupported("set display order"),
-            Value::FrozenSet(s) if set_order_checked(s).is_none() => unsupported("set display order"),
+            Value::Set(s) if !set_is_ordered(&s.borrow()) => unsupported("set display order"),
+            Value::FrozenSet(s) if !set_is_ordered(s) => unsupported("set display order"),
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::FrozenSet(_) | Value::Obj(_) => {
                 if contains_opaque(value, 0) {
                     return unsupported("repr() of a container with opaque objects");
@@ -5715,6 +5778,7 @@ impl Interp {
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
+                Obj::Extension(object) => object.holds(item),
                 Obj::ByteArray(bytes) => super::bytearray::contains(bytes, item),
                 Obj::Parents(items) => self.contains_builtin(items, item),
                 _ => unsupported("membership test on library object"),
@@ -5787,6 +5851,7 @@ impl Interp {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
                 Obj::ByteArray(bytes) => super::bytearray::get(bytes, index),
+                Obj::Extension(object) => object.item(self, index),
                 Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
                     Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
                     _ => Ex::Unsupported("an index of Path.parents".into()),
@@ -5877,6 +5942,7 @@ impl Interp {
             Value::Obj(obj) => match &**obj {
                 Obj::ByteArray(bytes) => Ok(super::bytearray::slice(bytes, lo, hi, step)),
                 Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
+                Obj::Extension(object) => object.slice(lo, hi, step),
                 _ => unsupported(format!("slicing {}", obj.type_name())),
             },
             // The slice itself is the key.
@@ -5940,7 +6006,10 @@ impl Interp {
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
             _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::set(bytes, &index, &value),
-            Value::Obj(_) => unsupported("item assignment on library object"),
+            Value::Obj(object) => match &**object {
+                Obj::Extension(object) => object.set_item(self, &index, &value),
+                _ => unsupported("item assignment on library object"),
+            },
             _ if matches!(index, Value::BigInt(_)) => unsupported("an index beyond 64 bits"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
         }
@@ -5948,18 +6017,25 @@ impl Interp {
 
     fn set_slice(&mut self, obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>, value: &Value) -> R<()> {
         if let Some(bytes) = super::bytearray::of(obj) {
-            return super::bytearray::set_slice(self, bytes, lo, hi, step, value);
+            return super::bytearray::set_slice(self, bytes, (lo, hi, Self::slice_step(step)?), value);
         }
         let Value::List(l) = obj else {
             return unsupported("slice assignment");
         };
-        if step.is_some_and(|step| step != 1) {
-            return unsupported("extended slice assignment");
+        let step = Self::slice_step(step)?;
+        if step != 1
+            && let Value::List(source) = value
+            && !Rc::ptr_eq(source, l)
+        {
+            return assign_stepped(&mut l.borrow_mut(), (lo, hi, step), source.borrow().iter().cloned(), "sequence");
         }
         let items = self
             .collect_values(value)
             .map_err(|error| super::strings::not_iterable_as(error, value, "must assign iterable to extended slice"))?;
         let mut list = l.borrow_mut();
+        if step != 1 {
+            return assign_stepped(&mut list, (lo, hi, step), items.into_iter(), "sequence");
+        }
         let (start, end, _) = slice_indices(list.len(), lo, hi, 1);
         list.splice(contiguous_slice(start, end)?, items);
         Ok(())
@@ -6017,25 +6093,14 @@ impl Interp {
 
     fn del_slice(obj: &Value, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> R<()> {
         if let Some(bytes) = super::bytearray::of(obj) {
-            return super::bytearray::del_slice(bytes, lo, hi, Self::slice_step(step)?);
+            return super::bytearray::del_slice(bytes, (lo, hi, Self::slice_step(step)?));
         }
         let Value::List(l) = obj else {
             return unsupported("slice deletion");
         };
         let step = Self::slice_step(step)?;
         let mut list = l.borrow_mut();
-        let indices = slice_indices(list.len(), lo, hi, step);
-        if step == 1 {
-            let (start, end, _) = indices;
-            list.drain(contiguous_slice(start, end)?);
-            return Ok(());
-        }
-        let mut remove: Vec<_> = slice_positions(indices).collect();
-        remove.sort_unstable();
-        for i in remove.into_iter().rev() {
-            list.remove(i);
-        }
-        Ok(())
+        delete_slice(&mut list, (lo, hi, step))
     }
 
     /// `get_attr` for a name spelled out in the program.
@@ -6090,6 +6155,15 @@ const fn is_mapping_class(value: &Value) -> bool {
     matches!(value, Value::Type(TypeKind::Dict | TypeKind::DefaultDict | TypeKind::Counter | TypeKind::OrderedDict))
 }
 
+/// Whether a mapping is made from this object through its method `keys`.
+fn has_keys(value: &Value) -> bool {
+    match value {
+        Value::Instance(_) => super::classes::has_special(value, "keys"),
+        Value::Obj(obj) => matches!(&**obj, Obj::Extension(object) if object.is_mapping()),
+        _ => false,
+    }
+}
+
 /// Whether the `repr` of a value shows an address, or a path or name that is not known here.
 fn address_repr(value: &Value) -> bool {
     match value {
@@ -6109,6 +6183,7 @@ fn address_repr(value: &Value) -> bool {
                     | Obj::DictWriter(_)
                     | Obj::Random(_)
                     | Obj::Context(_)
+                    | Obj::Extension(_)
             )
         }
         _ => false,
@@ -6129,7 +6204,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
             | Obj::Partial(..)
             | Obj::ItemGetter(_)
             | Obj::AttrGetter(_)
-            | Obj::Context(_) => true,
+            | Obj::Context(_)
+            | Obj::Extension(_) => true,
             object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),
@@ -6141,8 +6217,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
                     contains_opaque(&k.0, depth.saturating_add(1)) || contains_opaque(v, depth.saturating_add(1))
                 })
         }
-        Value::Set(s) => set_order_checked(&s.borrow()).is_none(),
-        Value::FrozenSet(s) => set_order_checked(s).is_none(),
+        Value::Set(s) => !set_is_ordered(&s.borrow()),
+        Value::FrozenSet(s) => !set_is_ordered(s),
         _ => false,
     }
 }
@@ -6176,24 +6252,8 @@ fn dict_iter(dict: &Rc<RefCell<Dict>>, kind: ViewKind) -> Iter {
     Iter::Dict(dict.clone(), 0, dict.borrow().map.seen(), kind)
 }
 
-/// The answer of an iterator over a dict that is no longer as it was `seen`. With other entries
-/// in place of removed ones, `CPython` goes on where its table happens to have them.
-fn dict_changed<T>(map: &Map, seen: &mut Seen) -> R<T> {
-    if map.len() == seen.len {
-        return unsupported("dictionary keys changed during iteration");
-    }
-    *seen = Seen::NEVER;
-    Err(Interp::exc(ExcKind::RuntimeError, "dictionary changed size during iteration"))
-}
-
 const fn scalar_key(value: &Value) -> bool {
     matches!(value, Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bytes(_))
-}
-
-fn set_iter(set: &KeySet) -> R<Iter> {
-    set_order_checked(set)
-        .map(|items| Iter::Values(items.into_iter(), "set_iterator"))
-        .ok_or_else(|| Ex::Unsupported("set iteration order".into()))
 }
 
 fn indexed_next<'a, T>(items: &'a [T], index: &mut usize) -> Option<&'a T> {
@@ -6439,6 +6499,36 @@ fn fits_otherwise(func: &Function, args: &[Arg], bound: usize) -> bool {
     }
     let mut rest = func.defaults.iter().enumerate().skip(positional);
     rest.all(|(index, default)| default.is_some() || named & (1 << index) != 0)
+}
+
+/// Adds `more` to what `held` holds in place if that is `text`, which has no other owners. Gives
+/// the text back if it is not.
+fn grow(held: &mut Value, text: Text, more: &str) -> Option<Text> {
+    match held {
+        Value::Str(held) if held.ptr_eq(&text) => {
+            drop(text);
+            (!held.extend(more)).then(|| held.clone())
+        }
+        _ => Some(text),
+    }
+}
+
+/// [`grow`] for an item of a list or dict.
+fn grow_item(object: &Value, index: &Value, text: Text, more: &str) -> Option<Text> {
+    match (object, index) {
+        (Value::List(items), Value::Int(at)) => {
+            let mut items = items.borrow_mut();
+            let place = item_place(*at, items.len());
+            let Some(held) = place.and_then(|place| items.get_mut(place)) else { return Some(text) };
+            grow(held, text, more)
+        }
+        (Value::Dict(dict), Value::Int(_) | Value::Str(_)) => {
+            let mut dict = dict.borrow_mut();
+            let Some(held) = dict.map.get_mut(&KeyRef(index)) else { return Some(text) };
+            grow(held, text, more)
+        }
+        _ => Some(text),
+    }
 }
 
 fn write_slot(slot: &mut Value, value: Value) {
@@ -7037,8 +7127,55 @@ pub fn slice_indices(len: usize, lo: Option<i64>, hi: Option<i64>, step: i64) ->
     (lo.map_or(first, adjust), hi.map_or(last, adjust), step)
 }
 
-fn slice_positions((start, end, step): (i64, i64, i64)) -> impl Iterator<Item = usize> {
-    range_iter(start, end, step).filter_map(|pos| usize::try_from(pos).ok())
+/// The bounds and the step of a slice as the program gives them.
+pub type Stepped = (Option<i64>, Option<i64>, i64);
+
+/// `items[lo:hi:step] = values` for a step that is not 1. `what` the values are is for the error.
+pub fn assign_stepped<T>(
+    items: &mut [T],
+    (lo, hi, step): Stepped,
+    values: impl ExactSizeIterator<Item = T>,
+    what: &str,
+) -> R<()> {
+    let (start, end, step) = slice_indices(items.len(), lo, hi, step);
+    let count = range_len(start, end, step);
+    if i128::try_from(values.len()) != Ok(count) {
+        let message = format!("attempt to assign {what} of size {} to extended slice of size {count}", values.len());
+        return Err(Interp::exc(ExcKind::ValueError, message));
+    }
+    let (span, stride) = stepped_span((start, end, step));
+    let Some(items) = items.get_mut(span) else { return Ok(()) };
+    if step > 0 {
+        items.iter_mut().step_by(stride).zip(values).for_each(|(item, value)| *item = value);
+    } else {
+        items.iter_mut().rev().step_by(stride).zip(values).for_each(|(item, value)| *item = value);
+    }
+    Ok(())
+}
+
+/// `del items[lo:hi:step]`.
+pub fn delete_slice<T>(items: &mut Vec<T>, (lo, hi, step): Stepped) -> R<()> {
+    let (start, end, step) = slice_indices(items.len(), lo, hi, step);
+    if step == 1 {
+        items.drain(contiguous_slice(start, end)?);
+        return Ok(());
+    }
+    let mut at = 0_i64;
+    items.retain(|_| {
+        let keep = !range_contains(start, end, step, at);
+        at = at.saturating_add(1);
+        keep
+    });
+    Ok(())
+}
+
+/// The part of a sequence that a slice is of, which begins or ends with its first item, and how far
+/// apart its items are.
+fn stepped_span((start, end, step): (i64, i64, i64)) -> (std::ops::Range<usize>, usize) {
+    let (first, after) = if step > 0 { (start, end) } else { (end.saturating_add(1), start.saturating_add(1)) };
+    let place = |at: i64| usize::try_from(at).unwrap_or_default();
+    let stride = usize::try_from(step.unsigned_abs()).unwrap_or(usize::MAX);
+    (place(first)..place(after.max(first)), stride)
 }
 
 fn contiguous_slice(start: i64, end: i64) -> R<std::ops::Range<usize>> {
@@ -7062,7 +7199,13 @@ pub fn slice_items<T: Copies>(items: &[T], lo: Option<i64>, hi: Option<i64>, ste
     {
         return T::copies(slice);
     }
-    slice_positions(indices).filter_map(|pos| items.get(pos).cloned()).collect()
+    let (span, stride) = stepped_span(indices);
+    let items = items.get(span).unwrap_or_default();
+    if step > 0 {
+        items.iter().step_by(stride).cloned().collect()
+    } else {
+        items.iter().rev().step_by(stride).cloned().collect()
+    }
 }
 
 /// Elements of sequences, which are mostly copied in bulk.

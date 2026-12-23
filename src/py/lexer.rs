@@ -197,7 +197,9 @@ struct Lexer<'a> {
     rest: &'a str,
     line: u32,
     tokens: Vec<Token>,
-    indents: Vec<usize>,
+    /// The columns of the blocks around, with tabs that reach the next multiple of 8 and with tabs
+    /// as wide as a space. They have to agree on what belongs together.
+    indents: Vec<(usize, usize)>,
     depth: usize,
     /// How much was left to read where the last token starts.
     start: usize,
@@ -213,7 +215,7 @@ impl<'a> Lexer<'a> {
             rest: source.strip_prefix('\u{feff}').unwrap_or(source),
             line: 1,
             tokens: Vec::new(),
-            indents: vec![0],
+            indents: vec![(0, 0)],
             depth: 0,
             start: 0,
             length: 0,
@@ -340,7 +342,7 @@ impl<'a> Lexer<'a> {
     fn skip_body(&mut self, first: usize) -> bool {
         let header = self.tokens.get(first..).unwrap_or_default();
         let [Token { tok: Tok::Name(word), .. }, .., Token { tok: Tok::Op(":"), .. }] = header else { return false };
-        let column = self.indents.last().copied().unwrap_or(0);
+        let (column, _) = self.indents.last().copied().unwrap_or_default();
         if &**word != "def" || self.whole.is_some_and(|whole| column > whole) {
             return false;
         }
@@ -443,13 +445,13 @@ impl<'a> Lexer<'a> {
 
     /// Emit INDENT/DEDENT tokens. `Some(false)` means the line was blank, `None` means EOF.
     fn indentation(&mut self) -> LexResult<Option<bool>> {
-        let mut column = 0usize;
+        let (mut column, mut narrow) = (0usize, 0usize);
         let text = self.take_bytes(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'));
         for byte in text.bytes() {
-            column = match byte {
-                b' ' => column.saturating_add(1),
-                b'\t' => column.saturating_add(8) & !7,
-                _ => 0,
+            (column, narrow) = match byte {
+                b' ' => (column.saturating_add(1), narrow.saturating_add(1)),
+                b'\t' => (column.saturating_add(8) & !7, narrow.saturating_add(1)),
+                _ => (0, 0),
             };
         }
         match self.peek(0) {
@@ -461,18 +463,18 @@ impl<'a> Lexer<'a> {
             b'\\' if self.peek(1) == b'\n' => return self.err("line continuation at line start is unsupported"),
             _ => {}
         }
-        let current = self.indents.last().copied().unwrap_or(0);
-        if column > current {
-            self.indents.push(column);
+        let (current, around) = self.indents.last().copied().unwrap_or_default();
+        if column > current && narrow > around {
+            self.indents.push((column, narrow));
             self.push(Tok::Indent);
             return Ok(Some(true));
         }
-        while column < self.indents.last().copied().unwrap_or(0) {
+        while self.indents.last().is_some_and(|(open, _)| column < *open) {
             self.indents.pop();
             self.push(Tok::Dedent);
         }
-        if self.indents.last() != Some(&column) {
-            return self.err("unindent does not match any outer indentation level");
+        if self.indents.last() != Some(&(column, narrow)) {
+            return self.err("the indentation matches no block around");
         }
         Ok(Some(true))
     }

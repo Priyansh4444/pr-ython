@@ -353,6 +353,33 @@ fn python3_errors_match_cpython() {
     }
 }
 
+/// The programs in the file are syntax errors for `CPython`, or it warns about their syntax.
+#[test]
+fn invalid_programs_never_run_natively() {
+    let fixture = Fixture::new();
+    for program in include_str!("fixtures/syntax/invalid.txt").split("%%\n") {
+        let output = fixture.output(true, true, &["-c", program]);
+        assert!(!output.status.success() && output.stdout.is_empty(), "{program}: {output:?}");
+    }
+}
+
+/// Once a program has written a file it cannot go to `CPython`, which still answers for the source.
+#[test]
+fn cpython_checks_sources_that_do_not_run_natively() {
+    let fixture = Fixture::new();
+    let code = r"import ast
+source = 'from os.path import *\nasync def g():\n    await h()\n'
+with open('made.py', 'w') as file:
+    file.write(source)
+ast.parse(source, filename='made.py')
+compile(source, 'made.py', 'exec')
+print('valid')
+";
+    let expected = fixture.output(false, false, &["-c", code]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_same("sources", &expected, &fixture.output(true, false, &["-c", code]));
+}
+
 #[test]
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();
@@ -403,10 +430,14 @@ db.close()
     let through_path = fixture.0.join("through.sqlite");
     let expected = run(false, false, &direct_path);
     assert!(expected.status.success(), "{expected:?}");
-    assert_delegates("sqlite3 on-disk writes", &run(true, true, &through_path));
-    assert!(!through_path.exists());
-    assert_same("SQLite", &expected, &run(true, false, &through_path));
-    assert_eq!(fs::read(direct_path).unwrap(), fs::read(through_path).unwrap());
+    assert_same("SQLite", &expected, &run(true, true, &through_path));
+    // The last field of the header is the version of the SQLite library that wrote the file.
+    let without_version = |path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes.drain(96..100);
+        bytes
+    };
+    assert_eq!(without_version(direct_path), without_version(through_path));
 }
 
 #[test]
@@ -514,6 +545,31 @@ fn library_sources_run_natively() {
             }
             let native = command.env(name, value).args(args).output().unwrap();
             assert_same(&format!("{} with {name}={value}", path.display()), &expected, &native);
+        }
+    }
+}
+
+/// Packages that pr-ython runs itself once it has found the version it knows, each with a
+/// directory of fixtures.
+#[test]
+fn installed_packages_run_natively() {
+    let fixture = Fixture::new();
+    for (package, directory) in [("PIL", "pillow")] {
+        if !fixture.has_package(package) {
+            eprintln!("skipped: {package} is not installed");
+            continue;
+        }
+        for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(directory)).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let args = [path.to_str().unwrap()];
+            let expected = fixture.output(false, false, &args);
+            assert!(expected.status.success(), "{path:?}: {expected:?}");
+            for jit in ["", "eager"] {
+                let mut command = fixture.command(true, false);
+                let native = command.env("PR_YTHON_JIT", jit).arg("--native").args(args).output().unwrap();
+                assert_same(&format!("{} {jit}", path.display()), &expected, &native);
+            }
         }
     }
 }

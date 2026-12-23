@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,3 +28,17 @@ jobs:
           HOME=$home PR_YTHON_BINARY=target/release/pr-ython sh install.sh --yes
           HOME=$home bash -lc 'command -v python3 && python3 -c "import sys; print(sys.platform)"'
           HOME=$home bash -lc pr-ython-uninstall
+
+  # The installer builds from source where the C library is musl. There is no CPython 3.15 to
+  # compare with, so this only checks that it builds, installs and runs.
+  alpine:
+    runs-on: ubuntu-latest
+    container: alpine:3.20
+    steps:
+      - run: apk add bash curl gcc git musl-dev python3
+      - uses: actions/checkout@v4
+      - run: sh install.sh --yes
+      - run: |
+          bash -lc 'command -v python3 && python3 -c "import sys; print(sys.platform)"'
+          bash -lc "pr-ython --native -c 'print(sum(i * i for i in range(10 ** 6)))'"
+          bash -lc pr-ython-uninstall

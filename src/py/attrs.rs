@@ -10,6 +10,7 @@ use super::value::{ClassObj, Hasher64, Instance, Value};
 use indexmap::IndexSet;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::mem::Discriminant;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -143,6 +144,13 @@ impl AttrMap {
         }
     }
 
+    /// Assigns every attribute that `other` has.
+    pub fn update(&mut self, other: &Self) {
+        for (name, value) in &other.entries {
+            self.insert(name, value.clone());
+        }
+    }
+
     fn reindex(&mut self) {
         let index = self.keys().cloned().collect();
         self.index = Some(Box::new(index));
@@ -250,6 +258,8 @@ pub struct AttrName {
     pub quick: Option<Quick>,
     found: Cell<Found>,
     place: Cell<usize>,
+    /// The last built-in type that turned out to have a method of this name.
+    pub had_by: Cell<Option<Discriminant<Value>>>,
     /// A module and the full name of the function it has under this name.
     function: Cell<(&'static str, &'static str)>,
 }
@@ -262,7 +272,8 @@ impl AttrName {
     /// The name must come from `intern`.
     pub fn new(id: Text) -> Self {
         let (special, quick) = (is_special(&id), Quick::of(&id));
-        Self { id, special, quick, found: Cell::default(), place: Cell::new(0), function: Cell::default() }
+        let (found, place, had_by) = (Cell::default(), Cell::new(0), Cell::new(None));
+        Self { id, special, quick, found, place, had_by, function: Cell::default() }
     }
 
     /// The full name of the function that `module` has under this name.
@@ -301,6 +312,16 @@ impl Instance {
         let mut attributes = self.dict.try_borrow_mut().ok()?;
         attributes.insert_hinted(name, value.take()?);
         Some(())
+    }
+
+    /// Changes an attribute of the instance that the class has nothing of the same name for.
+    pub fn amend<T>(&self, name: &AttrName, change: impl FnOnce(&mut Value) -> T) -> Option<T> {
+        if name.special || self.class.has_name(name) {
+            return None;
+        }
+        let mut attributes = self.dict.try_borrow_mut().ok()?;
+        let place = attributes.place(name)?;
+        attributes.entries.get_mut(place).map(|(_, value)| change(value))
     }
 
     pub fn owns(&self, name: &AttrName) -> bool {

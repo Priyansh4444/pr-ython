@@ -263,6 +263,13 @@ impl Map {
         }
     }
 
+    /// The last entry before this position, and where it is.
+    pub fn next_back_from(&self, end: usize) -> Option<(usize, &Key, &Value)> {
+        let before = self.entries.get(..end.min(self.entries.len()))?;
+        let live = |(at, entry)| Entry::live(entry).map(|(key, value)| (at, key, value));
+        before.iter().enumerate().rev().find_map(live)
+    }
+
     pub fn last(&self) -> Option<(&Key, &Value)> {
         self.entries.last().and_then(Entry::live)
     }

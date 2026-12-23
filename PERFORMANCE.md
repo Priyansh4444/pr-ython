@@ -499,8 +499,8 @@ column compares the two pr-ython medians. Negative means faster.
 The [harness](benchmarks/interpreter/agent_files.py) runs ordinary Python
 files in automatic mode, checks stdout and stderr on every run and requires
 success. It separately verifies native execution with Python removed from
-PATH. SQLite uses the selected CPython interpreter. All other cases in this
-suite ran natively. The scripts include 100,000 log lines, 30,000 JSON
+PATH. SQLite used the selected CPython interpreter at the time. All other cases in
+this suite ran natively. The scripts include 100,000 log lines, 30,000 JSON
 records and two previously slow files from the generated corpus. These are
 targeted workloads. Machine load varied during the experiment, so compare
 within a row and treat small changes cautiously.
@@ -614,21 +614,83 @@ print-only median rose from 0.747 to 0.817 ms. In a
 from 0.747 to 0.754 ms, and the JSON and string script went from 1.107
 to 1.143 ms. The process measurements include launch and collection.
 
-The separate [Linux library benchmark](benchmarks/interpreter/warm_libraries.py)
-compares fresh CPython against the existing opt-in warm mode. It checks
-the PNG digest or query result, verifies each timed request ran in a warm
-copy and uses a temporary home. Across [11 rounds](benchmarks/interpreter/warm_libraries.csv),
-Matplotlib rendering took 381.2 ms fresh and 76.3 ms warm. SQLite took
-17.4 ms fresh and 9.4 ms warm. These results exclude worker preparation.
-Both libraries run in CPython.
-
 Run these commands with CPython 3.15 and paths to the two release binaries.
 
 ```sh
 taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 41
 taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --rounds 501 --only startup short_json
-python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
+
+## A suite of 109 programs
+
+[`benchmarks/suite.py`](benchmarks/suite.py) runs small programs of ten areas, from startup to
+libraries, checks that each prints what it prints in CPython, and orders them by how little they
+gain. "Work" leaves out what starting an empty program takes, so that a quick start hides nothing.
+A program that goes to CPython counts too, with the reason. All
+[results](benchmarks/suite.csv) are medians of 5 rounds on one core, compared by geometric mean:
+
+| Area | Programs | Native | Whole run | Work |
+|---|---:|---:|---:|---:|
+| startup | 6 | 4 | 5.2x | 5.2x |
+| numbers | 13 | 10 | 3.8x | 2.7x |
+| files | 11 | 9 | 3.3x | 2.1x |
+| libraries | 10 | 7 | 2.9x | 2.6x |
+| text | 12 | 12 | 2.9x | 2.4x |
+| programs | 8 | 8 | 2.2x | 1.5x |
+| data | 14 | 8 | 2.0x | 1.6x |
+| containers | 14 | 14 | 1.9x | 1.5x |
+| functions | 13 | 10 | 1.7x | 1.3x |
+| objects | 8 | 6 | 1.2x | 0.9x |
+| all | 109 | 88 | 2.4x | 1.9x |
+
+The first run of the suite found loops that were interpreted for one unsupported expression in
+them. They compile now. In ms, where the column before is from a busier machine on which CPython
+took 18 to 38% longer:
+
+| | CPython | before | now |
+|---|---:|---:|---:|
+| edit distance: `row[j], last = ...` | 22.4 | 49.7 | 3.0 |
+| `math.sin` and `math.sqrt` in a comprehension, with no other loop in the program | 32.5 | 53.0 | 5.0 |
+| calls with keyword arguments | 19.7 | 17.3 | 1.8 |
+| matrix product in nested comprehensions | 24.0 | 33.8 | 5.1 |
+| sort 200,000 floats, twice | 92.0 | 89.5 | 30.1 |
+
+The sort orders pairs of 64 bits and a position, where the 64 bits are the number or the first
+eight characters, and looks at the values only where those are equal.
+
+What is left below CPython's speed are programs of many small steps on objects: generators that
+feed each other (0.4x of the work), a parser of small methods (0.6x), `match` on lists and dicts,
+removing the first item of a list, and attributes of instances. No function stands out in their
+profiles. The time goes to walking the tree one node at a time, so more of them have to become
+machine code, generators first.
+
+## Native sqlite3, Pillow and urllib.request
+
+Scripts with these libraries went to CPython, where importing them takes longer than most of the
+work. They now run without it: SQLite is built in, and the parts of Pillow and `urllib.request`
+that recorded scripts use are written in Rust. The [benchmark](benchmarks/interpreter/native_libraries.py)
+compares every output and file, and its [results](benchmarks/interpreter/native_libraries.csv)
+are in the README.
+
+How far this is from a program that does the same in Rust, in ms (median of 21, one core). The
+Rust programs use the `image` and `rusqlite` crates:
+
+| | CPython | pr-ython | Rust |
+|---|---:|---:|---:|
+| shrink a photo of 4000 by 2250 to 400 pixels, save as JPEG | 52.3 | 30.9 | 70.1 |
+| open, convert, crop, shrink and save a PNG | 44.9 | 9.7 | 11.5 |
+| group the rows of a SQLite file | 12.3 | 2.0 | 1.3 |
+| insert 100,000 rows into SQLite and read them | 75.6 | 43.6 | 24.3 |
+
+The photo is faster than in Rust because the `image` crate decodes all of it, and Pillow, like
+pr-ython here, only what a thumbnail needs. The inserts show what Python costs: a generator resumed
+and a string made for each row.
+
+libjpeg-turbo's transforms are assembly. Here they are written once over eight numbers of 32 bits,
+which are an AVX2 register or, on other CPUs, an array. The compiler had turned the array version
+into scalar moves even with AVX2 allowed. The register version took the 211,000 blocks of the photo
+from 52 to 23 ms to save and from 35 to 20 to open, and the whole script from 130 to 62 ms against
+82 in CPython. All files and pixels are those that Pillow makes.
 
 ## Items, keys and characters
 
@@ -996,6 +1058,79 @@ is `ae3c82a`):
 
 Across this series, `glob` + `json` + `os` + `re` (`06337bcf4796ac5b`) dropped
 from **171.6 ms → 26.2 ms** (**6.55× faster**, **7.80× faster than CPython**).
+
+## Lazy itertools, set algebra and integer sorts
+
+The iterators of `itertools` used to collect their sources and results before giving the first
+item. They now work out each item when it is asked for. `takewhile`, `pairwise` and `groupby` over
+`count()` end where they should, where they had taken memory until the process was aborted.
+`cycle`, `filterfalse`, `chain.from_iterable` and endless `repeat` no longer need CPython.
+
+Median of 7 launches on the slowest cores of an Intel Core Ultra 7 255H at idle priority:
+
+| Script | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| Leave a loop over `permutations(range(10))` early | 150 ms | 6,145 ms | 21 ms |
+| `sum(chain.from_iterable(...))` of three numbers | 69 ms | 76 ms | 3.6 ms |
+
+User-mode cycles per operation there, from `benchmarks/interpreter/operations.py`:
+
+| Operation | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| `sorted` of 1,000 integers | 162,408 | 123,922 | 45,913 |
+| `pow(3, p - 2, p)`, p = 2**89 - 1 | 47,778 | handed off | 17,505 |
+| `bytes.hex` of 256 bytes | 270 | 1,095 | 474 |
+| `&`, `\|`, `-` and `^` of sets of 20 | 4,984 | 11,312 | 9,132 |
+| List of 336 permutations | 25,759 | 74,408 | 46,775 |
+| List of 56 combinations | 5,323 | 14,673 | 9,280 |
+| List of a product of 64 | 5,009 | 11,487 | 7,234 |
+| `ys.extend([3, 4])` on a new list | 338 | 918 | 539 |
+| `groupby` of 8 items in 3 groups | 3,619 | 5,926 | 6,720 |
+
+`groupby` pays for being lazy: each item asks whether its group is still the current one.
+CPython still wins where many small tuples or sets are made: it reuses the result tuple of
+`combinations` while nothing else holds it.
+
+## Nested lists, reversed iterators and text that grows in place
+
+Compiled loops now read and write `rows[i][j]` where the rows are lists of numbers or strings, and
+read variables that inner functions and comprehensions share. `reversed` and the iterators of sets
+hold a position instead of a copy of what is left. `+=` on text in an attribute or an item grows it
+in place, as it did for variables. `Counter.most_common(n)` selects before it sorts.
+
+One run of each on CPU 2 of an Intel Core Ultra 7 255H; the scripts time their own loops:
+
+| Loop over lists of lists | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| Matrix product | 191 ms | 766 ms | 43 ms |
+| Matrix product, row held in a variable | 109 ms | 550 ms | 21 ms |
+| Game of life | 80 ms | 353 ms | 22 ms |
+| Floyd-Warshall | 124 ms | 583 ms | 28 ms |
+| Longest common subsequence | 83 ms | 367 ms | 22 ms |
+
+Whole scripts, start included:
+
+| Script | CPython 3.15.3 | Before | After |
+|---|---:|---:|---:|
+| `reversed(d.items())`, left early, 1,000 times | 17 ms | 214 ms | 3.3 ms |
+| `next(iter(s))` of a large set, 1,000 times | 18 ms | 154 ms | 4.9 ms |
+| `d["a"] += "xy"`, 40,000 times | 62 ms | 107 ms | 5.1 ms |
+| `a.s += "xy"`, 40,000 times | 60 ms | 85 ms | 6.1 ms |
+| `Counter.most_common(1)` of 5,000, 200 times | 36 ms | 62 ms | 5.8 ms |
+
+CPython still wins at `pop(0)` and `insert(0, x)` on lists of tens of thousands of items, whose
+slots are half the size there, at slices with a step assigned from a list, and at `yield from` and
+chains of generators.
+
+### How much is left
+
+Of 1,479 sampled agent scripts, the 1,305 that run natively take a median of 42.1 ms in CPython and
+1.4 ms here. An empty script takes 0.62 ms here, and an empty static C program 0.35 ms in the same
+sandbox (minimum of 40). Starting a process is most of what remains, so no interpreter can make
+such scripts 100 times faster. The other 174 went to CPython, mostly for PIL, `urllib.request`,
+`sqlite3` and numpy. All but the last have since become native in part. Of the
+recorded scripts with `urllib.request`, 127 of 156 now run without CPython, 34 before. Of those with
+PIL it is 71 of 220, 56 before; most others need `ImageDraw`, numpy or files that are gone.
 
 ## What the traces say
 

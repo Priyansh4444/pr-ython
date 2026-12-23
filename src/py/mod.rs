@@ -31,10 +31,12 @@ mod colorize;
 mod contextlib;
 mod counter;
 mod csv;
+mod cursors;
 mod datetime;
 mod deque;
 mod difflib;
 mod enums;
+mod extension;
 #[cfg(feature = "feedback")]
 mod feedback;
 mod format;
@@ -42,9 +44,11 @@ mod fs;
 mod generator;
 mod heapq;
 mod html;
+mod http;
 mod identity;
 pub mod imports;
 mod interp;
+mod itertools;
 mod json;
 mod lexer;
 mod library;
@@ -56,6 +60,7 @@ mod native;
 mod norm;
 mod objects;
 mod parser;
+mod pillow;
 mod pool;
 mod printable;
 mod process;
@@ -64,6 +69,9 @@ mod re;
 mod resolve;
 mod sets;
 mod shared;
+mod signals;
+mod sort;
+mod sqlite;
 mod strindex;
 mod strings;
 mod structs;
@@ -107,11 +115,6 @@ pub enum Outcome {
     Fallback(String),
 }
 
-/// Whether scripts can import the module `name` without `CPython`.
-pub fn is_native_module(name: &str) -> bool {
-    modules::module_static(name).is_some()
-}
-
 /// A leading import of an external package can go straight to `CPython`.
 /// Continue across only complete, unaliased import lines so the scan cannot
 /// enter a multiline expression or string.
@@ -138,7 +141,7 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
         {
             return None;
         }
-        if module != "sqlite3" && modules::module_static(module).is_none() && !imports::is_library_file(module) {
+        if modules::module_static(module).is_none() && !imports::is_library_file(module) {
             return Some(module);
         }
         let tail = tail.trim_start_matches(space);
@@ -152,13 +155,17 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 /// Attribute and method names the runtime implements on any object.
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__", "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft", "args", "as_integer_ratio", "as_posix", "astimezone", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count", "create_system", "ctime", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft", "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall", "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "fromhex", "fromisoformat", "fromkeys", "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict", "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "home", "hour", "imag", "index", "infolist", "inode", "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "microsecond", "microseconds", "min", "minute", "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open", "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip", "samefile", "search", "second", "seconds", "seek", "seekable", "send", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_atime", "st_atime_ns", "st_blocks", "st_ctime", "st_ctime_ns", "st_dev", "st_gid", "st_ino", "st_mode", "st_mtime", "st_mtime_ns", "st_nlink", "st_size", "st_uid", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "throw", "timeout", "timestamp", "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "year", "zfill",
+    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__", "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft", "args", "as_integer_ratio", "as_posix", "as_uri", "astimezone", "bit_count", "bit_length", "cache_clear", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count", "create_system", "ctime", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft", "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall", "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "from_iterable", "fromhex", "fromisoformat", "fromkeys", "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict", "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "home", "hour", "imag", "index", "infolist", "inode", "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "microsecond", "microseconds", "min", "minute", "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open", "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip", "samefile", "search", "second", "seconds", "seek", "seekable", "send", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_atime", "st_atime_ns", "st_blocks", "st_ctime", "st_ctime_ns", "st_dev", "st_gid", "st_ino", "st_mode", "st_mtime", "st_mtime_ns", "st_nlink", "st_size", "st_uid", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "throw", "timeout", "timestamp", "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "year", "zfill",
 ];
 
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok()
         || named::ATTRS.contains(&name)
         || logging::ATTRS.contains(&name)
+        || sqlite::ATTRS.contains(&name)
+        || pillow::ATTRS.contains(&name)
+        || http::ATTRS.contains(&name)
+        || process::ATTRS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }
@@ -481,7 +488,9 @@ fn format_exception(
     let markers = frame_markers(interp, exc, program);
     let mut markers = markers.iter();
     let frames = exc.traceback.borrow();
-    if !frames.is_empty() {
+    // One that the library handled itself has no frames of the program.
+    let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library)).unwrap_or_default();
+    if !frames.is_empty() || !below.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
         // A frame the same as the one above is shown three times, then counted.
         for group in frames.chunk_by(|above, below| above == below) {
@@ -510,8 +519,7 @@ fn format_exception(
                     writeln!(out, "  [Previous line repeated {more} more time{}]", if more == 1 { "" } else { "s" });
             }
         }
-        let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library));
-        out.push_str(&below.unwrap_or_default());
+        out.push_str(&below);
     }
     let message = match interp.str_value(&Value::Exc(exc.clone())) {
         Ok(message) => message,

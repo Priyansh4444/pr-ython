@@ -195,7 +195,7 @@ impl Typer<'_, '_> {
     pub(super) fn contained(&mut self, key: &Expr, container: &Expr) -> Res<Option<Ty>> {
         match self.store_of(container)? {
             Seq::Dict(..) | Seq::Table(_) | Seq::Set => self.thing(key).map(|()| Some(Ty::Bool)),
-            Seq::Items | Seq::List(_) | Seq::Str => Err(Reject),
+            Seq::Items | Seq::List(_) | Seq::Rows(_) | Seq::Str => Err(Reject),
         }
     }
 
@@ -257,7 +257,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         match (act, self.store_of(object)?) {
-            (Act::Append(item), Seq::Items | Seq::List(_)) => self.item(item),
+            (Act::Append(item), Seq::Items | Seq::List(_) | Seq::Rows(_)) => self.item(item),
             (Act::Add(key) | Act::Discard(key) | Act::Remove(key), Seq::Set) => match method(call) {
                 Some("pop") => Err(Reject),
                 _ => self.thing(key),

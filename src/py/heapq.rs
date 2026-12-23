@@ -2,9 +2,10 @@
 //! shows when the list is printed.
 
 use super::ast::CmpOp;
-use super::builtins::{Kw, no_kw, sort_pairs, take_kw};
+use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::modules::{arg, exact_args};
+use super::sort::sort_pairs;
 use super::value::{ExcKind, Value};
 use std::cell::RefCell;
 

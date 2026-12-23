@@ -171,8 +171,7 @@ link_flags() {
     [ "$(uname -m)" != x86_64 ] || cpu=" -C target-cpu=nocona -C llvm-args=-max-store-memcpy=16"
     archive=$(cc -print-file-name=libc.a 2> /dev/null || true)
     if [ -n "$archive" ] && [ "$archive" != libc.a ] && [ -f "$archive" ]; then
-        [ -z "$cpu" ] || cpu="$cpu -C relocation-model=static"
-        echo "-C target-feature=+crt-static$cpu"
+        echo "-C target-feature=+crt-static -C relocation-model=static$cpu"
     else
         warn "no static C library (libc.a) found; building a dynamically linked pr-ython, which starts slower"
         echo "-C target-feature=-crt-static$cpu"

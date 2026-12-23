@@ -7,10 +7,11 @@ pub use super::fs::{
 pub use super::re::match_group;
 
 use super::ast::{BinOp, CmpOp};
-use super::builtins::{Kw, arity, call_builtin, char_len, expect_int, no_kw, take_kw};
+use super::builtins::{Kw, arity, call_builtin, char_len, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
+use super::strings::encode_hex;
 use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
@@ -21,7 +22,7 @@ use std::rc::Rc;
 
 // Static checks and attribute lookup share the registry.
 macro_rules! stdlib {
-    ($interp:ident; $($module:literal => [$($function:ident),* $(,)?]
+    ($interp:ident, $name:ident; $($module:literal => [$($function:ident),* $(,)?]
         $({ $($($attr:literal)|+ => $value:expr),+ $(,)? })?),+ $(,)?) => {
         pub const MODULES: &[&str] = &[$($module),+];
 
@@ -50,20 +51,20 @@ macro_rules! stdlib {
             }
         }
 
-        pub fn module_attr($interp: &Interp, module: &'static str, name: &str) -> R<Value> {
-            if let Some(full) = function_name(module, name) {
+        pub fn module_attr($interp: &Interp, module: &'static str, $name: &str) -> R<Value> {
+            if let Some(full) = function_name(module, $name) {
                 return Ok(Value::Builtin(full));
             }
             match module {
-                $($($module => match name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
+                $($($module => match $name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
             }
-            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, name) }
+            if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, $name) }
         }
     };
 }
 
-stdlib! { interp;
+stdlib! { interp, name;
     "sys" => [exit, getrecursionlimit] {
         "argv" => interp.argv.clone(),
         // `sys.path`, where its library entries cannot be seen.
@@ -127,7 +128,14 @@ stdlib! { interp;
         "Path" => Value::Type(TypeKind::Path),
         "PosixPath" => Value::Type(TypeKind::PosixPath),
     },
-    "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput] {
+    "signal" => [] {
+        "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGILL" | "SIGTRAP" | "SIGABRT" | "SIGBUS" | "SIGFPE" | "SIGKILL"
+        | "SIGUSR1" | "SIGSEGV" | "SIGUSR2" | "SIGPIPE" | "SIGALRM" | "SIGTERM" | "SIGCHLD" | "SIGCONT"
+        | "SIGSTOP" | "SIGTSTP" | "SIGTTIN" | "SIGTTOU" | "SIGURG" | "SIGXCPU" | "SIGXFSZ" | "SIGVTALRM"
+        | "SIGPROF" | "SIGWINCH" | "SIGIO" | "SIGSYS" => super::signals::member(name)?,
+    },
+    "ast" => [parse],
+    "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput, Popen] {
         "PIPE" => Value::Int(super::process::PIPE),
         "STDOUT" => Value::Int(super::process::STDOUT),
         "DEVNULL" => Value::Int(super::process::DEVNULL),
@@ -149,6 +157,58 @@ stdlib! { interp;
         "QUOTE_NOTNULL" => Value::Int(super::csv::QUOTE_NOTNULL),
         "Error" => Value::ExcType(ExcKind::CsvError),
     },
+    "sqlite3" => [connect, Row] {
+        "Warning" => Value::ExcType(ExcKind::SqliteWarning),
+        "Error" => Value::ExcType(ExcKind::SqliteError),
+        "InterfaceError" => Value::ExcType(ExcKind::SqliteInterface),
+        "DatabaseError" => Value::ExcType(ExcKind::SqliteDatabase),
+        "InternalError" => Value::ExcType(ExcKind::SqliteInternal),
+        "OperationalError" => Value::ExcType(ExcKind::SqliteOperational),
+        "ProgrammingError" => Value::ExcType(ExcKind::SqliteProgramming),
+        "IntegrityError" => Value::ExcType(ExcKind::SqliteIntegrity),
+        "DataError" => Value::ExcType(ExcKind::SqliteData),
+        "NotSupportedError" => Value::ExcType(ExcKind::SqliteNotSupported),
+        "PARSE_DECLTYPES" => Value::Int(1),
+        "PARSE_COLNAMES" => Value::Int(2),
+        "apilevel" => Value::str("2.0"),
+        "paramstyle" => Value::str("qmark"),
+    },
+    "PIL" => [] {
+        "__version__" => Value::str(super::pillow::VERSION),
+        "Image" => Value::Module(&"PIL.Image"),
+        "ImageChops" => Value::Module(&"PIL.ImageChops"),
+    },
+    "PIL.Image" => [open, new, merge, Image] {
+        "__version__" => Value::str(super::pillow::VERSION),
+        "NEAREST" | "FLIP_LEFT_RIGHT" => Value::Int(0),
+        "LANCZOS" | "FLIP_TOP_BOTTOM" => Value::Int(1),
+        "BILINEAR" | "ROTATE_90" => Value::Int(2),
+        "BICUBIC" | "ROTATE_180" => Value::Int(3),
+        "BOX" | "ROTATE_270" => Value::Int(4),
+        "HAMMING" | "TRANSPOSE" => Value::Int(5),
+        "TRANSVERSE" => Value::Int(6),
+        "Resampling" => Value::Module(&"PIL.Image.Resampling"),
+        "Transpose" => Value::Module(&"PIL.Image.Transpose"),
+    },
+    // Enumerations, whose members here are the numbers that they are equal to.
+    "PIL.Image.Resampling" => [] {
+        "NEAREST" => Value::Int(0),
+        "LANCZOS" => Value::Int(1),
+        "BILINEAR" => Value::Int(2),
+        "BICUBIC" => Value::Int(3),
+        "BOX" => Value::Int(4),
+        "HAMMING" => Value::Int(5),
+    },
+    "PIL.Image.Transpose" => [] {
+        "FLIP_LEFT_RIGHT" => Value::Int(0),
+        "FLIP_TOP_BOTTOM" => Value::Int(1),
+        "ROTATE_90" => Value::Int(2),
+        "ROTATE_180" => Value::Int(3),
+        "ROTATE_270" => Value::Int(4),
+        "TRANSPOSE" => Value::Int(5),
+        "TRANSVERSE" => Value::Int(6),
+    },
+    "PIL.ImageChops" => [difference, lighter, darker, multiply, screen, add, subtract, invert],
     "random" => [
         seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
         expovariate, randbytes, Random,
@@ -186,7 +246,7 @@ stdlib! { interp;
     "bisect" => [bisect, bisect_left, bisect_right, insort, insort_left, insort_right],
     "itertools" => [
         count, islice, chain, product, permutations, combinations, combinations_with_replacement, groupby, accumulate,
-        zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle,
+        zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle, filterfalse,
     ],
     "functools" => [reduce, partial, cache, lru_cache, wraps],
     "operator" => [
@@ -281,7 +341,7 @@ stdlib! { interp;
         "absolute_import" | "annotations" | "division" | "generator_stop" | "generators" | "nested_scopes"
             | "print_function" | "unicode_literals" | "with_statement" => Value::Builtin(&"__future__.feature"),
     },
-    "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
+    "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass, replace],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff, get_close_matches],
@@ -291,7 +351,14 @@ stdlib! { interp;
     "html" => [escape, unescape],
     "urllib" => [] {
         "parse" => Value::Module(&"urllib.parse"),
+        "error" => Value::Module(&"urllib.error"),
+        "request" => Value::Module(&"urllib.request"),
     },
+    "urllib.error" => [] {
+        "URLError" => Value::ExcType(ExcKind::UrlError),
+        "HTTPError" => Value::ExcType(ExcKind::HttpError),
+    },
+    "urllib.request" => [urlopen, Request],
     "urllib.parse" => [
         quote, quote_plus, unquote, unquote_plus, unquote_to_bytes, urlencode, parse_qs, parse_qsl,
     ],
@@ -333,6 +400,12 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
     match (module, name) {
         ("os", "path") => Some("os.path"),
         ("urllib", "parse") => Some("urllib.parse"),
+        ("urllib", "error") => Some("urllib.error"),
+        ("urllib", "request") => Some("urllib.request"),
+        ("PIL", "Image") => Some("PIL.Image"),
+        ("PIL", "ImageChops") => Some("PIL.ImageChops"),
+        ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
+        ("PIL.Image", "Transpose") => Some("PIL.Image.Transpose"),
         ("collections", "abc") => Some("collections.abc"),
         _ => None,
     }
@@ -395,6 +468,7 @@ pub fn type_of_builtin(name: &str) -> &'static str {
         {
             "type"
         }
+        "sqlite3" if func == "Row" => "type",
         "random" if !implemented_in_c(module, func) => "method",
         _ if implemented_in_c(module, func) => "builtin_function_or_method",
         _ => "function",
@@ -427,7 +501,8 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 /// no frames to a traceback.
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
-        "sys" | "math" | "time" | "itertools" | "operator" | "types" | "struct" | "bisect" | "zlib" | "io" => true,
+        "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
+        | "zlib" | "io" | "sqlite3" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
@@ -466,6 +541,7 @@ const KEEPS_ITEMS: &[&str] = &[
     "functools",
     "heapq",
     "itertools",
+    "itertools.chain",
     "json",
     "logging",
     "namedtuple",
@@ -543,11 +619,14 @@ fn module_function(
         "shutil" => super::fs::shutil_function(interp, func, args, kw),
         "glob" => glob_function(func, args, kw),
         "csv" => super::csv::function(interp, func, args, kw),
+        "sqlite3" => super::sqlite::function(interp, func, &args, kw),
+        "PIL.Image" => super::pillow::function(func, args, kw),
+        "PIL.ImageChops" => super::pillow::chops_function(func, args, kw),
         "random" => super::random::function(interp, func, &args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
-        "itertools" => itertools_function(interp, func, args, kw),
+        "itertools" | "itertools.chain" => super::itertools::function(interp, func, &args, kw),
         "functools" => functools_function(interp, func, args, kw),
         "dataclasses" => dataclasses_function(interp, func, args, kw),
         "operator" => operator_function(interp, func, args, &kw),
@@ -584,6 +663,7 @@ fn module_function(
         "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
         "tempfile" => super::tempfile::function(interp, func, args, kw),
+        "ast" => super::syntax::check(interp, func, &args, kw),
         "shlex" => super::strings::shlex_function(interp, func, args, kw),
         "difflib" => super::difflib::function(interp, func, args, kw),
         "heapq" => super::heapq::function(interp, func, &args, kw),
@@ -592,6 +672,7 @@ fn module_function(
         "tomllib" => super::toml::function(func, &args, kw),
         "html" => super::html::function(interp, func, &args, kw),
         "urllib.parse" => super::urls::function(interp, func, args, kw),
+        "urllib.request" => super::http::function(interp, func, args, kw),
         "zipfile" => super::archive::zipfile_function(func, &args, &kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
         "zlib" => super::archive::zlib_function(func, &args, &kw),
@@ -604,6 +685,7 @@ fn dataclasses_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
     match name {
         "dataclass" => return super::classes::dataclass(args, kw),
         "field" => return super::classes::field(args, kw),
+        "replace" => return super::classes::replace(interp, &args, kw),
         _ => {}
     }
     no_kw(&kw, name)?;
@@ -740,7 +822,8 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::ByteArray(_)
             | Obj::Time(_)
             | Obj::Entry(_)
-    ) {
+    ) || matches!(&**o, Obj::Extension(object) if !object.in_python())
+    {
         obj_method(interp, o, name, args, kw)
     } else {
         through_library(interp.in_library_call(|interp| obj_method(interp, o, name, args, kw)))
@@ -770,6 +853,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
         Obj::ByteArray(bytes) => super::bytearray::method(interp, bytes, name, &args, kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),
+        Obj::Extension(object) => object.method(interp, o, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         Obj::Logging(_) => super::logging::method(interp, &Value::Obj(o.clone()), name, args, kw),
         Obj::Context(manager) => unsupported(format!("method {name} of {}", manager.type_name())),
@@ -1375,7 +1459,7 @@ fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw)
             if data.is_empty() {
                 return Err(Interp::exc(ExcKind::StatisticsError, "no median for empty data"));
             }
-            let sorted = super::builtins::sort_values(interp, data, None, false, false)?;
+            let sorted = super::sort::sort_values(interp, data, None, false, false)?;
             let (left, right) =
                 sorted.split_at_checked(sorted.len() / 2).ok_or_else(|| Ex::Unsupported("median index".into()))?;
             let upper = arg(right, 0)?;
@@ -1416,7 +1500,7 @@ fn quantiles(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         return Err(Interp::exc(ExcKind::StatisticsError, "n must be at least 1"));
     }
     let data = interp.collect_values(items)?;
-    let data = super::builtins::sort_values(interp, data, None, false, false)?;
+    let data = super::sort::sort_values(interp, data, None, false, false)?;
     let count = i64::try_from(data.len()).map_err(|_| overflow())?;
     if let [only] = data.as_slice() {
         return Ok(Value::list((1..parts).map(|_| only.clone()).collect()));
@@ -1489,270 +1573,7 @@ fn statistics_mean(name: &str, data: &[Value]) -> R<Value> {
     exact_ratio_to_f64(&floats, n).map(Value::new_float)
 }
 
-// ------------------------------------------------------------------ itertools
-
-const MAX_EAGER: usize = 5_000_000;
-
-fn itertools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let items = match name {
-        "count" => {
-            let start = positional_or_keyword(&args, 0, &mut kw, "start").unwrap_or(Value::Int(0));
-            let step = positional_or_keyword(&args, 1, &mut kw, "step").unwrap_or(Value::Int(1));
-            no_kw(&kw, name)?;
-            let (Value::Int(start), Value::Int(step)) = (start, step) else { return unsupported("non-integer count") };
-            return Ok(Interp::make_iter(Iter::Count(start, step)));
-        }
-        "islice" => return islice(interp, &args, &kw),
-        "chain" => {
-            no_kw(&kw, name)?;
-            return Ok(Interp::make_iter(Iter::Chain(args, 0)));
-        }
-        "repeat" => {
-            let times = positional_or_keyword(&args, 1, &mut kw, "times");
-            no_kw(&kw, name)?;
-            let Some(times) = times else { return unsupported("infinite repeat") };
-            let n = usize::try_from(expect_int(&times, "times")?.max(0)).map_err(|_| overflow())?;
-            if n > MAX_EAGER {
-                return unsupported("huge repeat");
-            }
-            vec![arg(&args, 0)?.clone(); n]
-        }
-        "product" => product(interp, &args, kw)?,
-        "permutations" | "combinations" | "combinations_with_replacement" => combinations(interp, name, &args, kw)?,
-        "groupby" | "accumulate" => keyed_iterable(interp, name, &args, kw)?,
-        "zip_longest" => {
-            let fill = take_kw(&mut kw, "fillvalue").unwrap_or(Value::None);
-            no_kw(&kw, name)?;
-            let lists = args.iter().map(|arg| interp.collect_values(arg)).collect::<R<Vec<_>>>()?;
-            let longest = lists.iter().map(Vec::len).max().unwrap_or_default();
-            (0..longest)
-                .map(|i| Value::tuple(lists.iter().map(|list| list.get(i).unwrap_or(&fill).clone()).collect()))
-                .collect()
-        }
-        "pairwise" => {
-            no_kw(&kw, name)?;
-            let [items] = exact_args(&args, name)?;
-            interp.collect_values(items)?.windows(2).map(|w| Value::tuple(w.to_vec())).collect()
-        }
-        "batched" | "compress" | "starmap" | "takewhile" | "dropwhile" => itertools_binary(interp, name, &args, kw)?,
-        _ => return unsupported(format!("itertools.{name}")),
-    };
-    Ok(Interp::make_iter(Iter::Values(items.into_iter(), function_name("itertools", name).map_or("", |name| name))))
-}
-
-fn islice(interp: &mut Interp, args: &[Value], kw: &Kw) -> R<Value> {
-    no_kw(kw, "islice")?;
-    arity(args, 2, 4, "islice")?;
-    let index = |index, default| {
-        let Some(value) = args.get(index).filter(|v| non_none(v)) else { return Ok(default) };
-        let i = expect_int(value, "islice index")?;
-        if i < 0 {
-            return Err(Interp::exc_inexact(
-                ExcKind::ValueError,
-                "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
-            ));
-        }
-        Ok(i)
-    };
-    let (start, stop, stride) =
-        if args.len() == 2 { (0, index(1, -1)?, 1) } else { (index(1, 0)?, index(2, -1)?, index(3, 1)?) };
-    if stride == 0 {
-        return Err(Interp::exc_inexact(ExcKind::ValueError, "Step for islice() must be a positive integer or None."));
-    }
-    let iter = interp.iter_value(arg(args, 0)?)?;
-    Ok(Interp::make_iter(Iter::Islice(iter, 0, start, stop, stride)))
-}
-
-fn product(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let repeat = take_kw(&mut kw, "repeat").map(|v| expect_int(&v, "repeat")).transpose()?.unwrap_or(1);
-    no_kw(&kw, "product")?;
-    let pools = args.iter().map(|arg| interp.collect_values(arg)).collect::<R<Vec<_>>>()?;
-    let mut result = vec![Vec::new()];
-    if !pools.is_empty() {
-        for _ in 0..repeat {
-            for pool in &pools {
-                let size = result.len().saturating_mul(pool.len());
-                if size > MAX_EAGER {
-                    return unsupported("huge product");
-                }
-                if size == 0 {
-                    return Ok(Vec::new());
-                }
-                let mut next = Vec::with_capacity(size);
-                for prefix in &result {
-                    for item in pool {
-                        let mut tuple = prefix.clone();
-                        tuple.push(item.clone());
-                        next.push(tuple);
-                    }
-                }
-                result = next;
-            }
-        }
-    }
-    Ok(result.into_iter().map(Value::tuple).collect())
-}
-
-// Walk the same lexicographic search tree as the recursive algorithm, with an explicit stack.
-fn combinations(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let width = positional_or_keyword(args, 1, &mut kw, "r").filter(non_none);
-    no_kw(&kw, name)?;
-    let (permutations, replacement) = (name == "permutations", name == "combinations_with_replacement");
-    let length = |value: &Value| {
-        let r = expect_int(value, "r")?;
-        usize::try_from(r).map_err(|_| Interp::exc_inexact(ExcKind::ValueError, "r must be non-negative"))
-    };
-    // Only for permutations do the items come before `r`.
-    let (pool, r) = if permutations {
-        let pool = interp.collect_values(arg(args, 0)?)?;
-        let r = match &width {
-            None => pool.len(),
-            Some(value @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_))) => length(value)?,
-            Some(_) => return Err(Interp::exc_inexact(ExcKind::TypeError, "Expected int as r")),
-        };
-        (pool, r)
-    } else {
-        let r = length(width.as_ref().unwrap_or(&Value::None))?;
-        (interp.collect_values(arg(args, 0)?)?, r)
-    };
-    let n = pool.len();
-    if !replacement && r > n || n == 0 && r > 0 {
-        return Ok(Vec::new());
-    }
-    if r > MAX_EAGER {
-        return unsupported("huge combinatorics");
-    }
-    let mut used = if permutations { vec![false; n] } else { Vec::new() };
-    let (mut out, mut indices, mut start) = (Vec::new(), Vec::<usize>::new(), 0);
-    loop {
-        if indices.len() == r {
-            if out.len() == MAX_EAGER {
-                return unsupported("huge combinatorics");
-            }
-            let tuple = indices.iter().map(|&index| arg(&pool, index).cloned()).collect::<R<Vec<_>>>()?;
-            out.push(Value::tuple(tuple));
-        } else {
-            let end = if permutations || replacement {
-                n
-            } else {
-                n.saturating_sub(r.saturating_sub(indices.len()).saturating_sub(1))
-            };
-            if let Some(i) = (start..end).find(|&i| used.get(i) != Some(&true)) {
-                indices.push(i);
-                start = used.get_mut(i).map_or_else(
-                    || if replacement { i } else { i.saturating_add(1) },
-                    |taken| {
-                        *taken = true;
-                        0
-                    },
-                );
-                continue;
-            }
-        }
-        let Some(i) = indices.pop() else { return Ok(out) };
-        if let Some(taken) = used.get_mut(i) {
-            *taken = false;
-        }
-        start = i.saturating_add(1);
-    }
-}
-
-fn keyed_iterable(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let groupby = name == "groupby";
-    let function = positional_or_keyword(args, 1, &mut kw, if groupby { "key" } else { "func" }).filter(non_none);
-    let initial = if groupby { None } else { take_kw(&mut kw, "initial").filter(non_none) };
-    no_kw(&kw, name)?;
-    let items = interp.collect_values(arg(args, 0)?)?;
-    if groupby {
-        let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
-        for item in items {
-            let key = match &function {
-                Some(f) => interp.call(f.clone(), vec![item.clone()], Vec::new())?,
-                None => item.clone(),
-            };
-            if let Some((last, values)) = groups.last_mut()
-                && interp.compare(CmpOp::Eq, last, &key)?
-            {
-                values.push(item);
-            } else {
-                groups.push((key, vec![item]));
-            }
-        }
-        return Ok(groups
-            .into_iter()
-            .map(|(key, group)| {
-                Value::tuple(vec![key, Interp::make_iter(Iter::Values(group.into_iter(), "itertools._grouper"))])
-            })
-            .collect());
-    }
-    let mut out: Vec<Value> = initial.into_iter().collect();
-    for item in items {
-        let next = match (out.last(), &function) {
-            (None, _) => item,
-            (Some(last), Some(f)) => interp.call(f.clone(), vec![last.clone(), item], Vec::new())?,
-            (Some(last), None) => interp.binop(BinOp::Add, last.clone(), item)?,
-        };
-        out.push(next);
-    }
-    Ok(out)
-}
-
-fn itertools_binary(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Vec<Value>> {
-    let strict = name == "batched" && take_kw(&mut kw, "strict").is_some_and(|v| v.truthy());
-    no_kw(&kw, name)?;
-    let [first, second] = exact_args(args, name)?;
-    match name {
-        "batched" => {
-            let n = expect_int(second, "n")?;
-            if n < 1 {
-                return Err(Interp::exc(ExcKind::ValueError, "n must be at least one"));
-            }
-            let n = u32::try_from(n).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(overflow)?;
-            let items = interp.collect_values(first)?;
-            if strict && !items.len().is_multiple_of(n) {
-                return unsupported("batched strict error");
-            }
-            Ok(items.chunks(n).map(|chunk| Value::tuple(chunk.to_vec())).collect())
-        }
-        "compress" => {
-            let mut out = Vec::new();
-            for (value, selector) in interp.collect_values(first)?.into_iter().zip(interp.collect_values(second)?) {
-                if interp.truthy(&selector)? {
-                    out.push(value);
-                }
-            }
-            Ok(out)
-        }
-        "starmap" => interp
-            .collect_values(second)?
-            .into_iter()
-            .map(|item| {
-                let args = interp.collect_values(&item)?;
-                interp.call(first.clone(), args, Vec::new())
-            })
-            .collect(),
-        _ => {
-            let take = name == "takewhile";
-            let mut out = Vec::new();
-            for item in interp.collect_values(second)? {
-                let matched = if take || out.is_empty() {
-                    let result = interp.call(first.clone(), vec![item.clone()], Vec::new())?;
-                    interp.truthy(&result)?
-                } else {
-                    false
-                };
-                if matched != take {
-                    if take {
-                        break;
-                    }
-                    continue;
-                }
-                out.push(item);
-            }
-            Ok(out)
-        }
-    }
-}
+// ------------------------------------------------------------------ functools
 
 fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
@@ -1825,7 +1646,7 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
 }
 
 fn cached(func: Value, maxsize: Option<usize>) -> Value {
-    Value::Obj(Rc::new(Obj::Cached(func, RefCell::default(), maxsize)))
+    Value::Obj(Rc::new(Obj::Cached(func, Box::default(), maxsize)))
 }
 
 fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {
@@ -2208,10 +2029,6 @@ fn decode_base64_tail(data: &[u8], mut at: usize, urlsafe: bool, mut out: Vec<u8
     Ok(out)
 }
 
-fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
-    super::strings::encode_hex(bytes, uppercase)
-}
-
 fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if name == "file_digest" {
         let [Value::Obj(file), digest] = args.as_slice() else { return unsupported("file_digest arguments") };
@@ -2254,7 +2071,7 @@ fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if let Some(data) = data {
         hash_update(&mut state, &data)?;
     }
-    Ok(Value::Obj(Rc::new(Obj::Hash(RefCell::new(state)))))
+    Ok(Value::Obj(Rc::new(Obj::Hash(Box::new(RefCell::new(state))))))
 }
 
 fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
@@ -2300,7 +2117,7 @@ fn hash_method(h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R
                 HashState::Sha512(h) => result(&h.finalize()),
             })
         }
-        "copy" => Ok(Value::Obj(Rc::new(Obj::Hash(RefCell::new(h.borrow().clone()))))),
+        "copy" => Ok(Value::Obj(Rc::new(Obj::Hash(Box::new(RefCell::new(h.borrow().clone())))))),
         _ => unsupported(format!("hash method {name}")),
     }
 }

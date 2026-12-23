@@ -23,7 +23,7 @@ pub struct Resolved {
     pub user_attrs: HashSet<Text>,
     /// Whether the program defines classes (attribute access is then checked at runtime).
     pub has_classes: bool,
-    /// Only functions (including lambdas) and explicit loops can enter the JIT.
+    /// Only functions (including lambdas), loops and comprehensions can enter the JIT.
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Text>,
@@ -108,6 +108,17 @@ pub struct Import {
     pub member: Option<Text>,
 }
 
+impl Import {
+    /// Whether it loads this submodule of a package.
+    fn loads(&self, submodule: &str) -> bool {
+        let member = self.member.as_ref().and_then(|member| super::modules::submodule(&self.module, member));
+        let loads = |module: &str| {
+            module == submodule || module == "urllib.request" && matches!(submodule, "urllib.parse" | "urllib.error")
+        };
+        loads(&self.module) || member.is_some_and(loads)
+    }
+}
+
 struct Scope<'a> {
     names: HashMap<Text, u32>,
     info: &'a ScopeInfo,
@@ -129,6 +140,9 @@ struct Bindings {
     names: HashSet<Text>,
     globals: HashSet<Text>,
     nonlocals: HashSet<Text>,
+    /// Whether the names also hold those that are only read, and a declaration has to come before
+    /// what it is about.
+    ordered: bool,
 }
 
 #[derive(Default)]
@@ -145,6 +159,8 @@ struct Resolver<'a> {
     has_jit_sites: bool,
     loads: Vec<Text>,
     loop_depth: usize,
+    /// How many loops are around the innermost `finally` of the function, if it is in one.
+    finally: Option<usize>,
     modules: Modules<'a>,
     resources: Resources,
     logs: Logs,
@@ -219,17 +235,22 @@ impl<'a> Modules<'a> {
         self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
     }
 
-    fn missing(&self) -> Option<String> {
+    fn missing(&self, imports: &[Import]) -> Option<String> {
         if self.calls_vars && self.rebound.contains("vars") {
             return Some("a function called vars".into());
         }
+        // These packages have a submodule only once an import has loaded it.
+        let unloaded = |module: &str, attr: &str| {
+            let submodule = super::modules::submodule(module, attr).filter(|_| matches!(module, "urllib" | "PIL"));
+            submodule.is_some_and(|submodule| !imports.iter().any(|import| import.loads(submodule)))
+        };
         let changed = self.changed.iter().find_map(|object| self.module(object));
         changed.map(|module| format!("assignment to an attribute of module {module}")).or_else(|| {
             self.reads.iter().find_map(|(expr, attr)| {
                 let module = self.module(expr);
                 let module = module.as_deref().or_else(|| (*attr == SEARCH_PATH).then_some("another object's path"))?;
                 let missing = if super::modules::module_static(module).is_some() && !is_library_file(module) {
-                    !super::modules::has_attr(module, attr)
+                    !super::modules::has_attr(module, attr) || unloaded(module, attr)
                 } else {
                     attr.starts_with("__") && !matches!(*attr, "__name__" | "__file__" | "__doc__")
                         || *attr == SEARCH_PATH
@@ -259,6 +280,10 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
         resolver.module_bound.insert(name);
     }
     resolver.block(&module.body)?;
+    let features = resolver.imports.iter().filter(|import| &*import.module == "__future__" && import.member.is_some());
+    if features.count() != leading_features(&module.body) {
+        return Err("from __future__ imports must occur at the beginning of the file".into());
+    }
     let unbound = resolver
         .loads
         .iter()
@@ -267,7 +292,7 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
         .collect();
     let logs = resolver.imports.iter().any(|import| &*import.module == "logging");
     Ok(Resolved {
-        missing: resolver.modules.missing(),
+        missing: resolver.modules.missing(&resolver.imports),
         assigned: resolver.modules.changed.iter().flat_map(|object| resolver.modules.candidates(object)).collect(),
         from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),
@@ -283,6 +308,18 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
         logs: Logs { used: logs, ..resolver.logs },
         bases: resolver.bases,
     })
+}
+
+/// How many features the program asks for where it may: only its docstring comes before them.
+fn leading_features(body: &[Stmt]) -> usize {
+    let documented = matches!(body, [Stmt { kind: StmtKind::Expr(Expr::Const(super::value::Value::Str(_))), .. }, ..]);
+    body.iter()
+        .skip(usize::from(documented))
+        .map_while(|stmt| match &stmt.kind {
+            StmtKind::ImportFrom(module, names) if &**module == "__future__" => Some(names.len()),
+            _ => None,
+        })
+        .sum()
 }
 
 /// Resolves a function of the module with these variables that has got its body now. Variables it adds to
@@ -322,6 +359,7 @@ fn opens(expr: &Expr) -> bool {
                 | "TemporaryFile"
                 | "NamedTemporaryFile"
                 | "SpooledTemporaryFile"
+                | "connect"
         )
     )
 }
@@ -367,17 +405,35 @@ impl Bindings {
     fn collect(body: &[Stmt]) -> Result<Self, String> {
         let mut bindings = Self::default();
         bindings.block(body)?;
+        if !bindings.globals.is_empty() || !bindings.nonlocals.is_empty() {
+            Self { ordered: true, ..Self::default() }.block(body)?;
+        }
         Ok(bindings)
+    }
+
+    fn declared(&self, name: &Text) -> bool {
+        self.globals.contains(name) || self.nonlocals.contains(name)
+    }
+
+    /// The names that an expression binds, and those it reads if they matter.
+    fn expression(&mut self, expr: &Expr) -> Result<(), String> {
+        if self.ordered {
+            used_names(expr, &mut self.names)?;
+        }
+        walrus_bindings(expr, &mut self.names)
     }
 
     fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
         for stmt in body {
-            visit_statement(stmt, &mut |expr| walrus_bindings(expr, &mut self.names))?;
+            visit_statement(stmt, &mut |expr| self.expression(expr))?;
             match &stmt.kind {
                 StmtKind::Assign(targets, _) | StmtKind::Del(targets) | StmtKind::Yield { targets, .. } => {
                     for target in targets {
                         target_bindings(target, &mut self.names);
                     }
+                }
+                StmtKind::AnnAssign(Expr::Name(name), ..) if self.ordered && self.declared(&name.id) => {
+                    return Err("an annotated name cannot be global or nonlocal".into());
                 }
                 StmtKind::AugAssign(target, ..) | StmtKind::AnnAssign(target, ..) => {
                     target_bindings(target, &mut self.names);
@@ -415,6 +471,11 @@ impl Bindings {
                 }
                 StmtKind::Import(names, _) => self.names.extend(names.iter().map(|(_, bound, _)| bound.id.clone())),
                 StmtKind::ImportFrom(_, names) => self.names.extend(names.iter().map(|(_, bound)| bound.id.clone())),
+                StmtKind::Global(names) | StmtKind::Nonlocal(names)
+                    if self.ordered && names.iter().any(|name| self.names.contains(name)) =>
+                {
+                    return Err("a name is used before its declaration".into());
+                }
                 StmtKind::Global(names) => self.globals.extend(names.iter().cloned()),
                 StmtKind::Nonlocal(names) => self.nonlocals.extend(names.iter().cloned()),
                 StmtKind::Expr(_)
@@ -484,6 +545,14 @@ fn target_bindings(target: &Expr, out: &mut HashSet<Text>) {
         Expr::Starred(inner) => target_bindings(inner, out),
         _ => {}
     }
+}
+
+/// The names that an expression reads in the scope it is in.
+fn used_names(expr: &Expr, out: &mut HashSet<Text>) -> Result<(), String> {
+    if let Expr::Name(name) = expr {
+        out.insert(name.id.clone());
+    }
+    visit_children(expr, &mut |child| used_names(child, out))
 }
 
 /// Walrus targets bind in the enclosing function scope, also those inside of comprehensions.
@@ -674,7 +743,16 @@ impl<'a> Resolver<'a> {
         if !self.names_only && !self.modules.rebound.contains(&name.id) {
             self.modules.rebound.insert(name.id.clone());
         }
-        self.resolve_name(name)
+        self.resolve_name(name)?;
+        if matches!(name.var.get(), Var::Free(_)) {
+            let owner = self.scopes.iter().rev().skip(1).find(|scope| {
+                scope.kind != ScopeKind::Class
+                    && !scope.nonlocals.contains(&name.id)
+                    && scope.names.contains_key(&name.id)
+            });
+            owner.inspect(|scope| scope.info.reassigned.set(true));
+        }
+        Ok(())
     }
 
     fn resolve_name(&mut self, name: &Name) -> Result<(), String> {
@@ -705,9 +783,12 @@ impl<'a> Resolver<'a> {
         bindings: Bindings,
         kind: ScopeKind,
     ) -> Result<(), String> {
-        let Bindings { names: bound, globals, nonlocals } = bindings;
+        let Bindings { names: bound, globals, nonlocals, .. } = bindings;
         if !self.names_only {
             self.modules.rebound.extend(names.iter().cloned());
+        }
+        if names.iter().any(|name| globals.contains(name) || nonlocals.contains(name)) {
+            return Err("a parameter cannot be global or nonlocal".into());
         }
         let mut remaining: Vec<_> = bound.into_iter().filter(|name| !names.contains(name)).collect();
         remaining.sort();
@@ -735,9 +816,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn scoped_block(&mut self, body: &'a [Stmt]) -> Result<Scope<'a>, String> {
-        let saved_depth = std::mem::take(&mut self.loop_depth);
+        let saved = (std::mem::take(&mut self.loop_depth), self.finally.take());
         let result = self.block(body);
-        self.loop_depth = saved_depth;
+        (self.loop_depth, self.finally) = saved;
         let scope = self.scopes.pop();
         result?;
         scope.ok_or_else(|| "missing resolver scope".into())
@@ -824,23 +905,14 @@ impl<'a> Resolver<'a> {
                 self.expr(subject)?;
                 cases.iter().try_for_each(|case| self.case(case))?;
             }
-            StmtKind::Break | StmtKind::Continue if self.loop_depth == 0 => {
-                return Err(format!("line {line}: 'break' or 'continue' outside loop"));
+            StmtKind::Break | StmtKind::Continue | StmtKind::Return(_) => {
+                self.jump(&stmt.kind).map_err(|error| format!("line {line}: {error}"))?;
             }
             StmtKind::Nonlocal(_) if !self.in_function() => {
                 return Err("nonlocal declaration not allowed at module level".into());
             }
-            StmtKind::Return(_) if !self.in_function() => {
-                return Err(format!("line {line}: 'return' outside function"));
-            }
-            StmtKind::Return(Some(value)) => self.expr(value)?,
             StmtKind::Yield { targets, value, .. } => self.yielded(targets, value.as_ref())?,
-            StmtKind::Pass
-            | StmtKind::Global(_)
-            | StmtKind::Nonlocal(_)
-            | StmtKind::Break
-            | StmtKind::Continue
-            | StmtKind::Return(None) => {}
+            StmtKind::Pass | StmtKind::Global(_) | StmtKind::Nonlocal(_) => {}
             StmtKind::Raise(exc, cause) => {
                 [exc, cause].into_iter().flatten().try_for_each(|expr| self.expr(expr))?;
             }
@@ -891,10 +963,25 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    /// The expression of a `with` statement, which closes the file that it opens.
+    fn jump(&mut self, kind: &'a StmtKind) -> Result<(), String> {
+        let returns = matches!(kind, StmtKind::Return(_));
+        if returns && !self.in_function() {
+            return Err("'return' outside function".into());
+        }
+        if !returns && self.loop_depth == 0 {
+            return Err("'break' or 'continue' outside loop".into());
+        }
+        if self.finally.is_some_and(|depth| returns || depth == self.loop_depth) {
+            return Err("leaving a 'finally' block emits a SyntaxWarning".into());
+        }
+        if let StmtKind::Return(Some(value)) = kind { self.expr(value) } else { Ok(()) }
+    }
+
+    /// The expression of a `with` statement, which closes the file that it opens, but no
+    /// connection to a database.
     fn manager(&mut self, expr: &'a Expr) -> Result<(), String> {
         self.expr(expr)?;
-        if matches!(expr, Expr::Call(function, ..) if opens(function)) {
+        if matches!(expr, Expr::Call(function, ..) if opens(function) && last_name(function) != Some("connect")) {
             self.resources.opened = self.resources.opened.saturating_sub(1);
         }
         Ok(())
@@ -973,7 +1060,11 @@ impl<'a> Resolver<'a> {
             self.block(&handler.body)?;
         }
         self.block(otherwise)?;
-        self.block(finally)
+        let outer = self.finally;
+        self.finally = (!self.names_only).then_some(self.loop_depth);
+        let result = self.block(finally);
+        self.finally = outer;
+        result
     }
 
     fn target(&mut self, target: &'a Expr) -> Result<(), String> {
@@ -1060,6 +1151,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn comprehension(&mut self, comp: &'a Comp) -> Result<(), String> {
+        self.has_jit_sites = true;
         self.expr(&first_clause(comp)?.iter)?;
         let mut bindings = Bindings::default();
         for clause in &comp.fors {
@@ -1088,7 +1180,7 @@ impl<'a> Resolver<'a> {
 fn jit_sites_follow_the_resolved_tree() -> Result<(), String> {
     for (source, expected) in [
         ("print('def for while lambda')", false),
-        ("print([x for x in range(4)])", false),
+        ("print([x for x in range(4)])", true),
         ("if True:\n    for i in range(4): pass", true),
         ("while False: pass", true),
         ("class C:\n    def f(self): pass", true),

@@ -66,7 +66,8 @@ and expressions, exceptions, `with`, `match`, f-strings), classes (inheritance, 
 properties, static and class methods, operator and container protocols,
 context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
-`getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
+`getoutput`, and `Popen` without pipes), the numbers of `signal`, `ast.parse` and `compile` to
+check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
@@ -76,8 +77,34 @@ installed CPython's library, of which a function is parsed when the program
 first calls it. Imports of the project's own Python files run natively as well,
 beside the script or in directories it adds to `sys.path`, with packages, their
 submodules and relative imports. Directories without an `__init__.py` and
-`from module import *` still go to CPython. `async`, `complex`, `sqlite3`,
-NumPy and pandas, among others, run in CPython.
+`from module import *` still go to CPython. `async`, `complex`, NumPy and
+pandas, among others, run in CPython.
+
+Three libraries run natively too, without starting CPython:
+
+- `sqlite3`, with SQLite built in.
+- `urllib.request`: `urlopen` and `Request` over HTTP and HTTPS, with redirects and errors.
+  Certificates are checked against those that the system's OpenSSL has.
+- Pillow, if CPython has version 13.0.0 installed: `Image.open`, `new`, `merge`, `save` and
+  the usual methods of images, for PNG and JPEG files, and `ImageChops`. Pixels and files are
+  the same to the last bit.
+
+What they lack, such as proxies, `ImageDraw` or progressive JPEG files to write, goes to CPython.
+
+| Whole run, median of 31 | CPython 3.15 | pr-ython | |
+|---|---|---|---|
+| open a PNG and print its size | 33 ms | 1.6 ms | 21x |
+| request 2,000 records of JSON from a local server | 46 ms | 3.5 ms | 13x |
+| `sqlite3`: make a table of 100 rows and sum them | 12 ms | 1.9 ms | 6.5x |
+| crop, shrink and save a noisy screenshot as PNG | 88 ms | 34 ms | 2.6x |
+| `sqlite3`: group 50,000 rows of a file | 20 ms | 8.8 ms | 2.3x |
+| `sqlite3`: insert 100,000 rows and read them | 61 ms | 34 ms | 1.8x |
+| shrink a photo of 9 megapixels and save it as JPEG | 66 ms | 44 ms | 1.5x |
+| save that photo again | 101 ms | 85 ms | 1.2x |
+
+The [benchmark](benchmarks/interpreter/native_libraries.py) checks that output and files are the
+same. The more work a script leaves to SQLite, Pillow or the network, which are fast in CPython
+too, the less there is to gain.
 
 Integers stay inline while they fit in 64 signed bits. Supported operations
 promote larger results to integers of up to 14,284 bits, then return to
@@ -150,7 +177,8 @@ generator expressions over short lists).
 
 ## Install and enable
 
-On Linux or macOS (x86_64 or arm64):
+On Linux or macOS (x86_64 or arm64), with Python 3 installed. Any x86-64 processor will do, and any
+Linux distribution, Alpine included. Windows needs WSL.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
@@ -182,43 +210,6 @@ arguments and the same stdin.
 python3 -c 'import json; print(json.dumps({"ok": True}))'
 python3 report.py input.json
 ```
-
-## Libraries pr-ython does not run: `--warm`
-
-A script that uses NumPy, matplotlib, Pillow, `sqlite3` or `urllib.request` runs in CPython, and
-often spends more time importing than working. On Linux, pr-ython can keep a CPython that has
-already made those imports and run each script in a fork of it:
-
-```sh
-pr-ython --warm on       # also: off, status
-```
-
-| `python3 -c ...` (median of 31) | CPython 3.15 | warm |
-|---|---|---|
-| `import matplotlib.pyplot` with the Agg backend | 304 ms | 34 ms |
-| draw a four-line chart and save a PNG | 378 ms | 138 ms |
-| `import numpy`, sum an array | 87 ms | 14 ms |
-| `import urllib.request`, build a request | 40 ms | 11 ms |
-| `from PIL import Image`, save a PNG | 39 ms | 23 ms |
-| `import sqlite3`, run a query | 13 ms | 8 ms |
-
-It is off unless you turn it on, because it leaves processes running: up to six, of 15 to 75 MB
-each, that exit after five minutes without use. The first script with a given set of leading
-imports runs as usual and starts one; scripts after it are fast.
-
-The fork is made before CPython reaches the program, and goes through the rest of CPython's own
-startup with the script's arguments, environment, directory and streams. Of 1,787 recorded agent
-scripts that pr-ython hands to CPython, 1,753 were compared in a warm copy, and their output,
-errors and exit codes were all the same as from a new process; the rest change from run to run,
-take too long, or were left to a new CPython. pr-ython starts CPython as usual whenever it cannot promise that: at a terminal, in
-a virtual environment or a sandbox, under other resource limits, with other environment
-variables, after an imported file has changed, when a file beside the script shadows an import,
-and for scripts that mention `gc`, `weakref` or `__del__`.
-
-What a script can still notice: its parent process is the waiting interpreter, it is in a process
-group and session of its own, `time` does not count its CPU use, and scripts that share an
-interpreter share its hash seed, so sets of strings have the same order in each. Some builds of
-CPython also keep one more file open.
 
 ## Native Python
 
@@ -263,9 +254,9 @@ and reports native errors.
 Native runs bypass CPython startup hooks. Virtual environments and
 `PYTHON*` environment settings select CPython in automatic mode. Native
 source is bounded to 8 MiB. Automatic native file reads use regular files
-up to 64 MiB. Matplotlib, NumPy, pandas, Pillow, and ReportLab use the
-selected CPython and its installed packages; `--warm` above makes starting
-them fast.
+up to 64 MiB. Matplotlib, NumPy, pandas, and ReportLab use the
+selected CPython and its installed packages. pr-ython leaves no process running
+between scripts.
 
 ## Recover the CPython executable
 
@@ -315,6 +306,9 @@ CARGO_TARGET_DIR=target/static RUSTFLAGS='-C target-feature=+crt-static' \
 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked
 python3 benchmarks/json_scripts.py
 ```
+
+`python3 benchmarks/suite.py PR_YTHON` compares 109 programs of ten areas with CPython, and shows
+[where pr-ython gains least](PERFORMANCE.md#a-suite-of-109-programs).
 
 - [Performance and corpus report](PERFORMANCE.md)
 - [Local tool records](tool-calls.csv) and [Python features](python-features.csv)

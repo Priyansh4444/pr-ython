@@ -11,6 +11,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{Signed, ToPrimitive};
 use sha2::Digest;
 use std::cell::RefCell;
+use std::fs::File;
+use std::io::Read as _;
 use std::rc::Rc;
 
 const N: usize = 624;
@@ -156,9 +158,8 @@ impl Mt {
 
     pub fn from_entropy() -> Box<Self> {
         let mut bytes = [0u8; 32];
-        // SAFETY: the buffer is valid for writes of its whole length, at most 256 bytes.
-        let filled = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } == 0;
-        let key: Vec<u32> = if filled {
+        let filled = File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut bytes));
+        let key: Vec<u32> = if filled.is_ok() {
             bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
         } else {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

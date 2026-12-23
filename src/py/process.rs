@@ -1,4 +1,8 @@
-//! subprocess.run / `check_output` / call / `check_call` / getoutput.
+//! subprocess.run / `check_output` / call / `check_call` / getoutput, and in a module of its own `Popen`.
+
+mod popen;
+
+pub use popen::ATTRS;
 
 use super::builtins::{Kw, no_kw, take_kw};
 use super::fs::{decode_text, fspath};
@@ -9,7 +13,7 @@ use super::value::{ExcKind, ExcObj, Value, float_repr};
 use num_traits::AsPrimitive;
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -56,24 +60,22 @@ fn target(v: Option<Value>, allow_merge: bool) -> R<Target> {
                 writer.flush().map_err(|e| Interp::os_error(&e, &path))?;
                 Target::File(writer.get_ref().try_clone().map_err(|e| Interp::os_error(&e, &path))?)
             }
-            Obj::Stream(1 | 2) => Target::Inherit,
+            Obj::Stream(stream @ (1 | 2)) => {
+                let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+                let stream = if *stream == 1 { stdout.as_fd() } else { stderr.as_fd() };
+                Target::File(stream.try_clone_to_owned().map_err(|e| Interp::os_error_bare(&e))?.into())
+            }
             _ => return unsupported("subprocess stream target"),
         },
         Some(_) => return unsupported("subprocess stream target"),
     })
 }
 
-fn signal_name(signal: i64) -> Option<&'static str> {
-    const NAMES: &str = "SIGHUP SIGINT SIGQUIT SIGILL SIGTRAP SIGABRT SIGBUS SIGFPE \
-                        SIGKILL SIGUSR1 SIGSEGV SIGUSR2 SIGPIPE SIGALRM SIGTERM";
-    NAMES.split_ascii_whitespace().nth(usize::try_from(signal).ok()?.checked_sub(1)?)
-}
-
 pub fn called_process_error(_interp: &Interp, returncode: i64, cmd: Value, stdout: Value, stderr: Value) -> R<Ex> {
     let cmd_repr = interp_repr(&cmd);
     let message = if returncode < 0 {
         let signal = returncode.checked_neg().ok_or_else(|| Ex::Unsupported("integer overflow".into()))?;
-        signal_name(signal).map_or_else(
+        super::signals::name(signal).map_or_else(
             || format!("Command '{cmd_repr}' died with unknown signal {signal}."),
             |name| format!("Command '{cmd_repr}' died with <Signals.{name}: {signal}>."),
         )
@@ -105,6 +107,8 @@ struct Spec {
     timeout: Option<f64>,
     text: bool,
     env: Option<Vec<(String, String)>>,
+    /// Whether the program is to lead a session of its own.
+    session: bool,
 }
 
 fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: Option<i64>) -> R<(Value, Spec)> {
@@ -171,6 +175,7 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
             timeout,
             text,
             env,
+            session: false,
         },
     ))
 }
@@ -253,6 +258,7 @@ fn redirect_output(command: &mut Command, out: Target, err: Target) -> R<Option<
     Ok(None)
 }
 
+/// The exit status, or `None` when the program still runs at the end of the time for it.
 fn wait(child: &mut Child, timeout: Option<Duration>) -> std::io::Result<Option<ExitStatus>> {
     let Some(limit) = timeout else { return child.wait().map(Some) };
     let start = Instant::now();
@@ -262,8 +268,6 @@ fn wait(child: &mut Child, timeout: Option<Duration>) -> std::io::Result<Option<
             return Ok(Some(status));
         }
         if start.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(None);
         }
         std::thread::sleep(pause);
@@ -281,8 +285,9 @@ fn capture<R: Read + Send + 'static>(pipe: R) -> std::thread::JoinHandle<Vec<u8>
     std::thread::spawn(move || read_output(pipe))
 }
 
-fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
-    let command_line = argv_of(&args, spec.shell)?;
+/// Starts the program. The second result has both of its outputs if it writes them to one pipe.
+fn spawn(interp: &mut Interp, args: &Value, spec: Spec) -> R<(Child, Option<PipeReader>)> {
+    let command_line = argv_of(args, spec.shell)?;
     let (program, arguments) = command_line.split_first().ok_or_else(|| Ex::Unsupported("empty argv".into()))?;
     let mut command = Command::new(program);
     command.args(arguments).env_clear().envs(spec.env.unwrap_or_else(|| environ_pairs(interp)));
@@ -293,16 +298,17 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
         directory.map_err(|e| Interp::os_error_value(&e, named, None))?;
         command.current_dir(cwd);
     }
-    let deadline = spec
-        .timeout
-        .map(|n| Duration::try_from_secs_f64(n.max(0.0)))
-        .transpose()
-        .map_err(|_| Ex::Unsupported("subprocess timeout out of range".into()))?;
+    if spec.session {
+        // SAFETY: setsid(2) may run between fork and exec: it neither allocates nor takes a lock.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
     interp.commit()?;
     command.stdin(stdio(spec.stdin)?);
     let merged = redirect_output(&mut command, spec.stdout, spec.stderr)?;
-    let mut child = command.spawn().map_err(|e| {
-        let first = match &args {
+    let child = command.spawn().map_err(|e| {
+        let first = match args {
             Value::List(items) if !spec.shell => items.borrow().first().cloned(),
             Value::Tuple(items) if !spec.shell => items.first().cloned(),
             Value::Obj(_) => Some(args.clone()),
@@ -310,8 +316,15 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
         };
         Interp::os_error_value(&e, first.unwrap_or_else(|| Value::str(program)), None)
     })?;
-    drop(command);
-    let writer = child.stdin.take().zip(spec.input).map(|(mut stdin, data)| {
+    Ok((child, merged))
+}
+
+fn execute(interp: &mut Interp, args: Value, mut spec: Spec) -> R<Completed> {
+    let (input, timeout, text) = (spec.input.take(), spec.timeout, spec.text);
+    let deadline = timeout.map(|n| Duration::try_from_secs_f64(n.max(0.0))).transpose();
+    let deadline = deadline.map_err(|_| Ex::Unsupported("subprocess timeout out of range".into()))?;
+    let (mut child, merged) = spawn(interp, &args, spec)?;
+    let writer = child.stdin.take().zip(input).map(|(mut stdin, data)| {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&data);
         })
@@ -322,17 +335,24 @@ fn execute(interp: &mut Interp, args: Value, spec: Spec) -> R<Completed> {
     } else {
         (None, merged.map(capture).or_else(|| child.stdout.take().map(capture)))
     };
-    let status = wait(&mut child, deadline).map_err(|e| Interp::os_error(&e, program))?;
+    let status = wait(&mut child, deadline).map_err(|e| Interp::os_error_bare(&e))?;
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let [thread_stdout, stderr] = [out_thread, stderr].map(|thread| thread.map(|t| t.join().unwrap_or_default()));
     let stdout = stdout.or(thread_stdout);
-    let status = status.ok_or_else(|| timeout_error(&args, spec.timeout.unwrap_or(0.0)))?;
+    let status = status.ok_or_else(|| timeout_error(&args, timeout.unwrap_or(0.0)))?;
     if let Some(writer) = writer {
         let _ = writer.join();
     }
-    let returncode = status.code().map_or_else(|| i64::from(status.signal().unwrap_or(0)).saturating_neg(), i64::from);
-    let stdout = output_value(stdout, spec.text)?;
-    let stderr = output_value(stderr, spec.text)?;
-    Ok(Completed { args, returncode, stdout, stderr })
+    let (stdout, stderr) = (output_value(stdout, text)?, output_value(stderr, text)?);
+    Ok(Completed { args, returncode: returncode(status), stdout, stderr })
+}
+
+/// The status as Python has it, where a signal is a negative number.
+fn returncode(status: ExitStatus) -> i64 {
+    status.code().map_or_else(|| i64::from(status.signal().unwrap_or(0)).saturating_neg(), i64::from)
 }
 
 fn output_value(data: Option<Vec<u8>>, text: bool) -> R<Value> {
@@ -365,6 +385,9 @@ fn timeout_error(args: &Value, seconds: f64) -> Ex {
 }
 
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+    if name == "Popen" {
+        return super::library::raised_in(popen::start(interp, args, kw), super::library::spawn(name));
+    }
     let getoutput = matches!(name, "getoutput" | "getstatusoutput");
     let (cmd, spec, check) = if getoutput {
         no_kw(&kw, name)?;

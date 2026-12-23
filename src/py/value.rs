@@ -131,6 +131,8 @@ pub struct Function {
     pub owner: RefCell<Option<std::rc::Weak<ClassObj>>>,
     /// Function copied by `functools.wraps`, for `__name__` and `__wrapped__`.
     pub wrapped: RefCell<Option<Value>>,
+    /// Attributes the program gave it.
+    pub(super) attrs: RefCell<AttrMap>,
 }
 
 #[derive(Debug)]
@@ -360,6 +362,19 @@ exc_kinds! {
     ShutilError => "shutil.Error", Some(ExcKind::OSError);
     SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
     CsvError => "_csv.Error", Some(ExcKind::Exception);
+    SqliteWarning => "sqlite3.Warning", Some(ExcKind::Exception);
+    SqliteError => "sqlite3.Error", Some(ExcKind::Exception);
+    SqliteInterface => "sqlite3.InterfaceError", Some(ExcKind::SqliteError);
+    SqliteDatabase => "sqlite3.DatabaseError", Some(ExcKind::SqliteError);
+    SqliteInternal => "sqlite3.InternalError", Some(ExcKind::SqliteDatabase);
+    SqliteOperational => "sqlite3.OperationalError", Some(ExcKind::SqliteDatabase);
+    SqliteProgramming => "sqlite3.ProgrammingError", Some(ExcKind::SqliteDatabase);
+    SqliteIntegrity => "sqlite3.IntegrityError", Some(ExcKind::SqliteDatabase);
+    SqliteData => "sqlite3.DataError", Some(ExcKind::SqliteDatabase);
+    SqliteNotSupported => "sqlite3.NotSupportedError", Some(ExcKind::SqliteDatabase);
+    GaiError => "socket.gaierror", Some(ExcKind::OSError);
+    UrlError => "urllib.error.URLError", Some(ExcKind::OSError);
+    HttpError => "urllib.error.HTTPError", Some(ExcKind::UrlError);
     StructError => "struct.error", Some(ExcKind::Exception);
     TomlDecodeError => "tomllib.TOMLDecodeError", Some(ExcKind::ValueError);
     BadZipFile => "zipfile.BadZipFile", Some(ExcKind::Exception);
@@ -823,7 +838,7 @@ impl Dict {
 
     /// The entries of a counter as it shows: by descending count, and stably so.
     pub fn ranked(&self) -> Vec<(&Key, &Value)> {
-        by_count(&self.map).unwrap_or_else(|| {
+        by_count(&self.map, usize::MAX).unwrap_or_else(|| {
             if !never_sorts(self.map.values()) {
                 mark_unreproducible("counter display order");
             }
@@ -841,12 +856,27 @@ impl Dict {
     }
 }
 
-/// The entries of a counter by descending count, as `most_common` has them, if the counts are
-/// numbers, strings, or tuples or lists of those, that compare.
-pub(super) fn by_count(map: &Map) -> Option<Vec<(&Key, &Value)>> {
+/// The first `limit` entries of a counter by descending count, as `most_common` has them, if the
+/// counts are numbers, strings, or tuples or lists of those, that compare.
+pub(super) fn by_count(map: &Map, limit: usize) -> Option<Vec<(&Key, &Value)>> {
     let entries: Vec<_> = map.iter().collect();
+    let count = |(at, (_, value)): (usize, &(&Key, &Value))| match value {
+        Value::Int(count) => Some((std::cmp::Reverse(*count), at)),
+        _ => None,
+    };
+    // Whole numbers, with the position to tell equal ones apart, need no stable sort.
+    if let Some(mut counts) = entries.iter().enumerate().map(count).collect::<Option<Vec<_>>>() {
+        if let Some(last) = limit.checked_sub(1).filter(|last| *last < counts.len()) {
+            counts.select_nth_unstable(last);
+        }
+        counts.truncate(limit);
+        counts.sort_unstable();
+        return Some(counts.into_iter().filter_map(|(_, at)| entries.get(at).copied()).collect());
+    }
     // Descending, and stable as `sorted(..., reverse=True)` is.
-    merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))
+    let mut sorted = merge_sort(entries, &|(_, a): &(&Key, &Value), (_, b): &(&Key, &Value)| plain_order(b, a))?;
+    sorted.truncate(limit);
+    Some(sorted)
 }
 
 /// Whether sorting these values certainly fails: some are of kinds that do not compare, and any
@@ -884,7 +914,7 @@ fn merge_sort<T: Copy>(items: Vec<T>, order: &impl Fn(&T, &T) -> Option<std::cmp
 }
 
 /// How numbers, strings, and tuples and lists of those compare, if they do.
-fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+pub(super) fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     let items = |a: &[Value], b: &[Value]| {
         let differ = a.iter().zip(b).find(|(a, b)| !same_or_eq(a, b));
         differ.map_or_else(|| Some(a.len().cmp(&b.len())), |(a, b)| plain_order(a, b))

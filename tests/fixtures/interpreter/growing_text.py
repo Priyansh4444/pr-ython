@@ -1,107 +1,84 @@
-# Strings that grow in place must not change the others that had the same text.
-text = ""
-kept = []
-for i in range(400):
-    if i % 50 == 0:
-        kept.append(text)
-    text += str(i % 10)
-    text = text + "é" if i == 200 else text + "."
-print(len(text), text[-5:], [len(part) for part in kept], kept[1][:9], text.isascii(), kept[2].isascii())
+"""`+=` on text in attributes, lists and dicts, which can grow in place, and what must not change."""
 
 
-def local(n):
-    s = "ab"
-    other = s
-    for i in range(n):
-        s += "cd"
-        if i == 3:
-            alias = s
-        if i == 5:
-            s += s
-            s = s + s
-    return s, other, alias
+class Plain:
+    label = "class "
+
+    def __init__(self, text):
+        self.text = text
 
 
-print(local(8), local(4)[2])
+class Checked:
+    def __init__(self):
+        self.held = "a"
+
+    @property
+    def text(self):
+        return self.held
+
+    @text.setter
+    def text(self, value):
+        self.held = value.upper()
 
 
-def outer():
-    s = ""
+item = Plain("start")
+other = item.text
+for step in range(5):
+    item.text += str(step)
+    item.label += f"<{step}>"
+print(item.text, other, item.label, Plain.label)
+checked = Checked()
+checked.text += "bc"
+print(checked.text, checked.held)
+item.text += item.text
+kept = item.text
+item.text += "é"
+print(item.text, kept)
 
-    def add(x):
-        nonlocal s
-        s += x
-        return s
-
-    first = add("x")
-    for i in range(5):
-        add("yé"[i % 2])
-    return first, s, [add("z") for _ in range(3)]
-
-
-print(outer())
-
-
-def rebinds():
-    global text
-    text = "other"
-    return "!"
+table, names = {"a": "x", 1: "y", 2.0: "z"}, ["p", "q"]
+alias = table["a"]
+for key in ("a", 1, 2.0, True, "a"):
+    table[key] += f"{key}!"
+for at in (0, -1, 1, True):
+    names[at] += "é" * (at + 2)
+print(table, names, alias)
+table["a"] += table["a"]
+names[0] += names[1]
+print(table["a"], names)
+def missing_key():
+    table["none"] += "x"
 
 
-before = text
-text += rebinds()
-print(text == before + "!", len(text))
-text = text + (text := "new")
-print(len(text), text[-4:])
+def missing_place():
+    names[5] += "x"
 
-s = t = "shared"
-s += "1"
-t = t + "2"
-print(s, t, {s: 1, t: 2})
-key = "k"
-counts = {key: 0}
-key += "ey"
-counts[key] = 1
-key += "s"
-print(counts, key)
-for make in (lambda: s + 1, lambda: 1 + s):
+
+def number():
+    names[0] += 1
+
+
+def nothing():
+    table["a"] += None
+
+
+for wrong in (missing_key, missing_place, number, nothing):
     try:
-        s = make()
-    except TypeError as e:
-        print(e)
-try:
-    s += 1
-except TypeError as e:
-    print(e)
-try:
-    s = s + None
-except TypeError as e:
-    print(e)
-print(s, len(s))
-words = ["a", "bb"]
-for w in words:
-    w += "!"
-    w = w + "?"
-print(words, w)
-b = b"a"
-c = b
-b += b"b"
-print(b, c)
-wide = "日" * 300
-for i in range(3):
-    wide += "a" if i else "本"
-    print(len(wide), wide[300], wide[-1], wide.find("a"))
+        wrong()
+    except Exception as error:
+        print(type(error).__name__, error)
+print(table["a"], names[0], len(table))
 
-# Dicts that outgrow being searched entry by entry, with holes on the way.
-for size in (7, 8, 9, 17):
-    d = {i: str(i) for i in range(size)}
-    for i in range(0, size, 2):
-        del d[i]
-    d.update({i: "new" for i in range(size // 2, size + 2)})
-    print(d, 1 in d, 2 in d, d.get(size), d.pop(1, None), list(d)[-1], d.popitem(), len(d))
-    d[1] = d.copy()
-    print(len(d), len(d[1]), d == d[1], d.setdefault("x", []), [k for k in d if k in d[1]])
-d = {1: "int", "1": "str", (1,): "tuple", None: 0, 2.0: "two"}
-d[True] = "bool"
-d[2] = "int two"
-print(d, d[1.0], (1,) in d, (2,) in d)
+
+def grow(count):
+    box, table = Plain(""), {"k": ""}
+    seen = []
+    for step in range(count):
+        box.text += "ab"
+        table["k"] += "é" if step == count - 2 else "c"
+        if step % 1000 == 0:
+            seen.append(box.text)
+    return len(box.text), len(table["k"]), [len(text) for text in seen], table["k"][-3:]
+
+
+print(grow(5000))
+print(sum(b"abc"), sum(bytearray(b"\xff" * 1000)), sum(b"", 5), sum(b"ab", 0.5), sum(b"a", 2**63 - 1))

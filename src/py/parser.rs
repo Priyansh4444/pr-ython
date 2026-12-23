@@ -85,6 +85,19 @@ struct Parser {
     package: String,
 }
 
+/// Whether `CPython` warns that a literal is not subscriptable, or not with such an index.
+const fn never_indexed(expr: &Expr, index: &Expr) -> bool {
+    match expr {
+        Expr::Const(Value::Str(_) | Value::Bytes(_)) | Expr::Tuple(_) | Expr::List(_) | Expr::FStr(_) => match index {
+            Expr::Const(index) => !matches!(index, Value::Int(_) | Value::BigInt(_) | Value::Bool(_)),
+            Expr::Tuple(_) | Expr::List(_) | Expr::Set(_) | Expr::Dict(_) | Expr::FStr(_) | Expr::Lambda(_) => true,
+            _ => false,
+        },
+        Expr::Const(_) | Expr::Set(_) | Expr::Lambda(_) => true,
+        _ => false,
+    }
+}
+
 /// Only populated when reparsing a failed line for a traceback.
 #[derive(Default)]
 struct Locations {
@@ -625,6 +638,9 @@ impl Parser {
         let body = self.block()?;
         let mut handlers = Vec::new();
         while self.eat_kw("except") {
+            if handlers.last().is_some_and(|last: &ExceptClause| last.kind.is_none()) {
+                return self.err("default 'except:' must be last");
+            }
             if self.at_op("*") {
                 return self.err("except* is unsupported");
             }
@@ -968,6 +984,7 @@ impl Parser {
             params: Vec::new(),
             vararg: None,
             positional: 0,
+            unnamed: 0,
             kwarg: None,
             body: Body::default(),
             generator: false,
@@ -976,11 +993,10 @@ impl Parser {
             scope: ScopeInfo::default(),
             native_calls: std::cell::Cell::new(0),
         };
-        let mut keyword_only = false;
-        let mut seen_default = false;
+        let (mut keyword_only, mut seen_default) = (false, false);
         while !self.at_op(close) {
             if self.eat_op("**") {
-                def.kwarg = Some(Name::new(self.ident()?));
+                def.kwarg = Some(Name::new(self.param_name(&def)?));
                 self.annotation(lambda)?;
                 self.eat_op(",");
                 break;
@@ -991,14 +1007,18 @@ impl Parser {
                 }
                 keyword_only = true;
                 if !self.at_op(",") {
-                    def.vararg = Some(Name::new(self.ident()?));
+                    def.vararg = Some(Name::new(self.param_name(&def)?));
                     self.annotation(lambda)?;
+                } else if matches!(self.token_at(1).tok, Tok::Op(_)) {
+                    return self.err("named parameters must follow bare *");
                 }
-            } else if !self.eat_op("/") {
-                let param = self.ident()?;
-                if def.params.iter().any(|p| p.name.id == param) {
-                    return self.err("duplicate argument in function definition");
+            } else if self.eat_op("/") {
+                if keyword_only || def.unnamed > 0 || def.params.is_empty() {
+                    return self.err("'/' must come once, between the positional parameters");
                 }
+                def.unnamed = def.positional;
+            } else {
+                let param = self.param_name(&def)?;
                 self.annotation(lambda)?;
                 let default = self.opt(self.at_op("="), |p| {
                     p.advance(1);
@@ -1021,11 +1041,29 @@ impl Parser {
         Ok(def)
     }
 
+    /// The name of a parameter that the function does not have yet.
+    fn param_name(&mut self, def: &FuncDef) -> ParseResult<Text> {
+        let name = self.ident()?;
+        let mut names = def.params.iter().map(|param| &param.name).chain(&def.vararg);
+        if names.any(|taken| taken.id == name) {
+            return self.err("duplicate parameter in function definition");
+        }
+        Ok(name)
+    }
+
     // ---------------------------------------------------------------- expressions
 
     /// A comma-separated list that may contain starred items; a trailing comma makes a tuple.
     fn star_expressions(&mut self) -> ParseResult<Expr> {
-        self.comma_tuple(Self::star_expr_or_test, Self::expr_end)
+        let item = |parser: &mut Self| {
+            let bare = parser.name_before(":=").is_some();
+            if bare {
+                parser.err("an assignment expression needs parentheses here")
+            } else {
+                parser.star_expr_or_test()
+            }
+        };
+        self.comma_tuple(item, Self::expr_end)
     }
 
     fn comma_tuple(
@@ -1258,6 +1296,9 @@ impl Parser {
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;
+                if never_indexed(&expr, &index) {
+                    return self.err("such a subscript emits a SyntaxWarning");
+                }
                 expr = Expr::Sub(boxed(snapshot(expr)), boxed(index));
                 self.site(position, operator);
             } else {

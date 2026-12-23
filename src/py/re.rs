@@ -690,13 +690,13 @@ type Spans = Vec<Option<(usize, usize)>>;
 #[derive(Debug)]
 pub enum Matcher {
     /// Without lookaround, backreferences or possessive repeats: matched in linear time.
-    Regular(meta::Regex, RefCell<Option<meta::Cache>>),
+    Regular(meta::Regex, RefCell<Option<Box<meta::Cache>>>),
     /// Sequential ASCII literals/classes/quantifiers matched in one forward pass with `memchr`
     /// prefiltering and no reverse DFA pass.
-    SimpleAscii(Box<SimpleAscii>, meta::Regex, RefCell<Option<meta::Cache>>),
+    SimpleAscii(Box<SimpleAscii>, meta::Regex, RefCell<Option<Box<meta::Cache>>>),
     /// `(class1{lo,hi}) lit1 (class2* (?:alt1|alt2|...) class2*) lit2` matched in O(n) via
     /// inner-literal scanning and delimiter checks without `PikeVM` or lazy DFA determinization.
-    AltSpan(Box<AltSpan>, meta::Regex, RefCell<Option<meta::Cache>>),
+    AltSpan(Box<AltSpan>, meta::Regex, RefCell<Option<Box<meta::Cache>>>),
     /// Matched by backtracking from each position in turn.
     Backtracking(fancy_regex::Regex),
     /// Matched by backtracking from one position. An extra last group takes part instead when
@@ -1716,16 +1716,16 @@ impl Matcher {
         }
     }
 
-    fn take_cache(&self) -> Option<meta::Cache> {
+    fn take_cache(&self) -> Option<Box<meta::Cache>> {
         match self {
-            Self::Regular(regex, slot) | Self::SimpleAscii(_, regex, slot) | Self::AltSpan(_, regex, slot) => {
-                Some(slot.try_borrow_mut().ok().and_then(|mut c| c.take()).unwrap_or_else(|| regex.create_cache()))
-            }
+            Self::Regular(regex, slot) | Self::SimpleAscii(_, regex, slot) | Self::AltSpan(_, regex, slot) => Some(
+                slot.try_borrow_mut().ok().and_then(|mut c| c.take()).unwrap_or_else(|| Box::new(regex.create_cache())),
+            ),
             _ => None,
         }
     }
 
-    fn return_cache(&self, cache: Option<meta::Cache>) {
+    fn return_cache(&self, cache: Option<Box<meta::Cache>>) {
         if let Some(cache) = cache
             && let Self::Regular(_, slot) | Self::SimpleAscii(_, _, slot) | Self::AltSpan(_, _, slot) = self
             && let Ok(mut target) = slot.try_borrow_mut()
@@ -1924,7 +1924,7 @@ pub struct Scan {
     matcher: Rc<Matcher>,
     text: Text,
     ascii: bool,
-    cache: Option<meta::Cache>,
+    cache: Option<Box<meta::Cache>>,
     slots: SmallVec<[Option<NonMaxUsize>; 12]>,
     pos: usize,
     must_advance: bool,
@@ -2553,7 +2553,7 @@ impl MatchPred {
         };
         let matcher = for_text_cached(&pattern, sample_text, anchor).ok()?;
         let cache = match matcher.as_ref() {
-            Matcher::Regular(..) | Matcher::SimpleAscii(..) => matcher.take_cache().map(Box::new),
+            Matcher::Regular(..) | Matcher::SimpleAscii(..) => matcher.take_cache(),
             _ => None,
         };
         Some(Self::Regex { matcher, cache })
@@ -2598,7 +2598,7 @@ impl MatchPred {
 impl Drop for MatchPred {
     fn drop(&mut self) {
         if let Self::Regex { matcher, cache } = self {
-            matcher.return_cache(cache.take().map(|b| *b));
+            matcher.return_cache(cache.take());
         }
     }
 }

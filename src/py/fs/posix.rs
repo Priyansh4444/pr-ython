@@ -94,7 +94,7 @@ impl Scan {
         let path = os_join(&self.directory, &name).into();
         let (inode, kind) = (entry.ino(), entry.file_type().ok());
         let entry = Entry { name: name.into(), path, inode, kind, stats: Default::default() };
-        Ok(Some(Value::Obj(Rc::new(Obj::Entry(entry)))))
+        Ok(Some(Value::Obj(Rc::new(Obj::Entry(Box::new(entry))))))
     }
 }
 
