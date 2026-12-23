@@ -1222,6 +1222,9 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
         return None;
     }
     let def = addr(&*func.def);
+    if args.len() > func.def.positional {
+        return None;
+    }
     // Parameters the call leaves out take their numeric default values.
     let missing = func.defaults.get(args.len()..).unwrap_or_default();
     let mut sig = Signature::new();

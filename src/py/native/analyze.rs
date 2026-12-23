@@ -656,11 +656,77 @@ impl World<'_> {
 
 pub fn eligible(func: &Function) -> bool {
     let def = &func.def;
-    func.closure.cells().is_empty()
-        && func.owner.borrow().is_none()
-        && def.vararg.is_none()
-        && def.kwarg.is_none()
-        && def.positional == def.params.len()
+    func.closure.cells().is_empty() && func.owner.borrow().is_none() && def.vararg.is_none() && def.kwarg.is_none()
+}
+
+/// The arguments of a call in the order of the parameters, each of them given by `eval`, which is
+/// called in the order that they are written in. Parameters without one get their defaults.
+pub fn arranged<T>(def: &FuncDef, args: &[Arg], mut eval: impl FnMut(&Expr) -> Res<T>) -> Res<Vec<T>> {
+    let mut slots = Vec::from_iter(def.params.iter().map(|_| None));
+    for (at, arg) in args.iter().enumerate() {
+        let (at, value) = match arg {
+            Arg::Pos(value) if at < def.positional => (at, value),
+            Arg::Kw(name, value) => (def.parameter(name).ok_or(Reject)?, value),
+            _ => return Err(Reject),
+        };
+        if slots.get_mut(at).ok_or(Reject)?.replace(eval(value)?).is_some() {
+            return Err(Reject);
+        }
+    }
+    let values = slots.into_iter().zip(&def.params).map(|(slot, param)| match slot {
+        Some(value) => Ok(value),
+        None => eval(literal_default(param)?),
+    });
+    values.collect()
+}
+
+/// Whether it is known before the first of these targets has its value where all of them are: the
+/// items of lists among them have indices that neither raise anything nor use an earlier target.
+fn settled(targets: &[Expr]) -> bool {
+    fn plain(at: &Expr, before: &[Expr]) -> bool {
+        match at {
+            Expr::Const(Value::Int(_)) => true,
+            Expr::Name(name) => !before.iter().any(|it| matches!(it, Expr::Name(it) if it.id == name.id)),
+            Expr::Unary(UnaryOp::Neg, inner) => plain(inner, before),
+            Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) => plain(a, before) && plain(b, before),
+            _ => false,
+        }
+    }
+    targets.iter().enumerate().all(|(i, target)| match target {
+        Expr::Sub(list, at) => {
+            let before = targets.get(..i).unwrap_or_default();
+            matches!(**list, Expr::Name(_)) && plain(list, before) && plain(at, before)
+        }
+        _ => true,
+    })
+}
+
+/// The items of a tuple or list of numbers that stands in the program, or of the tuples of equal
+/// length in it, a column after the other.
+pub fn literal(rows: &Expr) -> Res<Item<(Vec<Value>, Ty)>> {
+    let (Expr::Tuple(rows) | Expr::List(rows)) = rows else { return Err(Reject) };
+    let column = |items: &[&Expr]| {
+        let number = |item: &&Expr| match item {
+            Expr::Const(value) => Ok(value.clone()),
+            Expr::Unary(UnaryOp::Neg, inner) => match &**inner {
+                Expr::Const(Value::Int(n)) => n.checked_neg().map(Value::Int).ok_or(Reject),
+                Expr::Const(Value::Float(x)) => Ok(Value::Float(-x)),
+                _ => Err(Reject),
+            },
+            _ => Err(Reject),
+        };
+        let values = items.iter().map(number).collect::<Res<Vec<_>>>()?;
+        let ty = values.first().and_then(Ty::of).filter(|ty| !ty.text()).ok_or(Reject)?;
+        if values.iter().all(|value| Ty::of(value) == Some(ty)) { Ok(Item::One((values, ty))) } else { Err(Reject) }
+    };
+    let Some(Expr::Tuple(first)) = rows.first() else { return column(&Vec::from_iter(rows)) };
+    let parts = rows.iter().map(|row| if let Expr::Tuple(parts) = row { Ok(parts) } else { Err(Reject) });
+    let parts = parts.collect::<Res<Vec<_>>>()?;
+    if first.is_empty() || parts.iter().any(|row| row.len() != first.len()) {
+        return Err(Reject);
+    }
+    let columns = (0..first.len()).map(|at| column(&Vec::from_iter(parts.iter().filter_map(|row| row.get(at)))));
+    columns.collect::<Res<_>>().map(Item::Many)
 }
 
 /// The parameters a positional call with `given` arguments leaves to their defaults. Only
@@ -668,13 +734,15 @@ pub fn eligible(func: &Function) -> bool {
 /// so the guard on `def` covers them.
 pub fn literal_defaults(def: &FuncDef, given: usize) -> Res<&[super::super::ast::Param]> {
     let rest = def.params.get(given..).ok_or(Reject)?;
+    rest.iter().try_for_each(|param| literal_default(param).map(drop))?;
+    Ok(rest)
+}
+
+fn literal_default(param: &super::super::ast::Param) -> Res<&Expr> {
+    let default = param.default.as_ref().ok_or(Reject)?;
     let literal = |e: &Expr| matches!(e, Expr::Const(Value::Int(_) | Value::Float(_) | Value::Bool(_)));
-    let numeric = |p: &super::super::ast::Param| match &p.default {
-        Some(Expr::Unary(UnaryOp::Neg, inner)) => literal(inner),
-        Some(e) => literal(e),
-        None => false,
-    };
-    if rest.iter().all(numeric) { Ok(rest) } else { Err(Reject) }
+    let number = if let Expr::Unary(UnaryOp::Neg, inner) = default { inner } else { default };
+    if literal(number) { Ok(default) } else { Err(Reject) }
 }
 
 pub fn addr<T>(value: &T) -> usize {
@@ -1063,10 +1131,25 @@ impl Typer<'_, '_> {
         body.iter().try_for_each(|s| self.stmt(s))
     }
 
+    /// A statement that gives a variable a value of a known type, or that the interpreter runs.
+    fn typed_or_rebound(
+        &mut self,
+        s: &Stmt,
+        target: &Expr,
+        value: &Expr,
+        store: impl FnOnce(&mut Self) -> Res<()>,
+    ) -> Res<()> {
+        let target = std::slice::from_ref(target);
+        if self.scope.callouts.contains(&addr(s)) {
+            return self.rebind(s, target, value);
+        }
+        self.attempt(store).or_else(|Reject| self.rebind(s, target, value))
+    }
+
     fn stmt(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
-            StmtKind::AugAssign(Expr::Name(name), op, value) => {
+            StmtKind::AugAssign(target @ Expr::Name(name), op, value) => {
                 if self.gathers(name, *op)? {
                     if binds_expr(value) {
                         return Err(Reject);
@@ -1074,11 +1157,13 @@ impl Typer<'_, '_> {
                     self.changed |= self.scope.callouts.insert(addr(s));
                     return Ok(());
                 }
-                let ty = match (self.load(name)?, self.expr(value)?) {
-                    (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
-                    _ => None,
-                };
-                self.store(name, ty)
+                self.typed_or_rebound(s, target, value, |t| {
+                    let ty = match (t.load(name)?, t.expr(value)?) {
+                        (Some(a), Some(b)) => Some(bin_ty(*op, a, b, value)?),
+                        _ => None,
+                    };
+                    t.store(name, ty)
+                })
             }
             StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.tentative(s, |t| {
                 if t.is_table(seq) {
@@ -1104,14 +1189,10 @@ impl Typer<'_, '_> {
                 }
             }),
             StmtKind::AnnAssign(target @ Expr::Name(name), Some(value), _) => {
-                if self.scope.callouts.contains(&addr(s)) {
-                    return self.rebind(s, std::slice::from_ref(target), value);
-                }
-                let typed = self.attempt(|t| {
+                self.typed_or_rebound(s, target, value, |t| {
                     let ty = t.expr(value)?;
                     t.store(name, ty)
-                });
-                typed.or_else(|Reject| self.rebind(s, std::slice::from_ref(target), value))
+                })
             }
             StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
                 self.test(cond)?;
@@ -1236,11 +1317,14 @@ impl Typer<'_, '_> {
         self.attempt(|t| t.assign_names(targets, value)).or_else(|Reject| self.rebind(s, targets, value))
     }
 
-    /// An assignment of numbers to variables.
+    /// An assignment of numbers to variables, or of a tuple of them to variables and items of lists.
     fn assign_names(&mut self, targets: &[Expr], value: &Expr) -> Res<()> {
         if let ([Expr::Tuple(names)], Expr::Tuple(values)) = (targets, value)
             && names.len() == values.len()
         {
+            if !settled(names) {
+                return Err(Reject);
+            }
             let tys = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
             return names.iter().zip(tys).try_for_each(|(name, ty)| self.assign_name(name, ty));
         }
@@ -1252,7 +1336,11 @@ impl Typer<'_, '_> {
     }
 
     fn assign_name(&mut self, target: &Expr, ty: Option<Ty>) -> Res<()> {
-        if let Expr::Name(name) = target { self.store(name, ty) } else { Err(Reject) }
+        match target {
+            Expr::Name(name) => self.store(name, ty),
+            Expr::Sub(list, at) => self.element(list, at, ty),
+            _ => Err(Reject),
+        }
     }
 
     /// Leaves an assignment to the interpreter. A variable that is a number now has to stay one of
@@ -1288,6 +1376,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         let native = match targets {
+            _ if matches!(s.kind, StmtKind::AugAssign(..)) => false,
             [Expr::Name(name)] => self.keeps(name) && self.attempt(|t| t.item(value)).is_ok(),
             [Expr::Tuple(names)] => self.unpacks(names, value),
             _ => false,
@@ -1836,27 +1925,18 @@ impl Typer<'_, '_> {
                 None => Ok(None),
             };
         }
-        let mut tys = Vec::with_capacity(args.len());
-        for arg in args {
-            let Arg::Pos(e) = arg else { return Err(Reject) };
-            if let Some(t) = self.expr(e)? {
-                tys.push(t);
-            }
-        }
-        let callee = self.guard(f)?;
-        if tys.len() != args.len() {
-            return Ok(None);
-        }
-        match callee {
+        match self.guard(f)? {
             Callee::Func(def) => {
-                for param in literal_defaults(&def, tys.len())? {
-                    let Some(default) = &param.default else { return Err(Reject) };
-                    tys.push(self.expr(default)?.ok_or(Reject)?);
-                }
+                let tys = arranged(&def, args, |e| self.expr(e))?;
+                let Some(tys) = tys.into_iter().collect() else { return Ok(None) };
                 let i = self.session.plan(&def, tys, self.known);
                 Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
             }
-            other => call_ty(&other, &tys),
+            other => {
+                let ty = |arg: &Arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) };
+                let tys: Option<Vec<_>> = args.iter().map(ty).collect::<Res<_>>()?;
+                tys.map_or(Ok(None), |tys| call_ty(&other, &tys))
+            }
         }
     }
 }
@@ -1928,6 +2008,17 @@ impl Typer<'_, '_> {
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                let part = |(_, ty)| one(ty);
+                let item = match literal(iter)? {
+                    Item::One(column) => part(column),
+                    Item::Many(columns) => {
+                        let part = |column| if let Item::One(column) = column { Ok(part(column)) } else { Err(Reject) };
+                        Item::Many(columns.into_iter().map(part).collect::<Res<_>>()?)
+                    }
+                };
+                return Ok((item, true));
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
             _ => return Err(Reject),

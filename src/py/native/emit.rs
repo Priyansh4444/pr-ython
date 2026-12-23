@@ -7,9 +7,9 @@ use super::super::value::Value;
 use super::analyze::stores::{Act, act};
 use super::analyze::{
     Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Row, Scope, Seq,
-    Session, Shape, Ty, World, addr, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
-    enumerate_start, fields, index, own_captures, reduce_ty, reducible, seq_key, single_for, targets, text_method,
-    unary_ty, view_item, visit,
+    Session, Shape, Ty, World, addr, arranged, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
+    enumerate_start, fields, index, literal, own_captures, reduce_ty, reducible, seq_key, single_for, targets,
+    text_method, unary_ty, view_item, visit,
 };
 use super::{CMPS, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
@@ -469,7 +469,9 @@ impl Emitter<'_, '_, '_> {
             }
             StmtKind::For(_, _, body, orelse) => self.pure(body) && self.pure(orelse),
             StmtKind::Assign(targets, value) => match targets.as_slice() {
-                [Expr::Tuple(_)] => matches!(value, Expr::Tuple(_)),
+                [Expr::Tuple(names)] => {
+                    matches!(value, Expr::Tuple(_)) && names.iter().all(|name| matches!(name, Expr::Name(_)))
+                }
                 targets => {
                     let ours = |name: &Name| self.key(name).is_some_and(|key| self.slots.contains_key(&key));
                     targets.iter().all(|target| matches!(target, Expr::Name(name) if ours(name)))
@@ -1337,11 +1339,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             && names.len() == values.len()
         {
             let values = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
-            for (name, v) in names.iter().zip(values) {
-                let Expr::Name(name) = name else { return Err(Reject) };
-                self.store(name, v)?;
-            }
-            return Ok(());
+            return self.settle(names, values);
         }
         if let [Expr::Sub(dict, key)] = targets
             && self.is_table(dict)
@@ -1367,6 +1365,36 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         let v = if let Some(popped) = self.popped(value) { popped? } else { self.expr(value)? };
         targets.iter().try_for_each(|t| if let Expr::Name(n) = t { self.store(n, v) } else { Err(Reject) })
+    }
+
+    /// Gives variables and items of lists their values, from the first to the last. Everything that
+    /// could make the interpreter start again comes before that. Only an index out of range is left.
+    fn settle(&mut self, targets: &[Expr], values: Vec<V>) -> Res<()> {
+        let mut places = Vec::with_capacity(targets.len());
+        for target in targets {
+            places.push(if let Expr::Sub(list, at) = target {
+                let (ty, slot) = self.list(list)?;
+                self.present(slot)?;
+                Some((ty, self.index(at)?, self.place_in(slot)?))
+            } else {
+                None
+            });
+        }
+        let state = (self.err, self.clean);
+        for ((target, place), v) in targets.iter().zip(places).zip(values) {
+            match (target, place) {
+                (Expr::Name(name), None) => self.store(name, v)?,
+                (_, Some((ty, i, list))) if ty == v.ty => {
+                    self.set_element(list, i, v)?;
+                    (self.err, self.clean) = state;
+                }
+                _ => return Err(Reject),
+            }
+        }
+        if targets.iter().any(|target| matches!(target, Expr::Sub(..))) {
+            self.commit();
+        }
+        Ok(())
     }
 
     /// `seq[at] op= value` on a list, read and written in place.
@@ -1915,7 +1943,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     }
 
     fn binop(&mut self, op: BinOp, left: V, right: V, rhs: &Expr) -> Res<V> {
-        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, Mod, Mul, Pow, Sub};
+        use BinOp::{Add, BitAnd, BitOr, BitXor, Div, FloorDiv, LShift, Mod, Mul, Pow, RShift, Sub};
         let ty = bin_ty(op, left.ty, right.ty, rhs)?;
         if left.ty.int_like() && right.ty.int_like() {
             let (lhs, rhs_value) = (left.v, right.v);
@@ -1964,6 +1992,18 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 BitAnd => return Ok(V { v: self.builder.ins().band(lhs, rhs_value), ty }),
                 BitOr => return Ok(V { v: self.builder.ins().bor(lhs, rhs_value), ty }),
                 BitXor => return Ok(V { v: self.builder.ins().bxor(lhs, rhs_value), ty }),
+                LShift | RShift => {
+                    let wide = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, rhs_value, 63);
+                    if op == RShift {
+                        let result = self.builder.ins().sshr(lhs, rhs_value);
+                        return self.guarded(wide, op, left, right, ty, |_| result);
+                    }
+                    let result = self.builder.ins().ishl(lhs, rhs_value);
+                    let back = self.builder.ins().sshr(result, rhs_value);
+                    let lost = self.builder.ins().icmp(IntCC::NotEqual, back, lhs);
+                    let bad = self.builder.ins().bor(wide, lost);
+                    return self.guarded(bad, op, left, right, ty, |_| result);
+                }
                 Pow => {
                     if let Expr::Const(Value::Int(n @ 0..=4)) = rhs {
                         let mut acc = V { v: self.int(1), ty: Ty::Int };
@@ -1982,7 +2022,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                     return self
                         .guarded(bad, op, left, right, ty, |emitter| emitter.builder.ins().fdiv(dividend, divisor));
                 }
-                _ => {}
+                BinOp::MatMul => {}
             }
         } else {
             let (lhs, rhs_value) = (self.float(left), self.float(right));
@@ -2050,20 +2090,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(self.builder.use_var(out))
     }
 
-    /// The arguments of a positional call, then the literal defaults of parameters it leaves out.
+    /// The arguments of a call, with those of a function in the order of its parameters.
     fn call_args(&mut self, callee: &Callee, args: &[Arg]) -> Res<Vec<V>> {
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let Arg::Pos(e) = arg else { return Err(Reject) };
-            values.push(self.expr(e)?);
-        }
         if let Callee::Func(def) = callee {
-            for param in super::analyze::literal_defaults(def, values.len())? {
-                let Some(default) = &param.default else { return Err(Reject) };
-                values.push(self.expr(default)?);
-            }
+            return arranged(def, args, |e| self.expr(e));
         }
-        Ok(values)
+        args.iter().map(|arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) }).collect()
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
@@ -2297,10 +2329,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     /// `math` functions on floats run inline; errors and other cases go through the library.
     fn math(&mut self, value: Value, args: &[V], ret: Ty, name: &str) -> Res<V> {
         let [x] = args else { return Err(Reject) };
-        if x.ty != Ty::Float {
-            return self.call_value(value, args, ret);
-        }
-        let x = *x;
+        let x = match name {
+            "floor" | "ceil" | "trunc" if x.ty.int_like() => return Ok(V { v: x.v, ty: Ty::Int }),
+            "sqrt" | "fabs" => V { v: self.float(*x), ty: Ty::Float },
+            _ => *x,
+        };
         let zero = self.builder.ins().f64const(0.0);
         let (bad, fast) = match name {
             "fabs" => {
@@ -2510,21 +2543,31 @@ impl Emitter<'_, '_, '_> {
     fn source(&mut self, iter: &Expr) -> Res<Source> {
         let (f, args) = match iter {
             Expr::Name(name) => {
-                let zero = self.int(0);
-                let at = self.var(zero);
                 if let Some((items, ty)) = self.sh.world.const_tuple(name) {
                     self.unpacks = true;
-                    let items = items.clone();
-                    let (data, len) = self.tuple_data(items)?;
-                    let base = Base::Fixed(data, self.int(len));
-                    return Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }));
+                    return self.fixed(items.clone(), ty);
                 }
+                let zero = self.int(0);
+                let at = self.var(zero);
                 let (seq, slot) = self.running_slot(iter)?;
                 return match seq {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
                     Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => Err(Reject),
+                };
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                self.unpacks = true;
+                return match literal(iter)? {
+                    Item::One((items, ty)) => self.fixed(items.into(), ty),
+                    Item::Many(columns) => {
+                        let column = |column| match column {
+                            Item::One((items, ty)) => self.fixed(Vec::into(items), ty),
+                            Item::Many(_) => Err(Reject),
+                        };
+                        Ok(Source::Zip(columns.into_iter().map(column).collect::<Res<_>>()?, false))
+                    }
                 };
             }
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
@@ -2557,6 +2600,15 @@ impl Emitter<'_, '_, '_> {
             }
             _ => Err(Reject),
         }
+    }
+
+    /// The items of a tuple that never changes, all of them numbers of type `ty`.
+    fn fixed(&mut self, items: shared::Shared<Value>, ty: Ty) -> Res<Source> {
+        let zero = self.int(0);
+        let at = self.var(zero);
+        let (data, len) = self.tuple_data(items)?;
+        let base = Base::Fixed(data, self.int(len));
+        Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }))
     }
 
     /// The sequence under `name` and the slot to iterate over it in: a loop's own, or else the

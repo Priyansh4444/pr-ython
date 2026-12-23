@@ -23,7 +23,7 @@ pub struct Resolved {
     pub user_attrs: HashSet<Text>,
     /// Whether the program defines classes (attribute access is then checked at runtime).
     pub has_classes: bool,
-    /// Only functions (including lambdas) and explicit loops can enter the JIT.
+    /// Only functions (including lambdas), loops and comprehensions can enter the JIT.
     pub has_jit_sites: bool,
     /// Names read somewhere but never bound in the module.
     pub unbound: Vec<Text>,
@@ -1115,7 +1115,7 @@ impl<'a> Resolver<'a> {
 fn jit_sites_follow_the_resolved_tree() -> Result<(), String> {
     for (source, expected) in [
         ("print('def for while lambda')", false),
-        ("print([x for x in range(4)])", false),
+        ("print([x for x in range(4)])", true),
         ("if True:\n    for i in range(4): pass", true),
         ("while False: pass", true),
         ("class C:\n    def f(self): pass", true),
@@ -1128,3 +1128,4 @@ fn jit_sites_follow_the_resolved_tree() -> Result<(), String> {
     }
     Ok(())
 }
+        self.has_jit_sites = true;
