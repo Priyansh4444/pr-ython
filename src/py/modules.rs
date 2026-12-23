@@ -1450,7 +1450,7 @@ fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw)
             if data.is_empty() {
                 return Err(Interp::exc(ExcKind::StatisticsError, "no median for empty data"));
             }
-            let sorted = super::builtins::sort_values(interp, data, None, false, false)?;
+            let sorted = super::sort::sort_values(interp, data, None, false, false)?;
             let (left, right) =
                 sorted.split_at_checked(sorted.len() / 2).ok_or_else(|| Ex::Unsupported("median index".into()))?;
             let upper = arg(right, 0)?;
@@ -1491,7 +1491,7 @@ fn quantiles(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         return Err(Interp::exc(ExcKind::StatisticsError, "n must be at least 1"));
     }
     let data = interp.collect_values(items)?;
-    let data = super::builtins::sort_values(interp, data, None, false, false)?;
+    let data = super::sort::sort_values(interp, data, None, false, false)?;
     let count = i64::try_from(data.len()).map_err(|_| overflow())?;
     if let [only] = data.as_slice() {
         return Ok(Value::list((1..parts).map(|_| only.clone()).collect()));

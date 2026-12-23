@@ -912,7 +912,7 @@ fn merge_sort<T: Copy>(items: Vec<T>, order: &impl Fn(&T, &T) -> Option<std::cmp
 }
 
 /// How numbers, strings, and tuples and lists of those compare, if they do.
-fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+pub(super) fn plain_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     let items = |a: &[Value], b: &[Value]| {
         let differ = a.iter().zip(b).find(|(a, b)| !same_or_eq(a, b));
         differ.map_or_else(|| Some(a.len().cmp(&b.len())), |(a, b)| plain_order(a, b))

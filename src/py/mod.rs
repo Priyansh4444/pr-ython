@@ -69,6 +69,7 @@ mod re;
 mod resolve;
 mod sets;
 mod shared;
+mod sort;
 mod sqlite;
 mod strindex;
 mod strings;

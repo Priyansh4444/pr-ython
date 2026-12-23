@@ -1,9 +1,10 @@
 //! json.loads / json.dumps with CPython-compatible output and errors.
 
-use super::builtins::{Kw, call_method, no_kw, sort_values, take_kw};
+use super::builtins::{Kw, call_method, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::shared::{Shared, Text};
+use super::sort::sort_values;
 use super::value::{ExcKind, ExcObj, Key, Map, Value, float_repr};
 use std::borrow::Cow;
 use std::cell::RefCell;

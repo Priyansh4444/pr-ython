@@ -597,7 +597,7 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
         let ([source], _) = positional(args, 1, name)?;
         let items = interp.collect_unordered(source)?;
         let from_set = matches!(source, Value::Set(_) | Value::FrozenSet(_));
-        return sort_values(interp, items, key, reverse, from_set).map(Value::list);
+        return super::sort::sort_values(interp, items, key, reverse, from_set).map(Value::list);
     }
     no_kw(&kw, name)?;
     let ([source], _) = positional(args, 1, name)?;
@@ -1206,152 +1206,17 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
     best.map(|(_, item)| item).or(default).ok_or_else(empty)
 }
 
-fn sort_key(interp: &mut Interp, key: Option<&Value>, item: &Value) -> R<Value> {
+pub(super) fn sort_key(interp: &mut Interp, key: Option<&Value>, item: &Value) -> R<Value> {
     key.map_or_else(|| Ok(item.clone()), |function| interp.call_one(function.clone(), item.clone()))
 }
 
-/// Stable merge sort using only `<`, matching `CPython`'s sort for consistent orders.
-pub fn sort_values(
-    interp: &mut Interp,
-    items: Vec<Value>,
-    key: Option<Value>,
-    reverse: bool,
-    from_set: bool,
-) -> R<Vec<Value>> {
-    let key = key.filter(|v| !matches!(v, Value::None));
-    let mut items = items;
-    if key.is_none() && (sort_integers(&mut items, reverse) || sort_scalars(&mut items, |value| value, reverse)) {
-        return Ok(items);
-    }
-    let mut pairs = Vec::with_capacity(items.len());
-    for item in items {
-        let key = sort_key(interp, key.as_ref(), &item)?;
-        if has_nan(&key) {
-            return unsupported("sorting NaN values");
-        }
-        pairs.push((key, item));
-    }
-    let sorted = sort_pairs(interp, pairs, reverse)?;
-    if from_set && key.is_some() {
-        // Equal keys normally expose the set's internal order. Distinct NaNs
-        // have address-dependent order and identical repr. Keep every object.
-        for ((left, a), (right, b)) in sorted.iter().zip(sorted.iter().skip(1)) {
-            if matches!(key, Some(Value::Builtin(&"repr")))
-                && matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
-            {
-                continue;
-            }
-            if !interp.compare(CmpOp::Lt, left, right)? && !interp.compare(CmpOp::Lt, right, left)? {
-                return unsupported("sorting a set with tied keys");
-            }
-        }
-    }
-    Ok(sorted.into_iter().map(|(_, value)| value).collect())
-}
-
-/// Sorts items by their keys, those with equal keys staying in order.
-pub fn sort_pairs(interp: &mut Interp, mut pairs: Vec<(Value, Value)>, reverse: bool) -> R<Vec<(Value, Value)>> {
-    if sort_scalars(&mut pairs, |(key, _)| key, reverse) {
-        return Ok(pairs);
-    }
-    if reverse {
-        pairs.reverse();
-    }
-    let mut sorted = merge_sort(interp, pairs, true)?;
-    if reverse {
-        sorted.reverse();
-    }
-    Ok(sorted)
-}
-
-/// Sorts a list of nothing but integers, of which equal ones cannot be told apart.
-fn sort_integers(items: &mut [Value], reverse: bool) -> bool {
-    let number = |item: &Value| if let Value::Int(number) = item { Some(*number) } else { None };
-    let Some(mut numbers) = items.iter().map(number).collect::<Option<Vec<_>>>() else { return false };
-    numbers.sort_unstable();
-    if reverse {
-        numbers.reverse();
-    }
-    items.iter_mut().zip(numbers).for_each(|(item, number)| *item = Value::Int(number));
-    true
-}
-
-fn sort_scalars<T>(items: &mut [T], key: impl Fn(&T) -> &Value, reverse: bool) -> bool {
-    let order = |order: Ordering| if reverse { order.reverse() } else { order };
-    match items.first().map(&key) {
-        None => {}
-        Some(Value::Int(_)) if items.iter().all(|item| matches!(key(item), Value::Int(_))) => {
-            items.sort_by(|a, b| order(as_int(key(a)).cmp(&as_int(key(b)))));
-        }
-        Some(Value::Float(_)) if items.iter().all(|item| matches!(key(item), Value::Float(f) if !f.is_nan())) => {
-            items.sort_by(|a, b| {
-                let (Value::Float(a), Value::Float(b)) = (key(a), key(b)) else { return Ordering::Equal };
-                order(a.partial_cmp(b).unwrap_or(Ordering::Equal))
-            });
-        }
-        Some(Value::Str(_)) if items.iter().all(|item| matches!(key(item), Value::Str(_))) => {
-            items.sort_by(|a, b| {
-                let (Value::Str(a), Value::Str(b)) = (key(a), key(b)) else { return Ordering::Equal };
-                order(a.cmp(b))
-            });
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn has_nan(v: &Value) -> bool {
+pub(super) fn has_nan(v: &Value) -> bool {
     match v {
         Value::Float(f) => f.is_nan(),
         Value::Tuple(t) => t.iter().any(has_nan),
         Value::List(l) => l.borrow().iter().any(has_nan),
         _ => false,
     }
-}
-
-/// What a comparison raised that `CPython`, going through the items in another order, would do with
-/// another pair of them.
-#[cold]
-fn other_pair(error: Ex) -> Ex {
-    match error {
-        Ex::Py(exc) if exc.kind == ExcKind::TypeError && exc.class.is_none() => {
-            Interp::exc_inexact(ExcKind::TypeError, exc.text())
-        }
-        error => error,
-    }
-}
-
-/// `first` says that these are the first items of the whole.
-fn merge_sort(interp: &mut Interp, mut items: Vec<(Value, Value)>, first: bool) -> R<Vec<(Value, Value)>> {
-    let len = items.len();
-    if len <= 16 {
-        // As long as the items are in order, their neighbours are compared, as by `CPython`.
-        let mut in_order = first;
-        for index in 1..len {
-            let mut right = index;
-            while let (Some(left), Some((right_key, _))) = (right.checked_sub(1), items.get(right)) {
-                let Some((left_key, _)) = items.get(left) else { break };
-                if !interp.less(right_key, left_key).map_err(|e| if in_order { e } else { other_pair(e) })? {
-                    break;
-                }
-                in_order = false;
-                items.swap(left, right);
-                right = left;
-            }
-        }
-        return Ok(items);
-    }
-    let right = items.split_off(len.wrapping_div(2));
-    let mut left = merge_sort(interp, items, first)?.into_iter().peekable();
-    let mut right = merge_sort(interp, right, false)?.into_iter().peekable();
-    let mut sorted = Vec::with_capacity(len);
-    while let (Some((left_key, _)), Some((right_key, _))) = (left.peek(), right.peek()) {
-        let next = if interp.less(right_key, left_key).map_err(other_pair)? { right.next() } else { left.next() };
-        sorted.extend(next);
-    }
-    sorted.extend(left);
-    sorted.extend(right);
-    Ok(sorted)
 }
 
 pub fn isinstance(_interp: &mut Interp, v: &Value, t: &Value) -> R<bool> {
@@ -2595,7 +2460,7 @@ fn list_method(
                 return Err(Interp::type_error("sort() takes no positional arguments"));
             }
             let items = std::mem::take(&mut *list.borrow_mut());
-            match sort_values(interp, items.clone(), key, reverse, false) {
+            match super::sort::sort_values(interp, items.clone(), key, reverse, false) {
                 Ok(sorted) => *list.borrow_mut() = sorted,
                 Err(error) => {
                     *list.borrow_mut() = items;
