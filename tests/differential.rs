@@ -363,6 +363,23 @@ fn invalid_programs_never_run_natively() {
     }
 }
 
+/// Once a program has written a file it cannot go to `CPython`, which still answers for the source.
+#[test]
+fn cpython_checks_sources_that_do_not_run_natively() {
+    let fixture = Fixture::new();
+    let code = r"import ast
+source = 'from os.path import *\nasync def g():\n    await h()\n'
+with open('made.py', 'w') as file:
+    file.write(source)
+ast.parse(source, filename='made.py')
+compile(source, 'made.py', 'exec')
+print('valid')
+";
+    let expected = fixture.output(false, false, &["-c", code]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_same("sources", &expected, &fixture.output(true, false, &["-c", code]));
+}
+
 #[test]
 fn common_python3_packages_delegate_before_output() {
     let fixture = Fixture::new();

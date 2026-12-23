@@ -626,6 +626,49 @@ taskset -c 2 python3 benchmarks/interpreter/objects.py "$before" "$after" --roun
 python3 benchmarks/interpreter/warm_libraries.py "$after"
 ```
 
+## A suite of 109 programs
+
+[`benchmarks/suite.py`](benchmarks/suite.py) runs small programs of ten areas, from startup to
+libraries, checks that each prints what it prints in CPython, and orders them by how little they
+gain. "Work" leaves out what starting an empty program takes, so that a quick start hides nothing.
+A program that goes to CPython counts too, with the reason. All
+[results](benchmarks/suite.csv) are medians of 5 rounds on one core, compared by geometric mean:
+
+| Area | Programs | Native | Whole run | Work |
+|---|---:|---:|---:|---:|
+| startup | 6 | 4 | 5.2x | 5.2x |
+| numbers | 13 | 10 | 3.8x | 2.7x |
+| files | 11 | 9 | 3.3x | 2.1x |
+| libraries | 10 | 7 | 2.9x | 2.6x |
+| text | 12 | 12 | 2.9x | 2.4x |
+| programs | 8 | 8 | 2.2x | 1.5x |
+| data | 14 | 8 | 2.0x | 1.6x |
+| containers | 14 | 14 | 1.9x | 1.5x |
+| functions | 13 | 10 | 1.7x | 1.3x |
+| objects | 8 | 6 | 1.2x | 0.9x |
+| all | 109 | 88 | 2.4x | 1.9x |
+
+The first run of the suite found loops that were interpreted for one unsupported expression in
+them. They compile now. In ms, where the column before is from a busier machine on which CPython
+took 18 to 38% longer:
+
+| | CPython | before | now |
+|---|---:|---:|---:|
+| edit distance: `row[j], last = ...` | 22.4 | 49.7 | 3.0 |
+| `math.sin` and `math.sqrt` in a comprehension, with no other loop in the program | 32.5 | 53.0 | 5.0 |
+| calls with keyword arguments | 19.7 | 17.3 | 1.8 |
+| matrix product in nested comprehensions | 24.0 | 33.8 | 5.1 |
+| sort 200,000 floats, twice | 92.0 | 89.5 | 30.1 |
+
+The sort orders pairs of 64 bits and a position, where the 64 bits are the number or the first
+eight characters, and looks at the values only where those are equal.
+
+What is left below CPython's speed are programs of many small steps on objects: generators that
+feed each other (0.4x of the work), a parser of small methods (0.6x), `match` on lists and dicts,
+removing the first item of a list, and attributes of instances. No function stands out in their
+profiles. The time goes to walking the tree one node at a time, so more of them have to become
+machine code, generators first.
+
 ## Native sqlite3, Pillow and urllib.request
 
 Scripts with these libraries went to CPython, where importing them takes longer than most of the

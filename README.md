@@ -66,7 +66,8 @@ and expressions, exceptions, `with`, `match`, f-strings), classes (inheritance, 
 properties, static and class methods, operator and container protocols,
 context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
-`getoutput`), `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
+`getoutput`, and `Popen` without pipes), the numbers of `signal`, `ast.parse` and `compile` to
+check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
@@ -346,6 +347,9 @@ CARGO_TARGET_DIR=target/static RUSTFLAGS='-C target-feature=+crt-static' \
 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked
 python3 benchmarks/json_scripts.py
 ```
+
+`python3 benchmarks/suite.py PR_YTHON` compares 109 programs of ten areas with CPython, and shows
+[where pr-ython gains least](PERFORMANCE.md#a-suite-of-109-programs).
 
 - [Performance and corpus report](PERFORMANCE.md)
 - [Local tool records](tool-calls.csv) and [Python features](python-features.csv)
