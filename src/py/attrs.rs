@@ -144,6 +144,13 @@ impl AttrMap {
         }
     }
 
+    /// Assigns every attribute that `other` has.
+    pub fn update(&mut self, other: &Self) {
+        for (name, value) in &other.entries {
+            self.insert(name, value.clone());
+        }
+    }
+
     fn reindex(&mut self) {
         let index = self.keys().cloned().collect();
         self.index = Some(Box::new(index));

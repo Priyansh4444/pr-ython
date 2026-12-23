@@ -2539,6 +2539,7 @@ impl Interp {
             closure,
             owner: RefCell::new(None),
             wrapped: RefCell::new(None),
+            attrs: RefCell::default(),
         })))
     }
 

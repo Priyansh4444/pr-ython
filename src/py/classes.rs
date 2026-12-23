@@ -1493,6 +1493,24 @@ pub fn field(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     }))))
 }
 
+/// `dataclasses.replace`: a new object of the same class, whose other fields are those of the first.
+pub fn replace(interp: &mut Interp, args: &[Value], mut changes: Kw) -> R<Value> {
+    let [value @ Value::Instance(inst)] = args else { return unsupported("replace() of another object") };
+    let Some(info) = inst.class.dataclass_info() else {
+        return unsupported("replace() of an object that is not from a dataclass");
+    };
+    for field in &info.fields {
+        let given = changes.iter().any(|(name, _)| *name == field.name);
+        if !field.init && given {
+            return unsupported("replace() of a field that __init__ does not take");
+        }
+        if field.init && !given {
+            changes.push((field.name.clone(), instance_attr(interp, value, inst, &field.name)?));
+        }
+    }
+    interp.call(Value::Class(inst.class.clone()), Vec::new(), changes)
+}
+
 pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
     match v {
         Value::Instance(_) if super::enums::is_member(v) => Ok(v.clone()),

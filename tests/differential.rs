@@ -431,7 +431,13 @@ db.close()
     let expected = run(false, false, &direct_path);
     assert!(expected.status.success(), "{expected:?}");
     assert_same("SQLite", &expected, &run(true, true, &through_path));
-    assert_eq!(fs::read(direct_path).unwrap(), fs::read(through_path).unwrap());
+    // The last field of the header is the version of the SQLite library that wrote the file.
+    let without_version = |path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes.drain(96..100);
+        bytes
+    };
+    assert_eq!(without_version(direct_path), without_version(through_path));
 }
 
 #[test]

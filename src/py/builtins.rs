@@ -311,7 +311,10 @@ fn attribute_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -
     let found = if &*attr == "__name__" {
         name_of(interp, target)
     } else if !matches!(target, Value::Tuple(items) if items.class().is_some())
-        && !matches!(target, Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_))
+        && !matches!(
+            target,
+            Value::Instance(_) | Value::Class(_) | Value::Exc(_) | Value::Module(_) | Value::Obj(_) | Value::Func(_)
+        )
         || attr.starts_with("__")
     {
         unsupported(format!("{name}() on {}", target.type_name()))
@@ -1822,6 +1825,11 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
             let Value::Func(f) = &function else {
                 return unsupported("functools.wraps on a non-function");
             };
+            if let Value::Func(wrapped) = wrapped
+                && !Rc::ptr_eq(f, wrapped)
+            {
+                f.attrs.borrow_mut().update(&wrapped.attrs.borrow());
+            }
             *f.wrapped.borrow_mut() = Some(wrapped.clone());
             Ok(function)
         }
@@ -2051,6 +2059,16 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
 }
 
 fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &str) -> R<Value> {
+    if !name.starts_with("__") {
+        if let Some(value) = function.attrs.borrow().get(name) {
+            return Ok(value.clone());
+        }
+        if !matches!(&*function.wrapped.borrow(), None | Some(Value::Func(_))) {
+            return unsupported("an attribute that functools.wraps may have copied");
+        }
+        let message = format!("'function' object has no attribute '{name}'");
+        return Err(Interp::exc(ExcKind::AttributeError, message));
+    }
     if !matches!(name, "__name__" | "__qualname__" | "__doc__" | "__wrapped__" | "__module__") {
         return unsupported(format!("function attribute {name}"));
     }
@@ -2087,6 +2105,10 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
             super::named::set_attr(interp, obj, class, name, value)
         }
         Value::Exc(e) => super::classes::set_exception_attr(e, name, value),
+        Value::Func(function) if !name.starts_with("__") => {
+            function.attrs.borrow_mut().insert(name, value);
+            Ok(())
+        }
         Value::Obj(o) => match &**o {
             Obj::Namespace(fields) => {
                 let mut fields = fields.borrow_mut();

@@ -341,7 +341,7 @@ stdlib! { interp, name;
         "absolute_import" | "annotations" | "division" | "generator_stop" | "generators" | "nested_scopes"
             | "print_function" | "unicode_literals" | "with_statement" => Value::Builtin(&"__future__.feature"),
     },
-    "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass],
+    "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass, replace],
     "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
     "shlex" => [quote, split, join],
     "difflib" => [unified_diff, get_close_matches],
@@ -685,6 +685,7 @@ fn dataclasses_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
     match name {
         "dataclass" => return super::classes::dataclass(args, kw),
         "field" => return super::classes::field(args, kw),
+        "replace" => return super::classes::replace(interp, &args, kw),
         _ => {}
     }
     no_kw(&kw, name)?;

@@ -131,6 +131,8 @@ pub struct Function {
     pub owner: RefCell<Option<std::rc::Weak<ClassObj>>>,
     /// Function copied by `functools.wraps`, for `__name__` and `__wrapped__`.
     pub wrapped: RefCell<Option<Value>>,
+    /// Attributes the program gave it.
+    pub(super) attrs: RefCell<AttrMap>,
 }
 
 #[derive(Debug)]
