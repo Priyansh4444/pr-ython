@@ -860,6 +860,8 @@ pub struct Interp {
     lazy_files: Vec<std::rc::Weak<super::objects::Obj>>,
     writers: Vec<std::rc::Weak<Obj>>,
     temp_dirs: Vec<std::rc::Weak<super::objects::Obj>>,
+    /// Every connection to a database.
+    pub connections: Vec<std::rc::Weak<super::objects::Obj>>,
 }
 
 enum ModuleDefs {
@@ -913,6 +915,7 @@ impl Interp {
             lazy_files: Vec::new(),
             writers: Vec::new(),
             temp_dirs: Vec::new(),
+            connections: Vec::new(),
             effects: if std::env::var_os("PR_YTHON_EFFECTS").is_some_and(|v| v == "cpython") {
                 Effects::Cpython
             } else {
@@ -964,6 +967,11 @@ impl Interp {
             {
                 self.out
                     .stderr_unchecked(format!("Exception ignored while closing {:?}: {error}\n", file.path).as_bytes());
+            }
+        }
+        for connection in std::mem::take(&mut self.connections) {
+            if let Some(connection) = connection.upgrade() {
+                super::sqlite::close_at_exit(&connection);
             }
         }
         for dir in std::mem::take(&mut self.temp_dirs) {
@@ -2421,6 +2429,7 @@ impl Interp {
             Value::Obj(obj) if let Obj::TempDir(dir) = &**obj => Ok(Value::Str(dir.name.clone())),
             Value::Obj(obj) if let Obj::CatchWarnings(catch) = &**obj => self.catch_warnings(catch),
             Value::Obj(obj) if let Obj::Context(context) = &**obj => self.enter_context(context),
+            Value::Obj(obj) if let Obj::Extension(object) = &**obj => object.enter().map(|()| manager.clone()),
             Value::Iter(iter) if iter.borrow().type_name() == super::fs::SCAN => Ok(manager.clone()),
             Value::Instance(_) | Value::Exc(_)
                 if super::classes::has_special(manager, "__exit__")
@@ -2453,6 +2462,11 @@ impl Interp {
                     result
                 }
                 Obj::Context(context) => self.leave_context(context, result, line),
+                Obj::Extension(object) => {
+                    self.set_line(line);
+                    object.leave(self, result.is_err())?;
+                    result
+                }
                 _ => Self::leave_file(manager, result),
             };
         }
@@ -4822,6 +4836,7 @@ impl Interp {
                     Iter::Lines(obj.clone())
                 }
                 Obj::CsvReader(_) | Obj::DictReader(_) => Iter::Csv(obj.clone()),
+                Obj::Extension(object) => return object.iterate(self, obj),
                 Obj::Stream(0) => Iter::StdinLines(super::modules::read_stdin(self)?, 0),
                 Obj::Match(_) | Obj::Completed(_) => {
                     return Err(Self::type_error(format!("'{}' object is not iterable", obj.type_name())));
@@ -4863,6 +4878,9 @@ impl Interp {
                 // A file is its own iterator.
                 if matches!(&**obj, Obj::File(_)) {
                     return super::modules::file_readline(obj);
+                }
+                if let Obj::Extension(object) = &**obj {
+                    return object.next(self, obj);
                 }
             }
             return Err(Self::type_error(format!("'{}' object is not an iterator", it.type_name())));
@@ -5135,7 +5153,7 @@ impl Interp {
             Value::Dict(dict) => {
                 Ok(dict.borrow().map.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
             }
-            Value::Instance(_) if super::classes::has_special(value, "keys") => self.mapping_items(value),
+            _ if has_keys(value) => self.mapping_items(value),
             Value::Instance(_) => unsupported("** of a user mapping"),
             _ if is_mapping_class(value) => unsupported("** of a class with a method keys"),
             _ => Err(Self::type_error(message())),
@@ -5175,7 +5193,7 @@ impl Interp {
             self.mapping_items(value)?.into_iter().for_each(|(key, value)| add(key, value));
             return Ok(());
         }
-        if matches!(value, Value::Instance(_)) && super::classes::has_special(value, "keys") {
+        if has_keys(value) {
             return self.items_by_keys(value, add);
         }
         if is_mapping_class(value) {
@@ -5822,6 +5840,7 @@ impl Interp {
                 Obj::Match(m) => super::modules::match_group(m, index),
                 Obj::Deque(deque) => super::deque::get(deque, index),
                 Obj::ByteArray(bytes) => super::bytearray::get(bytes, index),
+                Obj::Extension(object) => object.item(self, index),
                 Obj::Parents(items) => self.get_item(items, index).map_err(|error| match error {
                     Ex::Py(exc) if exc.kind == ExcKind::IndexError => Self::exc_inexact(exc.kind, exc.text()),
                     _ => Ex::Unsupported("an index of Path.parents".into()),
@@ -5912,6 +5931,7 @@ impl Interp {
             Value::Obj(obj) => match &**obj {
                 Obj::ByteArray(bytes) => Ok(super::bytearray::slice(bytes, lo, hi, step)),
                 Obj::Parents(items) => Self::get_slice(items, lo, hi, Some(step)),
+                Obj::Extension(object) => object.slice(lo, hi, step),
                 _ => unsupported(format!("slicing {}", obj.type_name())),
             },
             // The slice itself is the key.
@@ -5975,7 +5995,10 @@ impl Interp {
             }
             _ if let Some(deque) = super::deque::deque(obj) => super::deque::set(deque, &index, value),
             _ if let Some(bytes) = super::bytearray::of(obj) => super::bytearray::set(bytes, &index, &value),
-            Value::Obj(_) => unsupported("item assignment on library object"),
+            Value::Obj(object) => match &**object {
+                Obj::Extension(object) => object.set_item(self, &index, &value),
+                _ => unsupported("item assignment on library object"),
+            },
             _ if matches!(index, Value::BigInt(_)) => unsupported("an index beyond 64 bits"),
             other => Err(Self::type_error(format!("'{}' object does not support item assignment", other.type_name()))),
         }
@@ -6121,6 +6144,15 @@ const fn is_mapping_class(value: &Value) -> bool {
     matches!(value, Value::Type(TypeKind::Dict | TypeKind::DefaultDict | TypeKind::Counter | TypeKind::OrderedDict))
 }
 
+/// Whether a mapping is made from this object through its method `keys`.
+fn has_keys(value: &Value) -> bool {
+    match value {
+        Value::Instance(_) => super::classes::has_special(value, "keys"),
+        Value::Obj(obj) => matches!(&**obj, Obj::Extension(object) if object.is_mapping()),
+        _ => false,
+    }
+}
+
 /// Whether the `repr` of a value shows an address, or a path or name that is not known here.
 fn address_repr(value: &Value) -> bool {
     match value {
@@ -6140,6 +6172,7 @@ fn address_repr(value: &Value) -> bool {
                     | Obj::DictWriter(_)
                     | Obj::Random(_)
                     | Obj::Context(_)
+                    | Obj::Extension(_)
             )
         }
         _ => false,
@@ -6160,7 +6193,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
             | Obj::Partial(..)
             | Obj::ItemGetter(_)
             | Obj::AttrGetter(_)
-            | Obj::Context(_) => true,
+            | Obj::Context(_)
+            | Obj::Extension(_) => true,
             object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),

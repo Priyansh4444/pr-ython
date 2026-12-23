@@ -322,6 +322,7 @@ fn opens(expr: &Expr) -> bool {
                 | "TemporaryFile"
                 | "NamedTemporaryFile"
                 | "SpooledTemporaryFile"
+                | "connect"
         )
     )
 }
@@ -900,10 +901,11 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    /// The expression of a `with` statement, which closes the file that it opens.
+    /// The expression of a `with` statement, which closes the file that it opens, but no
+    /// connection to a database.
     fn manager(&mut self, expr: &'a Expr) -> Result<(), String> {
         self.expr(expr)?;
-        if matches!(expr, Expr::Call(function, ..) if opens(function)) {
+        if matches!(expr, Expr::Call(function, ..) if opens(function) && last_name(function) != Some("connect")) {
             self.resources.opened = self.resources.opened.saturating_sub(1);
         }
         Ok(())

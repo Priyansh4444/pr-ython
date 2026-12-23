@@ -66,6 +66,8 @@ pub enum Obj {
     Parents(Value),
     /// An `os.DirEntry`.
     Entry(super::fs::Entry),
+    /// An object of an extension module.
+    Extension(Box<dyn super::extension::Extension>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +248,7 @@ impl Obj {
             Self::Time(time) => time.type_name(),
             Self::Parents(_) => "_PathParents",
             Self::Entry(_) => "posix.DirEntry",
+            Self::Extension(object) => object.type_name(),
         }
     }
 
@@ -260,8 +263,12 @@ impl Obj {
         }
     }
 
-    pub const fn hashable(&self) -> bool {
-        matches!(self, Self::Path(_) | Self::Pattern(_) | Self::Time(_) | Self::Context(_) | Self::Logging(_))
+    pub fn hashable(&self) -> bool {
+        match self {
+            Self::Path(_) | Self::Pattern(_) | Self::Time(_) | Self::Context(_) | Self::Logging(_) => true,
+            Self::Extension(object) => object.hashable(),
+            _ => false,
+        }
     }
 
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
@@ -500,6 +507,7 @@ pub fn obj_eq(a: &Rc<Obj>, b: &Rc<Obj>) -> bool {
     }
     match (&**a, &**b) {
         (Obj::Path(x), Obj::Path(y)) => x == y,
+        (Obj::Extension(x), y) => x.equals(y),
         (Obj::Time(x), Obj::Time(y)) => x == y,
         (Obj::ByteArray(x), Obj::ByteArray(y)) => x == y,
         (Obj::Deque(x), Obj::Deque(y)) => {

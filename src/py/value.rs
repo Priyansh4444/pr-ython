@@ -360,6 +360,16 @@ exc_kinds! {
     ShutilError => "shutil.Error", Some(ExcKind::OSError);
     SameFileError => "shutil.SameFileError", Some(ExcKind::ShutilError);
     CsvError => "_csv.Error", Some(ExcKind::Exception);
+    SqliteWarning => "sqlite3.Warning", Some(ExcKind::Exception);
+    SqliteError => "sqlite3.Error", Some(ExcKind::Exception);
+    SqliteInterface => "sqlite3.InterfaceError", Some(ExcKind::SqliteError);
+    SqliteDatabase => "sqlite3.DatabaseError", Some(ExcKind::SqliteError);
+    SqliteInternal => "sqlite3.InternalError", Some(ExcKind::SqliteDatabase);
+    SqliteOperational => "sqlite3.OperationalError", Some(ExcKind::SqliteDatabase);
+    SqliteProgramming => "sqlite3.ProgrammingError", Some(ExcKind::SqliteDatabase);
+    SqliteIntegrity => "sqlite3.IntegrityError", Some(ExcKind::SqliteDatabase);
+    SqliteData => "sqlite3.DataError", Some(ExcKind::SqliteDatabase);
+    SqliteNotSupported => "sqlite3.NotSupportedError", Some(ExcKind::SqliteDatabase);
     StructError => "struct.error", Some(ExcKind::Exception);
     TomlDecodeError => "tomllib.TOMLDecodeError", Some(ExcKind::ValueError);
     BadZipFile => "zipfile.BadZipFile", Some(ExcKind::Exception);

@@ -82,6 +82,8 @@ pub struct Imports {
     cpython: Option<PathBuf>,
     library: std::cell::OnceCell<Option<PathBuf>>,
     version: std::cell::OnceCell<Option<(Value, Value)>>,
+    /// Whether the Pillow that is ported here is installed, once known.
+    pillow: std::cell::Cell<bool>,
     /// Whether there are no translations for `gettext`, once known.
     untranslated: std::cell::Cell<bool>,
     /// Whether the program has a `lazy import` of a Python file.
@@ -222,7 +224,7 @@ impl Interp {
         for import in &resolved.imports {
             let name = &*import.module;
             if super::modules::module_static(name).is_some() {
-                self.unshadowed(name)?;
+                self.available(name)?;
                 if matches!(name, "warnings" | "logging") && self.warnings.library_calls.is_none() {
                     self.warnings.library_calls = Some(Vec::new());
                 }
@@ -238,9 +240,12 @@ impl Interp {
                     }
                     return unsupported(format!("{name}.{member} is not provided natively"));
                 }
-                // It has no `parse` unless another import loaded that.
-                if name == "urllib" && import.member.is_none() {
-                    return unsupported("module urllib is not provided natively");
+                // Without a member, it has its submodules only if another import loaded those.
+                let submodule = |attr: &Text| super::modules::submodule(name, attr).is_some();
+                if name == "urllib" && import.member.is_none()
+                    || name == "PIL" && import.member.is_none() && resolved.attrs.iter().any(submodule)
+                {
+                    return unsupported(format!("module {name} is not provided natively"));
                 }
             } else if !self.require(import, features)? {
                 if !self.imports.extends {
@@ -330,6 +335,16 @@ impl Interp {
             self.load_module(name, file, features)?;
         }
         Ok(())
+    }
+
+    /// Fails if `import name` would not find the module that is built in here.
+    fn available(&self, name: &str) -> R<()> {
+        if name.starts_with("PIL") && !self.imports.pillow.get() {
+            let directories = self.imports.library().map(super::library::packages);
+            super::pillow::installed(&directories.unwrap_or_default())?;
+            self.imports.pillow.set(true);
+        }
+        self.unshadowed(name)
     }
 
     /// Fails if a file of the project takes the place of a library module.
@@ -516,7 +531,7 @@ impl Interp {
     pub fn import(&mut self, name: &str) -> R<Value> {
         if let Some(module) = super::modules::module_static(name) {
             if self.imports.extends {
-                self.unshadowed(name)?;
+                self.available(name)?;
             }
             if is_library_file(name) && (self.imports.named(name).is_some() || self.imports.in_library(self.line())) {
                 // What is not built in comes from the source.

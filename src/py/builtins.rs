@@ -706,10 +706,6 @@ fn next_value(interp: &mut Interp, source: &Value, default: Option<&Value>) -> R
             Err(error) => Err(error),
         };
     }
-    let file = matches!(source, Value::Obj(obj) if matches!(&**obj, Obj::File(_)));
-    if !matches!(source, Value::Iter(_)) && !super::csv::is_reader(source) && !file {
-        return Err(Interp::type_error(format!("'{}' object is not an iterator", source.type_name())));
-    }
     advance(interp, source, default)
 }
 
@@ -789,6 +785,7 @@ pub fn length(interp: &mut Interp, v: &Value) -> R<usize> {
             Obj::Deque(deque) => deque.borrow().items.len(),
             Obj::ByteArray(bytes) => bytes.borrow().len(),
             Obj::Parents(items) => length(interp, items)?,
+            Obj::Extension(object) => object.len()?,
             _ => return unsupported(format!("len() of {}", o.type_name())),
         },
         other => {
@@ -2037,6 +2034,11 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 Obj::StaticMethod(f) | Obj::ClassMethod(f) if name == "__func__" => return Ok(f.clone()),
                 Obj::Context(manager) => return super::contextlib::attr(interp, manager, name),
                 Obj::Logging(object) => return super::logging::attr(obj, object, name),
+                Obj::Extension(object) => {
+                    if let Some(value) = object.attr(interp, name)? {
+                        return Ok(value);
+                    }
+                }
                 Obj::CsvReader(_) | Obj::DictReader(_) | Obj::DictWriter(_) => {
                     if let Some(value) = super::csv::attr(interp, o, name)? {
                         return Ok(value);
@@ -2161,10 +2163,14 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "value" if error.kind == ExcKind::StopIteration => {
             Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
         }
-        _ if error.class.is_some() && !name.starts_with("__") => Err(Interp::exc(
-            ExcKind::AttributeError,
-            format!("'{}' object has no attribute '{name}'", error.short_name()),
-        )),
+        _ if (error.class.is_some() || name.starts_with("sqlite_") && error.attr(name).is_none())
+            && !name.starts_with("__") =>
+        {
+            Err(Interp::exc(
+                ExcKind::AttributeError,
+                format!("'{}' object has no attribute '{name}'", error.short_name()),
+            ))
+        }
         _ => error
             .attr(if name == "output" { "stdout" } else { name })
             .ok_or_else(|| Ex::Unsupported(format!("exception attribute {name}"))),
@@ -2218,6 +2224,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
                 Ok(())
             }
             Obj::Logging(object) => super::logging::set_attr(object, name, &value),
+            Obj::Extension(object) => object.set_attr(interp, name, value),
             _ => unsupported("attribute assignment on library objects"),
         },
         Value::None

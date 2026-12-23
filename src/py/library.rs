@@ -437,6 +437,13 @@ pub fn directory(interpreter: &Path) -> Option<PathBuf> {
     library.join("os.py").is_file().then_some(library)
 }
 
+/// The directories in which the `CPython` with this library directory finds installed packages, in
+/// the order it searches them. Programs in virtual environments do not run natively.
+pub fn packages(library: &Path) -> Vec<PathBuf> {
+    let user = std::env::home_dir().map(|home| home.join(".local/lib/python3.15"));
+    user.iter().map(PathBuf::as_path).chain([library]).map(|directory| directory.join("site-packages")).collect()
+}
+
 /// `frames` as a traceback shows them, or `None` when the library has other code.
 pub fn format(frames: Frames, library: Option<&Path>) -> Option<String> {
     let mut out = String::new();

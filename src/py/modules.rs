@@ -150,6 +150,58 @@ stdlib! { interp;
         "QUOTE_NOTNULL" => Value::Int(super::csv::QUOTE_NOTNULL),
         "Error" => Value::ExcType(ExcKind::CsvError),
     },
+    "sqlite3" => [connect, Row] {
+        "Warning" => Value::ExcType(ExcKind::SqliteWarning),
+        "Error" => Value::ExcType(ExcKind::SqliteError),
+        "InterfaceError" => Value::ExcType(ExcKind::SqliteInterface),
+        "DatabaseError" => Value::ExcType(ExcKind::SqliteDatabase),
+        "InternalError" => Value::ExcType(ExcKind::SqliteInternal),
+        "OperationalError" => Value::ExcType(ExcKind::SqliteOperational),
+        "ProgrammingError" => Value::ExcType(ExcKind::SqliteProgramming),
+        "IntegrityError" => Value::ExcType(ExcKind::SqliteIntegrity),
+        "DataError" => Value::ExcType(ExcKind::SqliteData),
+        "NotSupportedError" => Value::ExcType(ExcKind::SqliteNotSupported),
+        "PARSE_DECLTYPES" => Value::Int(1),
+        "PARSE_COLNAMES" => Value::Int(2),
+        "apilevel" => Value::str("2.0"),
+        "paramstyle" => Value::str("qmark"),
+    },
+    "PIL" => [] {
+        "__version__" => Value::str(super::pillow::VERSION),
+        "Image" => Value::Module(&"PIL.Image"),
+        "ImageChops" => Value::Module(&"PIL.ImageChops"),
+    },
+    "PIL.Image" => [open, new, merge, Image] {
+        "__version__" => Value::str(super::pillow::VERSION),
+        "NEAREST" | "FLIP_LEFT_RIGHT" => Value::Int(0),
+        "LANCZOS" | "FLIP_TOP_BOTTOM" => Value::Int(1),
+        "BILINEAR" | "ROTATE_90" => Value::Int(2),
+        "BICUBIC" | "ROTATE_180" => Value::Int(3),
+        "BOX" | "ROTATE_270" => Value::Int(4),
+        "HAMMING" | "TRANSPOSE" => Value::Int(5),
+        "TRANSVERSE" => Value::Int(6),
+        "Resampling" => Value::Module(&"PIL.Image.Resampling"),
+        "Transpose" => Value::Module(&"PIL.Image.Transpose"),
+    },
+    // Enumerations, whose members here are the numbers that they are equal to.
+    "PIL.Image.Resampling" => [] {
+        "NEAREST" => Value::Int(0),
+        "LANCZOS" => Value::Int(1),
+        "BILINEAR" => Value::Int(2),
+        "BICUBIC" => Value::Int(3),
+        "BOX" => Value::Int(4),
+        "HAMMING" => Value::Int(5),
+    },
+    "PIL.Image.Transpose" => [] {
+        "FLIP_LEFT_RIGHT" => Value::Int(0),
+        "FLIP_TOP_BOTTOM" => Value::Int(1),
+        "ROTATE_90" => Value::Int(2),
+        "ROTATE_180" => Value::Int(3),
+        "ROTATE_270" => Value::Int(4),
+        "TRANSPOSE" => Value::Int(5),
+        "TRANSVERSE" => Value::Int(6),
+    },
+    "PIL.ImageChops" => [difference, lighter, darker, multiply, screen, add, subtract, invert],
     "random" => [
         seed, random, getrandbits, randint, randrange, choice, shuffle, sample, choices, uniform, gauss, normalvariate,
         expovariate, randbytes, Random,
@@ -334,6 +386,10 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
     match (module, name) {
         ("os", "path") => Some("os.path"),
         ("urllib", "parse") => Some("urllib.parse"),
+        ("PIL", "Image") => Some("PIL.Image"),
+        ("PIL", "ImageChops") => Some("PIL.ImageChops"),
+        ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
+        ("PIL.Image", "Transpose") => Some("PIL.Image.Transpose"),
         ("collections", "abc") => Some("collections.abc"),
         _ => None,
     }
@@ -396,6 +452,7 @@ pub fn type_of_builtin(name: &str) -> &'static str {
         {
             "type"
         }
+        "sqlite3" if func == "Row" => "type",
         "random" if !implemented_in_c(module, func) => "method",
         _ if implemented_in_c(module, func) => "builtin_function_or_method",
         _ => "function",
@@ -429,7 +486,7 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
         "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
-        | "zlib" | "io" => true,
+        | "zlib" | "io" | "sqlite3" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
@@ -546,6 +603,9 @@ fn module_function(
         "shutil" => super::fs::shutil_function(interp, func, args, kw),
         "glob" => glob_function(func, args, kw),
         "csv" => super::csv::function(interp, func, args, kw),
+        "sqlite3" => super::sqlite::function(interp, func, &args, kw),
+        "PIL.Image" => super::pillow::function(func, args, kw),
+        "PIL.ImageChops" => super::pillow::chops_function(func, args, kw),
         "random" => super::random::function(interp, func, &args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
@@ -743,7 +803,8 @@ pub fn object_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Val
             | Obj::ByteArray(_)
             | Obj::Time(_)
             | Obj::Entry(_)
-    ) {
+    ) || matches!(&**o, Obj::Extension(object) if !object.in_python())
+    {
         obj_method(interp, o, name, args, kw)
     } else {
         through_library(interp.in_library_call(|interp| obj_method(interp, o, name, args, kw)))
@@ -773,6 +834,7 @@ fn obj_method(interp: &mut Interp, o: &Rc<Obj>, name: &str, args: Vec<Value>, kw
         Obj::Deque(deque) => super::deque::method(interp, deque, name, args, &kw),
         Obj::ByteArray(bytes) => super::bytearray::method(interp, bytes, name, &args, kw),
         Obj::Time(time) => super::datetime::method(time, name, args, kw),
+        Obj::Extension(object) => object.method(interp, o, name, args, kw),
         Obj::DictView(..) => unsupported(format!("dict view method {name}")),
         Obj::Logging(_) => super::logging::method(interp, &Value::Obj(o.clone()), name, args, kw),
         Obj::Context(manager) => unsupported(format!("method {name} of {}", manager.type_name())),

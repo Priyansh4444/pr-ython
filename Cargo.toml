@@ -28,6 +28,8 @@ regex-automata = { version = "0.4.18", default-features = false, features = ["st
 md-5 = "0.10.6"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
+# A port of the zlib-ng in Pillow's own builds, which compresses to the same bytes.
+zlib-rs = "0.6.9"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 crc32fast = "1.5"
 # isle-split-match generates Cranelift's largest function, the rewrite rules, in pieces. LLVM
@@ -41,6 +43,8 @@ cranelift-native = "0.138"
 num-bigint = "0.4.8"
 num-integer = "0.1.46"
 num-rational = "0.4.2"
+# SQLite 3.55.0, the version CPython 3.15.3 has. .cargo/config.toml sets the options that matter.
+libsqlite3-sys = { version = "0.41.0", features = ["bundled"] }
 
 [target.'cfg(all(target_os = "linux", target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 psm = "0.1.32"

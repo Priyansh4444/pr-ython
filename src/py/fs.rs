@@ -1386,7 +1386,7 @@ pub fn path_method(interp: &mut Interp, p: &Text, name: &str, args: Vec<Value>, 
         "as_uri" if !p.starts_with('/') => {
             Err(Interp::exc(ExcKind::ValueError, "relative paths can't be expressed as file URIs"))
         }
-        "as_uri" => unsupported("as_uri quoting"),
+        "as_uri" => super::urls::file_url(p),
         "joinpath" => path_with(p.to_string(), args),
         "with_name" | "with_stem" | "with_suffix" => {
             let [part] = exact_args(args, name)?;

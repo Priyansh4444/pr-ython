@@ -403,9 +403,7 @@ db.close()
     let through_path = fixture.0.join("through.sqlite");
     let expected = run(false, false, &direct_path);
     assert!(expected.status.success(), "{expected:?}");
-    assert_delegates("sqlite3 on-disk writes", &run(true, true, &through_path));
-    assert!(!through_path.exists());
-    assert_same("SQLite", &expected, &run(true, false, &through_path));
+    assert_same("SQLite", &expected, &run(true, true, &through_path));
     assert_eq!(fs::read(direct_path).unwrap(), fs::read(through_path).unwrap());
 }
 
@@ -514,6 +512,31 @@ fn library_sources_run_natively() {
             }
             let native = command.env(name, value).args(args).output().unwrap();
             assert_same(&format!("{} with {name}={value}", path.display()), &expected, &native);
+        }
+    }
+}
+
+/// Packages that pr-ython runs itself once it has found the version it knows, each with a
+/// directory of fixtures.
+#[test]
+fn installed_packages_run_natively() {
+    let fixture = Fixture::new();
+    for (package, directory) in [("PIL", "pillow")] {
+        if !fixture.has_package(package) {
+            eprintln!("skipped: {package} is not installed");
+            continue;
+        }
+        for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(directory)).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let args = [path.to_str().unwrap()];
+            let expected = fixture.output(false, false, &args);
+            assert!(expected.status.success(), "{path:?}: {expected:?}");
+            for jit in ["", "eager"] {
+                let mut command = fixture.command(true, false);
+                let native = command.env("PR_YTHON_JIT", jit).arg("--native").args(args).output().unwrap();
+                assert_same(&format!("{} {jit}", path.display()), &expected, &native);
+            }
         }
     }
 }

@@ -19,3 +19,8 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=nocona", "-C"
 
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]
+
+# SQLite with the options of the CPython builds from python.org's and uv's makers. The first group is
+# what libsqlite3-sys leaves out, the second what it adds. A build without them hands off more.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_GEOPOLY -USQLITE_DEFAULT_FOREIGN_KEYS -USQLITE_ENABLE_API_ARMOR -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0"

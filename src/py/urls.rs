@@ -30,6 +30,13 @@ struct Quoting {
     plus: bool,
 }
 
+/// The `file:` address of an absolute path.
+pub fn file_url(path: &str) -> R<Value> {
+    let quoting = Quoting { safe: Value::str("/"), encoding: None, errors: None, plus: false };
+    let Value::Str(path) = quoting.bytes(path.as_bytes())? else { return unsupported("quoting") };
+    Ok(Value::string(format!("file://{path}")))
+}
+
 impl Quoting {
     fn quote(&self, value: &Value) -> R<Value> {
         match value {

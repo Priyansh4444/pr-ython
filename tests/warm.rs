@@ -198,7 +198,7 @@ fn warm_copies_behave_like_a_new_interpreter() {
     }
     let mut failures = String::new();
     for program in PROGRAMS {
-        let code = format!("import sqlite3, sys\n{program}");
+        let code = format!("import sqlite3.dbapi2, sys\n{program}");
         fs::write(work.join("script.py"), &code).unwrap();
         let path = work.join("script.py");
         let forms: [(&[&str], &str); 5] = [
@@ -274,7 +274,7 @@ fn signals_reach_the_script() {
         return;
     }
     let setting = Setting::new("signals");
-    let code = "import sqlite3, signal, sys, time, os\n\
+    let code = "import sqlite3.dbapi2, signal, sys, time, os\n\
                 signal.signal(signal.SIGUSR1, lambda *_: sys.exit(5))\n\
                 print(os.getpid(), flush=True)\ntime.sleep(30)\n";
     setting.warm(&["-c", &code.replace("30", "0")], "");
@@ -306,7 +306,7 @@ fn files_that_change_what_is_imported_are_noticed() {
         return;
     }
     let setting = Setting::new("shadow");
-    let args = ["-c", "import sqlite3, json\nprint(json.__file__[-12:])\n"];
+    let args = ["-c", "import sqlite3.dbapi2, json\nprint(json.__file__[-12:])\n"];
     setting.warm(&args, "");
     let shadow = setting.0.join("work/json.py");
     fs::write(&shadow, "print('mine')\n").unwrap();
@@ -325,7 +325,7 @@ fn copies_do_not_share_random_state() {
         return;
     }
     let setting = Setting::new("random");
-    let code = "import random, sqlite3, tempfile, uuid, os\n\
+    let code = "import random, sqlite3.dbapi2, tempfile, uuid, os\n\
                 print(random.random(), tempfile.mktemp(), uuid.uuid4(), os.urandom(4), sep='\\n')\n";
     let args = ["-c", code];
     let ((_, first, _), (_, second, _)) = (setting.warm(&args, ""), setting.warm(&args, ""));
@@ -346,13 +346,16 @@ fn ordinary_scripts_leave_at_once() {
         return;
     }
     let programs = [
-        ("import sqlite3\nkept = sqlite3.connect(':memory:')\nprint(kept.execute('select 1').fetchone())", true),
+        ("import sqlite3.dbapi2\nkept = sqlite3.connect(':memory:')\nprint(kept.execute('select 1').fetchone())", true),
         ("import urllib.request\nurllib.request.urlopen('http://127.0.0.1:0/')", true),
-        ("import sqlite3, subprocess, json, pathlib\nprint(subprocess.run(['true']))\n1 / 0", true),
-        ("import sqlite3, asyncio, concurrent.futures\nasyncio.run(asyncio.sleep(0))\nraise SystemExit(3)", true),
-        ("import sqlite3, subprocess\nkept = subprocess.Popen(['sleep', '0'])", true),
-        ("import sqlite3, zipfile\nkept = zipfile.ZipFile('left.zip', 'w')", false),
-        ("import sqlite3\nkept = open('left', 'w')\nkept.write('x')", false),
+        ("import sqlite3.dbapi2, subprocess, json, pathlib\nprint(subprocess.run(['true']))\n1 / 0", true),
+        (
+            "import sqlite3.dbapi2, asyncio, concurrent.futures\nasyncio.run(asyncio.sleep(0))\nraise SystemExit(3)",
+            true,
+        ),
+        ("import sqlite3.dbapi2, subprocess\nkept = subprocess.Popen(['sleep', '0'])", true),
+        ("import sqlite3.dbapi2, zipfile\nkept = zipfile.ZipFile('left.zip', 'w')", false),
+        ("import sqlite3.dbapi2\nkept = open('left', 'w')\nkept.write('x')", false),
     ];
     for (program, at_once) in programs {
         setting.warm(&["-c", program], "");
@@ -396,7 +399,7 @@ fn packages_behave_like_newly_imported_ones() {
 #[test]
 fn it_is_off_by_default_and_can_be_turned_off() {
     let setting = Setting::new("switch");
-    let args = ["-c", "import sqlite3\nprint(1)\n"];
+    let args = ["-c", "import sqlite3.dbapi2\nprint(1)\n"];
     let off = setting.command(BIN).args(["--warm", "off"]).output().unwrap();
     assert!(String::from_utf8(off.stdout).unwrap().starts_with("warm copies are off"));
     let (status, stdout, stderr) = finish(setting.launcher().args(args), "");
