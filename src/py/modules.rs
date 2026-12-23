@@ -1637,7 +1637,7 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
 }
 
 fn cached(func: Value, maxsize: Option<usize>) -> Value {
-    Value::Obj(Rc::new(Obj::Cached(func, RefCell::default(), maxsize)))
+    Value::Obj(Rc::new(Obj::Cached(func, Box::default(), maxsize)))
 }
 
 fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {
@@ -2062,7 +2062,7 @@ fn hashlib_function(name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     if let Some(data) = data {
         hash_update(&mut state, &data)?;
     }
-    Ok(Value::Obj(Rc::new(Obj::Hash(RefCell::new(state)))))
+    Ok(Value::Obj(Rc::new(Obj::Hash(Box::new(RefCell::new(state))))))
 }
 
 fn hash_update(state: &mut HashState, data: &Value) -> R<()> {
@@ -2108,7 +2108,7 @@ fn hash_method(h: &RefCell<HashState>, name: &str, args: &[Value], kw: &Kw) -> R
                 HashState::Sha512(h) => result(&h.finalize()),
             })
         }
-        "copy" => Ok(Value::Obj(Rc::new(Obj::Hash(RefCell::new(h.borrow().clone()))))),
+        "copy" => Ok(Value::Obj(Rc::new(Obj::Hash(Box::new(RefCell::new(h.borrow().clone())))))),
         _ => unsupported(format!("hash method {name}")),
     }
 }

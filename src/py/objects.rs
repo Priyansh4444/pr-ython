@@ -14,7 +14,7 @@ use std::rc::Rc;
 #[derive(Debug)]
 pub enum Obj {
     Path(Text),
-    File(RefCell<FileObj>),
+    File(Box<RefCell<FileObj>>),
     /// `zipfile.ZipFile` and `ZipInfo`.
     Archive(Box<super::archive::Archive>),
     Member(Box<super::archive::Member>),
@@ -23,7 +23,7 @@ pub enum Obj {
     Completed(Completed),
     DictView(ViewKind, Rc<RefCell<Dict>>),
     Stream(u8),
-    Hash(RefCell<HashState>),
+    Hash(Box<RefCell<HashState>>),
     Partial(Value, Vec<Value>, Vec<(Text, Value)>),
     ItemGetter(Vec<Value>),
     AttrGetter(Text),
@@ -39,7 +39,7 @@ pub enum Obj {
     /// owner class, receiver
     Super(Rc<super::value::ClassObj>, Value),
     /// functools.cache / `lru_cache` wrapper
-    Cached(Value, RefCell<super::classes::Memo>, Option<usize>),
+    Cached(Value, Box<RefCell<super::classes::Memo>>, Option<usize>),
     FieldSpec(DataclassField),
     /// dataclass(init, repr, eq, order) waiting for its class
     DataclassDecorator(bool, bool, bool, bool),
@@ -47,7 +47,7 @@ pub enum Obj {
     Wraps(Value),
     CsvReader(RefCell<super::csv::Reader>),
     CsvWriter(super::csv::Writer),
-    DictReader(RefCell<super::csv::DictReader>),
+    DictReader(Box<RefCell<super::csv::DictReader>>),
     DictWriter(super::csv::DictWriter),
     Random(RefCell<Box<super::random::Mt>>),
     TempDir(super::tempfile::TempDir),
@@ -65,10 +65,13 @@ pub enum Obj {
     /// `Path.parents`, as a tuple.
     Parents(Value),
     /// An `os.DirEntry`.
-    Entry(super::fs::Entry),
+    Entry(Box<super::fs::Entry>),
     /// An object of an extension module.
     Extension(Box<dyn super::extension::Extension>),
 }
+
+/// Programs make many matches, dates and paths, each as large as the largest object.
+const _: () = assert!(size_of::<Obj>() <= 80, "larger variants belong in a box");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
@@ -128,7 +131,7 @@ impl Drop for FileObj {
 impl FileObj {
     /// A file object for contents that are in memory.
     pub fn in_memory(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Value {
-        Value::Obj(Rc::new(Obj::File(RefCell::new(Self {
+        Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(Self {
             kind,
             path,
             mode: Text::from(if binary { "rb" } else { "r" }),
@@ -141,7 +144,7 @@ impl FileObj {
             writer: None,
             closed: false,
             fault: None,
-        }))))
+        })))))
     }
 }
 

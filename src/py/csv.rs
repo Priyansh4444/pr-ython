@@ -204,13 +204,13 @@ pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
             };
             let d = take_dialect(&mut args, &mut kw)?;
             let reader = Obj::CsvReader(RefCell::new(new_reader(interp, &file, d.as_ref(), &mut kw)?));
-            Obj::DictReader(RefCell::new(DictReader {
+            Obj::DictReader(Box::new(RefCell::new(DictReader {
                 reader: Rc::new(reader),
                 fieldnames,
                 restkey,
                 restval,
                 line_num: 0,
-            }))
+            })))
         }
         "DictWriter" => {
             let fieldnames = args.next().or_else(|| take_kw(&mut kw, "fieldnames"));

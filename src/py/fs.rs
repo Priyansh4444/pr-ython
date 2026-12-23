@@ -683,7 +683,7 @@ pub fn open_path(
         {
             obj.data = data;
             obj.rest = Some(rest);
-            let obj = Rc::new(Obj::File(RefCell::new(obj)));
+            let obj = Rc::new(Obj::File(Box::new(RefCell::new(obj))));
             interp.track_lazy_file(&obj);
             return Ok(Value::Obj(obj));
         }
@@ -703,7 +703,7 @@ pub fn open_path(
         }
         obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
     }
-    let file = Rc::new(Obj::File(RefCell::new(obj)));
+    let file = Rc::new(Obj::File(Box::new(RefCell::new(obj))));
     if kind != b'r' {
         interp.track_writer(&file);
     }
