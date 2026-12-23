@@ -83,6 +83,7 @@ impl<'a> Bits<'a> {
         self.fill_slowly();
     }
 
+    #[cold]
     fn fill_slowly(&mut self) {
         self.buffer &= !u64::MAX.checked_shr(self.left).unwrap_or(0);
         while self.left <= 56 {
@@ -140,6 +141,11 @@ impl<'a> Bits<'a> {
             self.skip((entry >> 8).into());
             return Ok(entry.as_());
         }
+        self.long_symbol(table)
+    }
+
+    /// The symbol of a code that is too long to be looked up.
+    fn long_symbol(&mut self, table: &Decoding) -> Result<u8, Problem> {
         let bits: u32 = (self.buffer >> 48).as_();
         for (length, (end, distance)) in (1_u32..).zip(table.ends) {
             if bits < end {
@@ -486,14 +492,12 @@ impl Plane {
     fn transform(&mut self, row: usize) {
         let line = self.stride.wrapping_mul(self.size);
         let rows = self.samples.chunks_mut(line.wrapping_mul(self.size)).skip(row);
-        vectorised(|| {
-            for (samples, blocks) in rows.zip(self.coefficients.chunks(self.stride)) {
-                for (at, block) in blocks.iter().enumerate() {
-                    let out = samples.get_mut(at.wrapping_mul(self.size)..).unwrap_or_default();
-                    dct::inverse(block, &self.quantities, self.size, out, line);
-                }
+        for (samples, blocks) in rows.zip(self.coefficients.chunks(self.stride)) {
+            for (at, block) in blocks.iter().enumerate() {
+                let out = samples.get_mut(at.wrapping_mul(self.size)..).unwrap_or_default();
+                dct::inverse(block, &self.quantities, self.size, out, line);
             }
-        });
+        }
     }
 
     /// The samples of a row of the image, the last one if there is none.
@@ -621,20 +625,24 @@ impl Header {
         let mut out = Raster::new(self.mode, (width, height), [0; 4]);
         let stride = out.stride();
         let rows = out.data.chunks_exact_mut(stride).enumerate();
-        vectorised(|| match (&planes[..], &mut ways[..]) {
+        match (&planes[..], &mut ways[..]) {
             ([grey], _) => rows.for_each(|(row, out)| out.copy_from_slice(grey.row(row))),
             ([first, second, third], [one, two, three]) => {
                 for (row, out) in rows {
-                    let (first, second, third) = (one.row(first, row), two.row(second, row), three.row(third, row));
+                    let first = vectorised(|| one.row(first, row));
+                    let second = vectorised(|| two.row(second, row));
+                    let third = vectorised(|| three.row(third, row));
                     let pixels = out.as_chunks_mut::<3>().0.iter_mut().zip(first).zip(second).zip(third);
-                    for (((pixel, first), second), third) in pixels {
-                        let bands = [*first, *second, *third];
-                        *pixel = if self.differences { colour(bands) } else { bands };
-                    }
+                    vectorised(|| {
+                        for (((pixel, first), second), third) in pixels {
+                            let bands = [*first, *second, *third];
+                            *pixel = if self.differences { colour(bands) } else { bands };
+                        }
+                    });
                 }
             }
             _ => {}
-        });
+        }
         Ok(out)
     }
 

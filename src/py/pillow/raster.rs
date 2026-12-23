@@ -77,6 +77,15 @@ impl Mode {
     }
 }
 
+/// Whether the CPU has AVX2, BMI2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn has_vectors() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("fma")
+}
+
 /// Runs `work` with the vector instructions of recent CPUs where there are any. All of it that is
 /// inlined here is compiled for them.
 #[inline]
@@ -87,10 +96,7 @@ pub fn vectorised<T>(work: impl FnOnce() -> T) -> T {
         fn wide<T>(work: impl FnOnce() -> T) -> T {
             work()
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if has_vectors() {
             // SAFETY: the CPU has these instructions. Those with AVX2 and BMI2 have BMI1 too.
             return unsafe { wide(work) };
         }

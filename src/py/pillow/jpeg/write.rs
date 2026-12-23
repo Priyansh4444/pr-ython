@@ -1,6 +1,6 @@
 //! From pixels to a JPEG file: `JpegEncode.c`, `jcsample.c`, `jcdctmgr.c` and `jchuff.c`.
 
-use super::dct::{self, Block};
+use super::dct::{self, Block, Divisors};
 use super::{Codes, NATURAL, marker};
 use crate::py::pillow::raster::{Mode, Raster, vectorised};
 use num_traits::AsPrimitive;
@@ -216,8 +216,13 @@ impl Bits {
         if word & !word.wrapping_add(0x0101_0101) & 0x8080_8080 == 0 {
             self.out.extend_from_slice(&word.to_be_bytes());
         } else {
-            word.to_be_bytes().into_iter().for_each(|byte| self.put_byte(byte));
+            self.put_slowly(word);
         }
+    }
+
+    #[cold]
+    fn put_slowly(&mut self, word: u32) {
+        word.to_be_bytes().into_iter().for_each(|byte| self.put_byte(byte));
     }
 
     /// A zero keeps 0xFF from starting a marker.
@@ -244,8 +249,29 @@ impl Bits {
 #[inline]
 const fn magnitude(value: i32) -> (u32, u32) {
     let count = 32_u32.wrapping_sub(value.unsigned_abs().leading_zeros());
-    let bits = value.wrapping_sub(if value < 0 { 1 } else { 0 }).cast_unsigned();
+    // Those of a negative number are one less.
+    let bits = value.wrapping_add(value >> 31).cast_unsigned();
     (bits & 1_u32.wrapping_shl(count).wrapping_sub(1), count)
+}
+
+/// The coefficients in the order of the file.
+#[inline]
+fn ordered(block: &Block) -> Block {
+    let mut out = [0; 64];
+    for (out, places) in out.as_chunks_mut::<8>().0.iter_mut().zip(NATURAL.as_chunks::<8>().0) {
+        *out = places.map(|place| block.get(usize::from(place & 63)).copied().unwrap_or(0));
+    }
+    out
+}
+
+/// Which coefficients are not zero, the first one in the lowest bit.
+#[inline]
+fn present(block: &Block) -> u64 {
+    let flags = block.map(|value| u8::from(value != 0));
+    flags.as_chunks::<8>().0.iter().rev().fold(0, |present, flags| {
+        // The highest byte of the product has a bit of each flag.
+        present << 8 | u64::from_le_bytes(*flags).wrapping_mul(0x0102_0408_1020_4080) >> 56
+    })
 }
 
 /// Gives the symbols of a block to `out`. `last` is the first coefficient of the one before.
@@ -253,8 +279,7 @@ const fn magnitude(value: i32) -> (u32, u32) {
 fn symbols(block: &Block, last: i16, out: &mut impl Symbols) {
     let (bits, count) = magnitude(i32::from(block[0]).wrapping_sub(last.into()));
     out.add(false, count.as_(), bits, count);
-    let present = block.iter().rev().fold(0_u64, |present, value| present << 1 | u64::from(*value != 0));
-    let mut present = present & !1;
+    let mut present = present(block) & !1;
     let mut before = 0_u32;
     while present != 0 {
         let at = present.trailing_zeros();
@@ -274,58 +299,15 @@ fn symbols(block: &Block, last: i16, out: &mut impl Symbols) {
     }
 }
 
-/// A table to divide coefficients by, for which they are multiplied and shifted instead.
-struct Divisors {
-    /// In the natural order.
-    quantities: [u16; 64],
-    factors: [u16; 64],
-    halves: [u16; 64],
-    shifts: [u32; 64],
-}
-
-impl Divisors {
-    fn new(kind: usize, quality: i64) -> Option<Self> {
-        let quality: i32 = quality.clamp(1, 100).as_();
-        let scale =
-            if quality < 50 { 5000_i32.checked_div(quality)? } else { 200_i32.wrapping_sub(quality.wrapping_mul(2)) };
-        let scaled = |entry: u16| -> u16 {
-            i32::from(entry).wrapping_mul(scale).wrapping_add(50).wrapping_div(100).clamp(1, 255).as_()
-        };
-        let quantities = QUANTITIES.get(kind)?.map(scaled);
-        let parts = quantities.map(|quantity| {
-            // The coefficients are eight times too large.
-            let divisor = u32::from(quantity).wrapping_mul(8);
-            let bits = divisor.checked_ilog2().unwrap_or(0).wrapping_add(16);
-            let whole = 1_u32.wrapping_shl(bits);
-            let factor = whole.checked_div(divisor).unwrap_or(0);
-            let rest = whole.checked_rem(divisor).unwrap_or(0);
-            let half = divisor >> 1;
-            match rest {
-                0 => (factor >> 1, half, bits.wrapping_sub(1)),
-                _ if rest <= half => (factor, half.wrapping_add(1), bits),
-                _ => (factor.wrapping_add(1), half, bits),
-            }
-        });
-        Some(Self {
-            quantities,
-            factors: parts.map(|(factor, ..)| factor.as_()),
-            halves: parts.map(|(_, half, _)| half.as_()),
-            shifts: parts.map(|(.., shift)| shift),
-        })
-    }
-
-    /// The coefficients of samples as the file has them, in its order.
-    #[inline]
-    fn block(&self, samples: &Block) -> Block {
-        let mut block = dct::forward(samples);
-        let parts = self.factors.iter().zip(&self.halves).zip(&self.shifts);
-        for (value, ((factor, half), shift)) in block.iter_mut().zip(parts) {
-            let sum = u32::from(value.unsigned_abs().wrapping_add(*half));
-            let size: i16 = sum.wrapping_mul((*factor).into()).wrapping_shr(*shift).as_();
-            *value = if *value < 0 { size.wrapping_neg() } else { size };
-        }
-        NATURAL.map(|place| block.get(usize::from(place)).copied().unwrap_or(0))
-    }
+/// How coarse the coefficients are, in the natural order.
+fn quantities(kind: usize, quality: i64) -> Option<[u16; 64]> {
+    let quality: i32 = quality.clamp(1, 100).as_();
+    let scale =
+        if quality < 50 { 5000_i32.checked_div(quality)? } else { 200_i32.wrapping_sub(quality.wrapping_mul(2)) };
+    let scaled = |entry: u16| -> u16 {
+        i32::from(entry).wrapping_mul(scale).wrapping_add(50).wrapping_div(100).clamp(1, 255).as_()
+    };
+    Some(QUANTITIES.get(kind)?.map(scaled))
 }
 
 // ------------------------------------------------------------------ images
@@ -348,6 +330,7 @@ struct Writer<'a> {
     factors: (usize, usize),
     /// How many units there are in each direction.
     units: (usize, usize),
+    quantities: [[u16; 64]; 2],
     divisors: [Divisors; 2],
     /// Rows of the differences before pixels share them.
     differences: [Vec<u8>; 2],
@@ -403,12 +386,14 @@ impl<'a> Writer<'a> {
         let kinds = if image.mode == Mode::Rgb { vec![factors, (1, 1), (1, 1)] } else { vec![factors] };
         let strips = kinds.into_iter().map(strip).collect::<Option<Vec<_>>>()?;
         let shared = strips.first().map_or(0, |strip| strip.samples.len());
+        let quantities = [quantities(0, quality)?, quantities(1, quality)?];
         Some(Self {
             image,
             strips,
             factors,
             units,
-            divisors: [Divisors::new(0, quality)?, Divisors::new(1, quality)?],
+            divisors: quantities.each_ref().map(Divisors::new),
+            quantities,
             differences: [vec![0; shared], vec![0; shared]],
         })
     }
@@ -469,7 +454,6 @@ impl<'a> Writer<'a> {
     }
 
     /// Adds the blocks of a row of units, in the order of the file.
-    #[inline]
     fn blocks(&self, row: usize, out: &mut Vec<Block>) {
         for unit in 0..self.units.0 {
             for (index, strip) in self.strips.iter().enumerate() {
@@ -486,15 +470,16 @@ impl<'a> Writer<'a> {
                             continue;
                         }
                         let start = y.wrapping_mul(strip.stride).wrapping_add(column).wrapping_mul(8);
-                        let mut samples = [0; 64];
+                        let mut samples = [[0; 8]; 8];
                         let from = strip.samples.get(start..);
                         let rows = from.unwrap_or_default().chunks(strip.stride);
-                        for (to, from) in samples.as_chunks_mut::<8>().0.iter_mut().zip(rows) {
+                        for (to, from) in samples.iter_mut().zip(rows) {
                             if let Some(from) = from.first_chunk::<8>() {
-                                *to = from.map(|sample| i16::from(sample).wrapping_sub(128));
+                                *to = *from;
                             }
                         }
-                        out.push(divisors.block(&samples));
+                        let block = dct::forward(&samples, divisors);
+                        out.push(ordered(&block));
                     }
                 }
             }
@@ -546,8 +531,8 @@ pub fn write(image: &Raster, options: &Options) -> Option<Vec<u8>> {
     for (marker, content) in &options.segments {
         put(&mut out, *marker, content)?;
     }
-    for (kind, divisors) in (0..).zip(&writer.divisors).take(colours) {
-        let entries = NATURAL.iter().filter_map(|place| divisors.quantities.get(usize::from(*place)));
+    for (kind, quantities) in (0..).zip(&writer.quantities).take(colours) {
+        let entries = NATURAL.iter().filter_map(|place| quantities.get(usize::from(*place)));
         let table: Vec<u8> = std::iter::once(kind).chain(entries.map(|entry| (*entry).as_())).collect();
         put(&mut out, marker::QUANTITIES, &table)?;
     }
@@ -575,7 +560,7 @@ fn write_scan(writer: &mut Writer<'_>, scan: &[u8], optimize: bool, mut out: Vec
     if optimize {
         for row in 0..writer.units.1 {
             writer.fill(row);
-            vectorised(|| writer.blocks(row, &mut blocks));
+            writer.blocks(row, &mut blocks);
         }
         let mut counts = [Counts([[0; 256]; 2]), Counts([[0; 256]; 2])];
         walk(&blocks, &members, &mut [0; 3], |block, member, last| {
@@ -611,7 +596,7 @@ fn write_scan(writer: &mut Writer<'_>, scan: &[u8], optimize: bool, mut out: Vec
         for row in 0..writer.units.1 {
             blocks.clear();
             writer.fill(row);
-            vectorised(|| writer.blocks(row, &mut blocks));
+            writer.blocks(row, &mut blocks);
             code(&blocks, &mut bits);
         }
     }
