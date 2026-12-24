@@ -12,7 +12,7 @@ use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
 use super::strings::encode_hex;
-use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, Map, TypeKind, Value, float_repr};
+use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, ListItems, Map, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
 use std::cell::RefCell;
@@ -1476,7 +1476,7 @@ fn statistics_function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw)
         "mode" | "multimode" => {
             let mut counts = indexmap::IndexMap::<Key, usize, Hasher64>::default();
             for value in data {
-                let count = counts.entry(Interp::key(value)?).or_default();
+                let count = counts.entry(interp.key(value)?).or_default();
                 *count = count.saturating_add(1);
             }
             let best = counts.values().copied().max().unwrap_or_default();
@@ -1815,10 +1815,11 @@ fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R
     let depth = depth.saturating_add(1);
     let result = match v {
         Value::List(source) => {
-            let target = Rc::new(RefCell::new(Vec::new()));
+            let target = Rc::new(RefCell::new(ListItems::default()));
             let out = Value::List(target.clone());
             memo.insert(id, out.clone());
-            *target.borrow_mut() = source.borrow().iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
+            **target.borrow_mut() =
+                source.borrow().iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
             return Ok(out);
         }
         _ if let Some(source) = super::deque::deque(v) => {

@@ -1,11 +1,11 @@
 //! `collections.deque`, following `Modules/_collectionsmodule.c`.
 
 use super::ast::BinOp;
-use super::builtins::{Kw, expect_int, no_kw, sequence_search, take_kw};
+use super::builtins::{Kw, expect_int, no_kw, positional, search as find, take_kw};
 use super::interp::{Ex, Interp, Iter, R, int_like, unsupported};
 use super::modules::exact_args;
 use super::objects::Obj;
-use super::value::{ExcKind, Value, repr_separator};
+use super::value::{ExcKind, Value, repr_separator, same_or_eq};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -251,7 +251,9 @@ pub fn delete(deque: &RefCell<Deque>, index: &Value) -> R<()> {
 /// Where `index` and `count` find their argument. Comparing may read the deque itself.
 fn search(deque: &RefCell<Deque>, name: &str, args: &[Value]) -> R<Value> {
     deque.borrow_mut().items.make_contiguous();
-    sequence_search(deque.borrow().items.as_slices().0, name, args, "deque")
+    let ([needle], bounds) = positional(args, if name == "count" { 1 } else { 3 }, name)?;
+    let same = |value: &Value| Ok(same_or_eq(value, needle));
+    find(deque.borrow().items.as_slices().0, name, bounds, "deque", same)
 }
 
 pub fn method(interp: &mut Interp, deque: &RefCell<Deque>, name: &str, args: Vec<Value>, kw: &Kw) -> R<Value> {

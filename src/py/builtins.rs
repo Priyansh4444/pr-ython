@@ -7,8 +7,8 @@ use super::native::Builtin as Reducer;
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
 use super::value::{
-    Dict, DictKind, ExcKind, ExcObj, Key, KeySet, Map, TypeKind, Value, range_contains, range_len, range_nonempty,
-    range_value, same_or_eq,
+    Dict, DictKind, ExcKind, ExcObj, Key, KeySet, ListItems, Map, TypeKind, Value, range_contains, range_len,
+    range_nonempty, range_value, same_or_eq,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use std::cell::RefCell;
@@ -93,7 +93,7 @@ fn integer_overflow() -> Ex {
     Ex::Unsupported("integer overflow".into())
 }
 
-fn py_int(value: impl TryInto<i64>) -> R<Value> {
+pub fn py_int(value: impl TryInto<i64>) -> R<Value> {
     value.try_into().map(Value::Int).map_err(|_| integer_overflow())
 }
 
@@ -230,7 +230,7 @@ builtin_functions! {
     "hash" | "id" => {
         no_kw(&kw, name)?;
         let ([value], _) = positional(&args, 1, name)?;
-        if name == "hash" { super::identity::hash(value) } else { super::identity::id(value) }.map(Value::Int)
+        if name == "hash" { super::identity::hash(interp, value) } else { super::identity::id(value) }.map(Value::Int)
     },
 }
 
@@ -438,8 +438,7 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
         "repr" => interp.repr(value).map(Value::string),
         "ascii" => Ok(Value::string(ascii_of(&interp.repr(value)?))),
         "format" => match tail.first() {
-            None => interp.str_value(value).map(Value::string),
-            Some(Value::Str(spec)) if spec.is_empty() => interp.str_value(value).map(Value::string),
+            None => super::format::format_value(interp, value, "").map(Value::string),
             Some(Value::Str(spec)) => super::format::format_value(interp, value, spec).map(Value::string),
             Some(Value::None) => Err(Interp::type_error("format() argument 2 must be str, not None")),
             Some(spec) => Err(Interp::type_error(format!("format() argument 2 must be str, not {}", spec.type_name()))),
@@ -473,7 +472,7 @@ pub fn callable(value: &Value) -> bool {
 
 fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R<Value> {
     match name {
-        "round" => return round(args, kw),
+        "round" => return round(interp, args, kw),
         "pow" => {
             no_kw(&kw, name)?;
             let ([base, exponent], tail) = positional(args, 3, name)?;
@@ -511,9 +510,14 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
             Value::BigInt(n) => super::bigint::narrow(num_traits::Signed::abs(&**n)),
             Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
             Value::Float(n) => Ok(Value::new_float(n.abs())),
-            other => super::datetime::unary('|', other).unwrap_or_else(|| {
-                Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name())))
-            }),
+            other => {
+                if let Some(result) = super::classes::call_special(interp, other, "__abs__", [])? {
+                    return Ok(result);
+                }
+                super::datetime::unary('|', other).unwrap_or_else(|| {
+                    Err(Interp::type_error(format!("bad operand type for abs(): '{}'", other.type_name())))
+                })
+            }
         },
         "ord" => match value {
             Value::Str(s) => {
@@ -810,7 +814,7 @@ fn float_to_int(value: f64) -> R<Value> {
     }
 }
 
-fn round(args: &[Value], mut kw: Kw) -> R<Value> {
+fn round(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     let ndigits = take_kw(&mut kw, "ndigits");
     no_kw(&kw, "round")?;
     let ([value], tail) = positional(args, 2, "round")?;
@@ -852,7 +856,8 @@ fn round(args: &[Value], mut kw: Kw) -> R<Value> {
             };
             Ok(Value::Float(super::format::fixed(*value, digits).parse().unwrap_or(*value)))
         }
-        other => Err(Interp::type_error(format!("type {} doesn't define __round__ method", other.type_name()))),
+        other => super::classes::call_special(interp, other, "__round__", digits.cloned())?
+            .ok_or_else(|| Interp::type_error(format!("type {} doesn't define __round__ method", other.type_name()))),
     }
 }
 
@@ -1770,7 +1775,7 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
                 return unsupported("a Counter of this mapping");
             }
             interp.each_value(other, |interp, item| {
-                let key = Interp::key(item)?;
+                let key = interp.key(item)?;
                 d.borrow_mut().map.update(key, Value::Int(0), |count| {
                     *count = match count {
                         Value::Int(_) | Value::Bool(_) => {
@@ -1812,10 +1817,10 @@ pub fn call_object(interp: &mut Interp, obj: &Rc<Obj>, args: Vec<Value>, kw: Kw)
         Obj::StaticMethod(f) => interp.call(f.clone(), args, kw),
         Obj::Cached(f, cache, maxsize) => super::classes::cached_call(interp, f, cache, *maxsize, args, kw),
         Obj::Context(manager) => super::contextlib::call(interp, manager, args, kw),
-        Obj::DataclassDecorator(init, repr, eq, order) => {
+        Obj::DataclassDecorator(generated, slots) => {
             no_kw(&kw, "dataclass")?;
             match args.into_iter().next() {
-                Some(Value::Class(c)) => super::classes::apply_dataclass(c, (*init, *repr, *eq, *order)),
+                Some(Value::Class(c)) => super::classes::apply_dataclass(c, *generated, *slots),
                 _ => unsupported("dataclass on a non-class"),
             }
         }
@@ -2168,12 +2173,12 @@ pub fn call_method(interp: &mut Interp, receiver: Value, name: &str, args: Vec<V
                     _ => return unsupported(format!("property.{name}")),
                 })));
             }
-            Obj::Cached(_, cache, _) => match name {
+            Obj::Cached(_, cache, limit) => match name {
                 "cache_clear" => {
                     cache.borrow_mut().clear();
                     return Ok(Value::None);
                 }
-                "cache_info" => return unsupported("cache_info"),
+                "cache_info" => return cache.borrow().info(*limit),
                 _ => true,
             },
             _ => false,
@@ -2263,7 +2268,7 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         }
         Value::Tuple(tuple) if matches!(name, "index" | "count") => {
             no_kw(&kw, name)?;
-            sequence_search(tuple, name, &args, "tuple")
+            sequence_search(interp, &receiver, name, &args)
         }
         Value::Int(_) | Value::Float(_) if name == "is_integer" && (!args.is_empty() || !kw.is_empty()) => {
             unsupported("is_integer() with arguments")
@@ -2343,14 +2348,14 @@ fn call_type_method(
                     let items = items.borrow();
                     let mut map = Map::with_capacity(items.len());
                     for key in items.iter() {
-                        map.insert(Interp::key(key.clone())?, value.clone());
+                        map.insert(interp.key(key.clone())?, value.clone());
                     }
                     return Ok(Value::dict(map));
                 }
                 Value::Tuple(items) => {
                     let mut map = Map::with_capacity(items.len());
                     for key in items.iter() {
-                        map.insert(Interp::key(key.clone())?, value.clone());
+                        map.insert(interp.key(key.clone())?, value.clone());
                     }
                     return Ok(Value::dict(map));
                 }
@@ -2380,7 +2385,7 @@ fn call_type_method(
                 _ => Map::default(),
             };
             for key in interp.collect_values(keys)? {
-                map.insert(Interp::key(key)?, value.clone());
+                map.insert(interp.key(key)?, value.clone());
             }
             Ok(Value::dict(map))
         }
@@ -2414,11 +2419,36 @@ const fn relative_index(index: i64, len: i64) -> i64 {
     if index < 0 { index.saturating_add(len) } else { index }
 }
 
-pub fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) -> R<Value> {
+/// `index` and `count` of a list or tuple.
+fn sequence_search(interp: &mut Interp, sequence: &Value, name: &str, args: &[Value]) -> R<Value> {
     let ([needle], bounds) = positional(args, if name == "count" { 1 } else { 3 }, name)?;
-    let matches = |value: &Value| same_or_eq(value, needle);
+    let same = |value: &Value| Ok(same_or_eq(value, needle));
+    let found = match sequence {
+        Value::List(items) => search(&items.borrow(), name, bounds, "list", same),
+        Value::Tuple(items) => search(items, name, bounds, "tuple", same),
+        _ => return unsupported(format!("method {name}")),
+    };
+    if !super::interp::take_user_eq() {
+        return found;
+    }
+    let items = interp.collect_values(sequence)?;
+    search(&items, name, bounds, sequence.type_name(), |value| interp.same(value, needle))
+}
+
+/// `index` between two bounds, or `count`, of the items that are the `same`.
+pub fn search(
+    items: &[Value],
+    name: &str,
+    bounds: &[Value],
+    kind: &str,
+    mut same: impl FnMut(&Value) -> R<bool>,
+) -> R<Value> {
     if name == "count" {
-        return py_int(items.iter().filter(|value| matches(value)).count());
+        let mut count = 0_i64;
+        for value in items {
+            count = count.saturating_add(same(value)?.into());
+        }
+        return Ok(Value::Int(count));
     }
     let len = i64::try_from(items.len()).map_err(|_| integer_overflow())?;
     let bound = |arg: Option<&Value>, default, name| {
@@ -2427,17 +2457,17 @@ pub fn sequence_search(items: &[Value], name: &str, args: &[Value], kind: &str) 
     };
     let start = bound(bounds.first(), 0, "start")?;
     let end = bound(bounds.get(1), len, "end")?;
-    if let Some(window) = items.get(start..end)
-        && let Some(index) = window.iter().position(matches)
-    {
-        return py_int(start.saturating_add(index));
+    for (index, value) in items.iter().enumerate().take(end).skip(start) {
+        if same(value)? {
+            return py_int(index);
+        }
     }
     Err(Interp::exc(ExcKind::ValueError, format!("{kind}.index(x): x not in {kind}")))
 }
 
 fn list_method(
     interp: &mut Interp,
-    list: &Rc<RefCell<Vec<Value>>>,
+    list: &Rc<RefCell<ListItems>>,
     name: &str,
     args: Vec<Value>,
     mut kw: Kw,
@@ -2480,11 +2510,23 @@ fn list_method(
         }
         "remove" => {
             let ([needle], _) = positional(&args, 1, name)?;
-            let pos = list.borrow().iter().position(|value| same_or_eq(value, needle));
-            let index = pos.ok_or_else(|| Interp::exc(ExcKind::ValueError, "list.remove(x): x not in list"))?;
+            let mut place = list.borrow().iter().position(|value| same_or_eq(value, needle));
+            if super::interp::take_user_eq() {
+                place = None;
+                for (index, value) in list.borrow().clone().iter().enumerate() {
+                    if interp.same(value, needle)? {
+                        place = Some(index);
+                        break;
+                    }
+                }
+                if place.is_some_and(|place| place >= list.borrow().len()) {
+                    return unsupported("a list that an __eq__ changes");
+                }
+            }
+            let index = place.ok_or_else(|| Interp::exc(ExcKind::ValueError, "list.remove(x): x not in list"))?;
             list.borrow_mut().remove(index);
         }
-        "index" | "count" => return sequence_search(&list.borrow(), name, &args, "list"),
+        "index" | "count" => return sequence_search(interp, &Value::List(list.clone()), name, &args),
         "sort" => {
             let key = take_kw(&mut kw, "key");
             let reverse = take_kw(&mut kw, "reverse").is_some_and(|v| v.truthy());
@@ -2494,7 +2536,7 @@ fn list_method(
             }
             let items = std::mem::take(&mut *list.borrow_mut());
             match super::sort::sort_values(interp, items.clone(), key, reverse, false) {
-                Ok(sorted) => *list.borrow_mut() = sorted,
+                Ok(sorted) => **list.borrow_mut() = sorted,
                 Err(error) => {
                     *list.borrow_mut() = items;
                     return Err(error);
@@ -2521,8 +2563,8 @@ fn missing_ordered_key(key: &Value) -> Ex {
     }
 }
 
-pub(super) fn dict_get(dict: &RefCell<Dict>, key: &Value, default: Option<&Value>) -> R<Value> {
-    let key = Interp::key_ref(key)?;
+pub(super) fn dict_get(interp: &mut Interp, dict: &RefCell<Dict>, key: &Value, default: Option<&Value>) -> R<Value> {
+    let key = interp.key_ref(key)?;
     Ok(dict.borrow().map.get(&key).or(default).cloned().unwrap_or(Value::None))
 }
 
@@ -2550,7 +2592,7 @@ fn ordered_method(interp: &mut Interp, dict: &RefCell<Dict>, name: &str, args: &
     if !last {
         return unsupported("OrderedDict.move_to_end(last=False)");
     }
-    let own = Interp::key(key.clone())?;
+    let own = interp.key(key.clone())?;
     let map = &mut dict.borrow_mut().map;
     // The key that was there first stays.
     let Some((_, old, _)) = map.get_full(&own) else { return Err(missing_ordered_key(key)) };
@@ -2581,11 +2623,11 @@ fn dict_method(
     match name {
         "get" => {
             let ([key], tail) = positional(args, 2, name)?;
-            dict_get(dict, key, tail.first())
+            dict_get(interp, dict, key, tail.first())
         }
         "setdefault" | "pop" => {
             let ([value], tail) = positional(args, 2, name)?;
-            let key = Interp::key(value.clone())?;
+            let key = interp.key(value.clone())?;
             let default = tail.first();
             if name == "setdefault" {
                 let default = default.cloned().unwrap_or(Value::None);

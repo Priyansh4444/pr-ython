@@ -8,7 +8,7 @@ use super::library::{self, Frames, inside, raised_in};
 use super::modules::{arg, exact_args};
 use super::objects::{FileKind, FileObj, Obj};
 use super::shared::{Shared, Text};
-use super::value::{ExcKind, Value, str_repr};
+use super::value::{ExcKind, ListItems, Value, str_repr};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use std::cell::{Cell, RefCell};
@@ -114,7 +114,7 @@ pub struct Archive {
     filename: Value,
     source: Source,
     comment: Shared<u8>,
-    members: Rc<RefCell<Vec<Value>>>,
+    members: Rc<RefCell<ListItems>>,
     by_name: HashMap<Text, Rc<Obj>>,
     closed: Cell<bool>,
 }
@@ -278,7 +278,7 @@ impl Archive {
             filename,
             source,
             comment,
-            members: Rc::new(RefCell::new(members)),
+            members: Rc::new(RefCell::new(members.into())),
             by_name,
             closed: Cell::new(false),
         })

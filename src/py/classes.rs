@@ -9,8 +9,8 @@ use super::named::Layout;
 use super::objects::{Obj, ViewKind};
 use super::shared::Text;
 use super::value::{
-    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Hasher64,
-    Instance, Key, Map, TypeKind, Value, py_eq, repr_separator,
+    ClassObj, DataclassField, DataclassInfo, DataclassMethod, Dict, DictKind, ExcKind, ExcObj, Function, Generated,
+    Hasher64, Instance, Key, KeyRef, Map, TypeKind, Value, py_eq, repr_separator,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -19,11 +19,24 @@ use std::rc::Rc;
 /// Special methods whose semantics the runtime does not model.
 #[rustfmt::skip]
 const UNMODELED: &[&str] = &[
-    "__abs__", "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__class_getitem__", "__copy__",
-    "__deepcopy__", "__del__", "__delattr__", "__delete__", "__dir__", "__float__", "__format__",
-    "__get__", "__getattribute__", "__getstate__", "__hash__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__invert__", "__length_hint__",
-    "__missing__", "__neg__", "__new__", "__pos__", "__post_init__", "__reduce__", "__round__",
-    "__set__", "__set_name__", "__setattr__", "__setstate__", "__slots__", "__subclasscheck__",
+    "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__class_getitem__", "__copy__",
+    "__deepcopy__", "__del__", "__delattr__", "__delete__", "__dir__", "__float__", 
+    "__get__", "__getattribute__", "__getstate__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__length_hint__",
+    "__missing__", "__new__", "__reduce__", 
+    "__set__", "__set_name__", "__setattr__", "__setstate__", "__subclasscheck__",
+];
+
+/// Those it models for objects alone, not for exceptions, enumerations and the like.
+const OF_OBJECTS: &[&str] = &[
+    "__abs__",
+    "__format__",
+    "__hash__",
+    "__invert__",
+    "__neg__",
+    "__pos__",
+    "__post_init__",
+    "__round__",
+    "__slots__",
 ];
 
 pub const fn not_implemented() -> Value {
@@ -128,8 +141,8 @@ pub fn resolution_order(bases: &[Rc<ClassObj>]) -> Option<Vec<Rc<ClassObj>>> {
 }
 
 /// Fails for attributes of a class that change it in ways the runtime does not know.
-pub fn check_unmodeled(dict: &AttrMap) -> R<()> {
-    let found = dict.keys().find(|name| UNMODELED.contains(&&***name));
+pub fn check_unmodeled(dict: &AttrMap, plain: bool) -> R<()> {
+    let found = dict.keys().find(|name| UNMODELED.contains(&&***name) || !plain && OF_OBJECTS.contains(&&***name));
     found.map_or(Ok(()), |name| unsupported(format!("special method {name}")))
 }
 
@@ -195,7 +208,7 @@ fn define_object(
     match &layout {
         Layout::Tuple(_) if bases.is_empty() => {}
         Layout::Tuple(_) => super::named::check_specials(&dict)?,
-        _ => check_unmodeled(&dict)?,
+        _ => check_unmodeled(&dict, exc_base.is_none())?,
     }
     let tuple = matches!(layout, Layout::Tuple(_));
     let operators = tuple && (super::named::has_operators(&dict) || bases.iter().any(|base| base.operators));
@@ -210,8 +223,12 @@ fn define_object(
         super::abc::set_abstracts(&mut class, &bases);
     }
     (class.exc_base, class.operators) = (exc_base, operators);
+    if matches!(class.layout, Layout::Object) && exc_base.is_none() {
+        super::slots::define(&class)?;
+    }
     let class = Rc::new(class);
     own_methods(&class);
+    super::keys::check(&class);
     Ok(Value::Class(class))
 }
 
@@ -306,6 +323,9 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
         run_init(interp, init, &receiver, args, kw)?;
     } else if let Some(info) = class.dataclass_info().filter(|info| info.generates(DataclassMethod::Init)) {
         dataclass_init(interp, &instance, &info, args, kw)?;
+        // The generated `__init__`, which calls it, is Python code: its frame shows in a traceback.
+        let done = interp.in_library_call(|interp| call_special(interp, &receiver, "__post_init__", []));
+        super::modules::through_library(done)?;
     } else if !args.is_empty() || !kw.is_empty() {
         return Err(Interp::exc(ExcKind::TypeError, format!("{}() takes no arguments", class.name)));
     }
@@ -455,7 +475,7 @@ pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> 
 pub fn snapshot(object: &Value) -> R<Value> {
     let mut copy = super::value::Map::default();
     match object {
-        Value::Instance(inst) if matches!(inst.class.layout, Layout::Object) => {
+        Value::Instance(inst) if matches!(inst.class.layout, Layout::Object) && inst.class.slots.get().is_none() => {
             let attributes = inst.dict.borrow();
             for (name, value) in attributes.keys().zip(attributes.values()) {
                 copy.insert(super::value::Key(Value::Str(name.clone())), value.clone());
@@ -474,7 +494,7 @@ pub fn snapshot(object: &Value) -> R<Value> {
 /// `del receiver.name` or `delattr`.
 pub fn delete_attr(object: &Value, name: &str) -> R<()> {
     let Value::Instance(inst) = object else { return unsupported(format!("del on {}", object.type_name())) };
-    if is_special(name) || is_property(inst.class.lookup(name).as_ref()) {
+    if is_special(name) || inst.class.frozen.get() || is_property(inst.class.lookup(name).as_ref()) {
         return unsupported(format!("deleting {name}"));
     }
     let mut attributes = inst.dict.borrow_mut();
@@ -550,6 +570,9 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("class attribute {name}"));
     }
+    if super::slots::is_slot(class, name) {
+        return unsupported("the descriptor of a slot");
+    }
     if name == "mro" || name.starts_with('_') && matches!(class.layout, Layout::Enum(_)) {
         return unsupported(format!("class attribute {name}"));
     }
@@ -580,19 +603,26 @@ pub fn set_instance_attr(
     if is_property(class_attr.as_ref()) || is_special(name) || is_member_attr(class_attr.as_ref()) {
         return set_unusual_attr(interp, inst, receiver, name, value, class_attr.as_ref());
     }
+    let name = intern(name);
+    if !inst.class.takes(&name) {
+        return super::slots::refuse(&inst.class, &name);
+    }
     if matches!(class_attr, Some(Value::Func(_))) {
         inst.class.hidden_methods.set(true);
     }
-    inst.dict.borrow_mut().insert(&intern(name), value);
+    inst.dict.borrow_mut().insert(&name, value);
     Ok(())
 }
 
 /// `set_instance_attr` for a name spelled out in the program.
 pub fn write_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &AttrName, value: Value) -> R<()> {
-    if name.special || inst.class.has_name(name) {
+    if name.special || inst.class.has_name(name) || !inst.class.takes(&name.id) {
         let class_attr = inst.class.lookup_name(name);
         if name.special || is_property(class_attr.as_ref()) || is_member_attr(class_attr.as_ref()) {
             return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
+        }
+        if !inst.class.takes(&name.id) {
+            return super::slots::refuse(&inst.class, &name.id);
         }
         if matches!(class_attr, Some(Value::Func(_))) {
             inst.class.hidden_methods.set(true);
@@ -1131,6 +1161,13 @@ const fn comparison(op: CmpOp) -> (CmpOp, &'static str, &'static str) {
     }
 }
 
+/// The fields of an object of a dataclass that say what it is equal to.
+pub fn compared_fields(interp: &mut Interp, value: &Value, object: &Rc<Instance>) -> R<Vec<Value>> {
+    let Some(info) = object.class.dataclass_info() else { return Ok(Vec::new()) };
+    let fields = info.fields.iter().filter(|field| field.compare);
+    fields.map(|field| instance_attr(interp, value, object, &field.name)).collect()
+}
+
 /// One direction of a rich comparison, including generated dataclass methods.
 fn try_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Option<Value>> {
     let (_, name, _) = comparison(op);
@@ -1157,20 +1194,22 @@ fn try_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Option
             if !Rc::ptr_eq(&x.class, &y.class) {
                 return Ok(Some(not_implemented()));
             }
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-            for field in info.fields.iter().filter(|f| f.compare) {
-                left.push(instance_attr(interp, a, x, &field.name)?);
-                right.push(instance_attr(interp, b, y, &field.name)?);
-            }
             // The generated comparison is Python code: its frame shows in a traceback.
-            let (left, right) = (Value::tuple(left), Value::tuple(right));
+            let left = Value::tuple(compared_fields(interp, a, x)?);
+            let right = Value::tuple(compared_fields(interp, b, y)?);
             let result = interp.in_library_call(|interp| rich_compare(interp, op, &left, &right));
             let result = super::modules::through_library(result)?;
             return Ok(Some(Value::Bool(result)));
         }
     }
     Ok(None)
+}
+
+impl Interp {
+    /// Whether an item of a container is what is looked for.
+    pub(super) fn same(&mut self, item: &Value, wanted: &Value) -> R<bool> {
+        Ok(item.is(wanted) || rich_compare(self, CmpOp::Eq, item, wanted)?)
+    }
 }
 
 /// Rich comparison where at least one side is a user object.
@@ -1226,7 +1265,7 @@ fn container_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<
         if !equal {
             break;
         }
-        let other = y.borrow().map.get(&Interp::key_ref(&key)?).cloned();
+        let other = y.borrow().map.get(&KeyRef(&key)).cloned();
         equal = match other {
             Some(other) => value.is(&other) || rich_compare(interp, CmpOp::Eq, &value, &other)?,
             None => false,
@@ -1285,13 +1324,18 @@ fn sequence_compare(interp: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<b
 // ------------------------------------------------------------------ decorators & dataclasses
 
 pub fn dataclass(args: Vec<Value>, mut kw: Kw) -> R<Value> {
-    let flags = (
-        flag(&mut kw, "init", true),
-        flag(&mut kw, "repr", true),
-        flag(&mut kw, "eq", true),
-        flag(&mut kw, "order", false),
-    );
-    for name in ["frozen", "unsafe_hash", "slots", "kw_only", "match_args", "weakref_slot"] {
+    let generated = [
+        (DataclassMethod::Init, "init", true),
+        (DataclassMethod::Repr, "repr", true),
+        (DataclassMethod::Eq, "eq", true),
+        (DataclassMethod::Order, "order", false),
+        (DataclassMethod::Frozen, "frozen", false),
+    ];
+    let generated = generated
+        .into_iter()
+        .fold(Generated::default(), |all, (method, name, default)| all.with(method, flag(&mut kw, name, default)));
+    let slots = flag(&mut kw, "slots", false);
+    for name in ["unsafe_hash", "kw_only", "match_args", "weakref_slot"] {
         if let Some(v) = take_kw(&mut kw, name) {
             let default_true = name == "match_args";
             if v.truthy() != default_true {
@@ -1301,23 +1345,27 @@ pub fn dataclass(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     }
     no_kw(&kw, "dataclass")?;
     match args.into_iter().next() {
-        None => Ok(Value::Obj(Rc::new(Obj::DataclassDecorator(flags.0, flags.1, flags.2, flags.3)))),
-        Some(Value::Class(c)) => apply_dataclass(c, flags),
+        None => Ok(Value::Obj(Rc::new(Obj::DataclassDecorator(generated, slots)))),
+        Some(Value::Class(c)) => apply_dataclass(c, generated, slots),
         Some(_) => unsupported("dataclass on a non-class"),
     }
 }
 
-pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> R<Value> {
-    let (init, repr, eq, order) = flags;
+/// Adds to a dataclass what `wanted` says, and `__slots__` for its fields if it is to have those.
+pub fn apply_dataclass(class: Rc<ClassObj>, wanted: Generated, slots: bool) -> R<Value> {
+    let (order, frozen) = (wanted.has(DataclassMethod::Order), wanted.has(DataclassMethod::Frozen));
     if !matches!(class.layout, Layout::Object) {
         return unsupported("a dataclass that is not a plain class");
     }
-    if order && !eq {
+    if order && !wanted.has(DataclassMethod::Eq) {
         return Err(Interp::exc(ExcKind::ValueError, "eq must be true if order is true"));
     }
     let mut fields = indexmap::IndexMap::new();
     for base in class.mro.iter().rev() {
         if let Some(info) = base.dataclass_info() {
+            if info.generates(DataclassMethod::Frozen) != frozen {
+                return unsupported("a dataclass that is frozen but not its base, or the other way round");
+            }
             fields.extend(info.fields.iter().map(|field| (field.name.clone(), field.clone())));
         }
     }
@@ -1343,15 +1391,34 @@ pub fn apply_dataclass(class: Rc<ClassObj>, flags: (bool, bool, bool, bool)) -> 
         class.hidden_methods.set(true);
     }
     let own = |name: &str| class.dict.borrow().contains_key(name);
-    let generated = (init && !own("__init__"), repr && !own("__repr__"), eq && !own("__eq__"), order);
-    let mut names = vec![(generated.0, "__init__"), (generated.1, "__repr__"), (generated.2, "__eq__")];
+    let methods =
+        [(DataclassMethod::Init, "__init__"), (DataclassMethod::Repr, "__repr__"), (DataclassMethod::Eq, "__eq__")];
+    let mut generated = wanted;
+    for (method, name) in methods {
+        generated = generated.with(method, wanted.has(method) && !own(name));
+    }
+    let mut names = methods.map(|(method, name)| (generated.has(method), name)).to_vec();
     names.extend(["__lt__", "__le__", "__gt__", "__ge__"].map(|name| (order, name)));
     if names.into_iter().any(|(generates, name)| generates && class.lookup(name).is_some()) {
         return unsupported("a dataclass method over an inherited one");
     }
+    if frozen && !generated.has(DataclassMethod::Eq) {
+        return unsupported("a frozen dataclass with an equality of its own");
+    }
+    generated = generated.with(DataclassMethod::Hash, frozen && !own("__hash__"));
+    class.frozen.set(frozen);
     if !own("__match_args__") {
         let names = fields.iter().filter(|field| field.init).map(|field| Value::Str(field.name.clone())).collect();
         class.set(&intern("__match_args__"), Value::tuple(names));
+    }
+    if slots {
+        if own("__slots__") || class.mro.iter().any(|base| base.slots.get().is_none()) {
+            return unsupported("dataclass(slots=True) with __slots__ or with a base without");
+        }
+        for field in &fields {
+            class.remove(&field.name);
+        }
+        super::slots::restrict(&class, fields.iter().map(|field| intern(&field.name)).collect());
     }
     let info = DataclassInfo::new(fields, generated);
     *class.dataclass.borrow_mut() = Some(Rc::new(info));
@@ -1476,7 +1543,10 @@ pub fn field(args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let init = flag(&mut kw, "init", true);
     let repr = flag(&mut kw, "repr", true);
     let compare = flag(&mut kw, "compare", true);
-    for ignored in ["metadata", "hash", "doc"] {
+    if take_kw(&mut kw, "hash").is_some_and(|value| !matches!(value, Value::None)) {
+        return unsupported("a dataclass field with a say in the hash");
+    }
+    for ignored in ["metadata", "doc"] {
         take_kw(&mut kw, ignored);
     }
     if take_kw(&mut kw, "kw_only").is_some_and(|v| v.truthy()) {
@@ -1548,7 +1618,7 @@ pub fn asdict(interp: &mut Interp, v: &Value, tuple: bool) -> R<Value> {
             for (k, val) in items {
                 let k = asdict(interp, &k, tuple)?;
                 let val = asdict(interp, &val, tuple)?;
-                map.insert(Interp::key(k)?, val);
+                map.insert(interp.key(k)?, val);
             }
             Ok(Value::dict(map))
         }
@@ -1564,6 +1634,8 @@ pub struct Memo {
     /// the same arguments: the number in `results` tells which is current.
     uses: VecDeque<(u64, Key)>,
     clock: u64,
+    hits: usize,
+    misses: usize,
 }
 
 impl Memo {
@@ -1571,8 +1643,19 @@ impl Memo {
         *self = Self::default();
     }
 
+    /// What `cache_info` returns, given how many results there may be.
+    pub fn info(&self, limit: Option<usize>) -> R<Value> {
+        let limit = limit.map_or(Ok(Value::None), super::builtins::py_int)?;
+        let [hits, misses, size] = [self.hits, self.misses, self.results.len()].map(super::builtins::py_int);
+        Ok(super::named::cache_info([hits?, misses?, limit, size?]))
+    }
+
     fn get(&mut self, key: &Key, bounded: bool) -> Option<Value> {
-        let (value, used) = self.results.get_mut(key)?;
+        let Some((value, used)) = self.results.get_mut(key) else {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        };
+        self.hits = self.hits.saturating_add(1);
         let value = value.clone();
         if bounded {
             self.clock = self.clock.wrapping_add(1);
@@ -1610,11 +1693,12 @@ impl Memo {
 
 /// The key `CPython` files a call under: a lone string or integer itself, else the tuple of
 /// arguments. So `f(1)` and `f(1.0)` are separate calls, though `f(1.0)` and `f(True)` are one.
-fn memo_key(args: &[Value]) -> R<Key> {
+fn memo_key(interp: &mut Interp, args: &[Value]) -> R<Key> {
     let key = match args {
         [only @ (Value::Str(_) | Value::Int(_) | Value::BigInt(_))] => only.clone(),
         _ => Value::tuple(args.to_vec()),
     };
+    interp.identify(&key)?;
     Key::new(key).map_err(|_| Interp::exc_inexact(ExcKind::TypeError, "unhashable argument to a cached function"))
 }
 
@@ -1629,7 +1713,7 @@ pub fn cached_call(
     if kw.into_iter().next().is_some() {
         return unsupported("keyword arguments to a cached function");
     }
-    let key = memo_key(&args)?;
+    let key = memo_key(interp, &args)?;
     if let Some(value) = memo.borrow_mut().get(&key, limit.is_some()) {
         return Ok(value);
     }

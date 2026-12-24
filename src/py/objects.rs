@@ -4,7 +4,8 @@ use super::ast::BinOp;
 use super::interp::{Interp, R};
 use super::shared::Text;
 use super::value::{
-    DataclassField, Dict, DictKind, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
+    DataclassField, Dict, DictKind, Generated, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq,
+    str_repr,
 };
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -42,7 +43,7 @@ pub enum Obj {
     Cached(Value, Box<RefCell<super::classes::Memo>>, Option<usize>),
     FieldSpec(DataclassField),
     /// dataclass(init, repr, eq, order) waiting for its class
-    DataclassDecorator(bool, bool, bool, bool),
+    DataclassDecorator(Generated, bool),
     /// functools.wraps(wrapped) waiting for the wrapper
     Wraps(Value),
     CsvReader(RefCell<super::csv::Reader>),
@@ -441,7 +442,7 @@ pub fn is_set_view(value: &Value) -> bool {
 /// `a | b`, `a & b`, `a - b` or `a ^ b` where one is such a view and the other any iterable.
 pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
     let keys = |interp: &mut Interp, value: &Value| {
-        interp.collect_unordered(value)?.into_iter().map(Interp::key).collect::<R<KeySet>>()
+        interp.collect_unordered(value)?.into_iter().map(|item| interp.key(item)).collect::<R<KeySet>>()
     };
     if op == BinOp::BitAnd {
         // Keys of the operand that is not looked up need not be hashable one by one.
@@ -455,7 +456,7 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
         let mut result = KeySet::default();
         for item in interp.collect_unordered(other)? {
             if interp.contains(view, &item)? {
-                result.insert(Interp::key(item)?);
+                result.insert(interp.key(item)?);
             }
         }
         result.disorder();

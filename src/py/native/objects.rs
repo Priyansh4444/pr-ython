@@ -33,7 +33,7 @@ impl Creation {
     /// Whether the class still has that `__init__`, and nothing of its own under these names.
     pub fn holds(&self) -> bool {
         matches!(self.class.lookup_cached("__init__", &self.class.init), Some(Value::Func(init)) if Rc::ptr_eq(&init, &self.init))
-            && !self.names.iter().any(|name| name.special || self.class.has_name(name))
+            && !self.names.iter().any(|name| name.special || self.class.has_name(name) || !self.class.takes(&name.id))
     }
 
     fn held(&self) -> Option<&Self> {

@@ -138,6 +138,8 @@ fn abstract_class(name: &str) -> Rc<ClassObj> {
     let mro = super::classes::resolution_order(&bases).unwrap_or_default();
     let name = intern(spec.name);
     let mut class = ClassObj::new(name.clone(), "collections.abc", Some(name), mro, dict, Layout::Object);
+    let slot = spec.name.ends_with("View").then(|| intern("_mapping"));
+    super::slots::restrict(&class, slot.into_iter().collect());
     super::abc::set_abstracts(&mut class, &bases);
     let class = Rc::new(class);
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));

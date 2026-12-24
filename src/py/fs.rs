@@ -2758,7 +2758,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let Some(key @ Value::Str(_)) = args.next() else {
                 return Err(Interp::exc_inexact(ExcKind::TypeError, "str expected"));
             };
-            let key = Interp::key(key)?;
+            let key = interp.key(key)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),

@@ -142,6 +142,15 @@ fn ungrouped(separator: char, ty: char) -> R<()> {
 }
 
 pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String> {
+    if let Value::Instance(_) = value
+        && let Some(text) = super::classes::call_special(interp, value, "__format__", [Value::str(spec)])?
+    {
+        let Value::Str(text) = &text else {
+            let message = format!("__format__ must return a str, not {}", text.type_name());
+            return Err(Interp::type_error(message));
+        };
+        return Ok(text.to_string());
+    }
     if spec.is_empty() {
         return interp.str_value(value);
     }

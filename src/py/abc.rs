@@ -20,6 +20,7 @@ thread_local! {
         dict.insert(&intern("__doc__"), Value::str(doc));
         let name = intern("ABC");
         let mut class = ClassObj::new(name.clone(), "abc", Some(name), Vec::new(), dict, Layout::Object);
+        super::slots::restrict(&class, Vec::new());
         class.abstracts = Some(Vec::new());
         Rc::new(class)
     };

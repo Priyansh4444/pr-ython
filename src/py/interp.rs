@@ -16,8 +16,8 @@ use super::native::standing::{self, Standing};
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
 use super::value::{
-    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, Map, Seen, StrKey, TupleKey, TypeKind,
-    Value, is_hashable, py_eq, range_contains, range_len, range_value, same_or_eq, set_is_ordered,
+    ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, ListItems, Map, Seen, StrKey, TupleKey,
+    TypeKind, Value, py_eq, range_contains, range_len, range_value, same_or_eq, set_is_ordered,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
@@ -125,7 +125,7 @@ impl Frame {
 }
 
 pub enum Iter {
-    List(Rc<RefCell<Vec<Value>>>, usize),
+    List(Rc<RefCell<ListItems>>, usize),
     Tuple(Shared<Value>, usize),
     /// Items worked out beforehand, and the name of the type they stand for.
     Values(std::vec::IntoIter<Value>, &'static str),
@@ -144,7 +144,7 @@ pub enum Iter {
     EnumerateOverflow(Value),
     Map(Value, Vec<Value>),
     Filter(Value, Value),
-    Reversed(Rc<RefCell<Vec<Value>>>, usize),
+    Reversed(Rc<RefCell<ListItems>>, usize),
     Backwards(Backwards),
     Set(SetCursor),
     Deque(super::deque::Cursor),
@@ -2130,7 +2130,7 @@ impl Interp {
         &mut self,
         stmt: &Stmt,
         target: &Expr,
-        items: &Rc<RefCell<Vec<Value>>>,
+        items: &Rc<RefCell<ListItems>>,
         (body, orelse): (&[Stmt], &[Stmt]),
         f: &mut Frame,
     ) -> R<Flow> {
@@ -3043,7 +3043,7 @@ impl Interp {
             (Value::List(list), BinOp::Mul) if let Value::Int(n) = rhs => {
                 let count = usize::try_from(n.max(0)).map_err(|_| integer_overflow())?;
                 let items = repeat_items(&list.borrow(), count)?;
-                *list.borrow_mut() = items;
+                **list.borrow_mut() = items;
             }
             (Value::Set(set), BinOp::BitOr | BinOp::BitAnd | BinOp::Sub | BinOp::BitXor)
                 if matches!(rhs, Value::Set(_) | Value::FrozenSet(_)) =>
@@ -3298,10 +3298,13 @@ impl Interp {
             if let Expr::Starred(inner) = item {
                 let value = self.eval(inner, f)?;
                 for value in self.collect_values(&value)? {
-                    set.insert(Self::key(value)?);
+                    set.insert(self.key(value)?);
                 }
             } else {
-                set.insert(Self::key(self.eval(item, f)?)?);
+                set.insert({
+                    let item = self.eval(item, f)?;
+                    self.key(item)?
+                });
             }
         }
         // The compiler adds the items of a longer display one by one.
@@ -3456,12 +3459,15 @@ impl Interp {
                 if let Some(plain) = super::enums::plain(&other) {
                     return self.unary(op, plain);
                 }
-                let symbol = match op {
-                    Neg => "-",
-                    Pos => "+",
-                    Invert => "~",
+                let (symbol, method) = match op {
+                    Neg => ("-", "__neg__"),
+                    Pos => ("+", "__pos__"),
+                    Invert => ("~", "__invert__"),
                     Not => return unsupported("invalid unary operation"),
                 };
+                if let Some(result) = super::classes::call_special(self, &other, method, [])? {
+                    return Ok(result);
+                }
                 if op != Invert
                     && let Some(result) = super::datetime::unary(if op == Neg { '-' } else { '+' }, &other)
                 {
@@ -3484,7 +3490,7 @@ impl Interp {
             if let Some(key) = key {
                 let key = self.eval(key, f)?;
                 let value = self.eval(value, f)?;
-                map.insert(Self::key(key)?, value);
+                map.insert(self.key(key)?, value);
             } else {
                 let other = self.eval(value, f)?;
                 let message = || format!("'{}' object is not a mapping", other.full_type_name());
@@ -3544,7 +3550,7 @@ impl Interp {
                             Value::Int(n) => out.push_str(itoa::Buffer::new().format(*n)),
                             Value::Float(n) => super::value::write_float(*n, |text| out.push_str(text)),
                             Value::Str(s) => out.push_str(s),
-                            _ => out.push_str(&self.str_value(&value)?),
+                            _ => out.push_str(&super::format::format_value(self, &value, "")?),
                         },
                     }
                 }
@@ -3706,8 +3712,8 @@ impl Interp {
                         push(&|item| deque.borrow_mut().push(item, side))
                     }
                     (Quick::Add, Value::Set(set)) => Some(self.eval(arg, f).and_then(|item| {
-                        self.invocation(line, |_| {
-                            let added = Self::key(item).map(|key| set.borrow_mut().insert(key));
+                        self.invocation(line, |interp| {
+                            let added = interp.key(item).map(|key| set.borrow_mut().insert(key));
                             super::builtins::method_result("add", added.map(|_| Value::None))
                         })
                     })),
@@ -3820,8 +3826,8 @@ impl Interp {
                 [Arg::Pos(default)] => Some(self.eval(default, f)?),
                 _ => None,
             };
-            return self.invocation(line, |_| {
-                let result = super::builtins::dict_get(dict, &key, default.as_ref());
+            return self.invocation(line, |interp| {
+                let result = super::builtins::dict_get(interp, dict, &key, default.as_ref());
                 super::builtins::method_result(name, result)
             });
         }
@@ -4726,7 +4732,7 @@ impl Interp {
             CompKind::Set => {
                 let mut out = KeySet::default();
                 while let Some(value) = next(self, frame)? {
-                    out.insert(Self::key(value)?);
+                    out.insert(self.key(value)?);
                 }
                 Ok(Value::set(out))
             }
@@ -4737,7 +4743,7 @@ impl Interp {
                     comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
                 while let Some(key) = next(self, frame)? {
                     let value = self.eval(value_expr, frame)?;
-                    out.insert(Self::key(key)?, value);
+                    out.insert(self.key(key)?, value);
                 }
                 // Most keys came up more than once.
                 if out.len() < capacity >> 2 {
@@ -5100,7 +5106,7 @@ impl Interp {
         Ok(())
     }
 
-    pub fn extend_list(&mut self, list: &RefCell<Vec<Value>>, source: &Value) -> R<()> {
+    pub fn extend_list(&mut self, list: &RefCell<ListItems>, source: &Value) -> R<()> {
         if matches!(source, Value::Iter(_) | Value::Instance(_)) {
             return self.each_value(source, |_, item| {
                 list.borrow_mut().push(item);
@@ -5185,25 +5191,8 @@ impl Interp {
         }
     }
 
-    pub fn key(value: Value) -> R<Key> {
-        if matches!(value, Value::Iter(_)) {
-            return unsupported("hashing an iterator");
-        }
-        // CPython words this by context ("cannot use 'list' as a dict key ..."), so the
-        // message is not reproduced.
-        Key::new(value).map_err(Self::unhashable)
-    }
-
-    fn unhashable(kind: &str) -> Ex {
+    pub(super) fn unhashable(kind: &str) -> Ex {
         Self::exc_inexact(ExcKind::TypeError, format!("unhashable type: '{kind}'"))
-    }
-
-    pub(super) fn key_ref(value: &Value) -> R<KeyRef<'_>> {
-        match value {
-            Value::Iter(_) => unsupported("hashing an iterator"),
-            _ if is_hashable(value) => Ok(KeyRef(value)),
-            _ => Err(Self::unhashable(value.type_name())),
-        }
     }
 
     /// The entries of `**value`, which must be a mapping.
@@ -5232,7 +5221,7 @@ impl Interp {
         }
         for key in self.collect_values(&keys)? {
             let value = self.get_item(mapping, &key)?;
-            add(Self::key(key)?, value);
+            add(self.key(key)?, value);
         }
         Ok(())
     }
@@ -5267,7 +5256,7 @@ impl Interp {
                     format!("dictionary update sequence element #{index} has length {}; 2 is required", items.len());
                 Self::exc(ExcKind::ValueError, message)
             })?;
-            add(Self::key(key)?, value);
+            add(self.key(key)?, value);
             index = index.saturating_add(1);
         }
         Ok(())
@@ -5731,7 +5720,7 @@ impl Interp {
         {
             let items = self.collect_values(container)?;
             for v in &items {
-                if v.is(item) || super::classes::rich_compare(self, CmpOp::Eq, v, item)? {
+                if self.same(v, item)? {
                     return Ok(true);
                 }
             }
@@ -5776,15 +5765,15 @@ impl Interp {
             Value::List(l) => Ok(l.borrow().iter().any(|v| same_or_eq(v, item))),
             Value::Tuple(t) => Ok(t.iter().any(|v| same_or_eq(v, item))),
             Value::Dict(d) => {
-                let key = Self::key_ref(item)?;
+                let key = self.key_ref(item)?;
                 Ok(d.borrow().map.contains_key(&key))
             }
             Value::Set(s) => {
-                let key = Self::key_ref(item)?;
+                let key = self.key_ref(item)?;
                 Ok(s.borrow().contains(&key))
             }
             Value::FrozenSet(s) => {
-                let key = Self::key_ref(item)?;
+                let key = self.key_ref(item)?;
                 Ok(s.contains(&key))
             }
             Value::Range(r) => {
@@ -5818,14 +5807,14 @@ impl Interp {
             },
             Value::Obj(o) => match &**o {
                 Obj::DictView(ViewKind::Keys, d) => {
-                    let key = Self::key_ref(item)?;
+                    let key = self.key_ref(item)?;
                     Ok(d.borrow().map.contains_key(&key))
                 }
                 Obj::DictView(ViewKind::Values, d) => Ok(d.borrow().map.values().any(|v| same_or_eq(v, item))),
                 Obj::DictView(ViewKind::Items, d) => {
                     let Value::Tuple(pair) = item else { return Ok(false) };
                     let [key, value] = &**pair else { return Ok(false) };
-                    let key = Self::key_ref(key)?;
+                    let key = self.key_ref(key)?;
                     Ok(d.borrow().map.get(&key).is_some_and(|item| same_or_eq(item, value)))
                 }
                 Obj::Deque(deque) => Ok(deque.borrow().items.iter().any(|v| same_or_eq(v, item))),
@@ -5855,7 +5844,7 @@ impl Interp {
         }
         if let Value::Class(class) = obj {
             if let Some(info) = super::enums::of(class) {
-                return super::enums::named(info, index);
+                return super::enums::named(self, info, index);
             }
             return unsupported("class subscription");
         }
@@ -5883,7 +5872,7 @@ impl Interp {
                 i64::try_from(range_value(start, step, pos)).map(Value::Int).map_err(|_| integer_overflow())
             }
             Value::Dict(d) => {
-                let key = Self::key_ref(index)?;
+                let key = self.key_ref(index)?;
                 if let Some(v) = d.borrow().map.get(&key) {
                     return Ok(v.clone());
                 }
@@ -6051,7 +6040,7 @@ impl Interp {
                 Ok(())
             }
             Value::Dict(d) => {
-                let key = Self::key(index)?;
+                let key = self.key(index)?;
                 d.borrow_mut().map.insert(key, value);
                 Ok(())
             }
@@ -6102,7 +6091,7 @@ impl Interp {
                 Ok(())
             }
             Value::Dict(d) => {
-                let key = Self::key(index.clone())?;
+                let key = self.key(index.clone())?;
                 let mut dict = d.borrow_mut();
                 if dict.map.remove(&key).is_none() && !matches!(dict.kind, DictKind::Counter) {
                     return Err(py_error(ExcKind::KeyError, vec![index.clone()], true));
@@ -6373,7 +6362,7 @@ pub fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
             _ => ordered(op, &**a, &**b),
         },
         (Value::Int(_) | Value::Str(_), Value::Set(_) | Value::Dict(_)) if matches!(op, CmpOp::In | CmpOp::NotIn) => {
-            let key = Interp::key_ref(a).ok()?;
+            let key = KeyRef(a);
             let found = match b {
                 Value::Set(set) => set.borrow().contains(&key),
                 Value::Dict(dict) => dict.borrow().map.contains_key(&key),
