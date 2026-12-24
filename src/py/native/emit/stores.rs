@@ -530,6 +530,7 @@ impl Emitter<'_, '_, '_> {
         if keys.iter().any(|(_, key)| self.relied_on(*key)) {
             return self.callout_stmt(s);
         }
+        let indexed = keys.iter().any(|(_, key)| self.seqs.iter().any(|(known, _)| known == key));
         let value = self.thing(value)?;
         let (kind, word) = self.place(&value, ITEM)?;
         for (i, (_, key)) in keys.iter().enumerate() {
@@ -549,7 +550,8 @@ impl Emitter<'_, '_, '_> {
             self.store(name, v)?;
         }
         self.commit();
-        Ok(())
+        // Compiled code goes on with the items of the list or string that a variable has now.
+        if indexed { self.refresh_seqs() } else { Ok(()) }
     }
 
     /// A comparison of what is no number.
