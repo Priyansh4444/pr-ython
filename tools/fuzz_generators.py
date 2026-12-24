@@ -8,9 +8,8 @@ the end, stop part of the way, interleave them, and send to, throw into and clos
 program is deterministic and ends. None yields after it is closed, as CPython reports that with an
 address.
 """
-import argparse
-import random
-from pathlib import Path
+
+from fuzzing import write_programs
 
 ERRORS = ["ValueError", "KeyError", "ZeroDivisionError", "IndexError"]
 CAUGHT = ["ValueError", "KeyError", "(ValueError, KeyError)", "ZeroDivisionError", "LookupError", "Exception", "ArithmeticError"]
@@ -208,17 +207,5 @@ class Gen:
         return "\n".join(self.lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("out", type=Path)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--count", type=int, default=100)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for index in range(args.count):
-        rng = random.Random(f"{args.seed}/{index}")
-        (args.out / f"y{args.seed}_{index}.py").write_text(Gen(rng).program())
-
-
 if __name__ == "__main__":
-    main()
+    write_programs(__doc__, lambda rng: Gen(rng).program())

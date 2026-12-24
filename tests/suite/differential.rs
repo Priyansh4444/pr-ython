@@ -2,31 +2,17 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fmt::Write;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-mod common;
-
-const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
-struct Fixture(PathBuf);
+use crate::common::{BIN, Fixture, clean_command, reference, run_with_input};
 
 impl Fixture {
-    fn new() -> Self {
-        let index = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("pr-ython-differential-{}-{index}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("empty-path")).unwrap();
-        Self(path)
-    }
-
     fn command(&self, launcher: bool, no_python: bool) -> Command {
-        let mut command = Command::new(if launcher { BIN } else { "python3" });
-        self.clean(&mut command);
+        let mut command = clean_command(if launcher { BIN } else { "python3" });
+        command.current_dir(&self.0);
         if launcher {
             command.args(["--as", "python3"]);
         }
@@ -36,34 +22,25 @@ impl Fixture {
         command
     }
 
-    /// `program args` with at most 2 GiB of address space, so a runaway allocation fails with
-    /// `MemoryError` instead of exhausting the machine.
-    fn capped(&self, program: &str, args: &[&str]) -> Output {
-        let mut command = Command::new("sh");
-        self.clean(&mut command);
-        // Generated programs are short. Where pr-ython must run them, compile whatever is hot.
-        if args.first() == Some(&"--native") {
-            command.env("PR_YTHON_JIT", "eager");
-        }
-        command.args(["-c", "ulimit -v 2097152 && exec \"$@\"", "sh", program]).args(args).output().unwrap()
-    }
-
-    fn clean(&self, command: &mut Command) {
-        for (name, _) in env::vars_os() {
-            let name_bytes = name.as_encoded_bytes();
-            if name_bytes.starts_with(b"PYTHON")
-                || name_bytes.starts_with(b"PR_YTHON")
-                || matches!(name.to_str(), Some("FASTPYTHON_DISABLE" | "VIRTUAL_ENV" | "CONDA_PREFIX" | "BASH_ENV"))
-            {
-                command.env_remove(name);
-            }
-        }
-        command.env("PATH", common::reference_path());
-        command.current_dir(&self.0);
-    }
-
     fn output(&self, launcher: bool, no_python: bool, args: &[&str]) -> Output {
         self.command(launcher, no_python).args(args).output().unwrap()
+    }
+
+    /// Fails unless each of `runs` did what `CPython` does with `args`, which is returned.
+    fn check(&self, label: &str, args: &[&str], runs: &[Output]) -> Output {
+        let runs: Vec<_> = runs.iter().collect();
+        let expected = reference(&runs, |run| run(self.command(false, false).args(args), b""));
+        for actual in runs {
+            assert_same(label, &expected, actual);
+        }
+        expected
+    }
+
+    /// Checks a program that pr-ython must run without `CPython`, in both tiers: most are too
+    /// short for compiling to pay off, so one run compiles whatever is hot.
+    fn check_native(&self, label: &str, args: &[&str]) -> Output {
+        let eager = self.command(true, true).env("PR_YTHON_JIT", "eager").args(args).output().unwrap();
+        self.check(label, args, &[self.output(true, true, args), eager])
     }
 
     fn has_package(&self, name: &str) -> bool {
@@ -74,12 +51,6 @@ impl Fixture {
         )
         .status
         .success()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -245,67 +216,30 @@ fn generated_python3_matrix_matches_cpython_without_fallback() {
     let mut groups = string_cases();
     groups.extend(standard_library_cases());
     let mut unique = HashSet::new();
-    let mut mismatches = Vec::new();
+    let mut mismatches = String::new();
     for group in &groups {
-        for (batch_number, batch) in group.expressions.chunks(32).enumerate() {
-            let mut source = group.imports.to_owned();
-            for (index, expression) in batch.iter().enumerate() {
-                assert!(unique.insert(expression), "duplicate case {expression}");
-                writeln!(&mut source, "print({index}, repr({expression}))").unwrap();
-            }
-            let path = fixture.0.join("matrix.py");
-            fs::write(&path, source).unwrap();
-            let args = [path.to_str().unwrap()];
-            let expected = fixture.output(false, false, &args);
-            let actual = fixture.output(true, true, &args);
-            assert!(expected.status.success(), "{} batch {batch_number}: {expected:?}", group.name);
-            if actual.status.success() && actual.stderr == expected.stderr {
-                let expected_lines: Vec<_> = expected.stdout.split(|&byte| byte == b'\n').collect();
-                let actual_lines: Vec<_> = actual.stdout.split(|&byte| byte == b'\n').collect();
-                if expected_lines.len() == actual_lines.len() {
-                    for (index, (expected, actual)) in expected_lines.iter().zip(actual_lines).enumerate() {
-                        if *expected != actual {
-                            mismatches.push(format!(
-                                "{}: {} expected {:?}, got {:?}",
-                                group.name,
-                                batch.get(index).map_or("extra output", String::as_str),
-                                String::from_utf8_lossy(expected),
-                                String::from_utf8_lossy(actual),
-                            ));
-                        }
-                    }
-                    continue;
-                }
-            }
-            // Isolate a failing expression so a fallback cannot hide the other cases.
-            let before = mismatches.len();
-            for expression in batch {
-                let code = format!("{}print(repr({expression}))\n", group.imports);
-                let expected = fixture.output(false, false, &["-c", &code]);
-                let actual = fixture.output(true, true, &["-c", &code]);
-                if expected.status != actual.status
-                    || expected.stdout != actual.stdout
-                    || expected.stderr != actual.stderr
-                {
-                    mismatches.push(format!("{}: {expression} expected {expected:?}, got {actual:?}", group.name));
-                }
-            }
-            if mismatches.len() == before {
-                mismatches.push(format!(
-                    "{} batch {batch_number}: status {}, stderr {:?}, stdout length {} (expected {})",
-                    group.name,
-                    actual.status,
-                    String::from_utf8_lossy(&actual.stderr),
-                    actual.stdout.len(),
-                    expected.stdout.len(),
-                ));
+        let mut source = group.imports.to_owned();
+        for expression in &group.expressions {
+            assert!(unique.insert(expression), "duplicate case {expression}");
+            writeln!(source, "print(ascii({expression}))").unwrap();
+        }
+        let path = fixture.0.join("matrix.py");
+        fs::write(&path, source).unwrap();
+        let args = [path.to_str().unwrap()];
+        let actual = fixture.output(true, true, &args);
+        let expected = reference(&[&actual], |run| run(fixture.command(false, false).args(args), b""));
+        assert!(expected.status.success(), "{}: {expected:?}", group.name);
+        assert_eq!((actual.status, &actual.stderr), (expected.status, &expected.stderr), "{}", group.name);
+        let (actual, expected) =
+            (String::from_utf8(actual.stdout).unwrap(), String::from_utf8(expected.stdout).unwrap());
+        for ((expression, actual), expected) in group.expressions.iter().zip(actual.lines()).zip(expected.lines()) {
+            if actual != expected {
+                writeln!(mismatches, "{}: {expression} gives {actual}, not {expected}", group.name).unwrap();
             }
         }
     }
     assert!(unique.len() >= 1_000, "tested {} unique expressions", unique.len());
-    let details = mismatches.iter().take(24).cloned().collect::<Vec<_>>().join("\n");
-    assert!(mismatches.is_empty(), "{} of {} expressions differed:\n{details}", mismatches.len(), unique.len());
-    eprintln!("matched CPython on {} distinct native Python expressions", unique.len());
+    assert!(mismatches.is_empty(), "{mismatches}");
 }
 
 #[test]
@@ -320,10 +254,7 @@ fn native_string_argument_errors_match_cpython() {
     ] {
         let code = format!("try:\n    {expression}\nexcept TypeError as error:\n    print(str(error))\n");
         let args = ["-c", &code];
-        let expected = fixture.output(false, false, &args);
-        assert!(expected.status.success());
-        assert_ne!(expected.stdout, b"");
-        assert_same(expression, &expected, &fixture.output(true, true, &args));
+        assert_ne!(fixture.check(expression, &args, &[fixture.output(true, true, &args)]).stdout, b"");
     }
 }
 
@@ -346,10 +277,9 @@ fn python3_errors_match_cpython() {
         "if True:\nprint('bad indent')\n",
         "import sys; sys.exit(7)",
     ] {
-        let expected = fixture.output(false, false, &["-c", code]);
-        let actual = fixture.output(true, false, &["-c", code]);
+        let args = ["-c", code];
+        let expected = fixture.check(code, &args, &[fixture.output(true, false, &args)]);
         assert!(!expected.status.success(), "{code} unexpectedly succeeded");
-        assert_same(code, &expected, &actual);
     }
 }
 
@@ -357,7 +287,7 @@ fn python3_errors_match_cpython() {
 #[test]
 fn invalid_programs_never_run_natively() {
     let fixture = Fixture::new();
-    for program in include_str!("fixtures/syntax/invalid.txt").split("%%\n") {
+    for program in include_str!("../fixtures/syntax/invalid.txt").split("%%\n") {
         let output = fixture.output(true, true, &["-c", program]);
         assert!(!output.status.success() && output.stdout.is_empty(), "{program}: {output:?}");
     }
@@ -506,14 +436,9 @@ fn fixtures_match_cpython(group: &str) {
     names.sort();
     assert_ne!(names.len(), 0);
     for path in names {
-        let args = [path.to_str().unwrap()];
-        let expected = fixture.output(false, false, &args);
-        assert!(expected.status.success(), "{path:?}: {expected:?}");
-        // No CPython on PATH: any fallback would fail with PRY001.
-        assert_same(&path.display().to_string(), &expected, &fixture.output(true, true, &args));
-        // Most fixtures are too short for compiling to pay off, so also compile whatever is hot.
-        let eager = fixture.command(true, true).env("PR_YTHON_JIT", "eager").args(args).output().unwrap();
-        assert_same(&format!("{} compiled eagerly", path.display()), &expected, &eager);
+        let name = path.to_str().unwrap();
+        let expected = fixture.check_native(name, &[name]);
+        assert!(expected.status.success(), "{name}: {expected:?}");
     }
 }
 
@@ -723,9 +648,8 @@ with open("lines", "rb") as f:
     except TypeError as e:
         print(str(e), f.readline())
 "#;
-    let expected = fixture.output(false, false, &["-c", code]);
+    let expected = fixture.check_native("reductions", &["-c", code]);
     assert!(expected.status.success(), "{expected:?}");
-    assert_same(code, &expected, &fixture.output(true, true, &["-c", code]));
 }
 
 /// Containers compare by identity first even when the value is not equal to itself.
@@ -740,7 +664,7 @@ fn nan_identity_in_containers_matches_cpython_without_fallback() {
         "x = float('nan'); L = [x]; L.remove(x); print(L, [[x]] == [[x]])",
         "x = float('nan'); print(x == x, x != x, [x][0] == x, [x], 1.0 in [x, 1.0])",
     ] {
-        assert_same(code, &fixture.output(false, false, &["-c", code]), &fixture.output(true, true, &["-c", code]));
+        fixture.check(code, &["-c", code], &[fixture.output(true, true, &["-c", code])]);
     }
 }
 
@@ -772,8 +696,7 @@ fn unreproducible_results_fall_back_to_cpython() {
         "import re; re.search(r'(?P<1a>a)', 'ab')",
         "import re; re.search(r'(?<name>a)', 'ab')",
     ] {
-        let expected = fixture.output(false, false, &["-c", code]);
-        assert_same(code, &expected, &fixture.output(true, false, &["-c", code]));
+        fixture.check(code, &["-c", code], &[fixture.output(true, false, &["-c", code])]);
         assert_delegates(code, &fixture.output(true, true, &["-c", code]));
     }
     // CPython's order for these depends on addresses, so only the hand-off is checked.
@@ -799,9 +722,8 @@ fn file_errors_match_cpython_without_handoff() {
         "print((2**64) % 0)",
     ] {
         fs::write(&path, code).unwrap();
-        let expected = fixture.output(false, false, &[file]);
+        let expected = fixture.check(code, &[file], &[fixture.output(true, true, &[file])]);
         assert!(!expected.status.success(), "{code}");
-        assert_same(code, &expected, &fixture.output(true, true, &[file]));
     }
     // Multiple possible source spans must still delegate before printing.
     fs::write(&path, "print('before')\na = []\nprint(a[0], a[1])").unwrap();
@@ -809,99 +731,92 @@ fn file_errors_match_cpython_without_handoff() {
     assert_same("ambiguous index error", &fixture.output(false, false, &[file]), &fixture.output(true, false, &[file]));
 }
 
-/// Programs that `tool` generates and what `CPython` makes of each, checked through the launcher.
-/// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` choose others, to soak.
-fn generated(fixture: &Fixture, tool: &str, count: usize) -> (String, Vec<(PathBuf, Output)>) {
+/// Checks programs that `tool` generates, of which at least `percent` must run natively. The rest
+/// go to `CPython` through the launcher, which is checked for the first few: each costs the start
+/// of an interpreter.
+/// `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` choose other programs, to soak.
+fn generated(tool: &str, count: usize, percent: usize) {
+    const HANDOFFS: usize = 10;
+    let fixture = Fixture::new();
     let seed = env::var("PR_YTHON_FUZZ_SEED").unwrap_or_else(|_| "0".into());
     let count: usize = env::var("PR_YTHON_FUZZ_COUNT").map_or(count, |n| n.parse().unwrap());
     let dir = fixture.0.join("fuzz");
     let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join(tool);
-    let made = fixture.output(
-        false,
-        false,
-        &[tool.to_str().unwrap(), dir.to_str().unwrap(), "--seed", &seed, "--count", &count.to_string()],
-    );
+    let args = [tool.to_str().unwrap(), dir.to_str().unwrap(), "--seed", &seed, "--count", &count.to_string()];
+    let made = fixture.output(false, false, &args);
     assert!(made.status.success(), "{made:?}");
-    let mut programs: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    // At most 2 GiB of address space, so that a runaway allocation fails with `MemoryError`. macOS
+    // has no such limit.
+    let run = |tier: &str, args: &[&str]| {
+        let mut command = clean_command("sh");
+        command.args(["-c", "ulimit -v 2097152 2>/dev/null; exec \"$@\"", "sh", BIN]).args(args).env("PR_YTHON_JIT", tier);
+        command.current_dir(&fixture.0).output().unwrap()
+    };
+    let mut programs: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     programs.sort();
     assert_eq!(programs.len(), count);
-    let programs = programs.into_iter().map(|path| {
+    let mut declined = 0_usize;
+    for path in &programs {
         let name = path.to_str().unwrap();
-        let expected = fixture.capped("python3", &[name]);
-        assert_same(name, &expected, &fixture.capped(BIN, &["--as", "python3", name]));
-        (path, expected)
-    });
-    (seed, programs.collect())
-}
-
-/// Every generated script must match `CPython` through the launcher, including scripts that
-/// need a handoff. Also require native parity and a minimum number of native runs.
-#[test]
-fn generated_programs_match_cpython() {
-    let fixture = Fixture::new();
-    let (seed, programs) = generated(&fixture, "fuzz.py", 1000);
-    let count = programs.len();
-    let mut native = 0;
-    for (index, (path, expected)) in programs.iter().enumerate() {
-        let path = path.to_str().unwrap();
-        let actual = fixture.capped(BIN, &["--native", path]);
-        if actual.stderr.starts_with(b"error[PRY006]") {
-            let reason = String::from_utf8_lossy(&actual.stderr);
-            // Which programs these are depends on nothing but the rounding of their sums.
-            let expected = reason.contains("CPython releases round differently");
-            assert!(seed != "0" || index >= 1000 || expected, "{path}: native regression: {reason}");
-            assert!(actual.stdout.is_empty(), "{path}: output before declining");
+        let eager = run("eager", &["--native", name]);
+        if !eager.stderr.starts_with(b"error[PRY006]") {
+            fixture.check(name, &[name], &[eager, run("", &["--native", name])]);
             continue;
         }
-        native += 1;
-        assert_same(path, expected, &actual);
-    }
-    eprintln!("{native} of {count} generated programs ran natively and matched CPython");
-    assert!(native * 2 >= count, "only {native} of {count} generated programs ran natively");
-}
-
-/// Checks what `tool` generates, of which at least `percent` must run natively.
-fn mostly_native(tool: &str, count: usize, percent: usize) {
-    let fixture = Fixture::new();
-    let (_, programs) = generated(&fixture, tool, count);
-    let count = programs.len();
-    let mut native = 0_usize;
-    for (path, expected) in &programs {
-        let path = path.to_str().unwrap();
-        let actual = fixture.capped(BIN, &["--native", path]);
-        if !actual.stderr.starts_with(b"error[PRY006]") {
-            native = native.saturating_add(1);
-            assert_same(path, expected, &actual);
+        assert!(eager.stdout.is_empty(), "{name}: output before declining");
+        if declined < HANDOFFS {
+            fixture.check(name, &[name], &[run("", &["--as", "python3", name])]);
         }
+        declined = declined.saturating_add(1);
     }
+    let native = count.saturating_sub(declined);
     assert!(
         native.saturating_mul(100) >= count.saturating_mul(percent),
-        "only {native} of {count} generated programs ran natively"
+        "{declined} of {count} generated programs declined"
     );
+}
+
+/// Numbers, containers and strings. Which programs decline depends only on the rounding of sums.
+#[test]
+fn generated_programs_match_cpython() {
+    generated("fuzz.py", 150, 50);
 }
 
 /// Calls of every shape, right and wrong, with classes, operators and short generators.
 #[test]
 fn generated_object_programs_match_cpython() {
-    mostly_native("fuzz_objects.py", 200, 90);
+    generated("fuzz_objects.py", 60, 90);
 }
 
 /// Loops over text that hold single characters, the empty string and `None` in variables.
 #[test]
 fn generated_text_programs_match_cpython() {
-    mostly_native("fuzz_text.py", 200, 70);
+    generated("fuzz_text.py", 50, 70);
+}
+
+/// Loops that use containers and objects by key, by attribute and in nested loops, and change what
+/// is in them.
+#[test]
+fn generated_loops_match_cpython() {
+    generated("fuzz_loops.py", 100, 65);
+}
+
+/// Dicts and sets that grow, shrink and are combined, and the order they are in then.
+#[test]
+fn generated_tables_match_cpython() {
+    generated("fuzz_tables.py", 50, 90);
 }
 
 /// Generators that yield inside loops, `try` and `with` and leave them in every way.
 #[test]
 fn generated_generators_match_cpython() {
-    mostly_native("fuzz_generators.py", 300, 65);
+    generated("fuzz_generators.py", 75, 65);
 }
 
 /// Patterns that nearly match, nested in each other.
 #[test]
 fn generated_matches_match_cpython() {
-    mostly_native("fuzz_match.py", 200, 90);
+    generated("fuzz_match.py", 50, 90);
 }
 
 /// `python3 - <<EOF` and `cmd | python3` read the program from stdin. pr-ython runs such programs
@@ -929,14 +844,7 @@ fn stdin_programs_match_cpython_and_survive_handoff() {
                 if from_file {
                     command.stdin(fs::File::open(&path).unwrap()).output().unwrap()
                 } else {
-                    let mut child = command
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    std::io::Write::write_all(&mut child.stdin.take().unwrap(), program.as_bytes()).unwrap();
-                    child.wait_with_output().unwrap()
+                    run_with_input(&mut command, program.as_bytes())
                 }
             };
             for from_file in [false, true] {

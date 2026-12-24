@@ -7,7 +7,7 @@ use super::super::analyze::stores::{Act, act, get};
 use super::super::analyze::{
     Binding, Elem, FIELDS, ITEM, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
 };
-use super::super::stores::{FOUND, LIST, SLOT, TUPLE, change, lack};
+use super::super::stores::{FOUND, LIST, OBJECT, SLOT, TUPLE, change, lack};
 use super::super::{CMPS, KEPT, expose, field, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -18,6 +18,8 @@ pub(super) enum Thing {
     One((Cv, Cv)),
     Parts(Vec<(Cv, Cv)>),
     List(Vec<(Cv, Cv)>),
+    /// A new object: the address of its `Creation`, and its attributes.
+    Object(Cv, Vec<(Cv, Cv)>),
 }
 
 /// Whether evaluating `e` leaves every dict as it is.
@@ -87,6 +89,7 @@ impl Emitter<'_, '_, '_> {
             return Err(Reject);
         }
         match e {
+            Expr::Call(..) if let Some(made) = self.creation(e) => made,
             Expr::List(parts) => parts.iter().map(|part| self.part(part)).collect::<Res<_>>().map(Thing::List),
             _ => self.thing(e),
         }
@@ -109,7 +112,7 @@ impl Emitter<'_, '_, '_> {
                 }
                 _ => {}
             },
-            Expr::Attr(..) if self.attribute(e) == Some(Elem::Any) => return self.value_of(e),
+            Expr::Attr(..) | Expr::Sub(..) if self.attribute(e) == Some(Elem::Any) => return self.value_of(e),
             _ => {}
         }
         let v = self.expr(e)?;
@@ -123,6 +126,12 @@ impl Emitter<'_, '_, '_> {
             Thing::One(part) => return Ok(*part),
             Thing::Parts(parts) => (TUPLE, parts),
             Thing::List(parts) => (LIST, parts),
+            Thing::Object(creation, parts) => {
+                for (i, part) in (ITEM..).zip(parts) {
+                    self.set_field(i, *part)?;
+                }
+                return Ok((self.int(OBJECT), *creation));
+            }
         };
         for (i, part) in (first..).zip(parts) {
             self.set_field(i, *part)?;
@@ -141,7 +150,7 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// Whether the region goes over any dict, which has to notice new and removed keys.
-    fn walks_dicts(&self) -> bool {
+    pub(super) fn walks_dicts(&self) -> bool {
         fn walks(shape: &Shape) -> bool {
             match shape {
                 Shape::Dict(..) => true,
@@ -447,13 +456,14 @@ impl Emitter<'_, '_, '_> {
         let mut found = false;
         visit(e, &mut |e| {
             found |= match e {
-                Expr::Sub(object, _) => table(object),
+                Expr::Sub(object, _) => table(object) || self.attribute(e).is_some(),
                 Expr::Compare(_, rest) => {
                     self.scope.wholes.contains(&super::addr(e))
                         || rest.iter().any(|(op, other)| matches!(op, CmpOp::In | CmpOp::NotIn) && table(other))
                 }
                 Expr::Attr(..) => self.attribute(e).is_some(),
                 Expr::Call(..) if self.scope.inlined.contains_key(&super::addr(e)) => true,
+                Expr::Call(..) if self.scope.created.contains_key(&super::addr(e)) => true,
                 _ => get(e).is_some(),
             };
         });

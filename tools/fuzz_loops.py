@@ -1,26 +1,17 @@
-#!/usr/bin/env python3
-"""Compares random loops that fill, search and empty lists, dicts and sets, and read and set the attributes
-of objects, with CPython. They mix types and fail now and then, so that native code has to leave loops halfway.
+"""Generates random loops that fill, search and empty lists, dicts and sets, and read and set the attributes
+and items of objects. They mix types and fail now and then, so that native code has to leave loops halfway.
+"""
 
-fuzz_loops.py BINARY SEED COUNT"""
+from fuzzing import write_programs
 
-import os
-import random
-import resource
-import shutil
-import subprocess
-import sys
-import tempfile
-from collections import Counter
-
-CPYTHON = os.environ.get("CPYTHON") or shutil.which("python3")
 NUMBERS = ["i", "i*3", "i%7", "x", "x+i", "i*0.5", "j", "y", "i-5", "x%11", "(i*7919)%101", "i//2", "i==3"]
 KEYS = [*NUMBERS, *NUMBERS, "w", "w", "c", "'k'", "None", "(i,j)", "(x%5,w)", "(i%3,'a',i%2)", "f'{i%9}'", "name", "-i", "i%5+0.0"]
 DICTS = ["d", "e", "dd", "df", "cnt", "od"]
 ATTRS = ["o.a", "o.b", "u.a", "u.b", "o.at.a", "o.at.b", "o.twice"]
 ODD = ["i<<60", "'s'", "None", "2.5", "(1,2)", "[i]", "[]", "[x, w]", "[i, 'a', x]", "[name, j]", "[i%3, 2.5, None]", "[o, w]"]
-
-
+# Loops over what no variable names, or only in part.
+HELD = ["row in rows", "row in rows[1:]", "row in rows[i%3:-1]", "rec in recs", "rec in recs[:2]", "o in u.kids", "u in o.kids[1:]", "row in [rows, rows][i%2]"]
+HELD += ["j, row in enumerate(rows)", "row, rec in zip(rows, recs)", "a, b in zip(rows[:3], u.kids)", "v in row", "k in rec", "k, v in rec.items()", "w in o.name", "v in o.row"]
 OBJECTS = ["o", "u", "o", "u", "o.at", "u.at"]
 
 
@@ -54,10 +45,31 @@ def number(r):
     if r.random() < 0.1:
         return f"len({r.choice([*DICTS, 's', 'l', 'm', 'q'])})"
     if r.random() < 0.15:
-        return r.choice(ATTRS)
+        return r.choice(ATTRS) if r.random() < 0.5 else item(r)
     if r.random() < 0.15:
         return method(r)
     return r.choice(NUMBERS)
+
+
+def item(r):
+    """An item of a row or record, or of a list or dict that an object holds."""
+    return r.choice(
+        ["row[0]", "row[1]", "row[-1]", "row[i%2]", "row[j]", "rec['n']", "rec['x']", "rec['n']", "rec[w]", "rows[i%5][0]", "rows[i%5][1]"]
+        + ["recs[i%4]['n']", "recs[0]['x']", "o.row[0]", "u.row[i%2]", "o.rec['n']", "o.at.rec['x']", "rec['in']['n']", "row[2][0]", "o.kids[i%3].a"]
+    )
+
+
+def items(r):
+    t = r.randrange(10)
+    if t < 3:
+        return [f"{item(r)} = {value(r)}"]
+    if t < 7:
+        return [f"{item(r)} {r.choice(['+=', '-=', '+=', '*='])} {number(r)}"]
+    if t == 7:
+        return [r.choice(["row = rows[i%5]", "rec = recs[i%4]", "row = o.row", "rec = o.rec", "o.row = row", "u.rec = rec", "row = [i, x, [j]]", "rec['in'] = rec"])]
+    if t == 8:
+        return [r.choice(["rows[i%5] = [i, 0.5, [1]]", "rows.append(row[:3]) if len(rows) < 9 else rows.pop()", "o.kids[1] = u", "row[0], row[1] = row[1], row[0]", "recs[1] = dict(recs[0])"])]
+    return [f"x = {item(r)}", "if not isinstance(x, int) or x > 10**9 or x < -10**9: x = 3"]
 
 
 def attribute(r):
@@ -122,6 +134,11 @@ def statement(r, depth, loops):
         return attribute(r)
     if r.random() < 0.15:
         return assignment(r)
+    if r.random() < 0.2:
+        return items(r)
+    if depth < 2 and r.random() < 0.1:
+        loop = r.choice(HELD)
+        return [f"for {loop}:", *indent(block(r, depth + 1, True))]
     t = r.randrange(26)
     d = r.choice(DICTS)
     if t < 3:
@@ -183,7 +200,9 @@ x=1; y=2.5; i=0; j=0; w='a'; c='b'; v=0; name='total'; text='hello world'
 words='the cat sat on the mat and a cat ran to the hat of a man'.split()*6
 d={}; e={1: 2, 2: 3}; dd=defaultdict(int); df=defaultdict(float); cnt=Counter(); od=OrderedDict()
 g=defaultdict(list); h={}; hs=defaultdict(set); s=set(); l=[]; m=[1, 2, 3]; q=[5, 6, 7]
-pts=[P(k, k%3) for k in range(60)]; t=None; n=0; a=1; b='z'; p=(3, 'three')""".split("\n")
+pts=[P(k, k%3) for k in range(60)]; t=None; n=0; a=1; b='z'; p=(3, 'three'); k=0
+rows=[[k, k*0.5, [k]] for k in range(5)]; recs=[{'n': k, 'x': 0.5, 'a': 1, 'the': 2, 'in': {'n': k}} for k in range(4)]; row=rows[0]; rec=recs[0]
+for z in (o, u): z.row, z.rec, z.kids = rows[1], recs[1], [o, u, P(5, 6)]""".split("\n")
 SHOW = """\
 class P:
     def __init__(self, a, b): self.a, self.b, self.at, self.tag = a, b, self, 'p'
@@ -230,8 +249,7 @@ def show(*things):
         print(type(thing).__name__, len(text), text[:300])""".split("\n")
 
 
-def program(seed):
-    r = random.Random(seed)
+def program(r):
     heads = ["for i in range(400):", "for i in range(1500):", "for w in words:", "for i, w in enumerate(words):", "for c in text*40:", "for i in reversed(range(900)):", "for i in reversed(list(range(900))):", "for w in reversed(words):", "while i < 500:"]
     body = []
     for _ in range(r.randrange(1, 4)):
@@ -244,7 +262,7 @@ def program(seed):
         if r.random() < 0.6:
             lines = ["try:", *indent(lines), "except (KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error: bad.append(repr(error)[:60])"]
         body += [head, *indent(lines)]
-    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, o, u, t, n, a, b, p, len(bad), bad[:5]"
+    everything = "d, e, dd, df, cnt, od, g, h, hs, s, l, m, q, x, y, i, j, w, c, v, o, u, t, n, a, b, p, k, rows, row, len(bad), bad[:5]"
     lines = ["from collections import defaultdict, Counter, OrderedDict", *SHOW]
     if r.random() < 0.6:
         lines += ["def run():", *indent([*SETUP, "bad = []", *body, f"show({everything})"]), "run()"]
@@ -255,48 +273,5 @@ def program(seed):
     return "\n".join(lines) + "\n"
 
 
-def bound():
-    """Some programs never stop adding to a list."""
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
-
-
-def run(command, path, env=None):
-    try:
-        done = subprocess.run(
-            [*command, path], capture_output=True, text=True, timeout=20, env=env, check=False, preexec_fn=bound
-        )
-    except subprocess.TimeoutExpired:
-        return None
-    if "MemoryError" in done.stderr:
-        return None
-    return done.returncode, done.stdout, done.stderr
-
-
-def main():
-    binary, first, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-    tally = Counter()
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, "p.py")
-        for seed in range(first, first + count):
-            with open(path, "w", encoding="utf-8") as file:
-                file.write(program(seed))
-            want = run([CPYTHON], path, {**os.environ, "PYTHONHASHSEED": "0"})
-            if want is None:
-                tally["slow"] += 1
-                continue
-            got = run([binary, "--native"], path)
-            if got == want:
-                tally["native"] += 1
-            elif got and "PRY006" in got[2]:
-                tally["handed off"] += 1
-                if "after side effects" in got[2]:
-                    print("STUCK", seed)
-            else:
-                tally["bad"] += 1
-                print("BAD", seed, flush=True)
-                with open(f"/tmp/fuzz_loops_{seed}.py", "w", encoding="utf-8") as file:
-                    file.write(program(seed))
-    print(dict(tally))
-
-
-main()
+if __name__ == "__main__":
+    write_programs(__doc__, program)

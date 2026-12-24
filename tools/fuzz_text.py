@@ -7,9 +7,8 @@ string, `None` or a longer string, in functions and at module level. They are lo
 compiled, and leave loops by `break`, `return`, `raise`, `assert` and errors. Each program is
 deterministic.
 """
-import argparse
-import random
-from pathlib import Path
+
+from fuzzing import write_programs
 
 ALPHABETS = ["ab(){}", "ab1 \\n", "xyzXYZ019_ ", "aA!\\x00\\x7f", "\\\"'\\\\ab", "abé ", "0123456789"]
 METHODS = ["isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "isidentifier", "isprintable", "istitle", "isdecimal", "isascii"]
@@ -180,17 +179,5 @@ class Gen:
         return "\n".join(self.lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("out", type=Path)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--count", type=int, default=100)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for index in range(args.count):
-        rng = random.Random(f"{args.seed}/{index}")
-        (args.out / f"t{args.seed}_{index}.py").write_text(Gen(rng).program())
-
-
 if __name__ == "__main__":
-    main()
+    write_programs(__doc__, lambda rng: Gen(rng).program())

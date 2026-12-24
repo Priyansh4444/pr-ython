@@ -207,6 +207,7 @@ impl Typer<'_, '_> {
             return Err(Reject);
         }
         match e {
+            Expr::Call(..) if self.attempt(|t| t.creation(e)).is_ok() => Ok(()),
             Expr::List(parts) if parts.len() < FIELDS.saturating_div(2) => {
                 parts.iter().try_for_each(|part| self.part(part))
             }
@@ -229,7 +230,17 @@ impl Typer<'_, '_> {
             Expr::Const(_) => Ok(()),
             Expr::Name(name) => self.name_part(name),
             Expr::Attr(..) => self.attribute(e).map(drop),
+            Expr::Sub(..) => self.whole(e).map(drop),
             _ => self.expr(e).map(drop),
+        }
+    }
+
+    /// Whether an attribute or an item is anything but a number that the region computes with.
+    pub(super) fn whole(&mut self, e: &Expr) -> Res<bool> {
+        match e {
+            Expr::Sub(..) if !self.is_item(e) && self.attempt(|t| t.expr(e)).is_ok() => Ok(false),
+            Expr::Attr(..) | Expr::Sub(..) => Ok(self.attribute(e)? == Elem::Any),
+            _ => Ok(false),
         }
     }
 
