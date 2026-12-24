@@ -3872,13 +3872,7 @@ impl Interp {
             Value::Func(func) if args.len() != 1 || !func.def.returns_item => {
                 return self.eval_function(func, None, args, line, f);
             }
-            Value::Class(class) => {
-                if let Some(init) = plain_init(class).filter(|init| fits(init, args, 1)) {
-                    return self.construct(class, &init, args, line, f);
-                }
-                return self.eval_callee(callee, args, line, f);
-            }
-            Value::Bound(_) => return self.eval_callee(callee, args, line, f),
+            Value::Class(_) | Value::Bound(_) => return self.eval_callee(callee, args, line, f),
             _ => {}
         }
         if let [Arg::Pos(arg)] = args {
@@ -3977,20 +3971,8 @@ impl Interp {
             Value::Bound(bound) if let Value::Func(func) = &bound.1 => {
                 return self.eval_function(func, Some(bound.0.clone()), args, line, f);
             }
-            Value::Class(class)
-                if class.exc_base.is_none()
-                    && !matches!(class.layout, super::named::Layout::Enum(_))
-                    && let Some(Value::Func(init)) = class.lookup_cached("__init__", &class.init)
-                    && fits(&init, args, 1) =>
-            {
-                let instance = super::classes::blank_instance(class);
-                let receiver = Value::Instance(instance.clone());
-                let result = self.call_in_place(&init, Some(receiver), args, line, f)?;
-                if !matches!(result, Value::None) {
-                    return self.invocation(line, |_| super::classes::init_returned(&result).map(|()| Value::None));
-                }
-                class.instance_size.set(instance.dict.borrow().len());
-                return Ok(Value::Instance(instance));
+            Value::Class(class) if let Some(init) = plain_init(class).filter(|init| fits(init, args, 1)) => {
+                return self.construct(class, &init, args, line, f);
             }
             _ => {}
         }
@@ -4260,8 +4242,12 @@ impl Interp {
                 self.invoke(&func, None, [value], Vec::new())
             }
             Value::Type(TypeKind::Str) => super::builtins::str_from_value(self, &value),
-            Value::Type(TypeKind::Int) => super::builtins::int_from_value(&value),
-            Value::Type(TypeKind::Float) => super::builtins::float_from_value(&value),
+            Value::Type(TypeKind::Int) if !matches!(value, Value::Instance(_)) => {
+                super::builtins::int_from_value(&value)
+            }
+            Value::Type(TypeKind::Float) if !matches!(value, Value::Instance(_)) => {
+                super::builtins::float_from_value(&value)
+            }
             callee => self.call(callee, vec![value], Vec::new()),
         }
     }
@@ -5357,7 +5343,8 @@ impl Interp {
                 Self::int_binop(op, lhs, rhs)
             };
         }
-        if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        let number = |value: &Value| matches!(value, Value::BigInt(_) | Int(_) | Bool(_) | Float(_));
+        if matches!((&left, &right), (Value::BigInt(_), _) | (_, Value::BigInt(_))) && number(&left) && number(&right) {
             if matches!(left, Float(_)) || matches!(right, Float(_)) {
                 return Self::float_binop(op, &left, &right);
             }
@@ -6434,6 +6421,7 @@ pub(super) fn plain_init(class: &ClassObj) -> Option<Rc<Function>> {
     if !matches!(class.layout, super::named::Layout::Object)
         || class.exc_base.is_some()
         || class.abstracts.as_deref().is_some_and(|names| !names.is_empty())
+        || class.has_special("__new__")
     {
         return None;
     }

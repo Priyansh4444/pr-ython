@@ -19,24 +19,35 @@ use std::rc::Rc;
 /// Special methods whose semantics the runtime does not model.
 #[rustfmt::skip]
 const UNMODELED: &[&str] = &[
-    "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__class_getitem__", "__copy__",
-    "__deepcopy__", "__del__", "__delattr__", "__delete__", "__dir__", "__float__", 
-    "__get__", "__getattribute__", "__getstate__", "__index__", "__init_subclass__", "__instancecheck__", "__int__", "__length_hint__",
-    "__missing__", "__new__", "__reduce__", 
-    "__set__", "__set_name__", "__setattr__", "__setstate__", "__subclasscheck__",
+    "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__del__", "__delattr__", "__delete__", "__dir__", 
+    "__get__", "__getattribute__", "__init_subclass__", "__instancecheck__", "__length_hint__",
+    "__missing__",
+    "__set__", "__set_name__", "__setattr__", "__subclasscheck__",
 ];
 
 /// Those it models for objects alone, not for exceptions, enumerations and the like.
 const OF_OBJECTS: &[&str] = &[
     "__abs__",
+    "__ceil__",
+    "__copy__",
+    "__deepcopy__",
+    "__float__",
+    "__floor__",
     "__format__",
+    "__getstate__",
     "__hash__",
+    "__int__",
     "__invert__",
     "__neg__",
+    "__new__",
     "__pos__",
     "__post_init__",
+    "__reduce__",
+    "__reduce_ex__",
     "__round__",
+    "__setstate__",
     "__slots__",
+    "__trunc__",
 ];
 
 pub const fn not_implemented() -> Value {
@@ -140,6 +151,12 @@ pub fn resolution_order(bases: &[Rc<ClassObj>]) -> Option<Vec<Rc<ClassObj>>> {
     c3_merge(&seqs)
 }
 
+/// Fails if objects that a class derives from may stand for integers, which only some of what takes
+/// one knows of.
+fn check_index(class: &ClassObj) -> R<()> {
+    if class.has_special("__index__") { unsupported("special method __index__") } else { Ok(()) }
+}
+
 /// Fails for attributes of a class that change it in ways the runtime does not know.
 pub fn check_unmodeled(dict: &AttrMap, plain: bool) -> R<()> {
     let found = dict.keys().find(|name| UNMODELED.contains(&&***name) || !plain && OF_OBJECTS.contains(&&***name));
@@ -204,11 +221,17 @@ fn define_object(
         ));
     };
 
-    let dict = class_dict(interp, def, f)?;
+    let mut dict = class_dict(interp, def, f)?;
     match &layout {
         Layout::Tuple(_) if bases.is_empty() => {}
         Layout::Tuple(_) => super::named::check_specials(&dict)?,
-        _ => check_unmodeled(&dict, exc_base.is_none())?,
+        _ => {
+            check_unmodeled(&dict, exc_base.is_none())?;
+            // Python makes it a static method by itself.
+            if let Some(new @ Value::Func(_)) = dict.get("__new__").cloned() {
+                dict.insert(&intern("__new__"), Value::Obj(Rc::new(Obj::StaticMethod(new))));
+            }
+        }
     }
     let tuple = matches!(layout, Layout::Tuple(_));
     let operators = tuple && (super::named::has_operators(&dict) || bases.iter().any(|base| base.operators));
@@ -228,7 +251,10 @@ fn define_object(
     }
     let class = Rc::new(class);
     own_methods(&class);
-    super::keys::check(&class);
+    if !interp.imports.in_library(interp.line()) {
+        check_index(&class)?;
+        super::keys::check(&class);
+    }
     Ok(Value::Class(class))
 }
 
@@ -276,7 +302,9 @@ fn set_owner(value: &Value, owner: &std::rc::Weak<ClassObj>) {
     match value {
         Value::Func(func) => *func.owner.borrow_mut() = Some(owner.clone()),
         Value::Obj(o) => match &**o {
-            Obj::StaticMethod(v) | Obj::ClassMethod(v) | Obj::Cached(v, ..) => set_owner(v, owner),
+            Obj::StaticMethod(v) | Obj::ClassMethod(v) | Obj::Cached(v, ..) | Obj::CachedProperty(v) => {
+                set_owner(v, owner);
+            }
             Obj::Context(manager) => {
                 if let Some(function) = manager.function() {
                     set_owner(function, owner);
@@ -315,6 +343,17 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
             run_init(interp, init, &receiver, args, kw)?;
         }
         return Ok(receiver);
+    }
+    if let Some(new) = class.lookup_special("__new__") {
+        let new = bind_descriptor(new, None, class)?;
+        let given = std::iter::once(Value::Class(class.clone())).chain(args.iter().cloned()).collect();
+        let made = interp.call(new, given, kw.clone())?;
+        if let Some(init) = init
+            && isinstance_class(&made, class)
+        {
+            run_init(interp, init, &made, args, kw)?;
+        }
+        return Ok(made);
     }
     super::abc::check_instantiable(class)?;
     let instance = blank_instance(class);
@@ -365,7 +404,9 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
     Ok(match (&attr, receiver) {
         (Value::Func(_), Some((_, receiver))) => attr.bound_to(receiver),
         (Value::Builtin(name), Some((_, receiver)))
-            if name.starts_with("namedtuple.") || name.starts_with("collections.abc.") =>
+            if ["namedtuple.", "collections.abc.", super::ordering::PREFIX]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)) =>
         {
             attr.bound_to(receiver)
         }
@@ -525,6 +566,17 @@ fn inherited_attr(
     class_attr: Option<Value>,
 ) -> R<Value> {
     if let Some(attr) = class_attr {
+        if let Value::Obj(object) = &attr
+            && let Obj::CachedProperty(function) = &**object
+        {
+            if inst.class.slots.get().is_some() {
+                return unsupported("cached_property in a class with __slots__");
+            }
+            let value = interp.in_library_call(|interp| interp.call_one(function.clone(), receiver.clone()));
+            let value = super::modules::through_library(value)?;
+            inst.dict.borrow_mut().insert(&intern(name), value.clone());
+            return Ok(value);
+        }
         return bind_descriptor(attr, Some((interp, receiver)), &inst.class);
     }
     match name {
@@ -565,6 +617,9 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
         return Ok(value);
     }
     if class.abstracts.is_some() && super::abc::of_metaclass(name) {
+        if name == "register" && class.module != "collections.abc" {
+            return Ok(Value::Builtin(&"abc.register").bound_to(&Value::Class(class.clone())));
+        }
         return unsupported(format!("ABCMeta.{name}"));
     }
     if name.starts_with("__") && name.ends_with("__") {
@@ -590,6 +645,20 @@ pub fn exception_attr(interp: &mut Interp, receiver: &Value, exc: &Rc<ExcObj>, n
         None if name == "__class__" => Ok(Some(Value::Class(class.clone()))),
         None => Ok(None),
     }
+}
+
+/// `object.__setattr__(instance, name, value)`, with which a frozen dataclass fills its instances.
+pub fn set_directly(object: &Instance, name: &Text, value: Value) -> R<()> {
+    let class = &object.class;
+    if is_special(name)
+        || !matches!(class.layout, Layout::Object)
+        || matches!(class.lookup(name), Some(Value::Obj(_) | Value::Func(_)))
+        || class.slots.get().is_some_and(|slots| !slots.contains(name))
+    {
+        return unsupported(format!("object.__setattr__() of {name}"));
+    }
+    object.dict.borrow_mut().insert(&intern(name), value);
+    Ok(())
 }
 
 pub fn set_instance_attr(
@@ -727,6 +796,9 @@ pub fn super_attr(interp: &mut Interp, owner: &Rc<ClassObj>, receiver: &Value, n
         ("__new__", Value::Class(class)) if matches!(class.layout, Layout::Tuple(_)) => {
             Ok(Value::Builtin(&"namedtuple.__new__"))
         }
+        ("__new__", Value::Class(class)) if matches!(class.layout, Layout::Object) && class.exc_base.is_none() => {
+            Ok(Value::Builtin(&"object.__new__"))
+        }
         ("__repr__" | "__str__", Value::Tuple(_)) => Ok(Value::Builtin(&"namedtuple.__repr__").bound_to(receiver)),
         _ => unsupported(format!("super().{name} on a builtin base")),
     }
@@ -762,6 +834,10 @@ pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
                 ));
             }
             Ok(Value::None)
+        }
+        ("object.__new__", Value::Class(class)) if args.next().is_none() => {
+            super::abc::check_instantiable(class)?;
+            Ok(Value::Instance(blank_instance(class)))
         }
         _ => unsupported(format!("base method {name}")),
     }
@@ -1088,6 +1164,22 @@ pub fn is_user(v: &Value) -> bool {
 
 pub fn any_user(a: &Value, b: &Value) -> bool {
     is_user(a) || is_user(b)
+}
+
+/// `divmod(a, b)` where one of them is an object.
+pub fn division(interp: &mut Interp, a: &Value, b: &Value) -> R<Value> {
+    if refines(b, a) {
+        return unsupported("divmod() with a derived class");
+    }
+    for (name, receiver, other) in [("__divmod__", a, b), ("__rdivmod__", b, a)] {
+        if let Some(result) = call_special(interp, receiver, name, [other.clone()])?
+            && !is_not_implemented(&result)
+        {
+            return Ok(result);
+        }
+    }
+    let (a, b) = (a.type_name(), b.type_name());
+    Err(Interp::type_error(format!("unsupported operand type(s) for divmod(): '{a}' and '{b}'")))
 }
 
 pub fn binop(interp: &mut Interp, op: BinOp, a: Value, b: Value) -> R<Value> {

@@ -287,7 +287,9 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
     let unbound = resolver
         .loads
         .iter()
-        .filter(|name| !resolver.module_bound.contains(*name) && !super::builtins::is_builtin_name(name))
+        // Only `CPython`'s library can do with as much of these as there is.
+        .filter(|name| !resolver.module_bound.contains(*name))
+        .filter(|name| matches!(&***name, "complex" | "frozendict") || !super::builtins::is_builtin_name(name))
         .cloned()
         .collect();
     let logs = resolver.imports.iter().any(|import| &*import.module == "logging");

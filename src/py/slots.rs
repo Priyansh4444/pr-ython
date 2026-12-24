@@ -51,7 +51,7 @@ fn names(value: &Value) -> R<Vec<Text>> {
         Value::Str(name) if !name.starts_with("__") && !name.is_empty() => Ok(intern(name)),
         _ => unsupported("a name like this in __slots__"),
     };
-    items.iter().map(name).collect()
+    items.iter().filter(|item| !matches!(item, Value::Str(name) if &**name == "__weakref__")).map(name).collect()
 }
 
 /// Whether reading `name` from the class itself gives the descriptor of a slot.

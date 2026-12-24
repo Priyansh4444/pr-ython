@@ -48,6 +48,8 @@ pub fn builtin_value(name: &str) -> Option<Value> {
         "range" => TypeKind::Range,
         "object" => TypeKind::Object,
         "Ellipsis" => return Some(Value::Ellipsis),
+        "complex" => return Some(Value::Builtin(&"complex")),
+        "frozendict" => return Some(Value::Builtin(&"builtins.frozendict")),
         _ => return builtin_function_name(name).map(Value::Builtin),
     }))
 }
@@ -81,7 +83,7 @@ pub fn positional<'a, const N: usize>(args: &'a [Value], max: usize, name: &str)
     Err(arity_error(args.len(), N, max, name))
 }
 
-fn owned_args<const N: usize>(args: Vec<Value>, name: &str) -> R<[Value; N]> {
+pub fn owned_args<const N: usize>(args: Vec<Value>, name: &str) -> R<[Value; N]> {
     args.try_into().map_err(|args: Vec<Value>| arity_error(args.len(), N, N, name))
 }
 
@@ -487,7 +489,7 @@ fn numeric_builtin(interp: &mut Interp, name: &str, args: &[Value], kw: Kw) -> R
                 |value: &Value| matches!(value, Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_));
             if !number(left) || !number(right) {
                 if matches!(left, Value::Instance(_)) || matches!(right, Value::Instance(_)) {
-                    return unsupported("divmod() on an instance");
+                    return super::classes::division(interp, left, right);
                 }
                 return Err(Interp::type_error(format!(
                     "unsupported operand type(s) for divmod(): '{}' and '{}'",
@@ -1255,7 +1257,16 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         }
         Value::ExcType(kind) => Ok(matches!(v, Value::Exc(e) if e.kind.is_subclass(*kind))),
         Value::Class(c) if c.module == "collections.abc" => super::abcs::isinstance(v, c),
-        Value::Class(c) => Ok(super::classes::isinstance_class(v, c)),
+        Value::Class(c) => {
+            let registered = c.registered.borrow();
+            Ok(super::classes::isinstance_class(v, c)
+                || registered.iter().any(|other| matches!(instance_of(v, other), Ok(true))))
+        }
+        // There are none.
+        Value::Builtin(name) if **name == "complex" => Ok(false),
+        Value::Builtin(name) if **name == "type" && !matches!(v, Value::Builtin(_)) => {
+            Ok(matches!(v, Value::Class(_) | Value::Type(_) | Value::ExcType(_)))
+        }
         _ => unsupported("isinstance with a non-builtin class"),
     }
 }
@@ -1271,6 +1282,14 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
     }
     match (a, t) {
         (_, Value::Class(abc)) if abc.module == "collections.abc" => super::abcs::issubclass(a, abc),
+        (_, Value::Class(abc)) if !abc.registered.borrow().is_empty() => {
+            for other in abc.registered.borrow().iter() {
+                if a.is(other) || issubclass(a, other)? {
+                    return Ok(true);
+                }
+            }
+            Ok(matches!(a, Value::Class(class) if class.is_subclass(abc)))
+        }
         (Value::Class(x), Value::Class(y)) => Ok(x.is_subclass(y)),
         (Value::Class(_), Value::Type(TypeKind::Object)) => Ok(true),
         (Value::Class(class), Value::Type(kind)) if let Some(info) = super::enums::of(class) => {
@@ -1281,7 +1300,19 @@ pub fn issubclass(a: &Value, t: &Value) -> R<bool> {
         }
         (Value::Class(x), Value::ExcType(k)) => Ok(x.exc_base.is_some_and(|b| b.is_subclass(*k))),
         (Value::ExcType(x), Value::ExcType(y)) => Ok(x.is_subclass(*y)),
-        (Value::ExcType(_), Value::Class(_)) => Ok(false),
+        (Value::ExcType(_) | Value::Type(_), Value::Class(_))
+        | (Value::Type(_), Value::ExcType(_))
+        | (Value::Class(_), Value::Type(_)) => Ok(false),
+        (Value::ExcType(_), Value::Type(kind)) => Ok(*kind == TypeKind::Object),
+        (Value::Type(kind), Value::Type(base)) => Ok(kind == base
+            || matches!(
+                (kind, base),
+                (_, TypeKind::Object)
+                    | (TypeKind::Bool, TypeKind::Int)
+                    | (TypeKind::Counter | TypeKind::DefaultDict | TypeKind::OrderedDict, TypeKind::Dict)
+                    | (TypeKind::DateTime, TypeKind::Date)
+                    | (TypeKind::PosixPath, TypeKind::Path)
+            )),
         (Value::Type(_) | Value::ExcType(_) | Value::Class(_) | Value::Builtin(_), _) => {
             unsupported("issubclass with these types")
         }
@@ -1348,11 +1379,24 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut 
             }
             args.first().map_or_else(|| Ok(Value::str("")), |v| str_from_value(interp, v))
         }
-        TypeKind::Int => construct_int(&args, kw),
+        TypeKind::Int => {
+            if let [value @ Value::Instance(_)] = args.as_slice()
+                && let Some(result) = super::classes::call_special(interp, value, "__int__", [])?
+            {
+                let whole = matches!(result, Value::Int(_) | Value::BigInt(_));
+                return if whole { Ok(result) } else { unsupported("an __int__ that returns something else") };
+            }
+            construct_int(&args, kw)
+        }
         TypeKind::Float => {
             no_kw(&kw, "float")?;
             arity(&args, 0, 1, "float")?;
-            args.first().map_or(Ok(Value::Float(0.0)), float_from_value)
+            let Some(value) = args.first() else { return Ok(Value::Float(0.0)) };
+            match super::classes::call_special(interp, value, "__float__", [])? {
+                Some(result @ Value::Float(_)) => Ok(result),
+                Some(_) => unsupported("a __float__ that returns something else"),
+                None => float_from_value(value),
+            }
         }
         TypeKind::Bool => {
             arity(&args, 0, 1, "bool")?;
@@ -1868,9 +1912,10 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
                 _ => unsupported(format!("bound method attribute {name}")),
             };
         }
-        Value::Builtin(n) if name == "__name__" && !n.contains('.') && **n != "NotImplemented" => {
-            return Ok(Value::str(n));
+        Value::Builtin(n) if name == "__name__" && **n != "NotImplemented" => {
+            return Ok(Value::str(n.rsplit('.').next().unwrap_or(n)));
         }
+        Value::Iter(_) if name == "__next__" => return Ok(bound_method(obj, name)),
         Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
             return Ok(Value::Builtin(&"itertools.chain.from_iterable"));
         }
@@ -1979,6 +2024,8 @@ const DATA_ATTRS: &[&str] = &[
     "fold",
     "header_offset",
     "hour",
+    "lastgroup",
+    "lastindex",
     "line_num",
     "lineno",
     "max",
@@ -2087,6 +2134,9 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
     if !matches!(name, "__name__" | "__qualname__" | "__doc__" | "__wrapped__" | "__module__") {
         return unsupported(format!("function attribute {name}"));
     }
+    if let Some(value) = function.attrs.borrow().get(name) {
+        return Ok(value.clone());
+    }
     if let Some(wrapped) = function.wrapped.borrow().clone() {
         return if name == "__wrapped__" { Ok(wrapped) } else { interp.get_attr(&wrapped, name) };
     }
@@ -2104,7 +2154,10 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
             .and_then(|class| class.qualname.clone())
             .map(|owner| Value::string(format!("{owner}.{}", function.def.name)))
             .ok_or_else(|| Ex::Unsupported("function __qualname__".into())),
-        "__doc__" => unsupported("function __doc__"),
+        "__doc__" => {
+            interp.parse_body(&function.def)?;
+            Ok(super::ast::docstring(&function.def.body).unwrap_or(Value::None))
+        }
         _ => Err(Interp::exc(ExcKind::AttributeError, format!("'function' object has no attribute '{name}'"))),
     }
 }
@@ -2120,7 +2173,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
             super::named::set_attr(interp, obj, class, name, value)
         }
         Value::Exc(e) => super::classes::set_exception_attr(e, name, value),
-        Value::Func(function) if !name.starts_with("__") => {
+        Value::Func(function) if !name.starts_with("__") || matches!(&**name, "__name__" | "__doc__") => {
             function.attrs.borrow_mut().insert(name, value);
             Ok(())
         }
@@ -2273,6 +2326,9 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         Value::Int(_) | Value::Float(_) if name == "is_integer" && (!args.is_empty() || !kw.is_empty()) => {
             unsupported("is_integer() with arguments")
         }
+        Value::Int(_) | Value::Bool(_) if name == "as_integer_ratio" && args.is_empty() => {
+            Ok(Value::tuple(vec![Value::Int(as_int(&receiver)), Value::Int(1)]))
+        }
         Value::Int(n) => match name {
             "bit_length" if !args.is_empty() || !kw.is_empty() => unsupported("bit_length() with arguments"),
             "bit_length" => Ok(Value::Int(64i64.saturating_sub(i64::from(n.unsigned_abs().leading_zeros())))),
@@ -2281,6 +2337,7 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
             _ => no_method(interp, &receiver, name),
         },
         Value::BigInt(_) | Value::Bool(_) if name == "to_bytes" => super::structs::int_to_bytes(&receiver, &args, kw),
+        Value::Float(n) if name == "as_integer_ratio" && args.is_empty() => super::bigint::ratio(*n),
         Value::Float(n) if name == "is_integer" => {
             Ok(Value::Bool(n.is_finite() && n.fract().partial_cmp(&0.0) == Some(Ordering::Equal)))
         }
@@ -2397,6 +2454,13 @@ fn call_type_method(
             let bytes = super::strings::bytes_fromhex(&args)?;
             Ok(if kind == TypeKind::Bytes { Value::Bytes(Shared::from(bytes)) } else { super::bytearray::wrap(bytes) })
         }
+        (TypeKind::Object, "__setattr__") => {
+            let [Value::Instance(object), Value::Str(name), value] = args.as_slice() else {
+                return unsupported("object.__setattr__() with these arguments");
+            };
+            super::classes::set_directly(object, name, value.clone()).map(|()| Value::None)
+        }
+        (TypeKind::Object, "__new__") => super::classes::call_base_method(interp, "object.__new__", args, kw),
         (TypeKind::Str, "maketrans") => super::strings::maketrans(args),
         _ => {
             if args.is_empty() || name.starts_with("__") {

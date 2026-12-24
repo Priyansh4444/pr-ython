@@ -39,6 +39,8 @@ pub enum Obj {
     Property(Value, Option<Value>),
     /// owner class, receiver
     Super(Rc<super::value::ClassObj>, Value),
+    /// `functools.cached_property`: a function whose result becomes an attribute of the object.
+    CachedProperty(Value),
     /// functools.cache / `lru_cache` wrapper
     Cached(Value, Box<RefCell<super::classes::Memo>>, Option<usize>),
     FieldSpec(DataclassField),
@@ -168,6 +170,9 @@ pub struct MatchObj {
     /// Byte spans for each group.
     pub groups: Vec<Option<(usize, usize)>>,
     pub pattern: Rc<Pattern>,
+    /// Where the search was to start and to end, in characters.
+    pub pos: usize,
+    pub endpos: Option<usize>,
 }
 
 impl MatchObj {
@@ -233,6 +238,7 @@ impl Obj {
             Self::Field(_) => "_collections._tuplegetter",
             Self::EnumField(_) => "enum.property",
             Self::Property(..) => "property",
+            Self::CachedProperty(_) => "cached_property",
             Self::Super(..) => "super",
             Self::Cached(..) => "functools._lru_cache_wrapper",
             Self::FieldSpec(_) => "Field",

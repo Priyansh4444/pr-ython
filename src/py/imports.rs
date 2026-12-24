@@ -20,10 +20,24 @@ use std::time::SystemTime;
 pub const SEARCH_PATH: &str = "path for imports";
 
 /// Modules that run from the source in `CPython`'s own library.
-const LIBRARY: &[&str] = &["argparse", "textwrap"];
+const LIBRARY: &[&str] = &[
+    "_markupbase",
+    "argparse",
+    "colorsys",
+    "fractions",
+    "graphlib",
+    "html.entities",
+    "html.parser",
+    "ipaddress",
+    "numbers",
+    "textwrap",
+];
 
 /// The module that `CPython` has in `_collections_abc.py`, of which some classes come from there.
 const MIXINS: &str = "collections.abc";
+
+/// Modules of other systems, which the library tries to import.
+const ABSENT: &[&str] = &["_winapi", "_wmi", "msvcrt", "nt", "winreg"];
 
 /// Whether `name` runs from the source in `CPython`'s library.
 pub fn is_library_file(name: &str) -> bool {
@@ -300,7 +314,7 @@ impl Interp {
         let name = &*import.module;
         for end in name.match_indices('.').map(|(at, _)| at).chain([name.len()]) {
             let Some(part) = name.get(..end) else { continue };
-            if self.imports.named(part).is_some() {
+            if self.imports.named(part).is_some() || part != name && super::modules::module_static(part).is_some() {
                 continue;
             }
             match self.find(part)? {
@@ -364,7 +378,7 @@ impl Interp {
             let file = self.imports.library().map(|library| library.join("_collections_abc.py"));
             return Ok(file.and_then(|file| file.into_os_string().into_string().ok()));
         }
-        if let Some((parent, name)) = name.rsplit_once('.') {
+        if let Some((parent, name)) = name.rsplit_once('.').filter(|_| !is_library_file(name)) {
             let Some((_, directory)) = self.imports.package(parent) else { return Ok(None) };
             let file = file_in(directory, name)?;
             if file.is_none() && Path::new(&format!("{directory}/{name}")).is_dir() {
@@ -381,7 +395,7 @@ impl Interp {
         if is_library_file(name)
             && let Some(library) = self.imports.library().and_then(Path::to_str)
         {
-            return Ok(Some(format!("{library}/{name}.py")));
+            return Ok(Some(format!("{library}/{}.py", name.replace('.', "/"))));
         }
         if more {
             return unsupported(format!("module {name} may be installed or in a directory searched last"));
@@ -535,6 +549,9 @@ impl Interp {
                 self.import_file(name)?;
             }
             return Ok(Value::Module(module));
+        }
+        if ABSENT.contains(&name) && self.imports.in_library(self.line()) {
+            return Err(Self::exc(ExcKind::ModuleNotFoundError, format!("No module named '{name}'")));
         }
         self.import_file(name)
     }
@@ -800,6 +817,12 @@ impl Interp {
 /// What only `CPython`'s own library may read, in the ways it does.
 fn library_attr(module: &str, name: &str) -> R<Value> {
     Ok(match (module, name) {
+        ("types", "GenericAlias") => Value::Builtin(&"types.GenericAlias"),
+        ("sys", "hash_info") => {
+            let fields = [("modulus", (1 << 61) - 1), ("inf", 314_159), ("nan", 0), ("imag", 1_000_003)];
+            let fields = fields.map(|(name, value)| (Text::from(name), Value::Int(value)));
+            Value::Obj(Rc::new(super::objects::Obj::Namespace(Vec::from(fields).into())))
+        }
         ("sys", "modules") => {
             let program = super::objects::Obj::Namespace(vec![("__spec__".into(), Value::None)].into());
             let mut modules = super::value::Map::default();

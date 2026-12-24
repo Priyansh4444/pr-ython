@@ -369,7 +369,14 @@ fn is_descriptor(value: &Value) -> bool {
     match value {
         Value::Func(_) => true,
         Value::Obj(obj) => {
-            matches!(&**obj, Obj::StaticMethod(_) | Obj::ClassMethod(_) | Obj::Property(..) | Obj::Cached(..))
+            matches!(
+                &**obj,
+                Obj::StaticMethod(_)
+                    | Obj::ClassMethod(_)
+                    | Obj::Property(..)
+                    | Obj::Cached(..)
+                    | Obj::CachedProperty(_)
+            )
         }
         _ => false,
     }

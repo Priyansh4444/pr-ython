@@ -12,12 +12,11 @@ use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
 use super::strings::encode_hex;
-use super::value::{Dict, ExcKind, Hasher64, Key, KeySet, ListItems, Map, TypeKind, Value, float_repr};
+use super::value::{ExcKind, Hasher64, Key, TypeKind, Value, float_repr};
 use num_traits::AsPrimitive;
 use sha2::Digest;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 // Static checks and attribute lookup share the registry.
@@ -46,6 +45,7 @@ macro_rules! stdlib {
                 return false;
             }
             function_name(module, name).is_some() || match module {
+                "builtins" => super::builtins::is_builtin_name(name) && !matches!(name, "complex" | "frozendict"),
                 $($($module => matches!(name, $($($attr)|+)|+),)?)+
                 _ => false,
             }
@@ -58,6 +58,11 @@ macro_rules! stdlib {
             match module {
                 $($($module => match $name { $($($attr)|+ => return Ok($value),)+ _ => {} },)?)+
                 _ => {}
+            }
+            if module == "builtins"
+                && let Some(value) = super::builtins::builtin_value($name)
+            {
+                return Ok(value);
             }
             if module == "__future__" { Ok(Value::Builtin(&"__future__.feature")) } else { $interp.imported_attr(module, $name) }
         }
@@ -248,10 +253,12 @@ stdlib! { interp, name;
         count, islice, chain, product, permutations, combinations, combinations_with_replacement, groupby, accumulate,
         zip_longest, repeat, starmap, takewhile, dropwhile, pairwise, batched, compress, cycle, filterfalse,
     ],
-    "functools" => [reduce, partial, cache, lru_cache, wraps],
+    "builtins" => [],
+    "platform" => [system, node, release, version, machine, python_version, python_implementation],
+    "functools" => [reduce, partial, cache, cached_property, lru_cache, total_ordering, wraps],
     "operator" => [
         itemgetter, attrgetter, add, sub, mul, truediv, floordiv, mod, pow, and_, or_, xor, eq, ne, lt, le, gt, ge,
-        contains, getitem, not_, truth, concat,
+        contains, getitem, not_, truth, concat, index,
     ],
     "textwrap" => [dedent, indent],
     "gettext" => [gettext, ngettext],
@@ -627,6 +634,16 @@ fn module_function(
         "math" => math_function(interp, func, &args, kw),
         "statistics" => statistics_function(interp, func, &args, &kw),
         "itertools" | "itertools.chain" => super::itertools::function(interp, func, &args, kw),
+        "platform" => {
+            no_kw(&kw, name)?;
+            if args.is_empty() { super::fs::platform(interp, func) } else { unsupported(name) }
+        }
+        "builtins" => {
+            // Those that only the library has, which reads it like any other.
+            let [entries] = super::builtins::owned_args(args, name)?;
+            interp.call(Value::Type(TypeKind::Dict), vec![entries], kw)
+        }
+        _ if name.starts_with(super::ordering::PREFIX) => super::ordering::compare(interp, name, &args),
         "functools" => functools_function(interp, func, args, kw),
         "dataclasses" => dataclasses_function(interp, func, args, kw),
         "operator" => operator_function(interp, func, args, &kw),
@@ -657,7 +674,7 @@ fn module_function(
         "copy" => {
             no_kw(&kw, func)?;
             let [value] = exact_args(&args, func)?;
-            if func == "copy" { shallow_copy(value) } else { deep_copy(value, &mut HashMap::new(), 0) }
+            if func == "copy" { super::copying::shallow(interp, value) } else { super::copying::deep(interp, value) }
         }
         "base64" => base64_function(func, &args, &kw),
         "hashlib" => hashlib_function(func, args, kw),
@@ -1028,6 +1045,19 @@ fn float_to_int(f: f64) -> R<Value> {
 }
 
 fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
+    if let [value @ Value::Instance(_)] = args {
+        let method = match name {
+            "floor" => "__floor__",
+            "ceil" => "__ceil__",
+            "trunc" => "__trunc__",
+            _ => "__float__",
+        };
+        return match super::classes::call_special(interp, value, method, [])? {
+            Some(number) if method == "__float__" => math_function(interp, name, &[number], kw),
+            Some(number) => Ok(number),
+            None => unsupported(format!("math.{name} of this object")),
+        };
+    }
     match name {
         "prod" => {
             let start = take_kw(&mut kw, "start").unwrap_or(Value::Int(1));
@@ -1083,7 +1113,6 @@ fn math_unary(name: &str, value: &Value) -> R<Value> {
         "floor" | "ceil" | "trunc" => {
             return match value {
                 Value::Int(_) | Value::BigInt(_) => Ok(value.clone()),
-                Value::Instance(_) => unsupported("__floor__ in math"),
                 Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
                 Value::Float(f) => float_to_int(match name {
                     "floor" => f.floor(),
@@ -1597,6 +1626,12 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
             }
             Ok(acc)
         }
+        "cached_property" => {
+            no_kw(&kw, name)?;
+            let [function] = super::builtins::owned_args(args, name)?;
+            Ok(Value::Obj(Rc::new(Obj::CachedProperty(function))))
+        }
+        "total_ordering" => super::ordering::complete(arg(&args, 0)?),
         "partial" => {
             let mut args = args.into_iter();
             let func = args.next().ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "partial() missing func"))?;
@@ -1659,6 +1694,13 @@ fn operator_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: &Kw)
                 return Err(Interp::exc(ExcKind::TypeError, "attribute name must be a string"));
             };
             Ok(Value::Obj(Rc::new(Obj::AttrGetter(s.clone()))))
+        }
+        "index" => {
+            let [value] = exact_args(&args, name)?;
+            match value {
+                Value::Int(_) | Value::BigInt(_) => Ok(value.clone()),
+                _ => super::builtins::expect_index(value).map(Value::Int),
+            }
         }
         "not_" | "truth" => {
             let [value] = exact_args(&args, name)?;
@@ -1765,110 +1807,6 @@ fn textwrap_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw
         }
         _ => unsupported(format!("textwrap.{name}")),
     }
-}
-
-/// Whether a copy of this value is the value itself.
-fn atomic(value: &Value) -> bool {
-    match value {
-        Value::Iter(_) | Value::Instance(_) | Value::Exc(_) | Value::Module(_) | Value::Method(_) | Value::Bound(_) => {
-            super::enums::is_member(value)
-        }
-        Value::Obj(object) => matches!(&**object, Obj::Path(_) | Obj::Pattern(_)),
-        _ => true,
-    }
-}
-
-fn shallow_copy(v: &Value) -> R<Value> {
-    Ok(match v {
-        Value::List(l) => Value::list(l.borrow().clone()),
-        Value::Dict(d) => {
-            let d = d.borrow();
-            Value::Dict(Rc::new(RefCell::new(Dict { map: d.map.clone(), kind: d.kind.clone() })))
-        }
-        Value::Set(s) => Value::set(s.borrow().clone()),
-        Value::Tuple(items) if let Some((_, fields)) = items.labels() => fields.copied(items, items.to_vec())?,
-        _ if let Some(deque) = super::deque::deque(v) => super::deque::wrap(deque.borrow().clone()),
-        _ if let Some(bytes) = super::bytearray::of(v) => super::bytearray::wrap(bytes.borrow().clone()),
-        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, false)?,
-        Value::Obj(object) if let Obj::Path(path) = &**object => Value::Obj(Rc::new(Obj::Path(path.clone()))),
-        _ if atomic(v) => v.clone(),
-        _ => return unsupported("copying this object"),
-    })
-}
-
-fn deep_copy(v: &Value, memo: &mut HashMap<*const (), Value>, depth: usize) -> R<Value> {
-    if depth > 500 {
-        return unsupported("deep copy depth");
-    }
-    let id = match v {
-        Value::List(l) => Rc::as_ptr(l).cast(),
-        Value::Dict(d) => Rc::as_ptr(d).cast(),
-        Value::Set(s) => Rc::as_ptr(s).cast(),
-        Value::Tuple(t) => Shared::as_ptr(t).cast(),
-        Value::Obj(o) if matches!(&**o, Obj::Deque(_) | Obj::ByteArray(_) | Obj::Time(_)) => Rc::as_ptr(o).cast(),
-        _ if atomic(v) => return Ok(v.clone()),
-        _ => return unsupported("deep-copying this object"),
-    };
-    if let Some(done) = memo.get(&id) {
-        return Ok(done.clone());
-    }
-    let depth = depth.saturating_add(1);
-    let result = match v {
-        Value::List(source) => {
-            let target = Rc::new(RefCell::new(ListItems::default()));
-            let out = Value::List(target.clone());
-            memo.insert(id, out.clone());
-            **target.borrow_mut() =
-                source.borrow().iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
-            return Ok(out);
-        }
-        _ if let Some(source) = super::deque::deque(v) => {
-            let source = source.borrow();
-            let out = super::deque::wrap(super::deque::Deque::empty(source.maxlen));
-            memo.insert(id, out.clone());
-            let items = source.items.iter().map(|item| deep_copy(item, memo, depth)).collect::<R<_>>()?;
-            if let Some(target) = super::deque::deque(&out) {
-                target.borrow_mut().items = items;
-            }
-            return Ok(out);
-        }
-        Value::Dict(source) => {
-            let source = source.borrow();
-            let target = Rc::new(RefCell::new(Dict { map: Map::default(), kind: source.kind.clone() }));
-            let out = Value::Dict(target.clone());
-            memo.insert(id, out.clone());
-            target.borrow_mut().map = source
-                .map
-                .iter()
-                .map(|(k, item)| Ok((Key(deep_copy(&k.0, memo, depth)?), deep_copy(item, memo, depth)?)))
-                .collect::<R<_>>()?;
-            return Ok(out);
-        }
-        Value::Set(s) => {
-            Value::set(s.borrow().iter().map(|k| deep_copy(&k.0, memo, depth).map(Key)).collect::<R<KeySet>>()?)
-        }
-        Value::Tuple(t) => {
-            let mut changed = false;
-            let items = t
-                .iter()
-                .map(|item| {
-                    let copy = deep_copy(item, memo, depth)?;
-                    changed |= !copy.is(item);
-                    Ok(copy)
-                })
-                .collect::<R<Vec<_>>>()?;
-            match t.labels() {
-                Some((_, fields)) => fields.copied(t, items)?,
-                None if changed => Value::tuple(items),
-                None => v.clone(),
-            }
-        }
-        _ if let Some(time) = super::datetime::of(v) => super::datetime::copied(time, true)?,
-        _ if let Some(bytes) = super::bytearray::of(v) => super::bytearray::wrap(bytes.borrow().clone()),
-        _ => return Ok(v.clone()),
-    };
-    memo.insert(id, result.clone());
-    Ok(result)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -173,6 +173,8 @@ pub struct ClassObj {
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
     /// For a class whose metaclass is `ABCMeta`, the names of its abstract methods.
     pub abstracts: Option<Vec<Text>>,
+    /// Classes that count as derived from it without being so.
+    pub(super) registered: RefCell<Vec<Value>>,
 }
 
 impl ClassObj {
@@ -204,6 +206,7 @@ impl ClassObj {
             operators: false,
             dataclass: RefCell::new(None),
             abstracts: None,
+            registered: RefCell::default(),
         }
     }
 

@@ -4,7 +4,7 @@ use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::shared::Text;
-use super::value::{ExcKind, Key, Map, Value};
+use super::value::{ExcKind, Key, Map, Value, mark_unreproducible};
 use regex_automata::util::prefilter::Prefilter;
 use regex_automata::util::primitives::{NonMaxUsize, PatternID};
 use regex_automata::{Input, MatchKind, Span, meta};
@@ -317,6 +317,15 @@ fn push_escape(out: &mut String, c: char) {
     out.push(c);
 }
 
+/// The character with the code that the next `digits` say.
+fn character_code(chars: &mut Chars<'_>, out: &mut String, digits: usize) -> Result<(), String> {
+    let code = chars.as_str().get(..digits).filter(|code| code.bytes().all(|digit| digit.is_ascii_hexdigit()));
+    let code = code.and_then(|code| u32::from_str_radix(code, 16).ok()).filter(|code| char::from_u32(*code).is_some());
+    let code = code.ok_or("this character code")?;
+    chars.nth(digits.saturating_sub(1));
+    write!(out, "\\x{{{code:x}}}").map_err(|_| "cannot write a character code".into())
+}
+
 fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, classes: Classes) -> Result<(), String> {
     // One boundary can expand to four complete Unicode classes. Bound this
     // before compiling the matcher, including escapes inside character sets.
@@ -325,11 +334,14 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
     }
     let c = chars.next().ok_or("trailing backslash")?;
     match c {
+        'x' => character_code(chars, out, 2)?,
+        'u' => character_code(chars, out, 4)?,
+        'U' => character_code(chars, out, 8)?,
         'f' => out.push_str("\\x0c"),
         'v' => out.push_str("\\x0b"),
         'a' => out.push_str("\\x07"),
         'b' if in_class => out.push_str("\\x08"),
-        'x' | 'u' | 'U' | '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
+        '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
         'Z' | 'z' if !in_class => out.push_str("\\z"),
         '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
             return Err("multi-digit backreference".into());
@@ -344,7 +356,7 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
         }
         'n' | 't' | 'r' => push_escape(out, c),
         'b' | 'B' | 'A' | '1'..='9' if !in_class => push_escape(out, c),
-        'x' | 'u' | 'U' | '0' | 'N' => return Err(format!("escape \\{c}")),
+        '0' | 'N' => return Err(format!("escape \\{c}")),
         c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
         c if in_class => {
             if c.is_ascii_punctuation() {
@@ -1735,6 +1747,20 @@ impl Matcher {
         }
     }
 
+    /// The match that begins at `start`, if any, for a matcher without an anchor.
+    fn find_at(&self, text: &str, start: usize) -> R<Option<Spans>> {
+        let (Self::Regular(regex, _) | Self::SimpleAscii(_, regex, _) | Self::AltSpan(_, regex, _)) = self else {
+            let found = self.find(text, start)?;
+            return Ok(found.filter(|groups| matches!(groups.first(), Some(Some((first, _))) if *first == start)));
+        };
+        let input = Input::new(text).span(start..text.len()).anchored(regex_automata::Anchored::Yes);
+        let mut cache = self.take_cache();
+        let mut slots: SmallVec<[_; 12]> = smallvec![None; regex.captures_len().saturating_mul(2)];
+        let found = cache.as_mut().and_then(|cache| regex.search_slots_with(cache, &input, &mut slots));
+        self.return_cache(cache);
+        Ok(found.map(|_| slots.chunks(2).map(span).collect()))
+    }
+
     /// The first match in `text` at or after `start`.
     fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
         match self {
@@ -1889,7 +1915,7 @@ fn at(regex: &fancy_regex::Regex, text: &str, start: usize) -> R<Option<Spans>> 
 
 fn capture_match(pattern: &Rc<Pattern>, matcher: &Matcher, text: &Text, start: usize) -> R<Option<MatchObj>> {
     let found = matcher.find(text, start)?;
-    Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone() }))
+    Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone(), pos: 0, endpos: None }))
 }
 
 fn whole_match(m: &MatchObj) -> R<(usize, usize)> {
@@ -2008,7 +2034,7 @@ impl Scan {
                     found
                 }
             };
-            let m = MatchObj { text: self.text.clone(), groups, pattern: self.pattern.clone() };
+            let m = MatchObj { text: self.text.clone(), groups, pattern: self.pattern.clone(), pos: 0, endpos: None };
             let (start, end) = whole_match(&m)?;
             if self.must_advance && start == self.pos && end == self.pos {
                 if !empty_retry_safe(&self.pattern) {
@@ -2223,6 +2249,31 @@ pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &str) 
     pattern_is_match(&pattern, func, text)
 }
 
+/// `pattern.match(text, pos, endpos)` and `pattern.search(text, pos, endpos)`: what is before `pos`
+/// counts for lookbehinds and the like, and the text seems to end at `endpos`.
+fn match_between(p: &Rc<Pattern>, name: &str, text: &Text, bounds: &[Option<Value>; 2]) -> R<Value> {
+    if name == "fullmatch" {
+        return unsupported("pos/endpos");
+    }
+    let place = |bound: &Option<Value>, default: usize| match bound {
+        Some(bound) => Ok(usize::try_from(super::builtins::expect_index(bound)?).unwrap_or(0).min(default)),
+        None => Ok(default),
+    };
+    let length = char_len(text);
+    let endpos = place(&bounds[1], length)?;
+    let pos = if bounds[0].is_some() { place(&bounds[0], length)? } else { 0 };
+    let (start, end) = (super::strindex::byte_offset(text, pos), super::strindex::byte_offset(text, endpos));
+    let within = text_span(text, ..end)?;
+    if start > end {
+        return Ok(Value::None);
+    }
+    let matcher = for_text(p, text, None)?;
+    let found = if name == "search" { matcher.find(within, start)? } else { matcher.find_at(within, start)? };
+    let found =
+        found.map(|groups| MatchObj { text: text.clone(), groups, pattern: p.clone(), pos, endpos: Some(endpos) });
+    Ok(found.map_or(Value::None, make_match))
+}
+
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     let mut args = args.into_iter();
     if matches!(name, "sub" | "subn") {
@@ -2235,11 +2286,13 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
     let string = string.unwrap_or(Value::None);
     match name {
         "match" | "search" | "fullmatch" => {
-            if args.len() > 0 || take_kw(&mut kw, "pos").is_some() || take_kw(&mut kw, "endpos").is_some() {
-                return unsupported("pos/endpos");
-            }
+            let bounds =
+                [args.next().or_else(|| take_kw(&mut kw, "pos")), args.next().or_else(|| take_kw(&mut kw, "endpos"))];
             no_kw(&kw, name)?;
             let text = text_arg(&string)?;
+            if bounds.iter().any(Option::is_some) {
+                return match_between(p, name, &text, &bounds);
+            }
             let anchor = (name != "search").then_some(name == "fullmatch");
             let matcher = for_text(p, &text, anchor)?;
             let found = capture_match(p, &matcher, &text, 0)?;
@@ -2901,12 +2954,82 @@ pub fn match_group(m: &MatchObj, index: &Value) -> R<Value> {
     Ok(m.group(group_index(m, index)?))
 }
 
+/// The group that was the last to close.
+fn last_group(m: &MatchObj) -> Option<usize> {
+    let Value::Str(source) = &m.pattern.source else { return None };
+    let ended = || m.groups.iter().enumerate().skip(1).filter_map(|(group, span)| Some((group, (*span)?.1)));
+    let end = ended().map(|(_, end)| end).max()?;
+    let mut last = ended().filter(|(_, other)| *other == end).map(|(group, _)| group);
+    let (first, tied) = (last.next()?, last.next().is_some());
+    let looks = ["(?=", "(?!", "(?<"].iter().any(|start| source.contains(start));
+    if !tied && !looks {
+        return Some(first);
+    }
+    // Of groups that end in the same place, the one that ends last in the pattern does so in the text.
+    let Some(closed) = closing(source, m.pattern.flags & VERBOSE != 0) else {
+        mark_unreproducible("the last group of a pattern with groups in what it looks at");
+        return None;
+    };
+    ended().filter(|(_, other)| *other == end).map(|(group, _)| group).max_by_key(|group| closed.get(*group).copied())
+}
+
+/// Where each group of a pattern ends in its source, the whole pattern first, unless one is in
+/// a lookahead or lookbehind.
+fn closing(source: &str, verbose: bool) -> Option<Vec<usize>> {
+    let mut groups = vec![usize::MAX];
+    // The groups that are open, where the set began and how deep the lookahead or lookbehind is.
+    let (mut open, mut set, mut looks) = (Vec::new(), None, None);
+    let mut chars = source.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let rest = chars.as_str();
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            // A `]` at the start of a set is one of its characters.
+            ']' if set.is_some_and(|start| at > start) => set = None,
+            _ if set.is_some() => {}
+            '[' => set = Some(at.saturating_add(if rest.starts_with('^') { 2 } else { 1 })),
+            '#' if verbose => {
+                chars.find(|(_, c)| *c == '\n');
+            }
+            '(' if rest.starts_with('?') && !rest.starts_with("?P<") => {
+                looks = looks
+                    .or_else(|| ["?=", "?!", "?<"].iter().any(|start| rest.starts_with(start)).then_some(open.len()));
+                open.push(None);
+            }
+            '(' => {
+                if looks.is_some() {
+                    return None;
+                }
+                open.push(Some(groups.len()));
+                groups.push(usize::MAX);
+            }
+            ')' => {
+                if let Some(Some(group)) = open.pop()
+                    && let Some(end) = groups.get_mut(group)
+                {
+                    *end = at;
+                }
+                looks = looks.filter(|depth| *depth < open.len());
+            }
+            _ => {}
+        }
+    }
+    Some(groups)
+}
+
 pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
     Some(match name {
         "string" => Value::Str(m.text.clone()),
         "re" => Value::Obj(Rc::new(Obj::Pattern(m.pattern.clone()))),
-        "pos" => Value::Int(0),
-        "endpos" => size_int(char_len(&m.text)).ok()?,
+        "pos" => size_int(m.pos).ok()?,
+        "lastindex" => last_group(m).map_or(Value::None, |group| size_int(group).unwrap_or(Value::None)),
+        "lastgroup" => {
+            let name = last_group(m).and_then(|group| m.pattern.group_names.get(group).cloned().flatten());
+            name.map_or(Value::None, Value::Str)
+        }
+        "endpos" => size_int(m.endpos.unwrap_or_else(|| char_len(&m.text))).ok()?,
         _ => return None,
     })
 }
