@@ -36,6 +36,19 @@ pub fn from_float(value: f64) -> R<Value> {
     narrow(n)
 }
 
+/// `float.as_integer_ratio()`.
+pub fn ratio(value: f64) -> R<Value> {
+    if value.is_nan() {
+        return Err(Interp::exc(ExcKind::ValueError, "cannot convert NaN to integer ratio"));
+    }
+    if value.is_infinite() {
+        return Err(Interp::exc(ExcKind::OverflowError, "cannot convert Infinity to integer ratio"));
+    }
+    let Some(exact) = BigRational::from_float(value) else { return unsupported("float as a ratio") };
+    let (numerator, denominator) = exact.into_raw();
+    Ok(Value::tuple(vec![narrow(numerator)?, narrow(denominator)?]))
+}
+
 pub fn to_float(n: &BigInt) -> R<f64> {
     n.to_f64()
         .filter(|f| f.is_finite())

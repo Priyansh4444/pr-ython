@@ -7,7 +7,7 @@ use super::super::interp::{Ex, Frame, Interp, Items, plain_compare};
 use super::super::shared::Shared;
 use super::super::value::hash::Query;
 use super::super::value::{
-    Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TextKey, TupleKey, TypeKind, Value,
+    Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, ListItems, Map, TextKey, TupleKey, TypeKind, Value,
 };
 use super::analyze::{FIELDS, ITEM, Ty};
 use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, position, read, to_bits, untag, value, word, write};
@@ -589,7 +589,7 @@ pub extern "C" fn h_unpack(ctx: *mut Ctx, tag: i64, value: i64, count: i64) -> i
 enum Parts {
     Made(Items),
     Tuple(Shared<Value>),
-    List(Rc<RefCell<Vec<Value>>>),
+    List(Rc<RefCell<ListItems>>),
 }
 
 #[inline]

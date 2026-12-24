@@ -497,7 +497,7 @@ fn system_class(name: &'static str, fields: &[&str], visible: usize) -> Rc<Class
         for (index, field) in fields.iter().enumerate() {
             dict.insert(&intern(field), Value::Obj(Rc::new(Obj::Field(index))));
         }
-        let (module, short) = name.split_once('.').unwrap_or_default();
+        let (module, short) = name.split_once('.').unwrap_or(("functools", name));
         let names = fields.iter().take(visible).map(|field| intern(field)).collect();
         let layout = Layout::Tuple(Rc::new(Fields { names, defaults: Vec::new(), maker: None }));
         let mut class = ClassObj::new(intern(short), module, Some(short.into()), Vec::new(), dict, layout);
@@ -537,6 +537,11 @@ pub fn terminal_size_class() -> Rc<ClassObj> {
 
 pub fn terminal_size(columns: i64, lines: i64) -> Value {
     system_value(&terminal_size_class(), [Value::Int(columns), Value::Int(lines)], Vec::new())
+}
+
+/// What `cache_info` of a function wrapped by `functools.lru_cache` returns.
+pub fn cache_info(items: [Value; 4]) -> Value {
+    system_value(&system_class("CacheInfo", &["hits", "misses", "maxsize", "currsize"], 4), items, Vec::new())
 }
 
 pub fn uname_class() -> Rc<ClassObj> {

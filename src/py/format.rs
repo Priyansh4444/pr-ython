@@ -142,6 +142,15 @@ fn ungrouped(separator: char, ty: char) -> R<()> {
 }
 
 pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String> {
+    if let Value::Instance(_) = value
+        && let Some(text) = super::classes::call_special(interp, value, "__format__", [Value::str(spec)])?
+    {
+        let Value::Str(text) = &text else {
+            let message = format!("__format__ must return a str, not {}", text.type_name());
+            return Err(Interp::type_error(message));
+        };
+        return Ok(text.to_string());
+    }
     if spec.is_empty() {
         return interp.str_value(value);
     }
@@ -165,12 +174,12 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
     let s = parse_spec(spec, value)?;
     match value {
         Value::Str(text) => format_str(text, &s),
-        Value::Int(_) | Value::Bool(_) => match s.ty {
+        Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => match s.ty {
             Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => format_float(as_float(value)?, &s),
             Some(code) if !matches!(code, 'b' | 'c' | 'd' | 'n' | 'o' | 'x' | 'X') => {
                 Err(format_code(code, value.type_name()))
             }
-            _ => format_int(as_int(value), &s),
+            _ => format_int(value, &s),
         },
         Value::Float(f) => format_float(*f, &s),
         _ => unsupported(format!("format spec for {}", value.type_name())),
@@ -276,18 +285,33 @@ const fn sign_text(negative: bool, sign: char) -> &'static str {
     }
 }
 
-fn integer_digits(n: u64, ty: char, buffer: &mut itoa::Buffer) -> (std::borrow::Cow<'_, str>, &'static str) {
-    match ty {
-        'b' => (format!("{n:b}").into(), "0b"),
-        'o' => (format!("{n:o}").into(), "0o"),
-        'x' => (format!("{n:x}").into(), "0x"),
-        'X' => (format!("{n:X}").into(), "0X"),
-        _ => (std::borrow::Cow::Borrowed(buffer.format(n)), ""),
+/// The digits of an integer without its sign, and whether that is a minus.
+fn integer_digits<'a>(value: &Value, ty: char, buffer: &'a mut itoa::Buffer) -> (std::borrow::Cow<'a, str>, bool) {
+    if let Value::BigInt(n) = value {
+        let radix = match ty {
+            'b' => 2,
+            'o' => 8,
+            'x' | 'X' => 16,
+            _ => 10,
+        };
+        let digits = n.magnitude().to_str_radix(radix);
+        let digits = if ty == 'X' { digits.to_ascii_uppercase() } else { digits };
+        return (digits.into(), n.sign() == num_bigint::Sign::Minus);
     }
+    let signed = as_int(value);
+    let n = signed.unsigned_abs();
+    let digits = match ty {
+        'b' => format!("{n:b}").into(),
+        'o' => format!("{n:o}").into(),
+        'x' => format!("{n:x}").into(),
+        'X' => format!("{n:X}").into(),
+        _ => std::borrow::Cow::Borrowed(buffer.format(n)),
+    };
+    (digits, signed < 0)
 }
 
-fn pad_int(digits: &str, n: i64, prefix: &str, s: &Spec) -> R<String> {
-    let sign = sign_text(n < 0, s.sign);
+fn pad_int(digits: &str, negative: bool, prefix: &str, s: &Spec) -> R<String> {
+    let sign = sign_text(negative, s.sign);
     if s.alt && !prefix.is_empty() {
         pad(digits, &format!("{sign}{prefix}"), s, s.number_align())
     } else {
@@ -303,7 +327,7 @@ fn format_char(n: i64, s: &Spec) -> R<String> {
     pad(ch.encode_utf8(&mut [0; 4]), "", s, s.number_align())
 }
 
-fn format_int(i: i64, s: &Spec) -> R<String> {
+fn format_int(value: &Value, s: &Spec) -> R<String> {
     if s.precision.is_some() {
         return Err(Interp::exc(ExcKind::ValueError, "Precision not allowed in integer format specifier"));
     }
@@ -313,11 +337,21 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
     let ty = match s.ty {
         None => 'd',
         Some(t @ ('d' | 'n' | 'b' | 'o' | 'x' | 'X')) => t,
-        Some('c') => return format_char(i, s),
+        Some('c') if matches!(value, Value::BigInt(_)) => {
+            return Err(Interp::exc_inexact(ExcKind::OverflowError, "Python int too large to convert to C long"));
+        }
+        Some('c') => return format_char(as_int(value), s),
         Some(t) => return Err(format_code(t, "int")),
     };
     let mut buffer = itoa::Buffer::new();
-    let (mut digits, prefix) = integer_digits(i.unsigned_abs(), ty, &mut buffer);
+    let (mut digits, negative) = integer_digits(value, ty, &mut buffer);
+    let prefix = match ty {
+        'b' => "0b",
+        'o' => "0o",
+        'x' => "0x",
+        'X' => "0X",
+        _ => "",
+    };
     if let Some(sep) = s.grouping {
         let every = match (sep, ty) {
             (_, 'd') => 3,
@@ -326,7 +360,7 @@ fn format_int(i: i64, s: &Spec) -> R<String> {
         };
         digits = group(&digits, sep, every).into();
     }
-    pad_int(&digits, i, prefix, s)
+    pad_int(&digits, negative, prefix, s)
 }
 
 /// Correctly rounded fixed-point text with `precision` digits after the point.
@@ -552,9 +586,10 @@ fn percent_argument(spec: &Spec, ty: char, wanted: &str, value: &Value) -> Ex {
 
 fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
     let (digits, negative) = match value {
-        Value::Int(_) | Value::Bool(_) => {
-            let n = as_int(value);
-            (itoa::Buffer::new().format(n.unsigned_abs()).to_owned(), n < 0)
+        Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => {
+            let mut buffer = itoa::Buffer::new();
+            let (digits, negative) = integer_digits(value, 'd', &mut buffer);
+            (digits.into_owned(), negative)
         }
         Value::Float(f) if f.abs() < 9.2e18 => (fixed(f.abs().trunc(), 0), *f <= -1.0),
         Value::Float(f) if f.is_finite() => return unsupported("%d of a large float"),
@@ -593,16 +628,16 @@ fn percent_value(interp: &mut Interp, value: &Value, spec: &Spec, ty: char) -> R
         }
         'd' | 'i' | 'u' => percent_decimal(value, ty, spec),
         'x' | 'X' | 'o' => {
-            let (Value::Int(_) | Value::Bool(_)) = value else {
+            let (Value::Int(_) | Value::Bool(_) | Value::BigInt(_)) = value else {
                 return Err(percent_argument(spec, ty, "an integer", value));
             };
             if spec.precision.is_some_and(|digits| digits > 1) {
                 return unsupported(format!("precision of %{ty}"));
             }
-            format_int(as_int(value), &Spec { precision: None, ..*spec })
+            format_int(value, &Spec { precision: None, ..*spec })
         }
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-            if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
+            if !matches!(value, Value::Float(_) | Value::Int(_) | Value::Bool(_) | Value::BigInt(_)) {
                 return Err(percent_argument(spec, ty, "a real number", value));
             }
             format_float(as_float(value)?, spec)

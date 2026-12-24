@@ -13,7 +13,7 @@ use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, Stmt
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
 use super::shared::{Shared, Text};
-use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Seen, Value, range_len};
+use super::value::{ExcKind, Function, Key as DictKey, KeySet, ListItems, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{
     Body, EMPTY, FIELDS, Guard, Key, Known, NONE, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index,
@@ -376,7 +376,7 @@ impl Ctx {
 /// variants apart, and a `bool`, `int` or `float` payload at offset 8. Compiled code reads and
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
-    use super::super::value::{Key, Map, Value};
+    use super::super::value::{Key, ListItems, Map, Value};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -399,7 +399,7 @@ pub mod layout {
         let mut items = Vec::with_capacity(5);
         items.extend([const { Value::None }; 3]);
         let data = items.as_ptr().addr();
-        let list = Rc::new(RefCell::new(items));
+        let list = Rc::new(RefCell::new(ListItems::from(items)));
         let (value, cell, vector) = (Value::List(list.clone()), Rc::as_ptr(&list).addr(), list.as_ptr());
         // SAFETY: `Value` is `#[repr(u64)]`, so the pointer in it is its second word. A vector is
         // three words long and made of whole ones, and nothing changes this one.
@@ -1552,10 +1552,10 @@ extern "C" fn h_emit(ctx: *mut Ctx) -> i64 {
 }
 
 /// The list behind an address from [`h_seqs`]; `None` when the variable no longer holds one.
-fn list_at<'a>(list: i64) -> Option<&'a RefCell<Vec<Value>>> {
+fn list_at<'a>(list: i64) -> Option<&'a RefCell<ListItems>> {
     let list = usize::try_from(list).ok().filter(|l| *l != 0)?;
     // SAFETY: nonzero addresses come from `h_seqs`, which holds the list in `Ctx::held`.
-    Some(unsafe { &*std::ptr::with_exposed_provenance::<RefCell<Vec<Value>>>(list) })
+    Some(unsafe { &*std::ptr::with_exposed_provenance::<RefCell<ListItems>>(list) })
 }
 
 /// A Python index into a sequence of `len` items.

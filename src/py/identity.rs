@@ -2,13 +2,14 @@
 //! key of the process and objects by their address, so any number will do that is as consistent.
 
 use super::interp::{Ex, Interp, R, unsupported};
+use super::keys::{Hashing, hashing};
 use super::objects::Obj;
-use super::value::{Key, Value, hash as fixed, is_hashable, range_len};
+use super::value::{Key, ListItems, Value, hash as fixed, is_hashable, range_len};
 use super::{datetime::Time, shared::Text};
 use num_bigint::Sign;
 use num_traits::Euclid;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -19,6 +20,8 @@ const MOST_OBJECTS: usize = 5000;
 
 thread_local! {
     static KEY: RandomState = RandomState::new();
+    /// Whether some hash was asked for that differs between runs of `CPython`.
+    static SEEDED: Cell<bool> = const { Cell::new(false) };
     /// The objects whose address the program knows.
     static KNOWN: RefCell<HashMap<usize, Weak<dyn Any>>> = RefCell::new(HashMap::new());
 }
@@ -36,11 +39,25 @@ pub fn unhashable(value: &Value) -> &Value {
     }
 }
 
-pub fn hash(value: &Value) -> R<i64> {
+/// Runs what computes a hash, and tells whether it may differ between runs of `CPython`.
+pub fn watched<T>(run: impl FnOnce() -> R<T>) -> R<(T, bool)> {
+    let before = SEEDED.replace(false);
+    let result = run();
+    let seeded = SEEDED.replace(before);
+    // One from before may be kept somewhere.
+    result.map(|hash| (hash, seeded || before))
+}
+
+pub fn hash(interp: &mut Interp, value: &Value) -> R<i64> {
     if is_hashable(value)
         && let Some(plain) = super::enums::hashed_by(value)
     {
-        return hash(&plain);
+        return hash(interp, &plain);
+    }
+    if let Value::Instance(object) = value
+        && let Hashing::Code(method) = hashing(&object.class)
+    {
+        return interp.object_hash(value, object, method).map(u64::cast_signed);
     }
     Ok(match value {
         Value::Bool(_) | Value::Int(_) => fixed::of(value).cast_signed(),
@@ -55,7 +72,7 @@ pub fn hash(value: &Value) -> R<i64> {
         Value::Str(text) => hash_text(text),
         Value::Bytes(bytes) => hash_bytes(bytes),
         Value::Tuple(items) => {
-            let parts = items.iter().map(hash).collect::<R<Vec<_>>>()?;
+            let parts = items.iter().map(|item| hash(interp, item)).collect::<R<Vec<_>>>()?;
             hash_tuple(&parts)
         }
         Value::Range(range) => {
@@ -67,18 +84,24 @@ pub fn hash(value: &Value) -> R<i64> {
                 _ => (start, step),
             };
             let Ok(len) = i64::try_from(len) else { return unsupported("hash() of a range this long") };
-            hash_tuple(&[hash(&Value::Int(len))?, hash(&start)?, hash(&step)?])
+            hash_tuple(&[hash(interp, &Value::Int(len))?, hash(interp, &start)?, hash(interp, &step)?])
         }
         Value::FrozenSet(items) => {
-            let parts = items.iter().map(|item| hash(&item.0)).collect::<R<Vec<_>>>()?;
+            let parts = items.iter().map(|item| hash(interp, &item.0)).collect::<R<Vec<_>>>()?;
             hash_set(&parts)
         }
-        Value::Instance(_) | Value::Class(_) | Value::Func(_) if is_hashable(value) => id(value)?.rotate_right(4),
+        Value::Instance(_) | Value::Class(_) | Value::Func(_) if is_hashable(value) => {
+            SEEDED.set(true);
+            id(value)?.rotate_right(4)
+        }
         Value::Iter(_) => return unsupported("hash() of an iterator"),
         Value::Obj(object) if matches!(&**object, Obj::Time(Time::Delta(_))) => {
             return unsupported("hash() of a timedelta");
         }
-        _ if is_hashable(value) => valid(KEY.with(|key| key.hash_one(Key(value.clone())))),
+        _ if is_hashable(value) => {
+            SEEDED.set(true);
+            valid(KEY.with(|key| key.hash_one(Key(value.clone()))))
+        }
         _ => {
             let kind = unhashable(value).type_name();
             return Err(Interp::type_error(format!("unhashable type: '{kind}'")));
@@ -92,6 +115,7 @@ fn hash_bytes(bytes: &[u8]) -> i64 {
     if bytes.is_empty() {
         return 0;
     }
+    SEEDED.set(true);
     let mut hasher = KEY.with(BuildHasher::build_hasher);
     hasher.write(bytes);
     valid(hasher.finish())
@@ -132,7 +156,7 @@ fn hash_set(parts: &[i64]) -> i64 {
 /// only those that are all alive are known to differ.
 pub fn id(value: &Value) -> R<i64> {
     let object: Weak<dyn Any> = match value {
-        Value::List(object) => Rc::<RefCell<Vec<Value>>>::downgrade(object),
+        Value::List(object) => Rc::<RefCell<ListItems>>::downgrade(object),
         Value::Dict(object) => Rc::<RefCell<super::value::Dict>>::downgrade(object),
         Value::Set(object) => Rc::<RefCell<super::value::KeySet>>::downgrade(object),
         Value::Instance(object) => Rc::<super::value::Instance>::downgrade(object),

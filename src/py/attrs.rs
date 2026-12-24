@@ -5,6 +5,7 @@
 //! attribute here did: such names are compared by pointer alone. Only names built at runtime to
 //! read an attribute are compared as text.
 
+use super::keys::Identity;
 use super::shared::Text;
 use super::value::{ClassObj, Hasher64, Instance, Value};
 use indexmap::IndexSet;
@@ -46,7 +47,6 @@ pub fn label(name: &str) -> &'static str {
 /// Beyond this many attributes a hash index finds them.
 const SCANNED: usize = 16;
 
-/// Attributes in the order they were first assigned.
 /// The attribute names the parser gives an object's `__dict__` and what `vars` returns where the
 /// program only looks at them for a moment.
 pub const DICT_SNAPSHOT: &str = "__dict__ for reading";
@@ -58,17 +58,43 @@ pub fn is_snapshot(name: &str) -> bool {
     matches!(name, DICT_SNAPSHOT | VARS_SNAPSHOT)
 }
 
+/// Attributes in the order they were first assigned.
 #[derive(Debug, Default)]
 pub struct AttrMap {
     entries: Vec<(Text, Value)>,
-    // Only wide objects pay for the index. Its insertion order mirrors entries.
-    index: Option<Box<IndexSet<Text, Hasher64>>>,
+    rest: Option<Box<Rest>>,
+}
+
+/// What few objects need.
+#[derive(Debug, Default)]
+struct Rest {
+    /// Finds the attributes of wide objects. Its insertion order mirrors the entries.
+    index: Option<IndexSet<Text, Hasher64>>,
+    identity: Option<Identity>,
 }
 
 impl AttrMap {
     pub fn with_capacity(capacity: usize) -> Self {
         // The previous constructor can be an outlier, especially with dynamic setattr.
-        Self { entries: Vec::with_capacity(capacity.min(SCANNED)), index: None }
+        Self { entries: Vec::with_capacity(capacity.min(SCANNED)), rest: None }
+    }
+
+    #[inline]
+    fn index(&self) -> Option<&IndexSet<Text, Hasher64>> {
+        self.rest.as_ref()?.index.as_ref()
+    }
+
+    fn index_mut(&mut self) -> Option<&mut IndexSet<Text, Hasher64>> {
+        self.rest.as_mut()?.index.as_mut()
+    }
+
+    /// What the object is as a key, if its class has a say in that.
+    pub fn identity(&self) -> Option<Identity> {
+        self.rest.as_ref()?.identity
+    }
+
+    pub fn identify(&mut self, identity: Identity) {
+        self.rest.get_or_insert_default().identity = Some(identity);
     }
 
     pub const fn len(&self) -> usize {
@@ -76,7 +102,7 @@ impl AttrMap {
     }
 
     fn position(&self, name: &str) -> Option<usize> {
-        if let Some(index) = &self.index {
+        if let Some(index) = self.index() {
             return index.get_index_of(name);
         }
         self.entries.iter().position(|(key, _)| std::ptr::eq(&raw const **key, name) || **key == *name)
@@ -88,7 +114,7 @@ impl AttrMap {
 
     /// `position` for a name the program spells out.
     fn place(&self, name: &AttrName) -> Option<usize> {
-        if let Some(index) = &self.index {
+        if let Some(index) = self.index() {
             return index.get_index_of(&name.id);
         }
         self.keys().position(|key| Text::ptr_eq(key, &name.id))
@@ -124,11 +150,11 @@ impl AttrMap {
             return position;
         }
         let position = self.entries.len();
-        if let Some(index) = &mut self.index {
+        if let Some(index) = self.index_mut() {
             index.insert(name.clone());
         }
         self.entries.push((name.clone(), value));
-        if self.index.is_none() && self.entries.len() > SCANNED {
+        if self.index().is_none() && self.entries.len() > SCANNED {
             self.reindex();
         }
         position
@@ -138,7 +164,7 @@ impl AttrMap {
     pub fn remove(&mut self, name: &str) {
         if let Some(position) = self.position(name) {
             self.entries.remove(position);
-            if let Some(index) = &mut self.index {
+            if let Some(index) = self.index_mut() {
                 index.shift_remove_index(position);
             }
         }
@@ -153,7 +179,7 @@ impl AttrMap {
 
     fn reindex(&mut self) {
         let index = self.keys().cloned().collect();
-        self.index = Some(Box::new(index));
+        self.rest.get_or_insert_default().index = Some(index);
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Text> {
@@ -225,6 +251,11 @@ pub enum Quick {
     Strip,
     StartsWith,
     EndsWith,
+    Find,
+    RFind,
+    Index,
+    RIndex,
+    Count,
 }
 
 impl Quick {
@@ -244,6 +275,11 @@ impl Quick {
             "strip" => Self::Strip,
             "startswith" => Self::StartsWith,
             "endswith" => Self::EndsWith,
+            "find" => Self::Find,
+            "rfind" => Self::RFind,
+            "index" => Self::Index,
+            "rindex" => Self::RIndex,
+            "count" => Self::Count,
             _ => return None,
         })
     }
@@ -303,20 +339,20 @@ impl Instance {
         if self.class.has_name(name) { None } else { look(self.dict.borrow().get_hinted(name)?) }
     }
 
-    /// Assigns an attribute that the class has nothing of the same name for, taking `value`. The
+    /// Assigns an attribute that the class has nothing of the same name for, or leaves `value`. The
     /// instance may have been found through an attribute of its own, which is still being read.
-    pub fn write(&self, name: &AttrName, value: &mut Option<Value>) -> Option<()> {
-        if name.special || self.class.has_name(name) {
+    pub fn write(&self, name: &AttrName, value: &mut Value) -> Option<()> {
+        if name.special || self.class.has_name(name) || !self.class.takes(&name.id) {
             return None;
         }
         let mut attributes = self.dict.try_borrow_mut().ok()?;
-        attributes.insert_hinted(name, value.take()?);
+        attributes.insert_hinted(name, std::mem::replace(value, Value::Undef));
         Some(())
     }
 
     /// Changes an attribute of the instance that the class has nothing of the same name for.
     pub fn amend<T>(&self, name: &AttrName, change: impl FnOnce(&mut Value) -> T) -> Option<T> {
-        if name.special || self.class.has_name(name) {
+        if name.special || self.class.has_name(name) || !self.class.takes(&name.id) {
             return None;
         }
         let mut attributes = self.dict.try_borrow_mut().ok()?;
@@ -418,6 +454,12 @@ impl ClassObj {
 
     pub fn has_special(&self, name: &'static str) -> bool {
         self.find_special(name).is_some()
+    }
+
+    /// Whether an instance may be given this attribute.
+    #[inline]
+    pub fn takes(&self, name: &Text) -> bool {
+        !self.frozen.get() && self.slots.get().is_none_or(|slots| slots.contains(name))
     }
 
     pub fn set(&self, name: &Text, value: Value) {

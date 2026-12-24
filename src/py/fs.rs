@@ -2758,7 +2758,7 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let Some(key @ Value::Str(_)) = args.next() else {
                 return Err(Interp::exc_inexact(ExcKind::TypeError, "str expected"));
             };
-            let key = Interp::key(key)?;
+            let key = interp.key(key)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),
@@ -2853,6 +2853,30 @@ fn system_info(name: &str, args: &[Value], kw: Kw) -> R<Value> {
     };
     let [columns, lines] = window_size(fd).map_err(|error| Interp::os_error_bare(&error))?;
     Ok(super::named::terminal_size(columns, lines))
+}
+
+/// `platform.name()` for what `uname` says, or the version of the reference interpreter.
+pub fn platform(interp: &Interp, name: &str) -> R<Value> {
+    let index = match name {
+        "system" => 0,
+        "node" => 1,
+        "release" => 2,
+        "version" => 3,
+        "machine" => 4,
+        "python_implementation" => return Ok(Value::str("CPython")),
+        _ => {
+            let (Value::Tuple(version), _) = interp.version()? else { return unsupported("the version") };
+            let [major, minor, micro, Value::Str(level), _] = version.as_ref() else {
+                return unsupported("the version");
+            };
+            if &**level != "final" {
+                return unsupported("the version of a release that is not final");
+            }
+            return Ok(Value::string([major, minor, micro].map(Value::repr_string).join(".")));
+        }
+    };
+    let Value::Tuple(names) = uname()? else { return unsupported("uname()") };
+    names.get(index).cloned().ok_or_else(|| Ex::Unsupported("uname()".into()))
 }
 
 fn uname() -> R<Value> {

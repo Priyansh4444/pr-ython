@@ -231,6 +231,7 @@ fn other(value: &Value) -> u64 {
         Value::None => 0xfca8_6420,
         Value::Bytes(bytes) => text(bytes),
         Value::Instance(object) if let Some(plain) = plain_of(object) => of(&plain),
+        Value::Instance(object) if let Some(identity) = object.dict.borrow().identity() => identity.hash,
         _ => hashed(|state| address(value, state)),
     }
 }
@@ -287,6 +288,9 @@ impl Order {
             Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_) | Value::None => self.fixed = true,
             Value::Tuple(items) => items.iter().for_each(|item| self.add(item)),
             Value::Instance(object) if let Some(plain) = plain_of(object) => self.add(&plain),
+            Value::Instance(object) if object.dict.borrow().identity().is_some_and(|identity| !identity.seeded) => {
+                self.fixed = true;
+            }
             _ if hashes_as_text(key) => self.random = true,
             _ => self.unknown = true,
         }

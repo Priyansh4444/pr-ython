@@ -8,7 +8,7 @@ use super::super::ast::{
 use super::super::interp::{Interp, Iter, Sources};
 use super::super::objects::ViewKind;
 use super::super::shared::Shared;
-use super::super::value::{Function, Map, Value};
+use super::super::value::{Function, ListItems, Map, Value};
 use super::objects::Creation;
 use super::standing::Tracks;
 use cranelift_module::FuncId;
@@ -224,7 +224,7 @@ fn uniform(items: &[Value]) -> Option<Ty> {
 }
 
 /// Whether a list's first and last elements have type `ty` (or it is empty).
-fn list_fits(items: &RefCell<Vec<Value>>, ty: Ty) -> bool {
+fn list_fits(items: &RefCell<ListItems>, ty: Ty) -> bool {
     items
         .try_borrow()
         .is_ok_and(|items| [items.first(), items.last()].into_iter().flatten().all(|v| Ty::of(v) == Some(ty)))

@@ -11,7 +11,7 @@ use super::extension::{Extension, cast, wrap};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::Obj;
 use super::shared::Text;
-use super::value::{ExcKind, ExcObj, Value};
+use super::value::{ExcKind, ExcObj, Key, Value};
 use engine::{Cell as Field, Database, Failure, Statement, c_string};
 use num_traits::AsPrimitive;
 use std::cell::{Cell, RefCell};
@@ -263,7 +263,7 @@ fn bind_parameters(statement: &Statement, parameters: &Value) -> R<()> {
                     )));
                 };
                 let name = name.get(1..).unwrap_or_default();
-                let key = Interp::key(Value::str(name))?;
+                let key = Key(Value::str(name));
                 let dict = dict.borrow();
                 let value = dict
                     .map

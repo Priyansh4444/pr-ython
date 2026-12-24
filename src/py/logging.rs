@@ -6,7 +6,7 @@ use super::interp::{Ex, Interp, R, unsupported};
 use super::modules::through_library;
 use super::objects::Obj;
 use super::shared::Text;
-use super::value::{ExcKind, Value};
+use super::value::{ExcKind, ListItems, Value};
 use num_traits::AsPrimitive;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -58,7 +58,7 @@ pub struct Logger {
     level: Cell<i64>,
     propagate: Cell<bool>,
     disabled: Cell<bool>,
-    handlers: RefCell<Rc<RefCell<Vec<Value>>>>,
+    handlers: RefCell<Rc<RefCell<ListItems>>>,
 }
 
 #[derive(Debug)]
@@ -549,7 +549,7 @@ fn handled<T>(result: R<T>) -> R<T> {
 }
 
 impl Logger {
-    fn list(&self) -> Rc<RefCell<Vec<Value>>> {
+    fn list(&self) -> Rc<RefCell<ListItems>> {
         self.handlers.borrow().clone()
     }
 
