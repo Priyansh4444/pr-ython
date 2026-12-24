@@ -64,6 +64,28 @@ simulation had the same problem and is now slightly ahead, at 5.7 G against
 6.0 G. Scripts handed to CPython pay for the hand-off on top of
 CPython's own time.
 
+## Leaving a loop anywhere
+
+Compiled code that comes across something it was not made for leaves the rest to the interpreter.
+It could do so only at a statement of its outermost loop, so a nested loop was not compiled if
+anything in it might fail, such as reading an item of a list whose type nobody can promise. Now it
+leaves the address of the statement and the position of every loop around that, and the interpreter
+goes on there. [`spec/Standing.tla`](spec/Standing.tla) checks that nothing runs twice or is lost.
+
+Loops compile since that read and set items of lists and dicts which are themselves in variables,
+attributes or items, that go over such lists or slices of them, and that create objects of plain
+classes. Millions of cycles in user code, with the start of the process, for trained builds on one
+performance core:
+
+| Program of the suite | CPython | 0.3.0 | 0.3.1 |
+|---|---:|---:|---:|
+| `nbody` | 72 | 49 | 28 |
+| `plain_class` | 93 | 68 | 41 |
+| `graph_search` | 142 | 106 | 65 |
+
+The other programs of the suite take as long as before, apart from noise. Most of them spend their
+time outside of such loops, or in the 0.2 ms that starting a process takes.
+
 ## Compiled comprehensions
 
 List comprehensions, and generator expressions that `sum`, `min`, `max`, `any`
