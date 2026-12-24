@@ -1,13 +1,13 @@
 //! Runtime values with CPython-compatible equality, hashing, ordering and repr.
 
 use super::ast::FuncDef;
-use super::attrs::{AttrMap, Found};
+use super::attrs::{AttrMap, AttrName, Found, intern};
 use super::library::Trace;
 use super::named::Layout;
 use super::shared::{Shared, Text};
 use indexmap::Equivalent;
 use num_traits::ToPrimitive;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::path::Path;
@@ -15,6 +15,8 @@ use std::rc::Rc;
 
 pub type Hasher64 = foldhash::fast::FixedState;
 pub mod hash;
+mod items;
+pub use items::ListItems;
 mod map;
 pub use map::{Map, Seen};
 mod set;
@@ -32,7 +34,7 @@ pub enum Value {
     Float(f64),
     Str(Text),
     Bytes(Shared<u8>),
-    List(Rc<RefCell<Vec<Self>>>),
+    List(Rc<RefCell<ListItems>>),
     Tuple(Shared<Self>),
     Dict(Rc<RefCell<Dict>>),
     Set(Rc<RefCell<KeySet>>),
@@ -159,6 +161,10 @@ pub struct ClassObj {
     /// How many attributes the last instance ended up with once made.
     pub(super) instance_size: Cell<usize>,
     pub(super) annotations: Vec<(Text, bool)>,
+    /// The attributes that instances may have, if the class says so in `__slots__`.
+    pub(super) slots: OnceCell<Vec<Text>>,
+    /// Whether assigning to instances fails, which is so for a frozen dataclass.
+    pub(super) frozen: Cell<bool>,
     /// Nearest builtin exception base, for exception subclasses.
     pub exc_base: Option<ExcKind>,
     pub layout: Layout,
@@ -167,6 +173,8 @@ pub struct ClassObj {
     pub dataclass: RefCell<Option<Rc<DataclassInfo>>>,
     /// For a class whose metaclass is `ABCMeta`, the names of its abstract methods.
     pub abstracts: Option<Vec<Text>>,
+    /// Classes that count as derived from it without being so.
+    pub(super) registered: RefCell<Vec<Value>>,
 }
 
 impl ClassObj {
@@ -191,11 +199,14 @@ impl ClassObj {
             hidden_methods: Cell::new(false),
             instance_size: Cell::new(0),
             annotations: Vec::new(),
+            slots: OnceCell::new(),
+            frozen: Cell::new(false),
             exc_base: None,
             layout,
             operators: false,
             dataclass: RefCell::new(None),
             abstracts: None,
+            registered: RefCell::default(),
         }
     }
 
@@ -208,33 +219,60 @@ impl ClassObj {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum DataclassMethod {
+/// What the decorator `dataclass` adds to a class.
+#[derive(Clone, Copy, Debug)]
+pub enum DataclassMethod {
     Init,
     Repr,
     Eq,
     Order,
+    /// `__setattr__` and `__delattr__`, which do nothing but fail.
+    Frozen,
+    Hash,
+}
+
+/// Several of them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Generated(u8);
+
+impl Generated {
+    const fn bit(method: DataclassMethod) -> u8 {
+        match method {
+            DataclassMethod::Init => 1,
+            DataclassMethod::Repr => 2,
+            DataclassMethod::Eq => 4,
+            DataclassMethod::Order => 8,
+            DataclassMethod::Frozen => 16,
+            DataclassMethod::Hash => 32,
+        }
+    }
+
+    pub const fn with(self, method: DataclassMethod, wanted: bool) -> Self {
+        if wanted { Self(self.0 | Self::bit(method)) } else { Self(self.0 & !Self::bit(method)) }
+    }
+
+    pub const fn has(self, method: DataclassMethod) -> bool {
+        self.0 & Self::bit(method) != 0
+    }
 }
 
 #[derive(Debug)]
 pub struct DataclassInfo {
     pub fields: Vec<DataclassField>,
-    generated: (bool, bool, bool, bool),
+    /// The names of the fields that say what an object is equal to.
+    pub compared: Vec<AttrName>,
+    generated: Generated,
 }
 
 impl DataclassInfo {
-    pub(super) const fn new(fields: Vec<DataclassField>, generated: (bool, bool, bool, bool)) -> Self {
-        Self { fields, generated }
+    pub fn new(fields: Vec<DataclassField>, generated: Generated) -> Self {
+        let compared = fields.iter().filter(|field| field.compare);
+        let compared = compared.map(|field| AttrName::new(intern(&field.name))).collect();
+        Self { fields, compared, generated }
     }
 
-    pub(super) const fn generates(&self, method: DataclassMethod) -> bool {
-        let (init, repr, eq, order) = self.generated;
-        match method {
-            DataclassMethod::Init => init,
-            DataclassMethod::Repr => repr,
-            DataclassMethod::Eq => eq,
-            DataclassMethod::Order => order,
-        }
+    pub const fn generates(&self, method: DataclassMethod) -> bool {
+        self.generated.has(method)
     }
 }
 
@@ -539,7 +577,7 @@ impl Value {
     }
 
     pub fn list(items: Vec<Self>) -> Self {
-        Self::List(Rc::new(RefCell::new(items)))
+        Self::List(Rc::new(RefCell::new(items.into())))
     }
 
     pub fn tuple(items: Vec<Self>) -> Self {
@@ -1226,9 +1264,7 @@ pub fn is_hashable(value: &Value) -> bool {
         Value::List(_) | Value::Dict(_) | Value::Set(_) | Value::Iter(_) | Value::Cell(_) | Value::Undef => false,
         Value::Tuple(items) => items.iter().all(is_hashable),
         Value::Obj(o) => o.hashable(),
-        Value::Instance(i) => {
-            !i.class.has_special("__eq__") && i.class.dataclass_info().is_none_or(|d| !d.generates(DataclassMethod::Eq))
-        }
+        Value::Instance(object) => !matches!(super::keys::hashing(&object.class), super::keys::Hashing::Never),
         _ => true,
     }
 }
@@ -1249,7 +1285,7 @@ impl Equivalent<Key> for KeyRef<'_> {
         match (self.0, &key.0) {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
-            (value, other) => same_or_eq(value, other),
+            (value, other) => super::keys::same(value, other),
         }
     }
 }
@@ -1263,7 +1299,7 @@ impl Equivalent<Key> for TextKey<'_> {
         match &key.0 {
             Value::Str(other) => self.0 == other,
             Value::Int(_) => false,
-            other => same_or_eq(&Value::Str(self.0.clone()), other),
+            other => super::keys::same(&Value::Str(self.0.clone()), other),
         }
     }
 }
@@ -1273,7 +1309,11 @@ pub(super) struct TupleKey<'a>(pub &'a [Value]);
 
 impl Equivalent<Key> for TupleKey<'_> {
     fn equivalent(&self, key: &Key) -> bool {
-        matches!(&key.0, Value::Tuple(items) if seq_eq(self.0, items))
+        match &key.0 {
+            Value::Tuple(items) => super::keys::same_items(self.0, items),
+            Value::Instance(_) => super::keys::same(&Value::tuple(self.0.to_vec()), &key.0),
+            _ => false,
+        }
     }
 }
 
@@ -1286,7 +1326,7 @@ impl Equivalent<Key> for IntKey {
         match &key.0 {
             Value::Int(other) => self.0 == *other,
             Value::Str(_) => false,
-            other => same_or_eq(&Value::Int(self.0), other),
+            other => super::keys::same(&Value::Int(self.0), other),
         }
     }
 }

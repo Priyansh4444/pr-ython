@@ -1,10 +1,10 @@
 //! The `re` module on top of fancy-regex, translating Python syntax and iteration rules.
 
-use super::builtins::{Kw, arity, char_len, expect_int, no_kw, take_kw};
+use super::builtins::{Kw, arity, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{MatchObj, Obj, Pattern};
 use super::shared::Text;
-use super::value::{ExcKind, Key, Map, Value};
+use super::value::{ExcKind, Key, Map, Value, mark_unreproducible};
 use regex_automata::util::prefilter::Prefilter;
 use regex_automata::util::primitives::{NonMaxUsize, PatternID};
 use regex_automata::{Input, MatchKind, Span, meta};
@@ -317,6 +317,15 @@ fn push_escape(out: &mut String, c: char) {
     out.push(c);
 }
 
+/// The character with the code that the next `digits` say.
+fn character_code(chars: &mut Chars<'_>, out: &mut String, digits: usize) -> Result<(), String> {
+    let code = chars.as_str().get(..digits).filter(|code| code.bytes().all(|digit| digit.is_ascii_hexdigit()));
+    let code = code.and_then(|code| u32::from_str_radix(code, 16).ok()).filter(|code| char::from_u32(*code).is_some());
+    let code = code.ok_or("this character code")?;
+    chars.nth(digits.saturating_sub(1));
+    write!(out, "\\x{{{code:x}}}").map_err(|_| "cannot write a character code".into())
+}
+
 fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, classes: Classes) -> Result<(), String> {
     // One boundary can expand to four complete Unicode classes. Bound this
     // before compiling the matcher, including escapes inside character sets.
@@ -325,11 +334,14 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
     }
     let c = chars.next().ok_or("trailing backslash")?;
     match c {
+        'x' => character_code(chars, out, 2)?,
+        'u' => character_code(chars, out, 4)?,
+        'U' => character_code(chars, out, 8)?,
         'f' => out.push_str("\\x0c"),
         'v' => out.push_str("\\x0b"),
         'a' => out.push_str("\\x07"),
         'b' if in_class => out.push_str("\\x08"),
-        'x' | 'u' | 'U' | '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
+        '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
         'Z' | 'z' if !in_class => out.push_str("\\z"),
         '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
             return Err("multi-digit backreference".into());
@@ -344,7 +356,7 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
         }
         'n' | 't' | 'r' => push_escape(out, c),
         'b' | 'B' | 'A' | '1'..='9' if !in_class => push_escape(out, c),
-        'x' | 'u' | 'U' | '0' | 'N' => return Err(format!("escape \\{c}")),
+        '0' | 'N' => return Err(format!("escape \\{c}")),
         c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
         c if in_class => {
             if c.is_ascii_punctuation() {
@@ -379,10 +391,10 @@ const WORD_DIFF: &[(char, char)] = include!(concat!(env!("OUT_DIR"), "/word-diff
 
 #[test]
 fn python_word_classes_are_selective_and_bounded() {
-    assert!(!needs_python_words(r"\b\w+", "élise 東京"));
-    assert!(!needs_python_words(r"\d+", "²"));
-    assert!(needs_python_words(r"\b\w+", "²"));
-    assert!(needs_python_words(r"[\W]", "x\u{301}"));
+    assert!(!needs_python_words(r"\b\w+", &Text::from("élise 東京")));
+    assert!(!needs_python_words(r"\d+", &Text::from("²")));
+    assert!(needs_python_words(r"\b\w+", &Text::from("²")));
+    assert!(needs_python_words(r"[\W]", &Text::from("x\u{301}")));
     assert!(translate(&r"\b".repeat(256), 0, Classes::Python).is_err());
 }
 
@@ -396,115 +408,18 @@ fn sets_cpython_rejects_or_warns_about_are_declined() {
     }
 }
 
-fn needs_python_words(source: &str, text: &str) -> bool {
-    if !source.as_bytes().windows(2).any(|pair| matches!(pair, b"\\w" | b"\\W" | b"\\b" | b"\\B")) || text.is_ascii() {
-        return false;
-    }
-    text.chars().any(|c| !c.is_ascii() && WORD_DIFF.binary_search_by(|&(lo, hi)| c.clamp(lo, hi).cmp(&c)).is_ok())
+fn needs_python_words(source: &str, text: &Text) -> bool {
+    source.as_bytes().windows(2).any(|pair| matches!(pair, b"\\w" | b"\\W" | b"\\b" | b"\\B"))
+        && !text.is_ascii()
+        && super::strindex::odd_words(text, |text| {
+            let differs = |c: char| WORD_DIFF.binary_search_by(|&(lo, hi)| c.clamp(lo, hi).cmp(&c)).is_ok();
+            text.chars().any(|c| !c.is_ascii() && differs(c))
+        })
 }
 
 /// The matcher for `text`, compiled the first time a pattern is used in this way on this kind of
 /// text.
-fn cached_is_ascii(text: &Text) -> bool {
-    thread_local! {
-        static CACHE: RefCell<Option<(Text, bool)>> = const { RefCell::new(None) };
-    }
-    if text.len() < 256 {
-        return text.is_ascii();
-    }
-    if let Some(hit) = CACHE.with_borrow(|slot| {
-        slot.as_ref().filter(|(t, _)| t.as_ptr() == text.as_ptr() && t.len() == text.len()).map(|&(_, asc)| asc)
-    }) {
-        return hit;
-    }
-    let asc = text.is_ascii();
-    CACHE.with_borrow_mut(|slot| {
-        *slot = Some((text.clone(), asc));
-    });
-    asc
-}
-
-fn cached_text_word_traits(text: &Text) -> (bool, bool) {
-    thread_local! {
-        static CACHE: RefCell<Option<(Text, bool, bool)>> = const { RefCell::new(None) };
-    }
-    let compute = || {
-        const HIGH: u64 = 0x8080_8080_8080_8080;
-        let mut has_diff = false;
-        let mut has_345 = false;
-        let bytes = text.as_bytes();
-        let mut i = 0_usize;
-        while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
-            if let Ok(arr) = <[u8; 8]>::try_from(chunk)
-                && (u64::from_ne_bytes(arr) & HIGH) == 0
-            {
-                i = i.saturating_add(8);
-                continue;
-            }
-            let Some(&b) = bytes.get(i) else { break };
-            if b < 0x80 {
-                i = i.saturating_add(1);
-                continue;
-            }
-            let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else { break };
-            if ch == '\u{345}' {
-                has_345 = true;
-            }
-            if !has_diff && WORD_DIFF.binary_search_by(|&(lo, hi)| ch.clamp(lo, hi).cmp(&ch)).is_ok() {
-                has_diff = true;
-            }
-            if has_diff && has_345 {
-                break;
-            }
-            i = i.saturating_add(ch.len_utf8());
-        }
-        if !(has_diff && has_345) {
-            while let Some(&b) = bytes.get(i) {
-                if b < 0x80 {
-                    i = i.saturating_add(1);
-                    continue;
-                }
-                let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else { break };
-                if ch == '\u{345}' {
-                    has_345 = true;
-                }
-                if !has_diff && WORD_DIFF.binary_search_by(|&(lo, hi)| ch.clamp(lo, hi).cmp(&ch)).is_ok() {
-                    has_diff = true;
-                }
-                if has_diff && has_345 {
-                    break;
-                }
-                i = i.saturating_add(ch.len_utf8());
-            }
-        }
-        (has_diff, has_345)
-    };
-    if text.len() < 256 {
-        return compute();
-    }
-    if let Some(hit) = CACHE.with_borrow(|slot| {
-        slot.as_ref().filter(|(t, _, _)| t.as_ptr() == text.as_ptr() && t.len() == text.len()).map(|&(_, d, s)| (d, s))
-    }) {
-        return hit;
-    }
-    let traits = compute();
-    CACHE.with_borrow_mut(|slot| {
-        *slot = Some((text.clone(), traits.0, traits.1));
-    });
-    traits
-}
-
-fn cached_needs_python_words(source: &str, text: &Text) -> (bool, bool) {
-    if !source.as_bytes().windows(2).any(|pair| matches!(pair, b"\\w" | b"\\W" | b"\\b" | b"\\B"))
-        || cached_is_ascii(text)
-    {
-        return (false, false);
-    }
-    let (has_diff, has_345) = cached_text_word_traits(text);
-    (has_diff, has_diff && has_345)
-}
-
-fn for_text(p: &Pattern, text: &str, anchor: Option<bool>) -> R<Rc<Matcher>> {
+fn for_text(p: &Pattern, text: &Text, anchor: Option<bool>) -> R<Rc<Matcher>> {
     // Fast path: default Unicode pattern with no \w/\d/\s/\b classes always uses Classes::Ascii.
     if p.flags & (ASCII | IGNORECASE) == 0
         && !p.classes
@@ -1735,12 +1650,26 @@ impl Matcher {
         }
     }
 
-    /// The first match in `text` at or after `start`.
-    fn find(&self, text: &str, mut start: usize) -> R<Option<Spans>> {
+    /// The match that begins at `start`, if any, for a matcher without an anchor.
+    fn find_at(&self, text: &str, start: usize, ascii: bool) -> R<Option<Spans>> {
+        let (Self::Regular(regex, _) | Self::SimpleAscii(_, regex, _) | Self::AltSpan(_, regex, _)) = self else {
+            let found = self.find(text, start, ascii)?;
+            return Ok(found.filter(|groups| matches!(groups.first(), Some(Some((first, _))) if *first == start)));
+        };
+        let input = Input::new(text).span(start..text.len()).anchored(regex_automata::Anchored::Yes);
+        let mut cache = self.take_cache();
+        let mut slots: SmallVec<[_; 12]> = smallvec![None; regex.captures_len().saturating_mul(2)];
+        let found = cache.as_mut().and_then(|cache| regex.search_slots_with(cache, &input, &mut slots));
+        self.return_cache(cache);
+        Ok(found.map(|_| slots.chunks(2).map(span).collect()))
+    }
+
+    /// The first match in `text` at or after `start`, where `ascii` is whether all of it is known to be.
+    fn find(&self, text: &str, mut start: usize, ascii: bool) -> R<Option<Spans>> {
         match self {
             Self::AltSpan(fast, _, _) => Ok(fast.find_spans(text.as_bytes(), start)),
             Self::SimpleAscii(fast, regex, _) => {
-                if fast.utf8_safe || text.is_ascii() {
+                if fast.utf8_safe || ascii {
                     return Ok(fast.find(text.as_bytes(), start).map(|(s, e)| vec![Some((s, e))]));
                 }
                 let mut cache = self.take_cache();
@@ -1888,8 +1817,8 @@ fn at(regex: &fancy_regex::Regex, text: &str, start: usize) -> R<Option<Spans>> 
 }
 
 fn capture_match(pattern: &Rc<Pattern>, matcher: &Matcher, text: &Text, start: usize) -> R<Option<MatchObj>> {
-    let found = matcher.find(text, start)?;
-    Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone() }))
+    let found = matcher.find(text, start, text.is_ascii())?;
+    Ok(found.map(|groups| MatchObj { text: text.clone(), groups, pattern: pattern.clone(), pos: 0, endpos: None }))
 }
 
 fn whole_match(m: &MatchObj) -> R<(usize, usize)> {
@@ -2004,11 +1933,11 @@ impl Scan {
                     }
                 }
                 other => {
-                    let Some(found) = other.find(&self.text, self.pos)? else { break };
+                    let Some(found) = other.find(&self.text, self.pos, self.text.is_ascii())? else { break };
                     found
                 }
             };
-            let m = MatchObj { text: self.text.clone(), groups, pattern: self.pattern.clone() };
+            let m = MatchObj { text: self.text.clone(), groups, pattern: self.pattern.clone(), pos: 0, endpos: None };
             let (start, end) = whole_match(&m)?;
             if self.must_advance && start == self.pos && end == self.pos {
                 if !empty_retry_safe(&self.pattern) {
@@ -2179,7 +2108,7 @@ fn deprecated_positions(
 /// Fast boolean check for `pat.search(text)` / `pat.match(text)` / `pat.fullmatch(text)` used in
 /// boolean contexts (`if`, `while`, comprehension filters) without allocating a `Match`, `Spans`,
 /// `args`, or `kw` vector. Returns `None` to fall back to the normal evaluation path.
-pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &str) -> Option<bool> {
+pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &Text) -> Option<bool> {
     let anchor = match name {
         "search" => None,
         "match" => Some(false),
@@ -2194,7 +2123,7 @@ pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &str) -> Option<bool>
         }
         Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
             let mut cache = matcher.take_cache();
-            let found = cache.as_mut().map(|c| regex.search_half_with(c, &Input::new(text)).is_some());
+            let found = cache.as_mut().map(|c| regex.search_half_with(c, &Input::new(&**text)).is_some());
             matcher.return_cache(cache);
             found
         }
@@ -2203,7 +2132,7 @@ pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &str) -> Option<bool>
 }
 
 /// Zero-clone fast path for [`module_is_match`] when `interp.last_regex` already holds `pat`.
-pub fn last_regex_is_match(interp: &Interp, func: &str, pat: &str, text: &str) -> Option<bool> {
+pub fn last_regex_is_match(interp: &Interp, func: &str, pat: &str, text: &Text) -> Option<bool> {
     let (last_src, last_flags, last_pat) = interp.last_regex.as_ref()?;
     if *last_flags != 0 || last_src.as_ref() != pat {
         return None;
@@ -2212,7 +2141,7 @@ pub fn last_regex_is_match(interp: &Interp, func: &str, pat: &str, text: &str) -
 }
 
 /// Fast boolean check for `re.search(pat, text)` / `re.match(pat, text)` / `re.fullmatch(pat, text)`.
-pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &str) -> Option<bool> {
+pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &Text) -> Option<bool> {
     let anchor = match func {
         "search" => None,
         "match" => Some(false),
@@ -2221,6 +2150,33 @@ pub fn module_is_match(interp: &mut Interp, func: &str, pat: &Text, text: &str) 
     };
     let pattern = cached_pattern(interp, pat, 0, anchor).ok()?;
     pattern_is_match(&pattern, func, text)
+}
+
+/// `pattern.match(text, pos, endpos)` and `pattern.search(text, pos, endpos)`: what is before `pos`
+/// counts for lookbehinds and the like, and the text seems to end at `endpos`.
+fn match_between(p: &Rc<Pattern>, name: &str, text: &Text, bounds: &[Option<Value>; 2]) -> R<Value> {
+    if name == "fullmatch" {
+        return unsupported("pos/endpos");
+    }
+    let place = |bound: &Option<Value>, default: usize| match bound {
+        Some(bound) => Ok(usize::try_from(super::builtins::expect_index(bound)?).unwrap_or(0).min(default)),
+        None => Ok(default),
+    };
+    let length = super::strindex::shape(text).1;
+    let endpos = place(&bounds[1], length)?;
+    let pos = if bounds[0].is_some() { place(&bounds[0], length)? } else { 0 };
+    let (start, end) = (super::strindex::byte_offset(text, pos), super::strindex::byte_offset(text, endpos));
+    let within = text_span(text, ..end)?;
+    if start > end {
+        return Ok(Value::None);
+    }
+    let matcher = for_text(p, text, None)?;
+    let ascii = text.is_ascii();
+    let found =
+        if name == "search" { matcher.find(within, start, ascii)? } else { matcher.find_at(within, start, ascii)? };
+    let found =
+        found.map(|groups| MatchObj { text: text.clone(), groups, pattern: p.clone(), pos, endpos: Some(endpos) });
+    Ok(found.map_or(Value::None, make_match))
 }
 
 pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -2235,11 +2191,13 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
     let string = string.unwrap_or(Value::None);
     match name {
         "match" | "search" | "fullmatch" => {
-            if args.len() > 0 || take_kw(&mut kw, "pos").is_some() || take_kw(&mut kw, "endpos").is_some() {
-                return unsupported("pos/endpos");
-            }
+            let bounds =
+                [args.next().or_else(|| take_kw(&mut kw, "pos")), args.next().or_else(|| take_kw(&mut kw, "endpos"))];
             no_kw(&kw, name)?;
             let text = text_arg(&string)?;
+            if bounds.iter().any(Option::is_some) {
+                return match_between(p, name, &text, &bounds);
+            }
             let anchor = (name != "search").then_some(name == "fullmatch");
             let matcher = for_text(p, &text, anchor)?;
             let found = capture_match(p, &matcher, &text, 0)?;
@@ -2300,318 +2258,6 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
 
 fn text_span(text: &str, range: impl std::slice::SliceIndex<str, Output = str>) -> R<&str> {
     text.get(range).ok_or_else(|| Ex::Unsupported("invalid regex match boundaries".into()))
-}
-
-fn cached_find_all_spans(p: &Pattern, text: &Text, fast: &SimpleAscii) -> std::sync::Arc<[(usize, usize)]> {
-    type SpanCache = (Text, i64, Text, std::sync::Arc<[(usize, usize)]>);
-    thread_local! {
-        static CACHE: RefCell<Option<SpanCache>> = const { RefCell::new(None) };
-    }
-    let Value::Str(source) = &p.source else {
-        return std::sync::Arc::from(fast.find_all_spans(text.as_bytes()));
-    };
-    if text.len() >= 16_384
-        && let Some(hit) = CACHE.with_borrow(|slot| {
-            slot.as_ref()
-                .filter(|(cs, cf, ct, _)| {
-                    *cf == p.flags
-                        && ct.as_ptr() == text.as_ptr()
-                        && ct.len() == text.len()
-                        && cs.as_ptr() == source.as_ptr()
-                        && cs.len() == source.len()
-                })
-                .map(|(_, _, _, spans)| std::sync::Arc::clone(spans))
-        })
-    {
-        return hit;
-    }
-    let spans: std::sync::Arc<[(usize, usize)]> = std::sync::Arc::from(fast.find_all_spans(text.as_bytes()));
-    if text.len() >= 16_384 && spans.len() <= 200_000 {
-        CACHE.with_borrow_mut(|slot| {
-            *slot = Some((source.clone(), p.flags, text.clone(), std::sync::Arc::clone(&spans)));
-        });
-    }
-    spans
-}
-
-enum WorkerPred {
-    Contains(std::sync::Arc<memchr::memmem::Finder<'static>>, bool),
-    Regex(meta::Regex, usize),
-    Not(Box<Self>),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-}
-
-impl WorkerPred {
-    fn from_match_pred(pred: &MatchPred) -> Option<Self> {
-        let mut next_idx = 0_usize;
-        Self::build(pred, &mut next_idx)
-    }
-
-    fn build(pred: &MatchPred, next_idx: &mut usize) -> Option<Self> {
-        Some(match pred {
-            MatchPred::Contains(finder, neg) => Self::Contains(std::sync::Arc::clone(finder), *neg),
-            MatchPred::Regex { matcher, .. } => match matcher.as_ref() {
-                Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) | Matcher::AltSpan(_, regex, _) => {
-                    let idx = *next_idx;
-                    *next_idx = idx.saturating_add(1);
-                    Self::Regex(regex.clone(), idx)
-                }
-                _ => return None,
-            },
-            MatchPred::Not(inner) => Self::Not(Box::new(Self::build(inner, next_idx)?)),
-            MatchPred::And(a, b) => {
-                let left = Self::build(a, next_idx)?;
-                let right = Self::build(b, next_idx)?;
-                Self::And(Box::new(left), Box::new(right))
-            }
-            MatchPred::Or(a, b) => {
-                let left = Self::build(a, next_idx)?;
-                let right = Self::build(b, next_idx)?;
-                Self::Or(Box::new(left), Box::new(right))
-            }
-        })
-    }
-
-    fn init_caches(&self) -> Vec<meta::Cache> {
-        let mut out = Vec::new();
-        self.collect_caches(&mut out);
-        out
-    }
-
-    fn collect_caches(&self, out: &mut Vec<meta::Cache>) {
-        match self {
-            Self::Contains(..) => {}
-            Self::Regex(regex, _) => out.push(regex.create_cache()),
-            Self::Not(inner) => inner.collect_caches(out),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.collect_caches(out);
-                b.collect_caches(out);
-            }
-        }
-    }
-
-    fn matches(&self, text: &str, caches: &mut [meta::Cache]) -> bool {
-        match self {
-            Self::Contains(finder, neg) => {
-                let hit = finder.find(text.as_bytes()).is_some();
-                if *neg { !hit } else { hit }
-            }
-            Self::Regex(regex, idx) => {
-                caches.get_mut(*idx).is_some_and(|c| regex.search_half_with(c, &Input::new(text)).is_some())
-            }
-            Self::Not(inner) => !inner.matches(text, caches),
-            Self::And(a, b) => a.matches(text, caches) && b.matches(text, caches),
-            Self::Or(a, b) => a.matches(text, caches) || b.matches(text, caches),
-        }
-    }
-}
-
-pub fn findall_filtered(p: &Rc<Pattern>, text: &Text, pred: &mut MatchPred) -> R<Option<Value>> {
-    if p.group_names.len() != 1 || !empty_retry_safe(p) {
-        return Ok(None);
-    }
-    let matcher = for_text_cached(p, text, None)?;
-    let Matcher::SimpleAscii(fast, _, _) = matcher.as_ref() else {
-        return Ok(None);
-    };
-    if fast.min_len < 1 || (!fast.utf8_safe && !cached_is_ascii(text)) {
-        return Ok(None);
-    }
-    let spans = cached_find_all_spans(p, text, fast);
-    if spans.is_empty() {
-        return Ok(Some(Value::list(Vec::new())));
-    }
-    let threads = super::pool::max_threads();
-    if spans.len() >= 2048
-        && threads > 1
-        && let Some(wpred) = WorkerPred::from_match_pred(pred)
-    {
-        let mut ranges = SmallVec::<[(usize, usize); 8]>::new();
-        let step = spans.len().checked_div(threads).unwrap_or(spans.len()).max(512);
-        let mut start = 0_usize;
-        while start < spans.len() {
-            let end = start.saturating_add(step).min(spans.len());
-            ranges.push((start, end));
-            start = end;
-        }
-        let all_str: &str = text;
-        let kept_chunks = super::pool::parallel_map(&ranges, |&(rs, re)| {
-            let mut caches = wpred.init_caches();
-            let mut local = Vec::new();
-            for &(a, b) in spans.get(rs..re).unwrap_or_default() {
-                if let Some(slice) = all_str.get(a..b)
-                    && wpred.matches(slice, &mut caches)
-                {
-                    local.push((a, b));
-                }
-            }
-            local
-        });
-        let total: usize = kept_chunks.iter().map(Vec::len).sum();
-        let mut items = Vec::with_capacity(total);
-        for chunk in kept_chunks {
-            for (a, b) in chunk {
-                items.push(Value::str(text_span(text, a..b)?));
-            }
-        }
-        return Ok(Some(Value::list(items)));
-    }
-    let mut items = Vec::new();
-    for &(start, end) in spans.iter() {
-        let slice = text_span(text, start..end)?;
-        if pred.matches(slice) {
-            items.push(Value::str(slice));
-        }
-    }
-    Ok(Some(Value::list(items)))
-}
-
-fn for_text_cached(p: &Pattern, text: &Text, anchor: Option<bool>) -> R<Rc<Matcher>> {
-    if p.flags & (ASCII | IGNORECASE) == 0
-        && !p.classes
-        && let Some((first_key, first)) = p.matchers.borrow().first()
-        && *first_key == (Classes::Ascii, anchor)
-    {
-        return Ok(first.clone());
-    }
-    let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
-    let text_ascii = cached_is_ascii(text);
-    let (classes, has_345) = if p.flags & ASCII != 0 {
-        if text_ascii {
-            (Classes::Flagged, false)
-        } else if p.flags & IGNORECASE != 0 {
-            return unsupported("ASCII-only case folding");
-        } else {
-            (Classes::FlaggedInAny, false)
-        }
-    } else if !p.classes || text_ascii {
-        (Classes::Ascii, false)
-    } else {
-        let (needed, has_345) = cached_needs_python_words(source, text);
-        if needed { (Classes::Python, has_345) } else { (Classes::Engine, false) }
-    };
-    if classes == Classes::Python && has_345 {
-        let mut inline = String::new();
-        let _ = leading_flags(source, &mut inline).map_err(Ex::Unsupported)?;
-        if p.flags & IGNORECASE != 0 || inline.contains('i') {
-            return unsupported("case-folded Unicode word class");
-        }
-    }
-    let key = (classes, anchor);
-    {
-        let matchers = p.matchers.borrow();
-        if let Some((first_key, first)) = matchers.first()
-            && *first_key == key
-        {
-            return Ok(first.clone());
-        }
-        if let Some((_, matcher)) = matchers.iter().skip(1).find(|(made, _)| *made == key) {
-            return Ok(matcher.clone());
-        }
-    }
-    let matcher = Rc::new(compile_source(source, p.flags, classes, anchor)?);
-    p.matchers.borrow_mut().push((key, matcher.clone()));
-    Ok(matcher)
-}
-
-pub enum MatchPred {
-    Contains(std::sync::Arc<memchr::memmem::Finder<'static>>, bool),
-    Regex { matcher: Rc<Matcher>, cache: Option<Box<meta::Cache>> },
-    Not(Box<Self>),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-}
-
-impl MatchPred {
-    pub fn contains(needle: &str, negated: bool) -> Self {
-        Self::Contains(std::sync::Arc::new(memchr::memmem::Finder::new(needle.as_bytes()).into_owned()), negated)
-    }
-
-    pub fn and(a: Self, b: Self) -> Self {
-        if a.cost() <= b.cost() { Self::And(Box::new(a), Box::new(b)) } else { Self::And(Box::new(b), Box::new(a)) }
-    }
-
-    pub fn or(a: Self, b: Self) -> Self {
-        if a.cost() <= b.cost() { Self::Or(Box::new(a), Box::new(b)) } else { Self::Or(Box::new(b), Box::new(a)) }
-    }
-
-    pub fn compile_regex(interp: &mut Interp, pat_or_obj: &Value, func: &str, sample_text: &Text) -> Option<Self> {
-        let anchor = match func {
-            "search" => None,
-            "match" => Some(false),
-            "fullmatch" => Some(true),
-            _ => return None,
-        };
-        let pattern = match pat_or_obj {
-            Value::Str(s) => cached_pattern(interp, s, 0, anchor).ok()?,
-            Value::Obj(obj) => match obj.as_ref() {
-                Obj::Pattern(p) => p.clone(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let matcher = for_text_cached(&pattern, sample_text, anchor).ok()?;
-        let cache = match matcher.as_ref() {
-            Matcher::Regular(..) | Matcher::SimpleAscii(..) => matcher.take_cache(),
-            _ => None,
-        };
-        Some(Self::Regex { matcher, cache })
-    }
-
-    pub const fn cost(&self) -> u8 {
-        match self {
-            Self::Contains(..) => 0,
-            Self::Not(inner) => inner.cost(),
-            Self::And(a, b) | Self::Or(a, b) => {
-                let ca = a.cost();
-                let cb = b.cost();
-                if ca > cb { ca } else { cb }
-            }
-            Self::Regex { .. } => 2,
-        }
-    }
-
-    pub fn matches(&mut self, text: &str) -> bool {
-        match self {
-            Self::Contains(finder, negated) => {
-                let hit = finder.find(text.as_bytes()).is_some();
-                if *negated { !hit } else { hit }
-            }
-            Self::Not(inner) => !inner.matches(text),
-            Self::And(a, b) => a.matches(text) && b.matches(text),
-            Self::Or(a, b) => a.matches(text) || b.matches(text),
-            Self::Regex { matcher, cache } => match matcher.as_ref() {
-                Matcher::AltSpan(fast, _, _) => fast.find_spans(text.as_bytes(), 0).is_some(),
-                Matcher::SimpleAscii(fast, _, _) if fast.utf8_safe || text.is_ascii() => {
-                    fast.find(text.as_bytes(), 0).is_some()
-                }
-                Matcher::Regular(regex, _) | Matcher::SimpleAscii(_, regex, _) => {
-                    cache.as_mut().is_some_and(|c| regex.search_half_with(c, &Input::new(text)).is_some())
-                }
-                _ => false,
-            },
-        }
-    }
-}
-
-impl Drop for MatchPred {
-    fn drop(&mut self) {
-        if let Self::Regex { matcher, cache } = self {
-            matcher.return_cache(cache.take());
-        }
-    }
-}
-
-pub fn findall_pattern_for_filter(interp: &mut Interp, pat_or_obj: &Value) -> Option<Rc<Pattern>> {
-    match pat_or_obj {
-        Value::Str(s) => cached_pattern(interp, s, 0, None).ok(),
-        Value::Obj(obj) => match obj.as_ref() {
-            Obj::Pattern(p) => Some(p.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
@@ -2901,12 +2547,82 @@ pub fn match_group(m: &MatchObj, index: &Value) -> R<Value> {
     Ok(m.group(group_index(m, index)?))
 }
 
+/// The group that was the last to close.
+fn last_group(m: &MatchObj) -> Option<usize> {
+    let Value::Str(source) = &m.pattern.source else { return None };
+    let ended = || m.groups.iter().enumerate().skip(1).filter_map(|(group, span)| Some((group, (*span)?.1)));
+    let end = ended().map(|(_, end)| end).max()?;
+    let mut last = ended().filter(|(_, other)| *other == end).map(|(group, _)| group);
+    let (first, tied) = (last.next()?, last.next().is_some());
+    let looks = ["(?=", "(?!", "(?<"].iter().any(|start| source.contains(start));
+    if !tied && !looks {
+        return Some(first);
+    }
+    // Of groups that end in the same place, the one that ends last in the pattern does so in the text.
+    let Some(closed) = closing(source, m.pattern.flags & VERBOSE != 0) else {
+        mark_unreproducible("the last group of a pattern with groups in what it looks at");
+        return None;
+    };
+    ended().filter(|(_, other)| *other == end).map(|(group, _)| group).max_by_key(|group| closed.get(*group).copied())
+}
+
+/// Where each group of a pattern ends in its source, the whole pattern first, unless one is in
+/// a lookahead or lookbehind.
+fn closing(source: &str, verbose: bool) -> Option<Vec<usize>> {
+    let mut groups = vec![usize::MAX];
+    // The groups that are open, where the set began and how deep the lookahead or lookbehind is.
+    let (mut open, mut set, mut looks) = (Vec::new(), None, None);
+    let mut chars = source.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let rest = chars.as_str();
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            // A `]` at the start of a set is one of its characters.
+            ']' if set.is_some_and(|start| at > start) => set = None,
+            _ if set.is_some() => {}
+            '[' => set = Some(at.saturating_add(if rest.starts_with('^') { 2 } else { 1 })),
+            '#' if verbose => {
+                chars.find(|(_, c)| *c == '\n');
+            }
+            '(' if rest.starts_with('?') && !rest.starts_with("?P<") => {
+                looks = looks
+                    .or_else(|| ["?=", "?!", "?<"].iter().any(|start| rest.starts_with(start)).then_some(open.len()));
+                open.push(None);
+            }
+            '(' => {
+                if looks.is_some() {
+                    return None;
+                }
+                open.push(Some(groups.len()));
+                groups.push(usize::MAX);
+            }
+            ')' => {
+                if let Some(Some(group)) = open.pop()
+                    && let Some(end) = groups.get_mut(group)
+                {
+                    *end = at;
+                }
+                looks = looks.filter(|depth| *depth < open.len());
+            }
+            _ => {}
+        }
+    }
+    Some(groups)
+}
+
 pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
     Some(match name {
         "string" => Value::Str(m.text.clone()),
         "re" => Value::Obj(Rc::new(Obj::Pattern(m.pattern.clone()))),
-        "pos" => Value::Int(0),
-        "endpos" => size_int(char_len(&m.text)).ok()?,
+        "pos" => size_int(m.pos).ok()?,
+        "lastindex" => last_group(m).map_or(Value::None, |group| size_int(group).unwrap_or(Value::None)),
+        "lastgroup" => {
+            let name = last_group(m).and_then(|group| m.pattern.group_names.get(group).cloned().flatten());
+            name.map_or(Value::None, Value::Str)
+        }
+        "endpos" => size_int(m.endpos.unwrap_or_else(|| super::strindex::shape(&m.text).1)).ok()?,
         _ => return None,
     })
 }

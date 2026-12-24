@@ -425,7 +425,7 @@ pub fn int_from_bytes(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Valu
     let big = big_endian(order.as_ref())?;
     let data = match &data {
         _ if let Some(bytes) = super::bytearray::bytes_of(&data) => bytes,
-        Value::List(_) | Value::Tuple(_) => {
+        Value::List(_) | Value::Tuple(_) | Value::Range(_) | Value::Iter(_) => {
             let Value::Bytes(bytes) =
                 super::builtins::construct(interp, super::value::TypeKind::Bytes, vec![data.clone()], Vec::new())?
             else {

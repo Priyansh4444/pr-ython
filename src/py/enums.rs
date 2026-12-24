@@ -369,7 +369,14 @@ fn is_descriptor(value: &Value) -> bool {
     match value {
         Value::Func(_) => true,
         Value::Obj(obj) => {
-            matches!(&**obj, Obj::StaticMethod(_) | Obj::ClassMethod(_) | Obj::Property(..) | Obj::Cached(..))
+            matches!(
+                &**obj,
+                Obj::StaticMethod(_)
+                    | Obj::ClassMethod(_)
+                    | Obj::Property(..)
+                    | Obj::Cached(..)
+                    | Obj::CachedProperty(_)
+            )
         }
         _ => false,
     }
@@ -611,7 +618,7 @@ pub fn define(interp: &mut Interp, def: &Rc<ClassDef>, f: &Frame, bases: Vec<Val
     for (name, _) in &body.members {
         dict.remove(name);
     }
-    super::classes::check_unmodeled(&dict)?;
+    super::classes::check_unmodeled(&dict, false)?;
     let qualname = (!def.nested.get()).then(|| def.name.clone());
     let module = interp.module_name(interp.line());
     make(interp, (&def.name, module, qualname), &parents, info, dict, body.members)
@@ -891,8 +898,11 @@ pub fn holds(interp: &mut Interp, class: &Rc<ClassObj>, info: &Enumeration, valu
 }
 
 /// `Class[name]`.
-pub fn named(info: &Enumeration, name: &Value) -> R<Value> {
-    let member = info.members.borrow().map.get(&Interp::key_ref(name)?).cloned();
+pub fn named(interp: &mut Interp, info: &Enumeration, name: &Value) -> R<Value> {
+    let member = {
+        let key = interp.key_ref(name)?;
+        info.members.borrow().map.get(&key).cloned()
+    };
     through_library(member.ok_or_else(|| Interp::key_error(name.clone())))
 }
 

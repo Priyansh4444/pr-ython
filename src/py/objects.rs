@@ -4,7 +4,8 @@ use super::ast::BinOp;
 use super::interp::{Interp, R};
 use super::shared::Text;
 use super::value::{
-    DataclassField, Dict, DictKind, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq, str_repr,
+    DataclassField, Dict, DictKind, Generated, Key, KeySet, Value, mark_unreproducible, repr_separator, same_or_eq,
+    str_repr,
 };
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -38,11 +39,13 @@ pub enum Obj {
     Property(Value, Option<Value>),
     /// owner class, receiver
     Super(Rc<super::value::ClassObj>, Value),
+    /// `functools.cached_property`: a function whose result becomes an attribute of the object.
+    CachedProperty(Value),
     /// functools.cache / `lru_cache` wrapper
     Cached(Value, Box<RefCell<super::classes::Memo>>, Option<usize>),
     FieldSpec(DataclassField),
     /// dataclass(init, repr, eq, order) waiting for its class
-    DataclassDecorator(bool, bool, bool, bool),
+    DataclassDecorator(Generated, bool),
     /// functools.wraps(wrapped) waiting for the wrapper
     Wraps(Value),
     CsvReader(RefCell<super::csv::Reader>),
@@ -167,6 +170,9 @@ pub struct MatchObj {
     /// Byte spans for each group.
     pub groups: Vec<Option<(usize, usize)>>,
     pub pattern: Rc<Pattern>,
+    /// Where the search was to start and to end, in characters.
+    pub pos: usize,
+    pub endpos: Option<usize>,
 }
 
 impl MatchObj {
@@ -232,6 +238,7 @@ impl Obj {
             Self::Field(_) => "_collections._tuplegetter",
             Self::EnumField(_) => "enum.property",
             Self::Property(..) => "property",
+            Self::CachedProperty(_) => "cached_property",
             Self::Super(..) => "super",
             Self::Cached(..) => "functools._lru_cache_wrapper",
             Self::FieldSpec(_) => "Field",
@@ -441,7 +448,7 @@ pub fn is_set_view(value: &Value) -> bool {
 /// `a | b`, `a & b`, `a - b` or `a ^ b` where one is such a view and the other any iterable.
 pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
     let keys = |interp: &mut Interp, value: &Value| {
-        interp.collect_unordered(value)?.into_iter().map(Interp::key).collect::<R<KeySet>>()
+        interp.collect_unordered(value)?.into_iter().map(|item| interp.key(item)).collect::<R<KeySet>>()
     };
     if op == BinOp::BitAnd {
         // Keys of the operand that is not looked up need not be hashable one by one.
@@ -455,7 +462,7 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
         let mut result = KeySet::default();
         for item in interp.collect_unordered(other)? {
             if interp.contains(view, &item)? {
-                result.insert(Interp::key(item)?);
+                result.insert(interp.key(item)?);
             }
         }
         result.disorder();

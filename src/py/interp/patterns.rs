@@ -225,6 +225,7 @@ impl Interp {
         let mut seen = items.iter().any(|(key, _)| !matches!(key, Expr::Const(_))).then(KeySet::default);
         let mut values = Parts::new();
         for key in &keys {
+            self.identify(key)?;
             if let Some(seen) = &mut seen
                 && !seen.insert(Key::new(key.clone()).map_err(|_| {
                     let (owner, kind) = (key.type_name(), unhashable(key).type_name());
@@ -234,7 +235,8 @@ impl Interp {
                 let message = format!("mapping pattern checks duplicate key ({})", self.repr(key)?);
                 return Err(Self::exc(ExcKind::ValueError, message));
             }
-            let found = dict.borrow().map.get(&Self::key_ref(key)?).cloned();
+            let key = self.key_ref(key)?;
+            let found = dict.borrow().map.get(&key).cloned();
             if super::take_user_eq() {
                 return unsupported("a mapping pattern with keys that have an __eq__");
             }
@@ -246,7 +248,7 @@ impl Interp {
         }
         if let Some(rest) = rest {
             let mut map = crate::py::value::Map::default();
-            let used: Vec<Key> = keys.into_iter().map(Self::key).collect::<R<_>>()?;
+            let used: Vec<Key> = keys.into_iter().map(|key| self.key(key)).collect::<R<_>>()?;
             for (key, value) in dict.borrow().map.iter().filter(|(key, _)| !used.contains(key)) {
                 map.insert(key.clone(), value.clone());
             }

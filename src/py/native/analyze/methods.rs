@@ -58,12 +58,21 @@ pub fn settings(init: &FuncDef) -> Res<Vec<(&AttrName, &Expr)>> {
         match &stmt.kind {
             StmtKind::Pass | StmtKind::Expr(Expr::Const(_)) => {}
             StmtKind::Assign(targets, value) => {
-                let [Expr::Attr(object, attr)] = targets.as_slice() else { return Err(Reject) };
-                let own = matches!(&**object, Expr::Name(name) if matches!(name.var.get(), Var::Local(0)));
-                if !own || set.iter().any(|(known, _)| known.id == attr.id) {
-                    return Err(Reject);
+                let (targets, values) = match (targets.as_slice(), value) {
+                    ([Expr::Tuple(targets)], Expr::Tuple(values)) if targets.len() == values.len() => {
+                        (&**targets, &**values)
+                    }
+                    ([target], value) => (std::slice::from_ref(target), std::slice::from_ref(value)),
+                    _ => return Err(Reject),
+                };
+                for (target, value) in targets.iter().zip(values) {
+                    let Expr::Attr(object, attr) = target else { return Err(Reject) };
+                    let own = matches!(&**object, Expr::Name(name) if matches!(name.var.get(), Var::Local(0)));
+                    if !own || set.iter().any(|(known, _)| known.id == attr.id) {
+                        return Err(Reject);
+                    }
+                    set.push((attr, value));
                 }
-                set.push((attr, value));
             }
             _ => return Err(Reject),
         }

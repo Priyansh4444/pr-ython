@@ -619,6 +619,11 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
         "intconv",
         "decorated",
         "gennested",
+        "genloop",
+        "genbody",
+        "genfrom",
+        "genstop",
+        "gencomp",
         "sysexit",
         "printed",
     ];

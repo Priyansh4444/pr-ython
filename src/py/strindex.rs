@@ -10,7 +10,7 @@
 //! entry exists, and strings are immutable, so an entry never goes stale.
 
 use super::shared::Text;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 /// Strings shorter than this are scanned directly: the scan is cheaper than a lookup.
 const DIRECT: usize = 256;
@@ -24,6 +24,8 @@ struct Entry {
     chars: usize,
     /// `marks[k]` is the byte offset of character `k * STRIDE`;
     marks: Vec<usize>,
+    /// What `odd_words` found.
+    odd_words: OnceCell<bool>,
 }
 
 impl Entry {
@@ -36,7 +38,7 @@ impl Entry {
             }
             chars = n.saturating_add(1);
         }
-        Self { text: text.clone(), chars, marks }
+        Self { text: text.clone(), chars, marks, odd_words: OnceCell::new() }
     }
 
     fn byte_offset(&self, position: usize) -> usize {
@@ -86,6 +88,15 @@ pub fn shape(text: &Text) -> (bool, usize) {
     } else {
         with_entry(text, |entry| (false, entry.chars))
     }
+}
+
+/// Whether `scan` finds characters in `text` that Python and the regex engine disagree on, which
+/// is looked up only once while the text is remembered.
+pub fn odd_words(text: &Text, scan: impl FnOnce(&str) -> bool) -> bool {
+    CACHE.with(|cache| match cache.borrow().iter().find(|entry| Text::ptr_eq(&entry.text, text)) {
+        Some(entry) => *entry.odd_words.get_or_init(|| scan(text)),
+        None => scan(text),
+    })
 }
 
 /// The byte offset of character `position`, or the string's length past the end.

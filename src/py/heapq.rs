@@ -6,10 +6,10 @@ use super::builtins::{Kw, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::modules::{arg, exact_args};
 use super::sort::sort_pairs;
-use super::value::{ExcKind, Value};
+use super::value::{ExcKind, ListItems, Value};
 use std::cell::RefCell;
 
-type Heap = RefCell<Vec<Value>>;
+type Heap = RefCell<ListItems>;
 
 /// `a < b` for values whose comparison runs no Python code and cannot fail.
 pub fn plain_less(a: &Value, b: &Value) -> Option<bool> {
