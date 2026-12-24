@@ -8,7 +8,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 PYTHON = os.environ.get("CPYTHON", "python3")  # must be CPython 3.15, not the pr-ython shim
 RUST = os.environ.get("PR_YTHON_BIN") or str(HERE.parents[2] / "target/release/pr-ython")
 BLOOD = str(HERE.parent / "pryblood")
-ENV = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "LC_ALL": "C.UTF-8"}
+ENV = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "LC_ALL": "C.UTF-8"} | {k: v for k, v in os.environ.items() if k.startswith("PRYBLOOD_")}
 
 def run(command, program):
     first = program.read_text().split("\n", 1)[0]

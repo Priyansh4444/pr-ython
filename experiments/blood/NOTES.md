@@ -1,32 +1,74 @@
-# Porting the core of pr-ython to Blood 0.0.19
+# Porting the core of pr-ython to Blood
 
-`pryblood [--native] (-c CODE | FILE.py | -) [ARG ...]`: 14,000 lines of Blood (1,343 of them a generated name table) against 62,544 of Rust.
-It has the interpreter's core only. Everything else goes to CPython, as in the Rust version. All measurements are from one Core Ultra laptop, on
-an efficiency core, with other work running (load 13 to 23), so read cycles and instructions, not milliseconds.
+`pryblood [--native] (-c CODE | FILE.py | -) [ARG ...]`: 16,144 lines of Blood (1,343 of them a generated name table) against 62,544 of Rust.
+It has the interpreter's core only. Everything else goes to CPython, as in the Rust version.
 
-**Correction (2026-12-23).** The timings below used Blood's default build against a Rust build with fat LTO. The same source built with
-`BLOOD_CPU=nocona`, `--lto full` and PGO (trained on `parity/programs`) needs 30% fewer cycles. Medians of 7 runs, one performance core, the 11 benchmark programs,
-against pr-ython 0.3.0 (0566a92):
+There are two versions. The first was a tree walker, like pr-ython without its JIT. The second (2026-12-24) compiles functions to flat register
+code. The sections from "Lines and subset" on describe the first version and its default build, with Blood 0.0.19 on a busy efficiency core.
 
-| Cycles of the tuned port compared with | |
-|---|---:|
-| pr-ython with its JIT | 2.09x as many |
-| pr-ython with its JIT and PGO | 2.62x as many |
-| pr-ython without its JIT | 0.72x |
-| pr-ython without its JIT, with PGO | 1.04x |
-| CPython | 1.06x |
+## Results
 
-Built alike, the two interpreters are about level, and the JIT makes the difference. The verdict stays. Blood 0.0.21 and its `dev` branch (a5b286fe) give the same speed.
-`nocona` matters because the default target copies a 16-byte enum in one move right after two 8-byte stores, which stalls: https://github.com/anomalyco/blood/issues/3179.
+Millions of user cycles, medians of 7 interleaved runs on one performance core of an Intel Core Ultra 7 255H, Blood 0.0.21. Both Blood versions are built
+with `BLOOD_CPU=nocona`, `--lto full` and PGO trained on `parity/programs`, not on these programs. `pr-ython 0.3.1` is the published
+binary; the other two columns are #18 built with `tools/optimize.sh`. The data is in `bench/tuned.csv`.
+
+| program | CPython 3.15.3 | Blood, tree walker | Blood, flat | pr-ython 0.3.1 | with #18 | #18, JIT off |
+|---|---:|---:|---:|---:|---:|---:|
+| dictgraph | 639 | 608 | 517 | 558 | 602 | 508 |
+| fib | 799 | 979 | 794 | 110 | 108 | 1,110 |
+| loops | 899 | 571 | 283 | 23 | 23 | 674 |
+| matmul | 964 | 980 | 622 | 104 | 104 | 1,230 |
+| nbody | 490 | 520 | 308 | 519 | 92 | 537 |
+| objects | 682 | 826 | 738 | 813 | 795 | 794 |
+| queens | 268 | 379 | 245 | 503 | 501 | 502 |
+| sieve | 437 | 588 | 418 | 224 | 232 | 613 |
+| sorting | 814 | 920 | 768 | 364 | 358 | 654 |
+| strings | 825 | 764 | 773 | 548 | 541 | 659 |
+| wordcount | 774 | 628 | 651 | 274 | 273 | 330 |
+
+| Geometric mean, cycles compared with | Blood, tree walker | Blood, flat |
+|---|---:|---:|
+| CPython | 1.04x | 0.79x |
+| pr-ython 0.3.1 | 2.60x | 1.96x |
+| pr-ython with #18 | 3.03x | 2.29x |
+| pr-ython with #18, JIT off | 1.04x | 0.79x |
+
+Below 1 is better for Blood. Runs of the same binary differed by up to 7% in `dictgraph`; smaller differences there mean nothing.
+
+## When is Blood faster?
+
+**When the design is better, not because of the language.** I wrote the same small register VM in both languages and ran seven of these programs on it, compiled to its
+code ahead of time. Blood needed 3% more cycles than Rust, and 1% more with PGO on both. The tree walkers of the two interpreters are also about level.
+
+So the flat version gains its 24% from the design. It beats the published pr-ython where the JIT has little to compile: `queens` (half the cycles), `nbody` (before #18)
+and `objects` (by 9%); the 7% in `dictgraph` is within its noise. It loses where the JIT compiles the loop (`loops`, `matmul`, `fib`, `sieve`) and where Rust's library code does the work (`sorting`, `strings`, `wordcount`).
+The same tier in Rust should give pr-ython the same gain in code the JIT leaves alone.
+
+What the flat version does (`flat.blood`, 996 lines, and `vm.blood`, 1,091):
+
+- A function body becomes 8-byte instructions on registers. The registers live on the interpreter's stack, where the garbage collector already looks.
+- Calls between compiled functions push a small frame and stay in the same loop. Attribute access remembers the class and position it found last time.
+- Statements it doesn't know, such as `try`, `with`, slices and f-strings, run in the tree walker on the same registers. `PRYBLOOD_FLAT=0` turns the tier off.
+- Copying a 16-byte enum before matching on it stalls store forwarding (https://github.com/anomalyco/blood/issues/3179 and https://github.com/anomalyco/blood/issues/3655). Avoiding that took `fib` from 965 to 765.
+
+## How the flat version was checked
+
+- `parity/run.py`: 56 of 65 programs print what CPython prints, 9 are refused as unsupported, none is wrong. The same with a collection at every safe point (`PRYBLOOD_GC_STRESS=1`).
+- `parity/flat_fuzz.py` writes programs aimed at the register code. The last pass on the measured binary had 6,100 programs, 1,600 of them with the collector under stress, and no mismatch.
+  Another 5,500 from the two older fuzzers gave none either. Up to half of the wilder programs are refused as unsupported.
+- It found three real bugs on the way: `(a or b) and c` asked `__bool__` twice, `x |= 2.5` named the wrong operator in its error, and a callee could cut the stack below its caller's registers, which crashed.
+- I planted 18 bugs, one at a time. The fuzzer missed two, a register that wasn't cleared and an unpacking count, so `unbound_slots.py` and `unpack_counts.py` now cover those. All 18 are caught.
+
+This is testing, not proof. `blood profile --prove` proved nothing about this program.
 
 ## Verdict
 
-**Don't migrate.** Blood can do this job: an ordinary tree walker came out about as fast as the Rust one without its JIT, without a wrong answer in the
+**Don't migrate.** Blood can do this job: a tree walker came out about as fast as the Rust one without its JIT, and flat code faster still, without a wrong answer in the
 tests below, and it builds seven to nine times faster (for a quarter of the lines). But:
 
 1. The port is a redesign, not a translation. Rust's `Rc<RefCell<…>>` values have no equivalent, so I wrote a garbage collector and a rule that
    no compiler checks (below). That rule is the kind of memory bug Rust rules out.
-2. With its JIT, the Rust version needs about half the cycles of this one. Cranelift has no Blood counterpart.
+2. With its JIT, the Rust version still needs about half the cycles of the flat one. Cranelift has no Blood counterpart, and the flat design doesn't need Blood.
 3. A bug in the interpreter ends the process. `catch_unwind` is what lets the Rust version fall back to CPython; a Blood trap can't be caught.
 4. What is missing (JIT, big integers wired in, `re`, `json`, `csv`, `datetime`, files, generators, …) is the larger part of 62,000 lines, and the compiler is an early pre-alpha without promises of compatibility.
 

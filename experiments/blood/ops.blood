@@ -735,6 +735,14 @@ priv fn overloaded(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value, assig
 }
 
 pub fn in_place(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    // The message names the operator that the program has.
+    if op == BinOp.MatMul && is_number(a) && is_number(b) { fail no_operator(mut it, op, a, b, true) }
+    if a is .Float(_) && b is .Float(_) {
+        match op {
+            .LShift | .RShift | .BitAnd | .BitOr | .BitXor => { fail no_operator(mut it, op, a, b, true) }
+            _ => {}
+        }
+    }
     match a {
         .Int(x) => { if b is .Int(y) { return int_op(mut it, op, x, y)? } }
         .List(id) => {

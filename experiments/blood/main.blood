@@ -109,6 +109,19 @@ priv fn other_encoding(source: str) -> bool {
     false
 }
 
+/// Makes the tree walker run everything.
+priv fn without(mut p: Prog) {
+    for _ in 0..p.defs.len() + 1 { p.flat.entries.push(Start { at: NIL, regs: 0, slots: 0, params: 0, plain: false }) }
+}
+
+priv fn run_module(mut it: Interp, p: Prog) -> Result<Flow, Ex> needs { Rt } {
+    let entry = p.flat.entries[p.defs.len()]
+    if entry.at == NIL { return try run_block(mut it, p, p.body) }
+    let v = run_flat(mut it, p, entry)
+    if v is .Undef { return .Err(it.why) }
+    .Ok(.Normal)
+}
+
 priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm } {
     let h = Heap.new()
     h.files.push(standard_file("<stdin>", "r", 0))
@@ -118,12 +131,14 @@ priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut inpu
     if from_input { h.files[0].reading = false }
     let parsed = parse_module(mut h, source) catch { Refuse { line, msg } => { return .Fallback("line $line: $msg") } }
     let prog = resolve(mut h, move parsed) catch { Refuse { line, msg } => { return .Fallback("line $line: $msg") } }
+    // Off, the tree walker runs everything, which is how a fault of the flat code shows.
+    if std.sys.Env.var("PRYBLOOD_FLAT") is .Some(v) && v == "0" { without(mut prog) } else { flatten(mut prog, source.contains(":=")) }
     let it = Interp.new(move h, prog, move argv)
     if std.sys.Env.var("PRYBLOOD_GC_STRESS") is .Some(_) {
         it.h.floor = 0
         it.h.limit = 0
     }
-    let result = try run_block(mut it, prog, prog.body)
+    let result = run_module(mut it, prog)
     if !from_input { input.push_bytes(it.h.files[0].data.view_of()) }
     let code: u8 = 0
     if result is .Err(e) {

@@ -94,7 +94,10 @@ priv fn class_search(mut it: Interp, class: u32, name: u32, spot: u64) -> Value 
 }
 
 /// Forgets the method cache after a class changed.
-priv fn forget(mut it: Interp) { for i in 0..it.cache.len() { it.cache[i].class = NIL } }
+priv fn forget(mut it: Interp) {
+    for i in 0..it.cache.len() { it.cache[i].class = NIL }
+    for i in 0..it.adds.len() { it.adds[i] = NIL }
+}
 
 /// The class of the program that a value is an instance of, or `NIL`.
 @inline
@@ -622,7 +625,7 @@ pub fn make_class(mut it: Interp, p: Prog, def: u32) -> Value needs { Rt } fails
     let c = ClassObj {
         name: d.name, qualname, mro: move mro, bases: move bases, attrs: [], exc_base, size: 0, descriptors: false
         user_eq: false, user_hash: false, dataclass: false, fields: [], frozen: false, ordered: false, abstracts: []
-        abc, sealed: false, allowed: [], shadowed: false
+        abc, sealed: false, allowed: [], open: true, shadowed: false
     }
     let has_slots = false
     for i in 0..d.slot_names.len() {
@@ -656,6 +659,7 @@ pub fn make_class(mut it: Interp, p: Prog, def: u32) -> Value needs { Rt } fails
     for k in order {
         let parent = it.h.classes[k.to_u64()]
         if parent.descriptors { c.descriptors = true }
+        if !parent.open { c.open = false }
         if parent.user_eq { c.user_eq = true }
         if parent.user_hash { c.user_hash = true }
         if parent.sealed { c.allowed.append_copy(parent.allowed) } else { sealed = false }
@@ -673,6 +677,7 @@ pub fn make_class(mut it: Interp, p: Prog, def: u32) -> Value needs { Rt } fails
         }
     }
     c.sealed = sealed
+    if c.descriptors || !(attr_of(c.attrs, D_SETATTR) is .Undef) { c.open = false }
     for f in d.fields {
         c.fields.push(Field {
             name: f.name, default: attr_of(c.attrs, f.name), factory: .Undef, init: !f.classvar, repr: true, compare: true, kw_only: false

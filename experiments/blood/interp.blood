@@ -52,6 +52,12 @@ pub struct Interp {
     pub path: Vec<Step>
     pub resuming: bool
     pub collections: u64
+    /// The callers of the function that flat code runs.
+    pub frames: Vec<Frame>
+    /// Where each instruction found its attribute the last time.
+    pub spots: Vec<u32>
+    /// The class whose objects each instruction may give a new attribute without more checks.
+    pub adds: Vec<u32>
 }
 
 /// Everything that unwinding has to put back.
@@ -67,7 +73,7 @@ pub fn Interp.new(move h: Heap, p: Prog, move argv: Vec<str>) -> Interp {
         h: move h, stack: [], base: 0, func: NIL, depth: 0, max_depth: 990, ret: .None, kwn: [], globals: [], slots: []
         exc: .None, handling: [], reason: "", why: .Py, out: "", committed: false
         cache: Vec.filled(CACHE, Lookup { class: NIL, name: NIL, value: .Undef }), shown: [], qualnames: []
-        argv: move argv, modules: ModuleState.new(), path: [], resuming: false, collections: 0
+        argv: move argv, modules: ModuleState.new(), path: [], resuming: false, collections: 0, frames: [], spots: Vec.filled(p.flat.code.len(), 0), adds: Vec.filled(p.flat.code.len(), NIL)
     }
     it.stack.reserve(4096)
     for i in 0..p.globals.len() {
@@ -270,11 +276,10 @@ priv fn store_other(mut it: Interp, p: Prog, target: Expr, value: Value) needs {
     }
 }
 
-priv fn unpack(mut it: Interp, p: Prog, items: Vec<Expr>, value: Value) needs { Rt } fails { Ex } {
-    let star = items.len()
-    for i in 0..items.len() { if items[i] is .Starred(_) { star = i } }
+/// Pushes the items of a value that `want` targets take, of which the one at `star` takes the rest, and says
+/// where they start.
+fn spread(mut it: Interp, p: Prog, value: Value, want: u64, star: u64) -> u64 needs { Rt } fails { Ex } {
     let at = it.stack.len()
-    let want = items.len()
     // The values go on the stack first, as the targets may change what they came from.
     match value {
         .Tuple(_) | .List(_) => {
@@ -309,8 +314,17 @@ priv fn unpack(mut it: Interp, p: Prog, items: Vec<Expr>, value: Value) needs { 
         }
     }
     let n = it.stack.len() - at
+    if star == want && n < want { fail it.value_error("not enough values to unpack (expected $want, got $n)") }
+    at
+}
+
+priv fn unpack(mut it: Interp, p: Prog, items: Vec<Expr>, value: Value) needs { Rt } fails { Ex } {
+    let want = items.len()
+    let star = want
+    for i in 0..want { if items[i] is .Starred(_) { star = i } }
+    let at = spread(mut it, p, value, want, star)?
+    let n = it.stack.len() - at
     if star == want {
-        if n < want { fail it.value_error("not enough values to unpack (expected $want, got $n)") }
         for i in 0..want {
             let v = it.stack[at + i]
             store(mut it, p, items[i], v)?
@@ -809,6 +823,9 @@ priv fn holds(mut it: Interp, p: Prog, e: Expr) -> bool needs { Rt } fails { Ex 
         if v is .Bool(r) { return r }
         return truthy(mut it, p, v)?
     }
+    if e is .And(a, b) { return holds(mut it, p, a)? && holds(mut it, p, b)? }
+    if e is .Or(a, b) { return holds(mut it, p, a)? || holds(mut it, p, b)? }
+    if e is .Unary(op, a) && op == UnaryOp.Not { return !holds(mut it, p, a)? }
     let v = eval(mut it, p, e)?
     if v is .Bool(r) { return r }
     truthy(mut it, p, v)?
@@ -1041,24 +1058,13 @@ priv fn eval_rare(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } fails 
             let x = eval(mut it, p, a)?
             eval_slice(mut it, p, x, b)?
         }
-        .And(a, b) => {
-            let x = eval(mut it, p, a)?
-            if truthy(mut it, p, x)? { eval(mut it, p, b)? } else { x }
-        }
-        .Or(a, b) => {
-            let x = eval(mut it, p, a)?
-            if is_object(x) {
-                it.stack.push(x)
-                let yes = truthy(mut it, p, x)?
-                it.pop()
-                if yes { x } else { eval(mut it, p, b)? }
-            } else {
-                if truthy(mut it, p, x)? { x } else { eval(mut it, p, b)? }
-            }
+        .And(_, _) | .Or(_, _) => {
+            let known: u8 = 2
+            decide(mut it, p, e, mut known)?
         }
         .Unary(op, a) => {
-            if op == UnaryOp.Not { return .Bool(!holds(mut it, p, a)?) }
             let x = eval(mut it, p, a)?
+            if op == UnaryOp.Not { return .Bool(!truthy(mut it, p, x)?) }
             unary(mut it, p, op, x)?
         }
         .IfExp(cond, yes, no) => if holds(mut it, p, cond)? { eval(mut it, p, yes)? } else { eval(mut it, p, no)? }
@@ -1068,6 +1074,26 @@ priv fn eval_rare(mut it: Interp, p: Prog, e: Expr) -> Value needs { Rt } fails 
             v
         }
         _ => eval_other(mut it, p, e)?
+    }
+}
+
+/// The value of an expression, and whether it is known to be false (0) or true (1): `and` and `or` around it
+/// do not ask again, as in CPython, where one jump goes on to the next.
+priv fn decide(mut it: Interp, p: Prog, e: Expr, mut known: u8) -> Value needs { Rt } fails { Ex } {
+    match e {
+        .And(a, b) | .Or(a, b) => {
+            let stop: u8 = if e is .Or(_, _) { 1 } else { 0 }
+            let x = decide(mut it, p, a, mut known)?
+            if known == 2 {
+                it.stack.push(x)
+                known = if truthy(mut it, p, x)? { 1 } else { 0 }
+                it.pop()
+            }
+            if known == stop { return x }
+            known = 2
+            decide(mut it, p, b, mut known)?
+        }
+        _ => eval(mut it, p, e)?
     }
 }
 
@@ -1511,6 +1537,16 @@ priv fn run_bound(mut it: Interp, p: Prog, d: Def, id: u32, at: u64, filled: u64
     it.base = at
     it.func = id
     it.depth += 1
+    let entry = p.flat.entries[it.h.funcs.items[id.to_u64()].def.to_u64()]
+    if entry.at != NIL {
+        let v = run_flat(mut it, p, entry)
+        if !(v is .Undef) {
+            it.depth -= 1
+            it.base = base
+            it.func = func
+        }
+        return v
+    }
     match (try run_block(mut it, p, d.body)) {
         .Ok(flow) => {
             it.depth -= 1

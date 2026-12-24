@@ -197,8 +197,9 @@ pub struct Prog {
     pub cells: Vec<u32>
     /// The names of the global slots.
     pub globals: Vec<u32>
+    pub flat: Flat
 }
 
 pub fn Prog.new() -> Prog {
-    Prog { body: [], defs: [], comps: [], classes: [], slots: 0, cells: [], globals: [] }
+    Prog { body: [], defs: [], comps: [], classes: [], slots: 0, cells: [], globals: [], flat: Flat.new() }
 }

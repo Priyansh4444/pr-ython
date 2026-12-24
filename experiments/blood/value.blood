@@ -157,6 +157,8 @@ pub struct ClassObj {
     /// Every class of the order has `__slots__`: only these names can be set.
     pub sealed: bool
     pub allowed: Vec<u32>
+    /// Setting an attribute that is there already does no more than that.
+    pub open: bool
     /// An instance has an attribute of its own by a name that the class has too.
     pub shadowed: bool
 }
