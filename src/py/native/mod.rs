@@ -6,6 +6,7 @@
 mod analyze;
 mod emit;
 mod objects;
+pub mod standing;
 mod stores;
 
 use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, StmtKind};
@@ -24,6 +25,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module as _;
 use smallvec::SmallVec;
+use standing::{Standing, Tracks};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -46,9 +48,6 @@ const HOT_ITEMS: u32 = 10_000;
 const SHORTEST: u32 = 3;
 /// Times a loop's code may run into something it was not compiled for.
 const MAX_FAILURES: u32 = 8;
-/// Set in the address of the statement the interpreter goes on at: that statement is done, and
-/// the interpreter has its variables.
-pub const RESUME_AFTER: usize = 1;
 /// `FuncDef::native_calls`, `Comp::native_items` or `Stmt::heat` of what the native tier could not
 /// compile.
 const REJECTED: u32 = u32::MAX;
@@ -142,8 +141,8 @@ pub struct Ctx {
     gather: Help5,
     pop: Help2,
     size: Help1,
-    attr: Help4,
-    assign: Help3,
+    attr: Help5,
+    assign: Help4,
     store: Help3,
     method: Help4,
     address: Help2,
@@ -152,6 +151,7 @@ pub struct Ctx {
     /// The next line of a string, or the last line written back into a frame slot.
     span: Help4,
     curve: Pow,
+    take: Help5,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -213,7 +213,8 @@ pub mod field {
     pub const SAME: i32 = 272;
     pub const SPAN: i32 = 280;
     pub const CURVE: i32 = 288;
-    pub const FIELDS: i32 = 296;
+    pub const TAKE: i32 = 296;
+    pub const FIELDS: i32 = 304;
 }
 
 const _: () = {
@@ -231,7 +232,7 @@ const _: () = {
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
     assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
-    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, fields) == 296);
+    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, take) == 296 && offset_of!(Ctx, fields) == 304);
 };
 
 /// The result of a comprehension as it grows.
@@ -314,6 +315,7 @@ impl Ctx {
             same: stores::h_same,
             span: h_span,
             curve: h_curve,
+            take: stores::h_take,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -566,12 +568,17 @@ pub struct Region {
     /// a nested loop does. Each holds (cell, data, length) after the variables; then comes the
     /// root's state.
     slots: usize,
+    /// How many words say where the root and the nested loops are.
+    words: usize,
+    tracks: Tracks,
     shape: Shape,
     /// A comprehension whose items go to [`h_emit`].
     emits: bool,
     entry: Vec<Option<Ty>>,
     module_level: bool,
     guards: Vec<Guard>,
+    /// The code has the addresses of these.
+    _created: Vec<Rc<objects::Creation>>,
     code: Entry,
     /// Whether it may have to give up where the interpreter cannot go on.
     stuck: bool,
@@ -800,11 +807,14 @@ impl Jit {
             vars,
             seqs,
             slots,
+            words: scope.words.get(),
+            tracks: scope.tracks.into_inner(),
             shape: scope.shape,
             emits: scope.emits,
             entry,
             module_level,
             guards,
+            _created: scope.created.into_values().collect(),
             code,
             stuck: scope.stuck.get(),
             least: if scope.callouts.is_empty() { SHORTEST } else { HOT_LOOP },
@@ -976,6 +986,7 @@ fn enter(
     if let Some(iter) = iter {
         place(iter, vars, &mut ctx.held);
     }
+    vars.resize(region.state_at().saturating_add(region.words), 0);
     ctx.held.resize(region.slots, Value::None);
     // SAFETY: `code` was compiled for this region's variable layout; `ctx` and `vars` outlive the call.
     unsafe { (region.code)(ctx, vars.as_mut_ptr()) }
@@ -1146,9 +1157,11 @@ pub fn run_loop(
     let jit = interp.native.as_mut()?;
     let globals = &interp.globals;
     let (regions, attempts) = jit.loops.get(&key).map_or((&[][..], 0), |(r, n)| (r.as_slice(), *n));
-    let region = match regions.iter().find(|region| region.matches(globals, frame, &known) && !(sure && region.stuck)) {
-        Some(region) if region.failures.get() >= MAX_FAILURES => return None,
-        Some(region) if left < region.least => return None,
+    let mut fitting = regions.iter().filter(|region| region.matches(globals, frame, &known) && !(sure && region.stuck));
+    let worn_out = |region: &&Rc<Region>| region.failures.get() >= MAX_FAILURES;
+    // A version that keeps failing says nothing about another that fits as well.
+    let region = match fitting.clone().find(|region| !worn_out(region)).or_else(|| fitting.next()) {
+        Some(region) if worn_out(&region) || left < region.least => return None,
         Some(region) => region.clone(),
         None if attempts >= 4 || visit == Visit::Start && attempts > 0 => return None,
         None if visit != Visit::Start
@@ -1175,7 +1188,7 @@ pub fn run_loop(
     let mut vars = SmallVec::new();
     let status = enter(interp, &region, frame, iter.as_deref(), &mut ctx, &mut vars);
     let at = if status == 3 { usize::try_from(ctx.ret_bits).unwrap_or(0) } else { 0 };
-    let current = if at & RESUME_AFTER == 0 { region.vars.as_slice() } else { &[] };
+    let current = if at & standing::AFTER == 0 { region.vars.as_slice() } else { &[] };
     for (i, (key, ty)) in current.iter().enumerate() {
         let bits = vars.get(i.saturating_mul(2)).copied().unwrap_or_default();
         if vars.get(i.saturating_mul(2).saturating_add(1)).is_some_and(|bound| *bound != 0) {
@@ -1191,15 +1204,18 @@ pub fn run_loop(
             if let Some(iter) = iter {
                 resume(iter, &mut vars.iter().skip(region.state_at()).copied());
             }
+            let words = vars.get(region.state_at()..).unwrap_or_default();
+            let (held, seen) = (std::mem::take(&mut ctx.held), std::mem::take(&mut ctx.seen));
             drop(ctx);
+            let from = Standing { at, tracks: &region.tracks, words, held, seen };
             let (StmtKind::For(_, _, body, orelse) | StmtKind::While(_, body, orelse)) = &stmt.kind else {
                 return None;
             };
-            match interp.block_from(body, at, frame) {
+            match interp.block_from(body, &from, frame) {
                 Some(Ok(Flow::Normal | Flow::Continue)) => return None,
                 Some(Ok(Flow::Break)) => Ok(Flow::Normal),
                 Some(flow) => flow,
-                None => return interp.block_from(orelse, at, frame),
+                None => return interp.block_from(orelse, &from, frame),
             }
         }
         _ => Err(ctx.take_error(interp)),

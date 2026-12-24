@@ -12,6 +12,7 @@ use super::cursors::{Backwards, SetCursor, dict_changed};
 use super::deque::{Side, deque};
 use super::generator::{self, Generator, Resume};
 use super::library::Trace;
+use super::native::standing::{self, Standing};
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
 use super::value::{
@@ -779,6 +780,20 @@ impl Output {
         true
     }
 
+    /// Emits what is logged after an effect: there is no way back then, whatever the streams do.
+    fn commit_for_good(&mut self) {
+        if !self.commit() {
+            for (fd, data) in self.log.take().into_iter().flatten() {
+                self.write(fd, &data);
+            }
+        }
+    }
+
+    /// Whether a stream that output waits for says that it will not take it.
+    fn refused(&self) -> bool {
+        self.log.iter().flatten().any(|(fd, _)| refuses(i32::from(*fd)))
+    }
+
     /// Writes what is left, as [`Self::commit`] does.
     #[must_use]
     pub fn finish(&mut self) -> bool {
@@ -786,6 +801,14 @@ impl Output {
         self.flush(2);
         self.commit()
     }
+}
+
+/// Whether a file descriptor is closed, a pipe without a reader, or a device that is always full.
+fn refuses(fd: i32) -> bool {
+    let mut state = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+    // SAFETY: `state` is one descriptor's entry, and a write of nothing reads nothing.
+    let failed = unsafe { libc::poll(&raw mut state, 1, 0) < 0 || libc::write(fd, (&raw const state).cast(), 0) < 0 };
+    failed || state.revents & (libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Writes all of `data`, or returns how much was written before which error.
@@ -1019,24 +1042,25 @@ impl Interp {
 
     pub fn commit(&mut self) -> R<()> {
         self.may_commit()?;
-        self.emit()
-    }
-
-    /// Runs `operation`, which takes full effect or none, and commits only once it succeeds: a
-    /// failure leaves nothing to undo, so the program can still go to `CPython`, whose traceback
-    /// shows the library frames pr-ython does not.
-    pub fn commit_after<T>(&mut self, operation: impl FnOnce() -> R<T>) -> R<T> {
-        self.may_commit()?;
-        let value = operation()?;
-        self.emit()?;
-        Ok(value)
-    }
-
-    fn emit(&mut self) -> R<()> {
         if !self.out.commit() {
             return unsupported("output that cannot be written");
         }
         self.check_stdout()
+    }
+
+    /// Runs `operation`, which takes full effect or none, and commits only once it succeeds: a
+    /// failure leaves nothing to undo, so the program can still go to `CPython`, whose traceback
+    /// shows the library frames pr-ython does not. `spec/Handoff.tla` shows that no operation runs
+    /// twice this way, not even where the output cannot be written.
+    pub fn commit_after<T>(&mut self, operation: impl FnOnce() -> R<T>) -> R<T> {
+        self.may_commit()?;
+        if self.out.refused() {
+            return unsupported("output that cannot be written");
+        }
+        let value = operation()?;
+        self.out.commit_for_good();
+        self.check_stdout()?;
+        Ok(value)
     }
 
     /// Raises the error of a write to stdout that failed since the last call.
@@ -1355,22 +1379,49 @@ impl Interp {
         Ok(Flow::Normal)
     }
 
-    /// Runs `body` from the statement at address `at`, which may be in a branch of an `if`, or from
-    /// behind it if that is marked with [`super::native::RESUME_AFTER`].
-    pub fn block_from(&mut self, body: &[Stmt], at: usize, f: &mut Frame) -> Option<R<Flow>> {
-        let after = at & super::native::RESUME_AFTER;
-        for (i, stmt) in body.iter().enumerate() {
+    /// Runs `body` from where compiled code stands, if that is anywhere in there.
+    pub fn block_from(&mut self, body: &[Stmt], from: &Standing, f: &mut Frame) -> Option<R<Flow>> {
+        let after = from.at & standing::AFTER;
+        body.iter().enumerate().find_map(|(i, stmt)| {
             let rest = |skip| body.get(i.saturating_add(skip)..).unwrap_or_default();
-            if std::ptr::from_ref(stmt).addr() | after == at {
+            if std::ptr::from_ref(stmt).addr() | after == from.at {
                 return Some(self.block(rest(after), f));
             }
-            if let StmtKind::If(_, then, orelse) = &stmt.kind
-                && let Some(flow) = self.block_from(then, at, f).or_else(|| self.block_from(orelse, at, f))
-            {
-                return Some(if matches!(flow, Ok(Flow::Normal)) { self.block(rest(1), f) } else { flow });
+            Some(match self.stmt_from(stmt, from, f)? {
+                Ok(Flow::Normal) => self.block(rest(1), f),
+                Ok(flow) => Ok(flow),
+                Err(error) => Err(self.leave(stmt, error)),
+            })
+        })
+    }
+
+    /// Runs what is left of a statement that has others in it, if compiled code stands there.
+    fn stmt_from(&mut self, stmt: &Stmt, from: &Standing, f: &mut Frame) -> Option<R<Flow>> {
+        match &stmt.kind {
+            StmtKind::If(_, then, orelse) => {
+                self.block_from(then, from, f).or_else(|| self.block_from(orelse, from, f))
             }
+            StmtKind::While(_, body, orelse) => match self.block_from(body, from, f) {
+                Some(Ok(Flow::Normal | Flow::Continue)) => Some(self.stmt(stmt, f)),
+                Some(Ok(Flow::Break)) => Some(Ok(Flow::Normal)),
+                None => self.block_from(orelse, from, f),
+                flow => flow,
+            },
+            StmtKind::For(target, _, body, orelse) => {
+                let at = std::ptr::from_ref(stmt).addr();
+                let next = at | standing::NEXT == from.at;
+                match if next { Some(Ok(Flow::Normal)) } else { self.block_from(body, from, f) } {
+                    Some(Ok(Flow::Normal | Flow::Continue)) => {
+                        let Some(iter) = from.iterator(at) else { return Some(unsupported("loop position")) };
+                        Some(self.for_items(stmt, target, &mut Cursor::Shared(iter), (body, orelse), f))
+                    }
+                    Some(Ok(Flow::Break)) => Some(Ok(Flow::Normal)),
+                    None => self.block_from(orelse, from, f),
+                    flow => flow,
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Notes that an error leaves `stmt`.
@@ -3788,7 +3839,7 @@ impl Interp {
             let direct = self.peek_name(name, f, |callee| match callee {
                 Value::Func(func) if args.len() != 1 || !func.def.returns_item => Some(Direct::Func(func.clone())),
                 Value::Class(class) => {
-                    let init = plain_init(class, args)?;
+                    let init = plain_init(class).filter(|init| fits(init, args, 1))?;
                     Some(Direct::Class(class.clone(), init))
                 }
                 &Value::Builtin(&"len") if &*name.id == "len" && args.len() == 1 => Some(Direct::Len),
@@ -3816,7 +3867,7 @@ impl Interp {
                 return self.eval_function(func, None, args, line, f);
             }
             Value::Class(class) => {
-                if let Some(init) = plain_init(class, args) {
+                if let Some(init) = plain_init(class).filter(|init| fits(init, args, 1)) {
                     return self.construct(class, &init, args, line, f);
                 }
                 return self.eval_callee(callee, args, line, f);
@@ -6389,8 +6440,8 @@ fn put_slot(frame: &mut Frame, index: usize, value: Value) {
     }
 }
 
-/// Whether `class` is a plain object class with a Python `__init__` that these arguments fit.
-fn plain_init(class: &ClassObj, args: &[Arg]) -> Option<Rc<Function>> {
+/// The Python `__init__` of a plain object class.
+pub(super) fn plain_init(class: &ClassObj) -> Option<Rc<Function>> {
     if !matches!(class.layout, super::named::Layout::Object)
         || class.exc_base.is_some()
         || class.abstracts.as_deref().is_some_and(|names| !names.is_empty())
@@ -6398,7 +6449,7 @@ fn plain_init(class: &ClassObj, args: &[Arg]) -> Option<Rc<Function>> {
         return None;
     }
     let Value::Func(init) = class.lookup_cached("__init__", &class.init)? else { return None };
-    fits(&init, args, 1).then_some(init)
+    Some(init)
 }
 
 enum CallFit {

@@ -4,14 +4,15 @@ use super::super::ast::{Arg, BinOp, CmpOp, Comp, CompFor, CompKind, Expr, Name, 
 use super::super::objects::ViewKind;
 use super::super::shared::{self, ASCII, Text};
 use super::super::value::Value;
-use super::analyze::stores::{Act, act};
+use super::analyze::stores::act;
 use super::analyze::{
     Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Row, Scope, Seq,
     Session, Shape, Ty, World, addr, arranged, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
     enumerate_start, fields, index, literal, own_captures, reduce_ty, reducible, seq_key, single_for, targets,
     text_method, unary_ty, view_item, visit,
 };
-use super::{CMPS, OPS, REREAD, RESUME_AFTER, RETURNED, field, layout, tag, value_tag};
+use super::standing::{AFTER, NEXT, Track};
+use super::{CMPS, OPS, REREAD, RETURNED, field, layout, tag, value_tag};
 use cranelift_codegen::ir::Value as Cv;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, types};
@@ -56,8 +57,8 @@ struct Entries {
     base: Base,
     /// The index of the next one.
     at: Variable,
-    /// How many there must be, for a dict.
-    count: Option<Variable>,
+    /// How many there must be, for a dict, and what of it the loop is over.
+    dict: Option<(Variable, ViewKind)>,
     stride: i64,
     /// Where in an entry its parts are, and what they are.
     parts: Item<(i32, Item<Elem>)>,
@@ -67,7 +68,7 @@ enum Base {
     /// A sequence slot.
     Slot(usize),
     /// The items of a constant tuple, which need no checks: their address and count.
-    Fixed(Cv, Cv),
+    Fixed(Cv, Cv, shared::Shared<Value>),
 }
 
 /// One of the items a loop binds: a number, or the address of any other value.
@@ -169,12 +170,13 @@ pub struct Emitter<'a, 'w, 'f> {
     last: Block,
     /// Where the interpreter takes over from a loop's root: between two items.
     bail: Option<Block>,
-    /// Whether the interpreter can start at the statement being compiled. It can in the body of
-    /// the root and in the branches of an `if` there.
+    /// Whether the interpreter can start at the statement being compiled, as it can in a loop.
     resumes: bool,
     /// Whether the statement being compiled has had no effects yet that it would repeat.
     clean: bool,
     retries: Vec<Retry>,
+    /// The words that say where the nested loops around the statement being compiled are.
+    track: Vec<(usize, Word)>,
     /// Whether a nested loop goes over something other than a range or a list.
     unpacks: bool,
     line_var: Variable,
@@ -187,14 +189,20 @@ pub struct Emitter<'a, 'w, 'f> {
     spans: Option<LineSpan>,
 }
 
-/// An error exit for native code that cannot go on although the interpreter can: the context's
-/// error is `code`. The interpreter goes on at `at`, see [`super::RESUME_AFTER`].
+/// Where the interpreter takes over: when an error is `code`, or with none if native code cannot go
+/// on. It goes on at `at`, see [`super::standing`], with the loops around that where `track` says.
 struct Retry {
     block: Block,
-    code: i64,
+    code: Option<i64>,
     at: i64,
-    /// The variables' values there, unless they are still the same.
-    saved: Vec<(Variable, Cv)>,
+    track: Vec<(usize, Word)>,
+}
+
+/// One of the words that say where a loop is.
+#[derive(Clone, Copy)]
+enum Word {
+    Moves(Variable),
+    Stays(Cv),
 }
 
 /// Starts a region's entry: `fn(ctx, vars) -> status`, with variables in `order` as (value,
@@ -236,6 +244,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
             emitter.finish_region(true, |e| {
                 let (bail, done) = (e.builder.create_block(), e.builder.create_block());
                 (e.bail, e.resumes) = (Some(bail), true);
+                e.scope.words.set(cursors.len());
                 e.for_loop(target, &source, Some(bail), (body, orelse))?;
                 e.builder.ins().jump(done, &[]);
                 e.builder.switch_to_block(bail);
@@ -253,6 +262,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
         StmtKind::While(cond, body, orelse) => emitter.finish_region(true, |e| {
             let (bail, done) = (e.builder.create_block(), e.builder.create_block());
             (e.bail, e.resumes) = (Some(bail), true);
+            (e.err, e.clean) = (e.retry(Some(2), 0)?, true);
             e.while_loop(cond, body, orelse)?;
             e.builder.ins().jump(done, &[]);
             e.builder.switch_to_block(bail);
@@ -364,7 +374,7 @@ impl Emitter<'_, '_, '_> {
 
     /// The items of the list or tuple in a sequence slot.
     const fn items(slot: usize, at: Variable, item: Item<Elem>) -> Entries {
-        Entries { base: Base::Slot(slot), at, count: None, stride: layout::SIZE, parts: Item::One((0, item)) }
+        Entries { base: Base::Slot(slot), at, dict: None, stride: layout::SIZE, parts: Item::One((0, item)) }
     }
 
     /// The entries of the dict in a sequence slot, as `view` shows them.
@@ -378,7 +388,7 @@ impl Emitter<'_, '_, '_> {
             }
             (ViewKind::Items, _) => return Err(Reject),
         };
-        Ok(Entries { base: Base::Slot(slot), at, count: Some(count), stride: i64::from(stride), parts })
+        Ok(Entries { base: Base::Slot(slot), at, dict: Some((count, view)), stride: i64::from(stride), parts })
     }
 
     /// A new variable holding `value`.
@@ -407,16 +417,22 @@ impl Emitter<'_, '_, '_> {
             return Err(Reject);
         }
         self.leave(0)?;
-        for Retry { block, code, at, saved } in std::mem::take(&mut self.retries) {
-            let resume = self.builder.create_block();
+        for Retry { block, code, at, track } in std::mem::take(&mut self.retries) {
             self.builder.set_cold_block(block);
             self.builder.switch_to_block(block);
-            let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
-            let able = self.builder.ins().icmp_imm_s(IntCC::Equal, err, code);
-            self.builder.ins().brif(able, resume, &[], self.last, &[]);
-            self.builder.switch_to_block(resume);
-            for (var, value) in saved {
-                self.builder.def_var(var, value);
+            if let Some(code) = code {
+                let resume = self.builder.create_block();
+                let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
+                let able = self.builder.ins().icmp_imm_s(IntCC::Equal, err, code);
+                self.builder.ins().brif(able, resume, &[], self.last, &[]);
+                self.builder.switch_to_block(resume);
+            }
+            for (i, word) in track {
+                let value = match word {
+                    Word::Moves(var) => self.builder.use_var(var),
+                    Word::Stays(value) => value,
+                };
+                self.store_state(i, value)?;
             }
             let at = self.int(at);
             self.builder.ins().store(MemFlagsData::trusted(), at, self.ctx, field::RET_BITS);
@@ -440,10 +456,53 @@ impl Emitter<'_, '_, '_> {
     }
 
     /// Where errors go from here on. If the error is `code`, the interpreter goes on at `at`.
-    fn retry(&mut self, code: i64, at: usize, saved: Vec<(Variable, Cv)>) -> Res<Block> {
+    fn retry(&mut self, code: Option<i64>, at: usize) -> Res<Block> {
         let block = self.builder.create_block();
-        self.retries.push(Retry { block, code, at: i64::try_from(at).map_err(|_| Reject)?, saved });
+        let (at, track) = (i64::try_from(at).map_err(|_| Reject)?, self.track.clone());
+        self.retries.push(Retry { block, code, at, track });
         Ok(block)
+    }
+
+    fn store_state(&mut self, i: usize, value: Cv) -> Res<()> {
+        let Mode::Loop { vars, .. } = self.mode else { return Err(Reject) };
+        let at = self.state_at(i)?;
+        self.builder.ins().store(MemFlagsData::trusted(), value, vars, at);
+        Ok(())
+    }
+
+    /// Gives a word that says where a nested loop is its place.
+    fn word(&mut self, word: Word) -> usize {
+        let at = self.scope.words.get();
+        self.scope.words.set(at.saturating_add(1));
+        self.track.push((at, word));
+        at
+    }
+
+    /// Has the interpreter find out where a nested loop is, in case it takes over in there.
+    fn follow(&mut self, source: &Source) -> Res<Track> {
+        Ok(match source {
+            Source::Range(range, cur) => {
+                let at = self.word(Word::Moves(*cur));
+                self.word(Word::Stays(range.end));
+                self.word(Word::Stays(range.step));
+                Track::Range(at)
+            }
+            Source::Entries(entries) => {
+                let at = self.word(Word::Moves(entries.at));
+                match &entries.base {
+                    Base::Slot(slot) => Track::Held(at, *slot, entries.dict.map(|(_, view)| view)),
+                    Base::Fixed(.., items) => Track::Fixed(at, items.clone()),
+                }
+            }
+            Source::Chars(slot, at) => Track::Held(self.word(Word::Moves(*at)), *slot, None),
+            Source::Enumerate(count, inner) => {
+                Track::Enumerate(self.word(Word::Moves(*count)), Box::new(self.follow(inner)?))
+            }
+            Source::Zip(sources, false) => {
+                Track::Zip(sources.iter().map(|source| self.follow(source)).collect::<Res<_>>()?)
+            }
+            Source::Reversed(..) | Source::Lines(..) | Source::Zip(..) => return Err(Reject),
+        })
     }
 
     /// Notes an effect. The statement being compiled must not start again after it.
@@ -451,68 +510,36 @@ impl Emitter<'_, '_, '_> {
         (self.err, self.clean) = (self.last, false);
     }
 
-    /// The values of all variables, if `stmt` may fail after it has assigned some.
-    fn saved(&mut self, stmt: &Stmt) -> Vec<(Variable, Cv)> {
-        if !matches!(stmt.kind, StmtKind::For(..) | StmtKind::While(..)) || !self.pure(std::slice::from_ref(stmt)) {
-            return Vec::new();
-        }
-        let vars = self.slots.values().flat_map(|slot| [Some(slot.var), slot.flag]).flatten();
-        vars.map(|var| (var, self.builder.use_var(var))).collect()
-    }
-
-    /// Whether running `body` has no effects but on the region's variables.
-    fn pure(&self, body: &[Stmt]) -> bool {
-        body.iter().all(|stmt| match &stmt.kind {
-            _ if self.scope.callouts.contains(&addr(stmt)) => false,
-            StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
-                !self.scope.tests.contains(&addr(cond)) && self.pure(body) && self.pure(orelse)
-            }
-            StmtKind::For(_, _, body, orelse) => self.pure(body) && self.pure(orelse),
-            StmtKind::Assign(targets, value) => match targets.as_slice() {
-                [Expr::Tuple(names)] => {
-                    matches!(value, Expr::Tuple(_)) && names.iter().all(|name| matches!(name, Expr::Name(_)))
-                }
-                targets => {
-                    let ours = |name: &Name| self.key(name).is_some_and(|key| self.slots.contains_key(&key));
-                    targets.iter().all(|target| matches!(target, Expr::Name(name) if ours(name)))
-                        && !matches!(act(value), Some((_, Act::Pop)))
-                }
-            },
-            StmtKind::AugAssign(target, ..) => matches!(target, Expr::Name(_)),
-            StmtKind::Expr(value) => matches!(value, Expr::Const(_)),
-            StmtKind::AnnAssign(..) | StmtKind::Break | StmtKind::Continue | StmtKind::Pass | StmtKind::Return(_) => {
-                true
-            }
-            _ => false,
-        })
-    }
-
     /// `for target in iter` nested in a region. The loop holds the sequences it started with.
-    fn nested_for(&mut self, target: &Expr, iter: &Expr, blocks: (&[Stmt], &[Stmt])) -> Res<()> {
-        let mut holds = Ok(Vec::new());
-        visit(iter, &mut |name| {
-            if let (Ok(slots), Some(slot)) = (&mut holds, self.held_slot(name)) {
-                match self.slot_of(name) {
-                    Ok((_, seq)) => slots.push((slot, seq)),
-                    Err(reject) => holds = Err(reject),
-                }
+    fn nested_for(&mut self, s: &Stmt, (target, iter): (&Expr, &Expr), blocks: (&[Stmt], &[Stmt])) -> Res<()> {
+        let mut holds = Vec::new();
+        visit(iter, &mut |e| {
+            if let (Some(slot), Ok((_, seq))) = (self.held_slot(e), self.slot_of(e)) {
+                holds.push((slot, seq));
             }
         });
-        let holds = holds?;
+        let taken = self.hold(iter)?;
         for &(slot, seq) in &holds {
             let slot = self.int(i64::try_from(slot).map_err(|_| Reject)?);
             let seq = self.int(i64::try_from(seq).map_err(|_| Reject)?);
             self.helper(field::HOLD, &[slot, seq])?;
             self.check();
         }
-        if !holds.is_empty() {
+        if taken || !holds.is_empty() {
             self.refresh_seqs()?;
         }
         let source = self.source(iter)?;
-        if !self.pure(blocks.0) || !self.pure(blocks.1) {
-            self.commit();
+        self.commit();
+        if !self.resumes {
+            return self.for_loop(target, &source, None, blocks);
         }
-        self.for_loop(target, &source, None, blocks)
+        let around = self.track.len();
+        let track = self.follow(&source)?;
+        self.scope.tracks.borrow_mut().insert(addr(s), track);
+        let bail = self.retry(None, addr(s) | NEXT)?;
+        self.for_loop(target, &source, Some(bail), blocks)?;
+        self.track.truncate(around);
+        Ok(())
     }
 
     /// The slot in which a nested loop holds the sequence it finds under this very name.
@@ -659,6 +686,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             resumes: false,
             clean: false,
             retries: Vec::new(),
+            track: Vec::new(),
             unpacks: !scope.kept.is_empty(),
             line_var,
             line: 0,
@@ -1190,20 +1218,15 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if !self.resumes {
             return self.run(s);
         }
-        let outer = (self.err, self.clean, self.resumes);
-        let saved = self.saved(s);
-        self.err = self.retry(2, addr(s), saved)?;
-        (self.clean, self.resumes) = (true, !matches!(s.kind, StmtKind::For(..) | StmtKind::While(..)));
-        if matches!(s.kind, StmtKind::While(..)) && !self.pure(std::slice::from_ref(s)) {
-            self.commit();
-        }
+        let outer = (self.err, self.clean);
+        (self.err, self.clean) = (self.retry(Some(2), addr(s))?, true);
         self.run(s)?;
-        (self.err, self.clean, self.resumes) = outer;
+        (self.err, self.clean) = outer;
         Ok(())
     }
 
     fn run(&mut self, s: &Stmt) -> Res<()> {
-        if self.clean || !self.risky(s) {
+        if self.leaves() || !self.risky(s) {
             return self.native(s);
         }
         self.secure(
@@ -1216,6 +1239,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 }
             },
         )
+    }
+
+    /// Whether the interpreter had better take over where native code cannot go on. In a nested loop
+    /// it runs one statement at a time instead, so as not to be left with the rest of that loop.
+    const fn leaves(&self) -> bool {
+        self.clean && self.loops.len() < 2
     }
 
     /// Returns what the interpreter makes of `value`.
@@ -1236,10 +1265,12 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 let v = self.binop(*op, a, b, value)?;
                 self.store(name, v)
             }
-            StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.aug_element(s, (seq, at), *op, value),
-            StmtKind::AugAssign(target @ Expr::Attr(..), op, value) if !self.scope.callouts.contains(&addr(s)) => {
+            StmtKind::AugAssign(target @ (Expr::Attr(..) | Expr::Sub(..)), op, value)
+                if self.attribute(target).is_some() && !self.scope.callouts.contains(&addr(s)) =>
+            {
                 self.aug_attribute(target, *op, value)
             }
+            StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.aug_element(s, (seq, at), *op, value),
             StmtKind::AnnAssign(_, Some(_), _) if self.scope.callouts.contains(&addr(s)) => self.callout_stmt(s),
             StmtKind::AnnAssign(Expr::Name(name), Some(value), _) => {
                 let v = self.expr(value)?;
@@ -1260,7 +1291,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(())
             }
             StmtKind::While(cond, body, orelse) => self.while_loop(cond, body, orelse),
-            StmtKind::For(target, iter, body, orelse) => self.nested_for(target, iter, (body, orelse)),
+            StmtKind::For(target, iter, body, orelse) => self.nested_for(s, (target, iter), (body, orelse)),
             StmtKind::Break => {
                 let (_, brk) = *self.loops.last().ok_or(Reject)?;
                 self.jump_dead(brk);
@@ -1341,6 +1372,11 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             let values = values.iter().map(|v| self.expr(v)).collect::<Res<Vec<_>>>()?;
             return self.settle(names, values);
         }
+        if let [target] = targets
+            && self.attribute(target).is_some()
+        {
+            return self.set_attribute(target, value);
+        }
         if let [Expr::Sub(dict, key)] = targets
             && self.is_table(dict)
         {
@@ -1356,9 +1392,6 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Expr::Sub(seq, at) => self.list_set(seq, at, v),
                 _ => Err(Reject),
             });
-        }
-        if let [target @ Expr::Attr(..)] = targets {
-            return self.set_attribute(target, value);
         }
         if !targets.iter().all(|t| matches!(t, Expr::Name(_))) {
             return self.callout_stmt(s);
@@ -1459,12 +1492,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         );
         self.builder.ins().jump(header, &[]);
         self.builder.switch_to_block(header);
-        let outer = (self.err, self.clean);
-        if self.resumes {
-            (self.err, self.clean) = (self.retry(2, 0, Vec::new())?, true);
-        }
         let c = self.test(cond)?;
-        (self.err, self.clean) = outer;
         let over = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
         self.builder.ins().brif(over, other, &[], inner, &[]);
         self.builder.switch_to_block(inner);
@@ -1630,7 +1658,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let r = self.helper(field::CALLOUT, &[node, kind, vars])?;
         self.commit();
         if kind_of == 0 && self.resumes {
-            self.err = self.retry(3, at | RESUME_AFTER, Vec::new())?;
+            self.err = self.retry(Some(3), at | AFTER)?;
         } else if kind_of == 0 && self.scope.module_level {
             self.give_up();
         }
@@ -1656,7 +1684,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.scope.tests.contains(&addr(cond)) {
             return callout(self);
         }
-        if self.clean || !self.probes(cond) {
+        if self.leaves() || !self.probes(cond) {
             return self.cond(cond);
         }
         let result = self.builder.declare_var(types::I8);
@@ -1816,6 +1844,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 self.unary(*op, value)
             }
             Expr::Attr(..) => self.number(expr),
+            Expr::Sub(..) if self.attribute(expr).is_some() => self.number(expr),
             Expr::Compare(..) => {
                 let test = self.cond(expr)?;
                 Ok(V { v: self.builder.ins().uextend(types::I64, test), ty: Ty::Bool })
@@ -2563,10 +2592,11 @@ impl Emitter<'_, '_, '_> {
                     self.unpacks = true;
                     return self.fixed(items.clone(), ty);
                 }
+                let Ok((seq, slot)) = self.running_slot(iter) else { return self.held_items(iter) };
                 let zero = self.int(0);
                 let at = self.var(zero);
-                let (seq, slot) = self.running_slot(iter)?;
                 return match seq {
+                    Seq::Items | Seq::Rows(_) if self.held_slot(iter).is_some() => self.held_items(iter),
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
@@ -2586,6 +2616,7 @@ impl Emitter<'_, '_, '_> {
                     }
                 };
             }
+            Expr::Attr(..) | Expr::Sub(..) => return self.held_items(iter),
             Expr::Call(f, args, _) => (&**f, args.as_slice()),
             _ => return Err(Reject),
         };
@@ -2618,12 +2649,20 @@ impl Emitter<'_, '_, '_> {
         }
     }
 
+    /// The items of what a nested loop holds, which the region only hands on.
+    fn held_items(&mut self, iter: &Expr) -> Res<Source> {
+        let slot = self.held_slot(iter).ok_or(Reject)?;
+        let zero = self.int(0);
+        let at = self.var(zero);
+        Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Any))))
+    }
+
     /// The items of a tuple that never changes, all of them numbers of type `ty`.
     fn fixed(&mut self, items: shared::Shared<Value>, ty: Ty) -> Res<Source> {
         let zero = self.int(0);
         let at = self.var(zero);
-        let (data, len) = self.tuple_data(items)?;
-        let base = Base::Fixed(data, self.int(len));
+        let (data, len) = self.tuple_data(items.clone())?;
+        let base = Base::Fixed(data, self.int(len), items);
         Ok(Source::Entries(Entries { base, ..Self::items(0, at, Item::One(Elem::Num(ty))) }))
     }
 
@@ -2720,11 +2759,11 @@ impl Emitter<'_, '_, '_> {
             }
             Source::Entries(entries) => {
                 let i = self.builder.use_var(entries.at);
-                let (data, len, checked) = match entries.base {
-                    Base::Slot(slot) => (self.cell(slot, |c| c.data)?, self.cell(slot, |c| c.len)?, true),
-                    Base::Fixed(data, len) => (data, len, false),
+                let (data, len, checked) = match &entries.base {
+                    Base::Slot(slot) => (self.cell(*slot, |c| c.data)?, self.cell(*slot, |c| c.len)?, true),
+                    Base::Fixed(data, len, _) => (*data, *len, false),
                 };
-                if let Some(count) = entries.count {
+                if let Some((count, _)) = entries.dict {
                     let count = self.builder.use_var(count);
                     let changed = self.builder.ins().icmp(IntCC::NotEqual, len, count);
                     self.unless(changed, bail, 8)?;

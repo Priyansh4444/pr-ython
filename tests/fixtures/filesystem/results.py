@@ -1,4 +1,4 @@
-"""What shutil, os and pathlib copy, move, create and remove; run in the tree that tests/differential.rs builds."""
+"""What shutil, os and pathlib copy, move, create and remove; run in the tree that tests/suite/differential.rs builds."""
 import os, shutil
 from pathlib import Path
 def info(p, like=None):
