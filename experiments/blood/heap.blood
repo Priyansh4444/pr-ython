@@ -35,12 +35,19 @@ pub fn Slab.add<T>(mut s: Slab<T>, move item: T) -> u32 {
     at
 }
 
+/// Where the items of a list are, for machine code. No `data` means that nobody looked since the list changed.
+@derive(Copy)
+@repr(C)
+pub struct Head { pub data: u64, pub len: u64 }
+
 pub struct Heap {
     pub names: Interner
     /// The string object of each name that needed one.
     pub name_strs: Vec<u32>
     pub strs: Slab<StrObj>
     pub lists: Slab<Vec<Value>>
+    /// By list, as far as machine code asked. Whatever moves or resizes a list calls `touch`.
+    pub heads: Vec<Head>
     pub tuples: Slab<Vec<Value>>
     pub dicts: Slab<Dict>
     pub sets: Slab<SetObj>
@@ -64,7 +71,7 @@ pub struct Heap {
 
 pub fn Heap.new() -> Heap {
     let h = Heap {
-        names: Interner.new(), name_strs: [], strs: Slab.new(), lists: Slab.new(), tuples: Slab.new()
+        names: Interner.new(), name_strs: [], strs: Slab.new(), lists: Slab.new(), heads: [], tuples: Slab.new()
         dicts: Slab.new(), sets: Slab.new(), pairs: Slab.new(), cells: Slab.new(), ranges: Slab.new()
         funcs: Slab.new(), insts: Slab.new(), excs: Slab.new(), iters: Slab.new(), classes: [], files: []
         literals: Map.new(), debt: 0, limit: 16 << 20, floor: 16 << 20, no_items: 0
@@ -181,6 +188,10 @@ pub fn Heap.list(mut h: Heap, move items: Vec<Value>) -> Value {
     h.debt += 64 + items.len() * 16
     .List(h.lists.add(move items))
 }
+
+/// Must follow everything that changes where the items of a list are or how many.
+@inline(always)
+pub fn Heap.touch(mut h: Heap, id: u32) { if id.to_u64() < h.heads.len() { h.heads[id.to_u64()] = Head { data: 0, len: 0 } } }
 
 pub fn Heap.tuple(mut h: Heap, move items: Vec<Value>) -> Value {
     if items.len() == 0 { return .Tuple(h.no_items) }

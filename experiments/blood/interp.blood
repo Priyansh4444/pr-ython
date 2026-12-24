@@ -5,7 +5,7 @@
 /// that may get there must have put it on `it.stack`, which is a root, as are globals and `it.exc`.
 namespace pryblood
 
-pub bundle Rt = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm }
+pub bundle Rt = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm, Memory, Native }
 
 /// Why evaluation stopped. The exception is in `it.exc`, the reason in `it.reason`.
 @derive(Copy)
@@ -58,6 +58,7 @@ pub struct Interp {
     pub spots: Vec<u32>
     /// The class whose objects each instruction may give a new attribute without more checks.
     pub adds: Vec<u32>
+    pub j: Jit
 }
 
 /// Everything that unwinding has to put back.
@@ -73,7 +74,7 @@ pub fn Interp.new(move h: Heap, p: Prog, move argv: Vec<str>) -> Interp {
         h: move h, stack: [], base: 0, func: NIL, depth: 0, max_depth: 990, ret: .None, kwn: [], globals: [], slots: []
         exc: .None, handling: [], reason: "", why: .Py, out: "", committed: false
         cache: Vec.filled(CACHE, Lookup { class: NIL, name: NIL, value: .Undef }), shown: [], qualnames: []
-        argv: move argv, modules: ModuleState.new(), path: [], resuming: false, collections: 0, frames: [], spots: Vec.filled(p.flat.code.len(), 0), adds: Vec.filled(p.flat.code.len(), NIL)
+        argv: move argv, modules: ModuleState.new(), path: [], resuming: false, collections: 0, frames: [], spots: Vec.filled(p.flat.code.len(), 0), adds: Vec.filled(p.flat.code.len(), NIL), j: Jit.new(p)
     }
     it.stack.reserve(4096)
     for i in 0..p.globals.len() {
@@ -1415,6 +1416,7 @@ priv fn comp_step(mut it: Interp, p: Prog, c: Comp, at: u64, out: Value) needs {
     match out {
         .List(id) => {
             it.h.lists.items[id.to_u64()].push(v)
+            it.h.touch(id)
             it.h.debt += 16
         }
         .Dict(id) => {

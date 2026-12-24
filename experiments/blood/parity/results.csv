@@ -31,6 +31,13 @@ inheritance,0,289,unsupported,special method __slots__,match,
 ints,0,382,match,,match,
 iteration_errors,0,2378,unsupported,isinstance with a non-builtin class,match,
 itertools_mod,0,326,match,,match,
+jit_callee,0,68,match,,match,
+jit_large,0,15,match,,unsupported,comparing a large integer to a float
+jit_live,0,855,match,,match,
+jit_nan,0,246,match,,match,
+jit_negate,0,23,match,,unsupported,an integer beyond 64 bits
+jit_power,0,139,match,,unsupported,a power beyond floats
+jit_shift,0,199,match,,unsupported,an integer beyond 64 bits
 json_mod,0,200,match,,unsupported,the module json
 lambda_misc,0,203,match,,match,
 life,0,83,match,,match,

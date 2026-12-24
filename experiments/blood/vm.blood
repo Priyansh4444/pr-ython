@@ -431,6 +431,7 @@ priv fn wrong_init(mut it: Interp, r: Value) {
 @inline(never)
 priv fn quit(mut it: Interp, floor: u64) -> Value {
     it.frames.truncate(floor)
+    it.j.handed = false
     .Undef
 }
 
@@ -445,6 +446,10 @@ priv fn big(i: Ins) -> u64 { i.b.to_u64() | (i.c.to_u64() << 16) }
 @inline(always)
 priv fn aimed(pc: u64, c: u16) -> u64 { pc.wrapping_add(c.to_u64()).wrapping_sub(32768) }
 
+/// The function that a value is, by its number in the program.
+@inline(always)
+priv fn p_def(it: Interp, id: u32) -> u64 { it.h.funcs.items[id.to_u64()].def.to_u64() }
+
 /// Runs code in the frame at `it.base`, whose arguments and other slots are on the stack already.
 pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
     let code: [Ins] = p.flat.code
@@ -454,6 +459,741 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
     refill(mut it, top)
     let pc = entry.at.to_u64()
     while true {
+        let i = code[pc]
+        pc = pc.wrapping_add(1)
+        let a = base.wrapping_add(i.a.to_u64())
+        let b = base.wrapping_add(i.b.to_u64())
+        let c = base.wrapping_add(i.c.to_u64())
+        match i.op {
+            .LoadK => {
+                it.stack[a] = p.flat.consts[big(i)]
+            }
+            .Move => {
+                it.stack[a] = apart(it.stack[b])
+            }
+            .Check => {
+                if it.stack[a] is .Undef {
+                    let _ = unbound_slow(mut it, .Undef, big(i).to_u32(), false)
+                    return quit(mut it, floor)
+                }
+            }
+            .LoadCell => {
+                if it.stack[b] is .Cell(id) && !(it.h.cells.items[id.to_u64()] is .Undef) {
+                    it.stack[a] = it.h.cells.items[id.to_u64()]
+                    continue
+                }
+                let v = unbound_slow(mut it, it.stack[b], i.c.to_u32(), false)
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .StoreCell => {
+                store_local(mut it, i.b.to_u32(), it.stack[a])
+            }
+            .LoadFree => {
+                let cell = free_cell(it, i.b.to_u32())
+                if it.h.cells.items[cell] is .Undef {
+                    let _ = unbound_slow(mut it, .Undef, i.c.to_u32(), true)
+                    return quit(mut it, floor)
+                }
+                it.stack[a] = it.h.cells.items[cell]
+            }
+            .StoreFree => {
+                let cell = free_cell(it, i.b.to_u32())
+                it.h.cells.items[cell] = it.stack[a]
+            }
+            .LoadG => {
+                if it.globals[big(i)] is .Undef {
+                    let _ = global_slow(mut it, p.globals[big(i)])
+                    return quit(mut it, floor)
+                }
+                it.stack[a] = it.globals[big(i)]
+            }
+            .StoreG => {
+                it.globals[big(i)] = apart(it.stack[a])
+            }
+            .Clear => {
+                for k in a..a + i.b.to_u64() { it.stack[k] = .Undef }
+            }
+            .Add => {
+                let v = direct(.Add, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .Add, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .Sub => {
+                let v = direct(.Sub, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .Sub, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .Mul => {
+                let v = direct(.Mul, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .Mul, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .Div => {
+                let v = direct(.Div, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .Div, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .FloorDiv => {
+                let v = direct(.FloorDiv, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .FloorDiv, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .Mod => {
+                let v = direct(.Mod, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .Mod, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .BitAnd => {
+                let v = direct(.BitAnd, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .BitAnd, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .BitOr => {
+                let v = direct(.BitOr, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .BitOr, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .BitXor => {
+                let v = direct(.BitXor, it.stack[b], it.stack[c])
+                if v is .Undef {
+                    v = arith_slow(mut it, p, .BitXor, i.n != 0, b, c)
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .AddI => {
+                let v = direct(.Add, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .Add, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .SubI => {
+                let v = direct(.Sub, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .Sub, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .MulI => {
+                let v = direct(.Mul, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .Mul, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .FloorDivI => {
+                let v = direct(.FloorDiv, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .FloorDiv, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .ModI => {
+                let v = direct(.Mod, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .Mod, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .BitAndI => {
+                let v = direct(.BitAnd, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .BitAnd, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .RShiftI => {
+                let v = direct(.RShift, it.stack[b], .Int(short(i.c)))
+                if v is .Undef {
+                    v = arith_small(mut it, p, .RShift, i.n != 0, b, short(i.c))
+                    if v is .Undef { return quit(mut it, floor) }
+                }
+                it.stack[a] = v
+            }
+            .Bin => {
+                let v = arith_slow(mut it, p, bin_op(i.n >> 1), i.n & 1 != 0, b, c)
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .Unary => {
+                let v = unary_slow(mut it, p, match i.n { 0 => UnaryOp.Neg, 1 => UnaryOp.Pos, _ => UnaryOp.Invert }, it.stack[b])
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .Not => {
+                let t = truth(mut it, p, it.stack[b])
+                if t == 2 { return quit(mut it, floor) }
+                it.stack[a] = .Bool(t == 0)
+            }
+            .Cmp => {
+                let v = compare_slow(mut it, p, cmp_op(i.n), it.stack[b], it.stack[c])
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .JLt => {
+                let t = ordered(.Lt, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Lt, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JLe => {
+                let t = ordered(.Le, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Le, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JGt => {
+                let t = ordered(.Gt, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Gt, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JGe => {
+                let t = ordered(.Ge, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Ge, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JEq => {
+                let t = ordered(.Eq, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Eq, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JNe => {
+                let t = ordered(.Ne, it.stack[a], it.stack[b])
+                if t == 2 {
+                    t = compare_truth(mut it, p, .Ne, a, b)
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JLtI => {
+                let t = ordered_small(.Lt, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Lt, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JLeI => {
+                let t = ordered_small(.Le, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Le, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JGtI => {
+                let t = ordered_small(.Gt, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Gt, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JGeI => {
+                let t = ordered_small(.Ge, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Ge, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JEqI => {
+                let t = ordered_small(.Eq, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Eq, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JNeI => {
+                let t = ordered_small(.Ne, it.stack[a], short(i.b))
+                if t == 2 {
+                    t = compare_small(mut it, p, .Ne, a, short(i.b))
+                    if t == 2 { return quit(mut it, floor) }
+                }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .JNone => {
+                if bit(it.stack[a] is .None) == i.n { pc = aimed(pc, i.c) }
+            }
+            .JTrue => {
+                let t = truth(mut it, p, it.stack[a])
+                if t == 2 { return quit(mut it, floor) }
+                if t == i.n { pc = aimed(pc, i.c) }
+            }
+            .Jmp => {
+                pc = aimed(pc, i.c)
+            }
+            .Loop => {
+                safepoint(mut it)
+                pc = aimed(pc, i.c)
+                if it.j.heat[pc] != 0 { it.j.heat[pc] -= 1 } else {
+                    match hot_loop(mut it, p, pc, top) {
+                        MOVED => {
+                            pc = it.j.pc
+                            base = it.base
+                            top = it.j.top
+                            continue
+                        }
+                        WATCH => {
+                            let v = run_watched(mut it, p, floor, pc, top)
+                            if !it.j.handed { return v }
+                            pc = it.j.pc
+                            base = it.base
+                            top = it.j.top
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .ForPrep => {
+                if !prepare(mut it, p, a) { return quit(mut it, floor) }
+                pc = aimed(pc, i.c)
+            }
+            .ForIter => {
+                safepoint(mut it)
+                if it.j.heat[pc - 1] != 0 { it.j.heat[pc - 1] -= 1 } else {
+                    match hot_loop(mut it, p, pc - 1, top) {
+                        MOVED => {
+                            pc = it.j.pc
+                            base = it.base
+                            top = it.j.top
+                            continue
+                        }
+                        WATCH => {
+                            let v = run_watched(mut it, p, floor, pc - 1, top)
+                            if !it.j.handed { return v }
+                            pc = it.j.pc
+                            base = it.base
+                            top = it.j.top
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+                match it.stack[a] {
+                    .Int(n) => {
+                        if it.stack[a + 1] is .Int(left) && left != 0 && it.stack[a + 2] is .Int(step) {
+                            it.stack[a] = .Int(n.wrapping_add(step))
+                            it.stack[a + 1] = .Int(left.wrapping_sub(1))
+                            it.stack[b] = .Int(n)
+                            pc = aimed(pc, i.c)
+                        }
+                    }
+                    .List(id) => {
+                        if it.stack[a + 1] is .Int(at) && at.to_u64() < it.h.lists.items[id.to_u64()].len() {
+                            it.stack[a + 1] = .Int(at.wrapping_add(1))
+                            it.stack[b] = it.h.lists.items[id.to_u64()][at.to_u64()]
+                            pc = aimed(pc, i.c)
+                        }
+                    }
+                    .Tuple(id) => {
+                        if it.stack[a + 1] is .Int(at) && at.to_u64() < it.h.tuples.items[id.to_u64()].len() {
+                            it.stack[a + 1] = .Int(at.wrapping_add(1))
+                            it.stack[b] = it.h.tuples.items[id.to_u64()][at.to_u64()]
+                            pc = aimed(pc, i.c)
+                        }
+                    }
+                    _ => {
+                        let v = advance(mut it, p, it.stack[a])
+                        if v is .Cell(_) { return quit(mut it, floor) }
+                        if !(v is .Undef) {
+                            it.stack[b] = v
+                            pc = aimed(pc, i.c)
+                        }
+                    }
+                }
+            }
+            .GetItem => {
+                if it.stack[b] is .List(id) && it.stack[c] is .Int(at) {
+                    let items = it.h.lists.items[id.to_u64()]
+                    let k = (if at < 0 { at.wrapping_add(items.len().to_i64()) } else { at }).cast_unsigned()
+                    if k < items.len() {
+                        it.stack[a] = items[k]
+                        continue
+                    }
+                }
+                let v = item_found(mut it, p, it.stack[b], it.stack[c])
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .GetItemI => {
+                if it.stack[b] is .List(id) && Value.Int(short(i.c)) is .Int(at) {
+                    let items = it.h.lists.items[id.to_u64()]
+                    let k = (if at < 0 { at.wrapping_add(items.len().to_i64()) } else { at }).cast_unsigned()
+                    if k < items.len() {
+                        it.stack[a] = items[k]
+                        continue
+                    }
+                }
+                let v = item_found(mut it, p, it.stack[b], Value.Int(short(i.c)))
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .SetItem => {
+                if it.stack[a] is .List(id) && it.stack[b] is .Int(at) {
+                    if at.cast_unsigned() < it.h.lists.items[id.to_u64()].len() {
+                        it.h.lists.items[id.to_u64()][at.cast_unsigned()] = apart(it.stack[c])
+                        continue
+                    }
+                }
+                if item_stored(mut it, p, it.stack[a], it.stack[b], it.stack[c]) is .Undef { return quit(mut it, floor) }
+            }
+            .GetAttr => {
+                if it.stack[b] is .Inst(id) {
+                    let object = it.h.insts.items[id.to_u64()]
+                    let at = it.spots[pc - 1].to_u64()
+                    if at < object.attrs.len() && object.attrs[at].name == i.c.to_u32() && !it.h.classes[object.class.to_u64()].descriptors {
+                        it.stack[a] = object.attrs[at].value
+                        continue
+                    }
+                }
+                let v = attr_found(mut it, p, it.stack[b], i.c.to_u32(), pc - 1)
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .SetAttr => {
+                if it.stack[a] is .Inst(id) {
+                    let object = it.h.insts.items[id.to_u64()]
+                    let at = it.spots[pc - 1].to_u64()
+                    if at < object.attrs.len() && object.attrs[at].name == i.c.to_u32() && it.h.classes[object.class.to_u64()].open {
+                        it.h.insts.items[id.to_u64()].attrs[at].value = apart(it.stack[b])
+                        continue
+                    }
+                }
+                if attr_stored(mut it, p, it.stack[a], i.c.to_u32(), it.stack[b], pc - 1) is .Undef { return quit(mut it, floor) }
+            }
+            .Method => {
+                it.stack[a + 1] = it.stack[b]
+                if it.stack[b] is .Inst(id) {
+                    if method_of(mut it, .Inst(id), i.c.to_u32()) is .Func(f) {
+                        it.stack[a] = .Func(f)
+                        continue
+                    }
+                } else if it.stack[b] is .List(_) && i.c.to_u32() == S_APPEND {
+                    it.stack[a] = .Undef
+                    continue
+                }
+                if !method_found(mut it, p, it.stack[b], i.c.to_u32(), i.n.to_u64(), a) { return quit(mut it, floor) }
+            }
+            .CallM => {
+                let n = i.n.to_u64()
+                if it.stack[a] is .Undef {
+                    if it.stack[a + 1] is .List(id) && i.b.to_u32() == S_APPEND && n == 1 {
+                        it.h.lists.items[id.to_u64()].push(apart(it.stack[a + 2]))
+                        it.h.touch(id)
+                        it.h.debt += 16
+                        it.stack[c] = .None
+                        continue
+                    }
+                    let v = invoke_method(mut it, p, it.stack[a + 1], i.b.to_u32(), a + 2, n, top)
+                    if v is .Undef { return quit(mut it, floor) }
+                    it.stack[c] = v
+                    continue
+                }
+                if it.stack[a + 1] is .Undef {
+                    let v = invoke(mut it, p, it.stack[a], a + 2, n, 0, top)
+                    if v is .Undef { return quit(mut it, floor) }
+                    it.stack[c] = v
+                    continue
+                }
+                if it.stack[a] is .Func(id) {
+                    let e = p.flat.entries[it.h.funcs.items[id.to_u64()].def.to_u64()]
+                    if e.plain && e.params.to_u64() == n + 1 && it.depth < it.max_depth {
+                        it.frames.push(Frame { pc: pc.to_u32(), base: base.to_u32(), top: top.to_u32(), func: it.func, dst: i.c, made: false })
+                        base = a + 1
+                        top = base + e.regs.to_u64()
+                        it.base = base
+                        it.func = id
+                        it.depth += 1
+                        refill(mut it, top)
+                        for k in base + e.params.to_u64()..base + e.slots.to_u64() { it.stack[k] = .Undef }
+                        pc = e.at.to_u64()
+                        safepoint(mut it)
+                        if it.j.calls[p_def(it, id)] != 0 { it.j.calls[p_def(it, id)] -= 1 } else {
+                            match hot_call(mut it, p, pc, top) {
+                                MOVED => {
+                                    pc = it.j.pc
+                                    base = it.base
+                                    top = it.j.top
+                                    continue
+                                }
+                                WATCH => {
+                                    let v = run_watched(mut it, p, floor, pc, top)
+                                    if !it.j.handed { return v }
+                                    pc = it.j.pc
+                                    base = it.base
+                                    top = it.j.top
+                                    continue
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue
+                    }
+                }
+                let v = invoke(mut it, p, it.stack[a], a + 1, n + 1, 0, top)
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[c] = v
+            }
+            .Call => {
+                let n = i.n.to_u64()
+                match it.stack[a] {
+                    .Func(id) => {
+                        let e = p.flat.entries[it.h.funcs.items[id.to_u64()].def.to_u64()]
+                        if e.plain && e.params.to_u64() == n && it.depth < it.max_depth {
+                            it.frames.push(Frame { pc: pc.to_u32(), base: base.to_u32(), top: top.to_u32(), func: it.func, dst: i.c, made: false })
+                            base = a + 1
+                            top = base + e.regs.to_u64()
+                            it.base = base
+                            it.func = id
+                            it.depth += 1
+                            refill(mut it, top)
+                            for k in base + e.params.to_u64()..base + e.slots.to_u64() { it.stack[k] = .Undef }
+                            pc = e.at.to_u64()
+                            safepoint(mut it)
+                            if it.j.calls[p_def(it, id)] != 0 { it.j.calls[p_def(it, id)] -= 1 } else {
+                                match hot_call(mut it, p, pc, top) {
+                                    MOVED => {
+                                        pc = it.j.pc
+                                        base = it.base
+                                        top = it.j.top
+                                        continue
+                                    }
+                                    WATCH => {
+                                        let v = run_watched(mut it, p, floor, pc, top)
+                                        if !it.j.handed { return v }
+                                        pc = it.j.pc
+                                        base = it.base
+                                        top = it.j.top
+                                        continue
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    .Builtin(sym) => {
+                        if sym == S_LEN && n == 1 && it.stack[a + 1] is .List(id) {
+                            it.stack[c] = .Int(it.h.lists.items[id.to_u64()].len().to_i64())
+                            continue
+                        }
+                    }
+                    .Class(class) => {
+                        if make(mut it, p, class, a + 1, n) is .Func(id) {
+                            let e = p.flat.entries[it.h.funcs.items[id.to_u64()].def.to_u64()]
+                            it.frames.push(Frame { pc: pc.to_u32(), base: base.to_u32(), top: top.to_u32(), func: it.func, dst: i.c, made: true })
+                            base = a + 1
+                            top = base + e.regs.to_u64()
+                            it.base = base
+                            it.func = id
+                            it.depth += 1
+                            refill(mut it, top)
+                            for k in base + e.params.to_u64()..base + e.slots.to_u64() { it.stack[k] = .Undef }
+                            pc = e.at.to_u64()
+                            safepoint(mut it)
+
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                let v = invoke(mut it, p, it.stack[a], a + 1, n, 0, top)
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[c] = v
+            }
+            .CallK => {
+                let names = it.kwn.len()
+                let kws = p.flat.kws[i.b.to_u64()].len()
+                it.kwn.append_copy(p.flat.kws[i.b.to_u64()])
+                let v = invoke(mut it, p, it.stack[a], a + 1, i.n.to_u64(), kws, top)
+                if v is .Undef { return quit(mut it, floor) }
+                it.kwn.truncate(names)
+                it.stack[c] = v
+            }
+            .Return => {
+                if it.frames.len() == floor { return it.stack[a] }
+                let f = it.frames[it.frames.len() - 1]
+                it.frames.truncate(it.frames.len() - 1)
+                let from = a
+                if f.made {
+                    if !(it.stack[a] is .None) {
+                        wrong_init(mut it, it.stack[a])
+                        return quit(mut it, floor)
+                    }
+                    from = base - 1
+                }
+                // One copy from place to place: through a variable Blood moves the bytes behind the tag in two
+                // overlapping halves, which stalls whoever reads the value next.
+                base = f.base.to_u64()
+                top = f.top.to_u64()
+                // The callee may have cut the stack at its own `top`.
+                refill(mut it, top)
+                pc = f.pc.to_u64()
+                it.base = base
+                it.func = f.func
+                it.depth -= 1
+                it.stack[base + f.dst.to_u64()] = apart(it.stack[from])
+            }
+            .List => {
+                it.stack[a] = it.h.list(it.stack.slice(b, b + i.c.to_u64()))
+            }
+            .Tuple => {
+                it.stack[a] = it.h.tuple(it.stack.slice(b, b + i.c.to_u64()))
+            }
+            .Dict => {
+                it.stack[a] = it.h.dict()
+            }
+            .Set => {
+                it.stack[a] = it.h.set(SetObj.new())
+            }
+            .DictPut => {
+                if !put_key(mut it, it.stack[a], it.stack[b], it.stack[c]) { return quit(mut it, floor) }
+            }
+            .ListAdd => {
+                if it.stack[a] is .List(id) {
+                    it.h.lists.items[id.to_u64()].push(it.stack[b])
+                    it.h.touch(id)
+                    it.h.debt += 16
+                }
+            }
+            .SetAdd => {
+                if !put_member(mut it, it.stack[a], it.stack[b]) { return quit(mut it, floor) }
+            }
+            .Unpack => {
+                let n = i.c.to_u64()
+                if it.stack[a] is .Tuple(id) {
+                    let items = it.h.tuples.items[id.to_u64()]
+                    if items.len() == n {
+                        for k in 0..n { it.stack[b + k] = items[k] }
+                        continue
+                    }
+                }
+                if !unpacked(mut it, p, it.stack[a], b, n) { return quit(mut it, floor) }
+            }
+            .AssertFail => {
+                failed_assert(mut it, if i.n == 0 { .Undef } else { it.stack[a] })
+                return quit(mut it, floor)
+            }
+            .Eval => {
+                let v = quick(mut it, p, p.flat.exprs[big(i)])
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .EvalSet => {
+                let v = walk_set(mut it, p, big(i))
+                if v is .Undef { return quit(mut it, floor) }
+                it.stack[a] = v
+            }
+            .StoreX => {
+                if !walk_store(mut it, p, big(i), it.stack[a]) { return quit(mut it, floor) }
+            }
+            .Exec => {
+                match walk(mut it, p, big(i)) {
+                    .Normal => { pc += 2 }
+                    .Break => {}
+                    .Continue => { pc += 1 }
+                    .Return => {
+                        // `Return` follows no register here: it takes `it.ret`.
+                        let v = it.ret
+                        if it.frames.len() == floor { return v }
+                        let f = it.frames[it.frames.len() - 1]
+                        it.frames.truncate(it.frames.len() - 1)
+                        if f.made {
+                            if !(v is .None) {
+                                wrong_init(mut it, v)
+                                return quit(mut it, floor)
+                            }
+                            v = it.stack[base - 1]
+                        }
+                        base = f.base.to_u64()
+                        top = f.top.to_u64()
+                        refill(mut it, top)
+                        pc = f.pc.to_u64()
+                        it.base = base
+                        it.func = f.func
+                        it.depth -= 1
+                        it.stack[base + f.dst.to_u64()] = v
+                    }
+                    .Yield => { return quit(mut it, floor) }
+                }
+            }
+            .Halt => {
+                it.why = it.unsupported("a break outside of a loop")
+                return quit(mut it, floor)
+            }
+        }
+    }
+    .Undef
+}
+
+/// The same for a while, noting which types each instruction meets. If it is not done by then, `it.j.handed`
+/// says so and `it.j` where to go on.
+@inline(never)
+priv fn run_watched(mut it: Interp, p: Prog, floor: u64, from: u64, before: u64) -> Value needs { Rt } {
+    let code: [Ins] = p.flat.code
+    let (pc, top) = (from, before)
+    let base = it.base
+    let left = it.j.window
+    let last = NIL
+    while true {
+        if last != NIL { watched(mut it, p, last.to_u64(), pc) }
+        left -= 1
+        if left == 0 {
+            it.j.pc = pc
+            it.j.top = top
+            it.j.handed = true
+            return .None
+        }
+        watch(mut it, pc, code[pc])
+        last = pc.to_u32()
         let i = code[pc]
         pc = pc.wrapping_add(1)
         let a = base.wrapping_add(i.a.to_u64())
@@ -884,6 +1624,7 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
                 if it.stack[a] is .Undef {
                     if it.stack[a + 1] is .List(id) && i.b.to_u32() == S_APPEND && n == 1 {
                         it.h.lists.items[id.to_u64()].push(apart(it.stack[a + 2]))
+                        it.h.touch(id)
                         it.h.debt += 16
                         it.stack[c] = .None
                         continue
@@ -957,6 +1698,7 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
                             for k in base + e.params.to_u64()..base + e.slots.to_u64() { it.stack[k] = .Undef }
                             pc = e.at.to_u64()
                             safepoint(mut it)
+
                             continue
                         }
                     }
@@ -976,7 +1718,10 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
                 it.stack[c] = v
             }
             .Return => {
-                if it.frames.len() == floor { return it.stack[a] }
+                if it.frames.len() == floor {
+                    it.j.handed = false
+                    return it.stack[a]
+                }
                 let f = it.frames[it.frames.len() - 1]
                 it.frames.truncate(it.frames.len() - 1)
                 let from = a
@@ -1017,6 +1762,7 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
             .ListAdd => {
                 if it.stack[a] is .List(id) {
                     it.h.lists.items[id.to_u64()].push(it.stack[b])
+                    it.h.touch(id)
                     it.h.debt += 16
                 }
             }
@@ -1059,7 +1805,10 @@ pub fn run_flat(mut it: Interp, p: Prog, entry: Start) -> Value needs { Rt } {
                     .Return => {
                         // `Return` follows no register here: it takes `it.ret`.
                         let v = it.ret
-                        if it.frames.len() == floor { return v }
+                        if it.frames.len() == floor {
+                            it.j.handed = false
+                            return v
+                        }
                         let f = it.frames[it.frames.len() - 1]
                         it.frames.truncate(it.frames.len() - 1)
                         if f.made {

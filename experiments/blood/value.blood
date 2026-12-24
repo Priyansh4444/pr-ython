@@ -8,7 +8,9 @@ namespace pryblood
 /// No object.
 pub const NIL: u32 = 0xffff_ffff
 
+/// Machine code reads and writes values, so their layout is C's: 4 bytes of tag, 4 unused, 8 of payload.
 @derive(Copy)
+@repr(C, u32)
 pub enum Value {
     /// An unbound slot, the end of an iterator, a hole in a table. Never visible to Python code.
     Undef

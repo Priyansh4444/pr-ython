@@ -1,0 +1,16 @@
+namespace pryblood
+
+// With M * d = 2**(64 + s) + e, the high half of n * M shifted by s is n / d for every n of 64 bits, once
+// negative ones are corrected by one, exactly if 0 < e and e * 2**63 <= 2**(64 + s) (Granlund and Montgomery).
+test "every divisor that an instruction can hold has a multiplier that is right for all numbers" {
+    for d in 3..32768u64 {
+        if d & (d - 1) == 0 { continue }
+        let (m, s) = magic(d)
+        let u = m.cast_unsigned()
+        let low = (u & 0xffff_ffff) * d
+        let high = ((u >> 32) * d + (low >> 32)) >> 32
+        let e = u.wrapping_mul(d)
+        assert high == 1u64 << s
+        assert e > 0 && e <= 2u64 << s
+    }
+}

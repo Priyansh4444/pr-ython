@@ -89,6 +89,9 @@ pub struct Ins { pub op: Code, pub n: u8, pub a: u16, pub b: u16, pub c: u16 }
 pub struct Start {
     /// Where the code starts, or `NIL` if the tree walker runs this.
     pub at: u32
+    /// All of its code, wherever it starts.
+    pub from: u32
+    pub to: u32
     pub regs: u32
     pub slots: u32
     pub params: u32
@@ -141,15 +144,17 @@ pub fn flatten(mut p: Prog, careful: bool) {
     }
     for d in p.defs {
         let extra: u64 = (if d.vararg != NIL { 1 } else { 0 }) + (if d.kwarg != NIL { 1 } else { 0 })
+        let from = c.f.code.len().to_u32()
         let at = if d.generator { NIL } else { unit(mut c, p, d.body, d.slots, d.params.len() + extra, d.cells) }
         let params = d.params.len()
         c.f.entries.push(Start {
-            at, regs: c.high, slots: d.slots, params: params.to_u32()
+            at, from, to: c.f.code.len().to_u32(), regs: c.high, slots: d.slots, params: params.to_u32()
             plain: at != NIL && d.cells.len() == 0 && d.positional.to_u64() == params && extra == 0
         })
     }
+    let from = c.f.code.len().to_u32()
     let at = unit(mut c, p, p.body, p.slots, 0, p.cells)
-    c.f.entries.push(Start { at, regs: c.high, slots: p.slots, params: 0, plain: false })
+    c.f.entries.push(Start { at, from, to: c.f.code.len().to_u32(), regs: c.high, slots: p.slots, params: 0, plain: false })
     p.flat = std.mem.replace(mut c.f, Flat.new())
 }
 

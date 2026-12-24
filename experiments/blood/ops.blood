@@ -750,6 +750,7 @@ pub fn in_place(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value) -> Value
                 let more = gather(mut it, p, b, false)?
                 it.h.debt += more.len() * 16
                 it.h.lists.items[id.to_u64()].append_copy(more)
+                it.h.touch(id)
                 return a
             }
         }
@@ -1190,6 +1191,7 @@ pub fn delete_item(mut it: Interp, p: Prog, v: Value, index: Value) needs { Rt }
             let .Some(i) = as_int(index) else { fail bad_index(mut it, "list indices must be integers or slices, not ", index) }
             let at = position(mut it, i, it.h.lists.items[id.to_u64()].len(), "list assignment")?
             let _ = it.h.lists.items[id.to_u64()].remove_copy(at) ?? .None
+            it.h.touch(id)
         }
         .Dict(id) => {
             let gone = dict_pop(mut it, id, index)?
@@ -1237,6 +1239,7 @@ pub fn set_slice(mut it: Interp, p: Prog, v: Value, s: Slice, value: Value) need
         out.append_copy(new)
         for i in from + count..list.len() { out.push(list[i]) }
         it.h.lists.items[id.to_u64()] = move out
+        it.h.touch(id)
         return
     }
     if new.len() != count {
@@ -1263,6 +1266,7 @@ pub fn delete_slice(mut it: Interp, v: Value, s: Slice) fails { Ex } {
     let out: Vec<Value> = Vec.with_capacity(list.len() - count)
     for i in 0..list.len() { if !gone[i] { out.push(list[i]) } }
     it.h.lists.items[id.to_u64()] = move out
+    it.h.touch(id)
 }
 
 /// `len(v)`.

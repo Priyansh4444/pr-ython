@@ -145,6 +145,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
     let l = id.to_u64()
     if name == S_APPEND && count == 1 && kws == 0 {
         it.h.lists.items[l].push(it.stack[at])
+        it.h.touch(id)
         it.h.debt += 16
         return .None
     }
@@ -155,6 +156,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
         let reverse = keyword(it, S_REVERSE, at, count, kws)
         let backwards = !(reverse is .Undef) && truthy(mut it, p, reverse)?
         let items = std.mem.replace(mut it.h.lists.items[l], [])
+        it.h.touch(id)
         // Whatever fails, the list keeps its items; CPython leaves it partly sorted.
         let kept = items.clone()
         let top = it.stack.len()
@@ -163,9 +165,11 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
             .Ok(sorted) => {
                 if it.h.lists.items[l].len() > 0 { fail it.unsupported("a list that changes while it is sorted") }
                 it.h.lists.items[l] = move sorted
+                it.h.touch(id)
             }
             .Err(e) => {
                 it.h.lists.items[l] = move kept
+                it.h.touch(id)
                 fail e
             }
         }
@@ -183,6 +187,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
             let more = gather(mut it, p, it.stack[at], false)?
             it.h.debt += more.len() * 16
             it.h.lists.items[l].append_copy(more)
+            it.h.touch(id)
             .None
         }
         S_POP => {
@@ -195,8 +200,10 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
             let x = it.h.lists.items[l][i.to_u64()]
             if i.to_u64() == n - 1 {
                 it.h.lists.items[l].truncate(n - 1)
+                it.h.touch(id)
             } else {
                 let _ = it.h.lists.items[l].remove_copy(i.to_u64()) ?? .None
+                it.h.touch(id)
             }
             x
         }
@@ -209,6 +216,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
             it.h.debt += 16
             let x = it.stack[at + 1]
             it.h.lists.items[l].insert_copy(i.to_u64(), x) ?? { fail it.unsupported("an insertion") }
+            it.h.touch(id)
             .None
         }
         S_REMOVE => {
@@ -219,6 +227,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
                 let x = it.h.lists.items[l][i]
                 if same(mut it, p, x, item)? {
                     let _ = it.h.lists.items[l].remove_copy(i) ?? .None
+                    it.h.touch(id)
                     return .None
                 }
                 i += 1
@@ -228,6 +237,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
         S_CLEAR => {
             arity(mut it, "list.clear", count, 0, 0)?
             it.h.lists.items[l] = []
+            it.h.touch(id)
             .None
         }
         S_COPY => {
@@ -237,6 +247,7 @@ priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u
         S_REVERSE => {
             arity(mut it, "list.reverse", count, 0, 0)?
             it.h.lists.items[l].reverse()
+            it.h.touch(id)
             .None
         }
         S_COUNT => {

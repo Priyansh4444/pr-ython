@@ -22,9 +22,9 @@ extern service Posix {
 
 priv enum Outcome { Exit(u8), Fallback(str) }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } { provide { Libm, Posix } { start() } }
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } { provide { std.Unsafe } { provide { Libm, Posix, Memory, Native } { start() } } }
 
-priv fn start() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, Libm, Posix } {
+priv fn start() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, Libm, Posix, Memory, Native } {
     let args = std.os.args()
     let strict = args.len() > 0 && args[0] == "--native"
     let first: u64 = if strict { 1 } else { 0 }
@@ -66,7 +66,7 @@ priv fn native_environment() -> bool needs { std.sys.Env } {
     true
 }
 
-priv fn launch(args: Vec<str>, first: u64, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm } {
+priv fn launch(args: Vec<str>, first: u64, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm, Memory, Native } {
     if !native_environment() { return .Fallback("a PYTHON variable is set") }
     for a in std.os.args_bytes() { if !std.bytes.is_valid_utf8(a.view_of()) { return .Fallback("an argument that is not UTF-8") } }
     let argv: Vec<str> = []
@@ -111,7 +111,7 @@ priv fn other_encoding(source: str) -> bool {
 
 /// Makes the tree walker run everything.
 priv fn without(mut p: Prog) {
-    for _ in 0..p.defs.len() + 1 { p.flat.entries.push(Start { at: NIL, regs: 0, slots: 0, params: 0, plain: false }) }
+    for _ in 0..p.defs.len() + 1 { p.flat.entries.push(Start { at: NIL, from: 0, to: 0, regs: 0, slots: 0, params: 0, plain: false }) }
 }
 
 priv fn run_module(mut it: Interp, p: Prog) -> Result<Flow, Ex> needs { Rt } {
@@ -122,7 +122,7 @@ priv fn run_module(mut it: Interp, p: Prog) -> Result<Flow, Ex> needs { Rt } {
     .Ok(.Normal)
 }
 
-priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm } {
+priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm, Memory, Native } {
     let h = Heap.new()
     h.files.push(standard_file("<stdin>", "r", 0))
     h.files.push(standard_file("<stdout>", "w", 1))
@@ -138,7 +138,13 @@ priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut inpu
         it.h.floor = 0
         it.h.limit = 0
     }
+    // For tests: 0 is off, another number is how often a loop runs before it is compiled, and `check` looks
+    // before each use whether machine code still knows where the lists are.
+    if std.sys.Env.var("PRYBLOOD_JIT") is .Some(v) {
+        for w in v.split(",") { if w == "check" { it.j.check = true } else if w == "stats" { it.j.stats = true } else { it.j.set(parse_count(w)) } }
+    }
     let result = run_module(mut it, prog)
+    if it.j.stats { std.sys.Stdio.eprintln("JIT: ${it.j.compiled} compiled, ${it.j.runs} runs, ${it.j.stops} stops, ${it.j.used} bytes") }
     if !from_input { input.push_bytes(it.h.files[0].data.view_of()) }
     let code: u8 = 0
     if result is .Err(e) {
@@ -214,4 +220,13 @@ priv fn replay(input: std.bytes.Bytes) -> bool needs { Posix } {
         at += n.to_u64()
     }
     Posix.lseek(fd, 0, 0) == 0 && Posix.dup2(fd, 0) == 0
+}
+
+priv fn parse_count(s: view str) -> u32 {
+    let n: u32 = 0
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        if c >= '0' && c <= '9' && n < 1_000_000 { n = n * 10 + (c - '0').to_u32() }
+    }
+    if n == 0 { 0xffff_ffff } else { n }
 }

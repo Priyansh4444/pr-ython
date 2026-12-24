@@ -1,50 +1,71 @@
 # Porting the core of pr-ython to Blood
 
-`pryblood [--native] (-c CODE | FILE.py | -) [ARG ...]`: 16,144 lines of Blood (1,343 of them a generated name table) against 62,544 of Rust.
+`pryblood [--native] (-c CODE | FILE.py | -) [ARG ...]`: 19,294 lines of Blood (1,343 of them a generated name table) against 62,544 of Rust.
 It has the interpreter's core only. Everything else goes to CPython, as in the Rust version.
 
-There are two versions. The first was a tree walker, like pr-ython without its JIT. The second (2026-12-24) compiles functions to flat register
-code. The sections from "Lines and subset" on describe the first version and its default build, with Blood 0.0.19 on a busy efficiency core.
+There are three stages. The first was a tree walker, like pr-ython without its JIT. The second compiles functions to flat register code, and the third
+compiles hot flat code to x86-64 machine code (both 2026-12-24). The sections from "Lines and subset" on describe the first one and its default build,
+with Blood 0.0.19 on a busy efficiency core.
 
 ## Results
 
-Millions of user cycles, medians of 7 interleaved runs on one performance core of an Intel Core Ultra 7 255H, Blood 0.0.21. Both Blood versions are built
+Millions of user cycles, medians of 7 interleaved runs on one performance core of an Intel Core Ultra 7 255H, Blood 0.0.21. The Blood versions are built
 with `BLOOD_CPU=nocona`, `--lto full` and PGO trained on `parity/programs`, not on these programs. `pr-ython 0.3.1` is the published
-binary; the other two columns are #18 built with `tools/optimize.sh`. The data is in `bench/tuned.csv`.
+binary, the last column is #18 built with `tools/optimize.sh`. The data is in `bench/tuned.csv`.
 
-| program | CPython 3.15.3 | Blood, tree walker | Blood, flat | pr-ython 0.3.1 | with #18 | #18, JIT off |
+| program | CPython 3.15.3 | Blood, tree walker | Blood, flat | Blood, JIT | pr-ython 0.3.1 | with #18 |
 |---|---:|---:|---:|---:|---:|---:|
-| dictgraph | 639 | 608 | 517 | 558 | 602 | 508 |
-| fib | 799 | 979 | 794 | 110 | 108 | 1,110 |
-| loops | 899 | 571 | 283 | 23 | 23 | 674 |
-| matmul | 964 | 980 | 622 | 104 | 104 | 1,230 |
-| nbody | 490 | 520 | 308 | 519 | 92 | 537 |
-| objects | 682 | 826 | 738 | 813 | 795 | 794 |
-| queens | 268 | 379 | 245 | 503 | 501 | 502 |
-| sieve | 437 | 588 | 418 | 224 | 232 | 613 |
-| sorting | 814 | 920 | 768 | 364 | 358 | 654 |
-| strings | 825 | 764 | 773 | 548 | 541 | 659 |
-| wordcount | 774 | 628 | 651 | 274 | 273 | 330 |
+| dictgraph | 654 | 636 | 567 | 570 | 593 | 600 |
+| fib | 797 | 978 | 804 | 80 | 102 | 104 |
+| loops | 899 | 571 | 283 | 27 | 24 | 24 |
+| matmul | 963 | 977 | 621 | 80 | 104 | 104 |
+| nbody | 492 | 520 | 308 | 47 | 521 | 92 |
+| objects | 675 | 821 | 738 | 749 | 811 | 795 |
+| queens | 268 | 379 | 245 | 62 | 506 | 505 |
+| sieve | 385 | 526 | 380 | 221 | 183 | 200 |
+| sorting | 813 | 882 | 738 | 627 | 358 | 365 |
+| strings | 833 | 759 | 767 | 789 | 547 | 540 |
+| wordcount | 753 | 606 | 633 | 620 | 270 | 271 |
 
-| Geometric mean, cycles compared with | Blood, tree walker | Blood, flat |
-|---|---:|---:|
-| CPython | 1.04x | 0.79x |
-| pr-ython 0.3.1 | 2.60x | 1.96x |
-| pr-ython with #18 | 3.03x | 2.29x |
-| pr-ython with #18, JIT off | 1.04x | 0.79x |
+| Geometric mean, cycles compared with | Blood, tree walker | Blood, flat | Blood, JIT | JIT, without `queens` |
+|---|---:|---:|---:|---:|
+| CPython | 1.04x | 0.79x | 0.30x | 0.31x |
+| pr-ython 0.3.1 | 2.61x | 1.99x | 0.76x | 0.91x |
+| pr-ython with #18 | 3.03x | 2.31x | 0.88x | 1.07x |
 
-Below 1 is better for Blood. Runs of the same binary differed by up to 7% in `dictgraph`; smaller differences there mean nothing.
+Below 1 is better for Blood. Other programs used the machine during these runs; between two sessions the same binary differed by up to 16% (`dictgraph`,
+`sieve`, `sorting`), so small differences there mean nothing.
 
 ## When is Blood faster?
 
 **When the design is better, not because of the language.** I wrote the same small register VM in both languages and ran seven of these programs on it, compiled to its
-code ahead of time. Blood needed 3% more cycles than Rust, and 1% more with PGO on both. The tree walkers of the two interpreters are also about level.
+code ahead of time. Blood needed 3% more cycles than Rust, and 1% more with PGO on both. `fib` compiled straight to native code took the same in both, too.
+The slow `fib` and loops of the earlier versions were a missing JIT, not a fault in Blood.
 
-So the flat version gains its 24% from the design. It beats the published pr-ython where the JIT has little to compile: `queens` (half the cycles), `nbody` (before #18)
-and `objects` (by 9%); the 7% in `dictgraph` is within its noise. It loses where the JIT compiles the loop (`loops`, `matmul`, `fib`, `sieve`) and where Rust's library code does the work (`sorting`, `strings`, `wordcount`).
-The same tier in Rust should give pr-ython the same gain in code the JIT leaves alone.
+- **With a JIT the port leads by 12%, and one program decides that.** `queens` takes an eighth of pr-ython's cycles, because pr-ython doesn't compile functions
+  that take a list (#19). Without `queens`, #18 is 7% ahead. Compiling them in Rust is the obvious way to win that back.
+- The port also leads in `nbody` (half of #18), `matmul` and `fib` (by about a fifth).
+- pr-ython leads where its library code does the work: `sorting`, `strings` and `wordcount` take it 44% to 69% of the cycles. It also leads in `sieve` and, a little, in `loops`.
+- `objects`, `dictgraph`, `strings` and `wordcount` gain nothing from the port's JIT, which knows no attributes, methods, dicts or strings.
 
-What the flat version does (`flat.blood`, 996 lines, and `vm.blood`, 1,091):
+## The JIT
+
+`jit.blood` (2,106 lines) and `asm.blood` (227). Blood has no JIT library, so this is an x86-64 encoder and a compiler of its own.
+
+- A loop or function that gets hot runs a short while in a copy of the interpreter loop that notes types (`run_watched` in `vm.blood`). It is then compiled for these types.
+- Numbers, truth values and lists that are used often get a processor register. The others stay in the interpreter's registers in memory.
+- Whatever the code isn't made for (another type, an overflow, a list that moved, an instruction it doesn't know) writes the registers back, and
+  the interpreter goes on *at that instruction*. So errors, big integers and odd types need no code here. A loop is compiled again at most 8 times.
+- Calls between compiled functions are native calls, at most 20,000 deep.
+- Machine code allocates nothing, so no collection happens in it. Appends go to a log, which is applied on the way out.
+- Blood doesn't give out the address of a `Vec`'s items for keeps. `Heap.heads` therefore holds an address and a length for each list; machine code drops an entry's
+  use when the list may have moved. `Heap.touch` must be called after every change of a list's size. No compiler checks that; `PRYBLOOD_JIT=2,check` does, at every entry.
+- Division by a constant is a multiplication. `asm_tests.blood` checks the condition for it to be exact for every divisor from 3 to 32,767.
+- Linux on x86-64 only. Elsewhere, and with `PRYBLOOD_JIT=0`, the flat code runs. `PRYBLOOD_JIT=stats` prints what was compiled.
+
+## The flat code
+
+What the flat version does (`flat.blood`, 996 lines, and the first 1,091 of `vm.blood`):
 
 - A function body becomes 8-byte instructions on registers. The registers live on the interpreter's stack, where the garbage collector already looks.
 - Calls between compiled functions push a small frame and stay in the same loop. Attribute access remembers the class and position it found last time.
@@ -59,18 +80,28 @@ What the flat version does (`flat.blood`, 996 lines, and `vm.blood`, 1,091):
 - It found three real bugs on the way: `(a or b) and c` asked `__bool__` twice, `x |= 2.5` named the wrong operator in its error, and a callee could cut the stack below its caller's registers, which crashed.
 - I planted 18 bugs, one at a time. The fuzzer missed two, a register that wasn't cleared and an unpacking count, so `unbound_slots.py` and `unpack_counts.py` now cover those. All 18 are caught.
 
-This is testing, not proof. `blood profile --prove` proved nothing about this program.
+For the JIT:
+
+- `parity/run.py`: 59 of 72 programs match, 13 are refused, none is wrong; the same with the JIT entered after 2 rounds and its list addresses checked, and with a collection at every safe point.
+- `parity/jit_fuzz.py` writes loops and functions with numbers around 2^31, 2^53 and 2^63, infinities, NaN, types that change halfway and bad indexes. About 4,200 programs and 60,000 compiled pieces of code gave no mismatch;
+  1,200 of the programs ran on the measured binary. About a quarter are refused as unsupported.
+- I planted 29 bugs in the compiler, one at a time. Random programs caught 20. One changed nothing, as the check it removed was not needed, so that check is gone.
+  They missed 8: NaN in comparisons (2), `-(-2**63)`, bits shifted out, integers no float can hold, a function that is replaced while it is called, powers beyond floats, and a value only the tree walker reads.
+  The compiler was right in all 8, but nothing would have noticed otherwise. `parity/programs/jit_*.py` now covers them.
+
+All this is testing, not proof. Only the division constants are checked exhaustively. `blood profile --prove` proved nothing about this program, and machine code is outside what Blood checks.
 
 ## Verdict
 
-**Don't migrate.** Blood can do this job: a tree walker came out about as fast as the Rust one without its JIT, and flat code faster still, without a wrong answer in the
-tests below, and it builds seven to nine times faster (for a quarter of the lines). But:
+**Still don't migrate**, but no longer for lack of speed. A port with its own JIT needs 12% fewer cycles than pr-ython with #18 on these programs, without a wrong answer in the
+tests here, and builds in a fraction of the time (for less than a third of the lines). But:
 
-1. The port is a redesign, not a translation. Rust's `Rc<RefCell<…>>` values have no equivalent, so I wrote a garbage collector and a rule that
-   no compiler checks (below). That rule is the kind of memory bug Rust rules out.
-2. With its JIT, the Rust version still needs about half the cycles of the flat one. Cranelift has no Blood counterpart, and the flat design doesn't need Blood.
-3. A bug in the interpreter ends the process. `catch_unwind` is what lets the Rust version fall back to CPython; a Blood trap can't be caught.
-4. What is missing (JIT, big integers wired in, `re`, `json`, `csv`, `datetime`, files, generators, …) is the larger part of 62,000 lines, and the compiler is an early pre-alpha without promises of compatibility.
+1. **The gains don't need Blood.** They come from register code (#25), compiling functions with list parameters (#19) and type-specialised loops. All of them can be done in the Rust version, which keeps its library.
+2. The port is a redesign, not a translation. Rust's `Rc<RefCell<…>>` values have no equivalent, so I wrote a garbage collector and a rule that
+   no compiler checks (below). That rule is the kind of memory bug Rust rules out. The JIT adds a second one, `Heap.touch`.
+3. The JIT is 2,333 lines of unchecked machine code to maintain, for one architecture. Cranelift does arm64 and is used and tested by others.
+4. A bug in the interpreter ends the process. `catch_unwind` is what lets the Rust version fall back to CPython; a Blood trap can't be caught.
+5. What is missing (big integers wired in, `re`, `json`, `csv`, `datetime`, files, generators, …) is the larger part of 62,000 lines, and the compiler is an early pre-alpha without promises of compatibility.
 
 What would change my mind: a shared owner without atomics or a checked arena handle, `catch_unwind` or an equivalent, and a stable release.
 
@@ -114,7 +145,7 @@ a mark-and-sweep collector (`gc.blood`, 210 lines) frees them. Blood has no non-
 | closures in fields and locals (iterators, sort keys) | enums of iterator states and explicit loops |
 | `dyn Trait` for library objects | one more enum variant per kind |
 | `psm`/stack probing for deep recursion | `setrlimit(RLIMIT_STACK)` to 120 MB, and depth counters in the parser, `==`, `<`, `hash` and `repr`. Before that, `x = [x]` nested 200,000 deep crashed with SIGSEGV |
-| Cranelift | nothing |
+| Cranelift | nothing; `asm.blood` and `jit.blood` are written by hand |
 | `&mut` to one field while reading another | `std.mem.replace` the field, work, put it back (27 places) |
 
 ## Reasonable code the compiler refused
@@ -197,11 +228,9 @@ Millions of cycles of the binary before it and now, same programs, CPU 11:
 In a microbenchmark (not included), 200 million calls that return such an enum took 0.6 billion cycles in Blood and 3.2 billion in Rust (nightly 1.102, `-O`, native CPU),
 because Rust returns it through memory. Passing one as an argument costs 3.2 billion in both. This is a real point for Blood's calling convention.
 
-## A JIT?
+## The first try at a JIT
 
-Possible, not cheap. `jit-probe/` maps a page, writes `lea rax, [rdi+rsi]; ret`, makes it executable and calls it through an `@indirect` extern: it prints 42.
-What Cranelift does (register allocation, instruction selection, unwinding) would have to be written. Blood's own x86-64 backend (`compiler/dev_x64`) isn't offered as a library.
-Calling Cranelift through a C interface would keep a Rust build. Either way the emitted code needs `std.Unsafe`, so nothing checks it.
+`jit-probe/` maps a page, writes `lea rax, [rdi+rsi]; ret`, makes it executable and calls it through an `@indirect` extern: it prints 42. The JIT above is built on that.
 
 ## Nicer in Blood
 

@@ -207,4 +207,6 @@ pub fn collect(mut it: Interp) {
     // The next collection waits for as much again, so that collecting stays a share of allocating.
     it.h.limit = if it.h.floor == 0 { 0 } else if live > it.h.floor { live } else { it.h.floor }
     it.h.debt = 0
+    // A list that is gone may have given its number to another.
+    it.h.heads.clear()
 }
