@@ -20,14 +20,26 @@ jobs:
         with:
           python-version: "3.15"
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --release --all-targets --locked
-      - run: cargo test --release --locked
+      # The quick profile runs the same code without optimising the whole program at once. The
+      # release workflow compares the published build with CPython.
+      - run: cargo clippy --profile quick --all-targets --locked
+      - run: cargo test --profile quick --locked
       - name: installer smoke test
         run: |
           home=$(mktemp -d)
-          HOME=$home PR_YTHON_BINARY=target/release/pr-ython sh install.sh --yes
+          HOME=$home PR_YTHON_BINARY=target/quick/pr-ython sh install.sh --yes
           HOME=$home bash -lc 'command -v python3 && python3 -c "import sys; print(sys.platform)"'
           HOME=$home bash -lc pr-ython-uninstall
+
+  # The state machines in spec/, which TLC tries every order of events for.
+  spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSfLo tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar" | sha256sum -c
+          spec/check.sh tla2tools.jar
 
   # The installer builds from source where the C library is musl. There is no CPython 3.15 to
   # compare with, so this only checks that it builds, installs and runs.

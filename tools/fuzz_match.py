@@ -7,9 +7,8 @@ pattern nests in the others, the names they bind are printed whichever case appl
 properties and `__eq__` note when they run. Functions match in loops, bind globals and nonlocals,
 and yield from inside a case. Every program is deterministic and ends.
 """
-import argparse
-import random
-from pathlib import Path
+
+from fuzzing import write_programs
 
 PRELUDE = '''\
 from collections import Counter, OrderedDict, defaultdict, deque
@@ -261,17 +260,5 @@ class Gen:
         return "\n".join(self.lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("out", type=Path)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--count", type=int, default=100)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for index in range(args.count):
-        rng = random.Random(f"{args.seed}/{index}")
-        (args.out / f"m{args.seed}_{index}.py").write_text(Gen(rng).program())
-
-
 if __name__ == "__main__":
-    main()
+    write_programs(__doc__, lambda rng: Gen(rng).program())

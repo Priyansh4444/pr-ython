@@ -580,8 +580,8 @@ taskset -c 2 "$(pr-ython --cpython-path)" benchmarks/interpreter/coverage.py \
     /path/to/previous /path/to/updated > coverage.csv
 ```
 
-The default `cargo test --release --locked` includes the 1,000-file native
-regression check. Set `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to
+`cargo test` includes a sample of such programs, and of those that the other
+generators in `tools` make. Set `PR_YTHON_FUZZ_SEED` and `PR_YTHON_FUZZ_COUNT` to
 explore other programs. The generator exercises a bounded language subset.
 Its coverage does not measure arbitrary Python or third-party packages.
 

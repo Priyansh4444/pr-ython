@@ -1,6 +1,5 @@
 //! `urllib.request` against servers of this test, which also compare what they are sent.
 
-use std::fs;
 use std::io::{BufRead as _, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -8,9 +7,7 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-mod common;
-
-const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
+use crate::common::{BIN, Fixture, reference_path};
 
 /// The answer to a request for `path`, in pieces that are sent one after the other.
 fn answer(path: &str, request: &[u8], port: u16) -> Vec<Vec<u8>> {
@@ -126,7 +123,7 @@ impl Site {
     /// Runs a program with the site's address, and returns what it printed and sent.
     fn run(&self, program: &Path, native: bool, certificates: Option<&Path>, scheme: &str) -> (Output, Vec<String>) {
         let mut command = Command::new(if native { BIN } else { "python3" });
-        command.env_clear().env("PATH", common::reference_path()).env("HOME", "/");
+        command.env_clear().env("PATH", reference_path()).env("HOME", "/");
         if native {
             command.args(["--as", "python3", "--native"]);
         }
@@ -193,13 +190,11 @@ fn certificates(directory: &Path) -> Option<Arc<rustls::ServerConfig>> {
 #[test]
 #[cfg(target_os = "linux")]
 fn secure_connections_match_cpython() {
-    let directory = std::env::temp_dir().join(format!("pr-ython-http-{}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
-    if let Some(tls) = certificates(&directory) {
+    let directory = Fixture::new();
+    if let Some(tls) = certificates(&directory.0) {
         let site = Site::new(Some(tls));
-        assert!(site.compare(&programs().join("secure.py"), Some(&directory.join("ca.pem")), "https"));
+        assert!(site.compare(&programs().join("secure.py"), Some(&directory.0.join("ca.pem")), "https"));
     } else {
         eprintln!("skipped: no openssl to make certificates with");
     }
-    fs::remove_dir_all(directory).unwrap();
 }
