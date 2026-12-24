@@ -295,10 +295,11 @@ PR_YTHON_BINARY=./pr-ython sh install.sh
 
 ## Measurements
 
-Run `cargo test --locked` for CLI parity, fallback, and the generated
-differential matrix against `python3`. Optional package checks run when
-their Python packages are installed. While working on the code, add
-`--profile quick`, which rebuilds in seconds instead of minutes. The static benchmark build on Linux
+Run `cargo test --profile quick --locked` to compare pr-ython with `python3`: its fixtures, a matrix
+of expressions and generated programs, on their own and through the launcher. It takes about ten
+seconds, because CPython answers from forks of one interpreter. Optional package checks run when
+their Python packages are installed. [`spec/`](spec/README.md) has the state machines behind the
+handoff to CPython and the native tier, in TLA+. The static benchmark build on Linux
 uses the following commands.
 
 ```sh

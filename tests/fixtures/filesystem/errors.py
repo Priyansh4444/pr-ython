@@ -1,4 +1,4 @@
-"""Filesystem error messages and exception attributes; run in the tree that tests/differential.rs builds."""
+"""Filesystem error messages and exception attributes; run in the tree that tests/suite/differential.rs builds."""
 import os, shutil
 from pathlib import Path
 cases = [

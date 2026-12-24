@@ -2,9 +2,15 @@
 //! their parameters and variables are bound like those of a comprehension.
 
 use super::super::super::ast::{Arg, BinOp, Expr, FuncDef, Name, Stmt, StmtKind, Var};
+use super::super::super::attrs::AttrName;
 use super::super::super::classes;
-use super::super::super::value::{Function, Value};
-use super::{Elem, Reject, Res, Ty, Typer, addr, bin_ty, join, literal_defaults, returns};
+use super::super::super::interp::plain_init;
+use super::super::super::value::{Function, KeyRef, Value};
+use super::super::objects::Creation;
+use super::{
+    Binding, Elem, Guard, ITEM, Reject, Res, Ty, Typer, addr, binding, index, join, literal_defaults, returns,
+};
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 /// How many calls in each other become part of a loop.
@@ -45,11 +51,43 @@ impl<'a> Step<'a> {
     }
 }
 
+/// The attributes that an `__init__` sets and what they get, if it does nothing else.
+pub fn settings(init: &FuncDef) -> Res<Vec<(&AttrName, &Expr)>> {
+    let mut set: Vec<(&AttrName, &Expr)> = Vec::new();
+    for stmt in init.body.parsed().ok_or(Reject)? {
+        match &stmt.kind {
+            StmtKind::Pass | StmtKind::Expr(Expr::Const(_)) => {}
+            StmtKind::Assign(targets, value) => {
+                let [Expr::Attr(object, attr)] = targets.as_slice() else { return Err(Reject) };
+                let own = matches!(&**object, Expr::Name(name) if matches!(name.var.get(), Var::Local(0)));
+                if !own || set.iter().any(|(known, _)| known.id == attr.id) {
+                    return Err(Reject);
+                }
+                set.push((attr, value));
+            }
+            _ => return Err(Reject),
+        }
+    }
+    // The last field is where a helper that stores the object finds what it is.
+    if set.len() < ITEM { Ok(set) } else { Err(Reject) }
+}
+
+/// What becomes of what a call returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Use {
+    Nothing,
+    Number,
+    /// It is stored, and has to be an object made for that.
+    Object,
+}
+
 /// A call that is part of the region: the function, and what it returns if that is a number.
 #[derive(Clone)]
 pub struct Inlined {
     pub def: Rc<FuncDef>,
     pub ret: Option<Ty>,
+    /// It returns a new object.
+    pub makes: bool,
 }
 
 /// Objects that the variables of a level hold at the moment, for what their attributes are.
@@ -70,10 +108,37 @@ fn movable(function: &Function) -> bool {
         && !def.scope.calls_super.get()
 }
 
+/// `[]`, which an `__init__` gives an attribute of its own.
+pub const fn empty_list(e: &Expr) -> bool {
+    matches!(e, Expr::List(items) if items.is_empty())
+}
+
+/// What a container has for a key, or one of its items where the key is not known.
+fn present_item(object: &Value, key: Option<&Value>) -> Option<Value> {
+    let at = |len: usize| match key {
+        Some(Value::Int(at)) => super::super::position(*at, len).unwrap_or(0),
+        _ => 0,
+    };
+    match object {
+        Value::List(items) => {
+            let items = items.try_borrow().ok()?;
+            items.get(at(items.len())).cloned()
+        }
+        Value::Tuple(items) => items.get(at(items.len())).cloned(),
+        Value::Dict(dict) => {
+            let dict = dict.try_borrow().ok()?;
+            let known = key
+                .filter(|key| matches!(key, Value::Int(_) | Value::Str(_)))
+                .and_then(|key| dict.map.get(&KeyRef(key)));
+            known.or_else(|| dict.map.next_from(0).map(|(_, _, value)| value)).cloned()
+        }
+        _ => None,
+    }
+}
+
 impl Typer<'_, '_> {
-    /// A call of a method of an object, or of a function with one, if `e` is that. `dropped` says
-    /// that nothing uses what it returns.
-    pub(super) fn object_call(&mut self, e: &Expr, dropped: bool) -> Option<Res<Option<Ty>>> {
+    /// A call of a method of an object, or of a function with one, if `e` is that.
+    pub(super) fn object_call(&mut self, e: &Expr, to: Use) -> Option<Res<Option<Ty>>> {
         let Expr::Call(callee, args, _) = e else { return None };
         if !self.scope.is_loop {
             return None;
@@ -85,8 +150,8 @@ impl Typer<'_, '_> {
             if !movable(&function) {
                 return Some(Err(Reject));
             }
-            let made = self.object(object).and_then(|()| self.inline(&function.def, Some(receiver), args, dropped));
-            return Some(self.note(e, &function.def, made));
+            let made = self.object(object).and_then(|()| self.inline(&function.def, Some(receiver), args, to));
+            return Some(self.note(e, &function.def, to, made));
         }
         let object = |arg: &Arg| matches!(arg, Arg::Pos(arg) if matches!(self.present(arg), Some(Value::Instance(_))));
         let Expr::Name(name) = &**callee else { return None };
@@ -96,57 +161,120 @@ impl Typer<'_, '_> {
             return None;
         }
         let def = function.def.clone();
-        let made = self.guard(callee).and_then(|_| self.inline(&def, None, args, dropped));
-        Some(self.note(e, &def, made))
+        let made = self.guard(callee).and_then(|_| self.inline(&def, None, args, to));
+        Some(self.note(e, &def, to, made))
     }
 
-    fn note(&mut self, e: &Expr, def: &Rc<FuncDef>, made: Res<Option<Ty>>) -> Res<Option<Ty>> {
+    fn note(&mut self, e: &Expr, def: &Rc<FuncDef>, to: Use, made: Res<Option<Ty>>) -> Res<Option<Ty>> {
         let ret = made?;
-        let known = self.scope.inlined.insert(addr(e), Inlined { def: def.clone(), ret });
-        self.changed |= known.is_none_or(|known| known.ret != ret || !Rc::ptr_eq(&known.def, def));
+        let makes = to == Use::Object;
+        let known = self.scope.inlined.insert(addr(e), Inlined { def: def.clone(), ret, makes });
+        self.changed |=
+            known.is_none_or(|known| known.ret != ret || known.makes != makes || !Rc::ptr_eq(&known.def, def));
         Ok(ret)
     }
 
-    fn inline(&mut self, def: &Rc<FuncDef>, receiver: Option<Value>, args: &[Arg], dropped: bool) -> Res<Option<Ty>> {
+    /// A call that makes an object, of a class or of a function that does.
+    pub(super) fn creation(&mut self, e: &Expr) -> Res<()> {
+        let Expr::Call(callee, args, _) = e else { return Err(Reject) };
+        if !self.scope.is_loop {
+            return Err(Reject);
+        }
+        let class = match &**callee {
+            Expr::Name(name) => match binding(&self.levels, name.var.get())? {
+                Binding::Outer(var @ Var::Global(slot)) => match self.w.global(slot) {
+                    Some(Value::Class(class)) => Some((var, slot, class.clone())),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((var, slot, class)) = class else {
+            return self.object_call(e, Use::Object).ok_or(Reject)?.map(drop);
+        };
+        // A variable of the region can change without the guard noticing.
+        if self.key_of(var).is_some_and(|key| self.scope.types.contains_key(&key) || self.scope.kept.contains(&key)) {
+            return Err(Reject);
+        }
+        let init = plain_init(&class).filter(|init| movable(init)).ok_or(Reject)?;
+        let set = settings(&init.def)?;
+        self.with(&init.def, None, 1, args, |t| {
+            set.iter().try_for_each(|(_, value)| if empty_list(value) { Ok(()) } else { t.part(value) })
+        })?;
+        self.session.guards.insert(Guard::Class(slot, addr(&*class)));
+        if let Entry::Vacant(entry) = self.scope.created.entry(addr(e)) {
+            let names = set.iter().map(|(name, _)| AttrName::new(name.id.clone())).collect();
+            let creation = Creation { class, init: init.clone(), names };
+            if !creation.holds() {
+                return Err(Reject);
+            }
+            entry.insert(Rc::new(creation));
+            self.changed = true;
+        }
+        Ok(())
+    }
+
+    fn inline(&mut self, def: &Rc<FuncDef>, receiver: Option<Value>, args: &[Arg], to: Use) -> Res<Option<Ty>> {
+        let body = def.body.parsed().ok_or(Reject)?;
+        let bound = u32::from(receiver.is_some());
+        self.with(def, receiver, bound, args, |t| t.steps(body, to)).map(Option::flatten)
+    }
+
+    /// Runs `pass` with the parameters of `def` from `first` on bound to `args`, unless something is
+    /// not known of those yet.
+    fn with<T>(
+        &mut self,
+        def: &Rc<FuncDef>,
+        receiver: Option<Value>,
+        first: u32,
+        args: &[Arg],
+        pass: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<Option<T>> {
         if self.samples.len() >= DEEPEST || self.samples.iter().any(|known| known.def == addr(&**def)) {
             return Err(Reject);
         }
-        let body = def.body.parsed().ok_or(Reject)?;
         let (mut items, mut values) = (Vec::new(), Vec::new());
-        let bound = usize::from(receiver.is_some());
         if let Some(receiver) = receiver {
             items.push((0, Elem::Any));
             values.push((0, receiver));
         }
-        let given = args.len().saturating_add(bound);
-        for (slot, arg) in (u32::from(bound != 0)..).zip(args) {
+        for (slot, arg) in (first..).zip(args) {
             let Arg::Pos(arg) = arg else { return Err(Reject) };
-            let Some((elem, value)) = self.argument(arg)? else { return Ok(None) };
+            let Some((elem, value)) = self.argument(arg)? else {
+                return if self.strict { Err(Reject) } else { Ok(None) };
+            };
             items.push((slot, elem));
             values.extend(value.map(|value| (slot, value)));
         }
+        let given = args.len().saturating_add(index(first));
         for (slot, param) in (u32::try_from(given).map_err(|_| Reject)?..).zip(literal_defaults(def, given)?) {
             let default = param.default.as_ref().ok_or(Reject)?;
             items.push((slot, Elem::Num(self.expr(default)?.ok_or(Reject)?)));
         }
         self.samples.push(Samples { level: self.levels.len(), def: addr(&**def), values });
         self.levels.push((items, Rc::new([])));
-        let made = self.steps(body, dropped);
+        let made = pass(self);
         self.levels.pop();
         self.samples.pop();
-        made
+        made.map(Some)
     }
 
-    /// What a variable is bound to: a number, or an object.
+    /// What a variable is bound to: a number, or anything else that is somewhere already.
     fn argument(&mut self, e: &Expr) -> Res<Option<(Elem, Option<Value>)>> {
         if let Some(value @ Value::Instance(_)) = self.present(e) {
             self.object(e)?;
             return Ok(Some((Elem::Any, Some(value))));
         }
-        Ok(self.expr(e)?.map(|ty| (Elem::Num(ty), None)))
+        if let Ok(ty) = self.attempt(|t| t.expr(e)) {
+            return Ok(ty.map(|ty| (Elem::Num(ty), None)));
+        }
+        let value = if let Expr::Const(value) = e { value.clone() } else { self.present(e).ok_or(Reject)? };
+        self.part(e)?;
+        Ok(Some((Elem::Any, Some(value))))
     }
 
-    fn steps(&mut self, body: &[Stmt], dropped: bool) -> Res<Option<Ty>> {
+    fn steps(&mut self, body: &[Stmt], to: Use) -> Res<Option<Ty>> {
         match Step::of(body)? {
             Step::Let(name, value, rest) => {
                 let Var::Local(slot) = name.var.get() else { return Err(Reject) };
@@ -156,14 +284,14 @@ impl Typer<'_, '_> {
                 };
                 items.push((slot, elem));
                 known.values.extend(value.map(|value| (slot, value)));
-                self.steps(rest, dropped)
+                self.steps(rest, to)
             }
-            Step::If(cond, then, orelse) => {
+            Step::If(cond, then, orelse) if to != Use::Object => {
                 self.cond(cond)?;
                 let bound = self.levels.last().map_or(0, |(items, _)| items.len());
                 let held = self.samples.last().map_or(0, |known| known.values.len());
                 let mut branch = |body| {
-                    let made = self.steps(body, dropped);
+                    let made = self.steps(body, to);
                     if let (Some((items, _)), Some(known)) = (self.levels.last_mut(), self.samples.last_mut()) {
                         items.truncate(bound);
                         known.values.truncate(held);
@@ -172,17 +300,14 @@ impl Typer<'_, '_> {
                 };
                 join(branch(then)?, branch(orelse)?)
             }
-            Step::Give(None) if dropped => Ok(None),
-            Step::Give(Some(value)) if dropped => self.part(value).map(|()| None),
-            Step::Give(Some(value)) => self.expr(value),
-            Step::Set(target, value) if dropped => self.set_attribute(target, value).map(|()| None),
-            Step::Aug(target, op, value) if dropped => {
-                let old = self.number(target)?;
-                match self.expr(value)? {
-                    Some(ty) if bin_ty(op, old, ty, value)? != old => Err(Reject),
-                    _ => Ok(None),
-                }
-            }
+            Step::Give(None) if to == Use::Nothing => Ok(None),
+            Step::Give(Some(value)) => match to {
+                Use::Nothing => self.part(value).map(|()| None),
+                Use::Number => self.expr(value),
+                Use::Object => self.creation(value).map(|()| None),
+            },
+            Step::Set(target, value) if to == Use::Nothing => self.set_attribute(target, value).map(|()| None),
+            Step::Aug(target, op, value) if to == Use::Nothing => self.aug_attribute(target, op, value).map(|()| None),
             _ => Err(Reject),
         }
     }
@@ -208,6 +333,10 @@ impl Typer<'_, '_> {
             Expr::Attr(object, attr) => {
                 let Value::Instance(object) = self.present(object)? else { return None };
                 object.peek(attr, |value| Some(value.clone()))
+            }
+            Expr::Sub(object, key) => {
+                let key = if let Expr::Const(key) = &**key { Some(key.clone()) } else { self.present(key) };
+                present_item(&self.present(object)?, key.as_ref())
             }
             _ => None,
         }

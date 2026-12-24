@@ -1,18 +1,7 @@
-#!/usr/bin/env python3
-"""Compares random programs that fill, empty and combine dicts and sets with CPython, above all
-the order of a set's members.
+"""Generates random programs that fill, empty and combine dicts and sets, and show the order of a set's
+members."""
 
-fuzz_tables.py BINARY SEED COUNT"""
-
-import os
-import random
-import shutil
-import subprocess
-import sys
-import tempfile
-from collections import Counter
-
-CPYTHON = os.environ.get("CPYTHON") or shutil.which("python3")
+from fuzzing import write_programs
 
 
 def dict_program(r):
@@ -175,32 +164,5 @@ def set_program(r):
     return "\n".join(L)
 
 
-def run(command, file):
-    done = subprocess.run([*command, file], capture_output=True, text=True, timeout=60)
-    return done.returncode, done.stdout, done.stderr
-
-
-def main():
-    binary, seed, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-    native, bad, reasons = 0, 0, Counter()
-    with tempfile.TemporaryDirectory() as directory:
-        file = os.path.join(directory, "program.py")
-        for number in range(seed, seed + count):
-            chance = random.Random(number)
-            source = (set_program if number % 2 else dict_program)(chance)
-            with open(file, "w") as out:
-                out.write(source)
-            expected, got = run([CPYTHON], file), run([binary, "--native"], file)
-            if "PRY006" in got[2]:
-                reasons[got[2].split("natively:")[1].split("\n")[0].strip()] += 1
-                continue
-            native += 1
-            if expected[:2] != got[:2]:
-                bad += 1
-                print("seed", number, expected[2][-200:], got[2][-200:])
-    print(f"programs {count} native {native} bad {bad}", dict(reasons))
-    return bad > 0
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    write_programs(__doc__, lambda chance: chance.choice([set_program, dict_program])(chance))

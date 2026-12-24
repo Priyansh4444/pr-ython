@@ -9,8 +9,8 @@ use super::super::value::hash::Query;
 use super::super::value::{
     Dict, DictKind, ExcKind, IntKey, Key as DictKey, KeyRef, KeySet, Map, TextKey, TupleKey, TypeKind, Value,
 };
-use super::analyze::{FIELDS, Ty};
-use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, read, to_bits, untag, value, word, write};
+use super::analyze::{FIELDS, ITEM, Ty};
+use super::{CMPS, Ctx, KEPT, changed, fits, kept, parts, position, read, to_bits, untag, value, word, write};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +23,9 @@ pub const SLOT: i64 = 7;
 pub const TUPLE: i64 = 8;
 /// The tag of a new list of such values, which is no key.
 pub const LIST: i64 = 10;
+/// The tag of a new object. The word is the address of its [`super::objects::Creation`], and what
+/// its attributes are is in the fields from [`ITEM`] on.
+pub const OBJECT: i64 = 11;
 /// The tag of a key that [`h_put`] finds where it was looked up.
 pub const FOUND: i64 = 9;
 
@@ -80,6 +83,11 @@ fn tuple(ctx: &Ctx, interp: &Interp, word: i64) -> Option<Items> {
 pub fn make(ctx: &Ctx, interp: &Interp, tag: i64, word: i64) -> Option<Value> {
     if tag == LIST {
         return tuple(ctx, interp, word).map(|items| Value::list(items.into_vec()));
+    }
+    if tag == OBJECT {
+        let parts = ctx.fields.iter().skip(ITEM);
+        // The parts are no objects, so this goes no deeper.
+        return super::objects::create(word, parts.map(|[tag, word]| make(ctx, interp, *tag, *word)));
     }
     if tag != TUPLE {
         return fetch(ctx, interp, tag, word).map(Cow::into_owned);
@@ -262,6 +270,92 @@ impl Task for Put<'_> {
             },
         };
         replace(&mut dict.map, at, value)
+    }
+}
+
+struct Peek<'a, F>(&'a RefCell<Dict>, F);
+
+impl<T, F: FnOnce(&Value) -> Option<T>> Task for Peek<'_, F> {
+    type Out = Option<T>;
+
+    fn run<Q: Query + ?Sized>(self, key: &Q, _: impl FnOnce() -> DictKey) -> Self::Out {
+        self.0.try_borrow().ok()?.map.get(key).and_then(self.1)
+    }
+}
+
+/// Where the item is that a tag and a word say, among `len`.
+fn item_at((kind, at): (i64, i64), len: usize) -> Option<usize> {
+    position(at, len).filter(|_| kind == INT)
+}
+
+/// `look` at an item of a list or tuple, or at what a dict has for a key.
+pub fn peek_item<T>(
+    ctx: &Ctx,
+    interp: &Interp,
+    object: &Value,
+    key: (i64, i64),
+    look: impl FnOnce(&Value) -> Option<T>,
+) -> Option<T> {
+    match object {
+        Value::List(items) => {
+            let items = items.try_borrow().ok()?;
+            look(items.get(item_at(key, items.len())?)?)
+        }
+        Value::Tuple(items) => look(items.get(item_at(key, items.len())?)?),
+        Value::Dict(dict) => with_key(ctx, interp, key.0, key.1, Peek(dict, look))?,
+        _ => None,
+    }
+}
+
+/// Sets an item of a list, or what a dict has for a key.
+pub fn set_item(ctx: &Ctx, interp: &Interp, object: &Value, key: (i64, i64), value: Value) -> Option<()> {
+    match object {
+        Value::List(items) => {
+            let mut items = items.try_borrow_mut().ok()?;
+            let at = item_at(key, items.len())?;
+            let old = std::mem::replace(items.get_mut(at)?, value);
+            // The list has to be free again when that goes.
+            drop(items);
+            drop(old);
+            Some(())
+        }
+        Value::Dict(dict) => with_key(ctx, interp, key.0, key.1, Put { dict, hint: 0, value })?,
+        _ => None,
+    }
+}
+
+/// Holds a list or tuple in a slot for a nested loop over it, or `[start:end]` of it if the slot is
+/// given inverted. Compiled code refreshes the slots afterwards.
+pub extern "C" fn h_take(ctx: *mut Ctx, slot: i64, kind: i64, word: i64, start: i64, end: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let within = |len: usize| {
+        let at = |bound: i64| {
+            let len = i64::try_from(len).unwrap_or(i64::MAX);
+            let bound = if bound < 0 { bound.saturating_add(len) } else { bound };
+            usize::try_from(bound.clamp(0, len)).unwrap_or(0)
+        };
+        at(start)..at(end)
+    };
+    let whole = slot >= 0;
+    let taken = fetch(ctx, interp, kind, word).and_then(|object| match &*object {
+        Value::List(_) | Value::Tuple(_) if whole => Some(object.into_owned()),
+        Value::List(items) => {
+            let items = items.try_borrow().ok()?;
+            Some(Value::list(items.get(within(items.len())).unwrap_or_default().to_vec()))
+        }
+        Value::Tuple(items) => {
+            Some(Value::Tuple(items.get(within(items.len())).unwrap_or_default().iter().cloned().collect()))
+        }
+        _ => None,
+    });
+    let slot = usize::try_from(if whole { slot } else { !slot }).unwrap_or(usize::MAX);
+    match (taken, ctx.held.get_mut(slot)) {
+        (Some(taken), Some(held)) => {
+            *held = taken;
+            0
+        }
+        _ => give_up(ctx),
     }
 }
 
