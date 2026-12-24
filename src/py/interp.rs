@@ -1719,6 +1719,9 @@ impl Interp {
         if matches!(object, Value::Instance(_) | Value::Class(_) | Value::Module(_) | Value::List(_)) {
             return None;
         }
+        if let Value::Str(text) = object {
+            return self.peek_search(text, quick, args, f);
+        }
         let [Arg::Pos(key), rest @ ..] = args else { return None };
         let default = match rest {
             [] => None,
@@ -1743,15 +1746,28 @@ impl Interp {
                 let found = set.borrow_mut().remove(key);
                 (found || quick == Quick::Discard).then_some(Value::None)
             }),
-            (Value::Str(text), Quick::StartsWith | Quick::EndsWith) if default.is_none() => {
-                self.peek(key, f, |part| match part {
-                    Value::Str(part) if quick == Quick::StartsWith => Some(Value::Bool(text.starts_with(&**part))),
-                    Value::Str(part) => Some(Value::Bool(text.ends_with(&**part))),
-                    _ => None,
-                })
-            }
             _ => None,
         }
+    }
+
+    /// What `text.find(part, start, end)` and its like return where all of it is at hand.
+    fn peek_search(&self, text: &Text, quick: Quick, args: &[Arg], f: &Frame) -> Option<Value> {
+        let [Arg::Pos(part), bounds @ ..] = args else { return None };
+        let anywhere = bounds.is_empty() && matches!(quick, Quick::StartsWith | Quick::EndsWith | Quick::Count);
+        if bounds.len() > 2 || !(anywhere || text.is_ascii()) {
+            return None;
+        }
+        let mut range = [0, text.len()];
+        for (slot, bound) in range.iter_mut().zip(bounds) {
+            let Arg::Pos(bound) = bound else { return None };
+            *slot = usize::try_from(self.peek_int(bound, f)?).ok()?;
+        }
+        let [start, end] = range;
+        let hay = text.as_bytes().get(start..end.min(text.len()))?;
+        self.peek(part, f, |part| match part {
+            Value::Str(part) => super::strings::quick_search(quick, hay, start, part.as_bytes()),
+            _ => None,
+        })
     }
 
     /// Deletes an item of a dict at hand by a key at hand, if it is there.
@@ -3826,7 +3842,7 @@ impl Interp {
             return Err(Self::exc_inexact(ExcKind::AttributeError, message));
         }
         if let Value::Str(text) = &receiver {
-            let mut pos = SmallVec::<[Value; 2]>::new();
+            let mut pos = SmallVec::<[Value; 3]>::new();
             if args.iter().all(|arg| matches!(arg, Arg::Pos(_))) {
                 for arg in args {
                     if let Arg::Pos(expr) = arg {
@@ -5992,7 +6008,18 @@ impl Interp {
             feedback!("attr {}.{}", obj.type_name(), name.id);
             return super::classes::read_attr(self, obj, inst, name);
         }
-        self.get_attr(obj, &name.id)
+        if !matches!(obj, Value::Str(_) | Value::List(_) | Value::Set(_) | Value::Bytes(_)) || name.special {
+            return self.get_attr(obj, &name.id);
+        }
+        let kind = Some(std::mem::discriminant(obj));
+        if name.had_by.get() == kind {
+            return Ok(Value::Method(Rc::new((obj.clone(), name.id.clone()))));
+        }
+        let value = self.get_attr(obj, &name.id)?;
+        if matches!(value, Value::Method(_)) {
+            name.had_by.set(kind);
+        }
+        Ok(value)
     }
 
     /// `set_attr` for a name spelled out in the program.

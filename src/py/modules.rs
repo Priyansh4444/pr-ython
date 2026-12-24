@@ -13,6 +13,8 @@ use super::objects::{FileKind, HashState, Obj};
 use super::shared::{Shared, Text};
 use super::strings::encode_hex;
 use super::value::{ExcKind, Hasher64, Key, TypeKind, Value, float_repr};
+use num_bigint::BigInt;
+use num_integer::Integer;
 use num_traits::AsPrimitive;
 use sha2::Digest;
 use std::cell::RefCell;
@@ -1261,29 +1263,20 @@ fn math_dist(args: &[Value]) -> R<Value> {
 }
 
 fn math_gcd(lcm: bool, args: &[Value]) -> R<Value> {
-    const fn gcd(mut a: u64, mut b: u64) -> u64 {
-        while let Some(remainder) = a.checked_rem(b) {
-            (a, b) = (b, remainder);
-        }
-        a
+    let small = args.iter().try_fold(u64::from(lcm), |acc, arg| {
+        let n = int_arg(arg).ok()?.unsigned_abs();
+        let divisor = acc.gcd(&n);
+        if lcm { acc.checked_div(divisor).unwrap_or(0).checked_mul(n) } else { Some(divisor) }
+    });
+    if let Some(Ok(small)) = small.map(i64::try_from) {
+        return Ok(Value::Int(small));
     }
-    let mut acc = u64::from(lcm);
+    let mut acc = BigInt::from(u8::from(lcm));
     for arg in args {
-        let n = int_arg(arg)?.unsigned_abs();
-        let divisor = gcd(acc, n);
-        acc = if !lcm {
-            divisor
-        } else if n == 0 || acc == 0 {
-            0
-        } else {
-            let multiple = acc.checked_div(divisor).and_then(|part| part.checked_mul(n)).ok_or_else(overflow)?;
-            if multiple > i64::MAX.cast_unsigned() {
-                return Err(overflow());
-            }
-            multiple
-        };
+        let n = if let Value::BigInt(n) = arg { (**n).clone() } else { int_arg(arg)?.into() };
+        acc = if lcm { acc.lcm(&n) } else { acc.gcd(&n) };
     }
-    Ok(Value::Int(i64::try_from(acc).map_err(|_| overflow())?))
+    super::bigint::narrow(acc)
 }
 
 fn math_combinatorics(name: &str, args: &[Value]) -> R<Value> {

@@ -173,8 +173,8 @@ Times include process start (about 2 ms) and compilation (about 1 ms for
 the first region). A `for x in data` loop summing squares of 3M floats takes
 13 ms against CPython's 105 ms, measured inside the script. Code that stays
 in the tree-walker ranges from somewhat faster than CPython (building lists
-with comprehensions) to 2-3x slower (function calls, method calls and
-generator expressions over short lists).
+with comprehensions) to 2-3x slower (function and method calls in
+programs too short to compile them).
 
 ## Install and enable
 

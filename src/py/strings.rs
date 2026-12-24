@@ -1,5 +1,6 @@
 //! Methods of `str` and `bytes`.
 
+use super::attrs::Quick;
 use super::builtins::{Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw};
 use super::format::{format_value, pad_sections, take_balanced};
 use super::interp::{Ex, Interp, R, unsupported};
@@ -114,6 +115,24 @@ fn find_bytes(hay: &[u8], needle: &[u8], reverse: bool) -> Option<usize> {
         &[byte] => memchr::memchr(byte, hay),
         needle if reverse => memmem::rfind(hay, needle),
         needle => memmem::find(hay, needle),
+    }
+}
+
+/// What a method finds of `part` in `hay`, which starts `start` characters into an ASCII text.
+/// `None` where it raises an error, and for counting the empty string.
+pub fn quick_search(quick: Quick, hay: &[u8], start: usize, part: &[u8]) -> Option<Value> {
+    match quick {
+        Quick::StartsWith => Some(Value::Bool(hay.starts_with(part))),
+        Quick::EndsWith => Some(Value::Bool(hay.ends_with(part))),
+        Quick::Count if !part.is_empty() => index_value(count_bytes(hay, part)).ok(),
+        Quick::Find | Quick::RFind | Quick::Index | Quick::RIndex => {
+            let backwards = matches!(quick, Quick::RFind | Quick::RIndex);
+            let Some(place) = find_bytes(hay, part, backwards) else {
+                return matches!(quick, Quick::Find | Quick::RFind).then_some(Value::Int(-1));
+            };
+            index_value(start.saturating_add(place)).ok()
+        }
+        _ => None,
     }
 }
 

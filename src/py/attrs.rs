@@ -251,6 +251,11 @@ pub enum Quick {
     Strip,
     StartsWith,
     EndsWith,
+    Find,
+    RFind,
+    Index,
+    RIndex,
+    Count,
 }
 
 impl Quick {
@@ -270,6 +275,11 @@ impl Quick {
             "strip" => Self::Strip,
             "startswith" => Self::StartsWith,
             "endswith" => Self::EndsWith,
+            "find" => Self::Find,
+            "rfind" => Self::RFind,
+            "index" => Self::Index,
+            "rindex" => Self::RIndex,
+            "count" => Self::Count,
             _ => return None,
         })
     }

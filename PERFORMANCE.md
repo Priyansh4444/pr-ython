@@ -1140,9 +1140,9 @@ Whole scripts, start included:
 | `a.s += "xy"`, 40,000 times | 60 ms | 85 ms | 6.1 ms |
 | `Counter.most_common(1)` of 5,000, 200 times | 36 ms | 62 ms | 5.8 ms |
 
-CPython still wins at `pop(0)` and `insert(0, x)` on lists of tens of thousands of items, whose
-slots are half the size there, at slices with a step assigned from a list, and at `yield from` and
-chains of generators.
+CPython still wins at slices with a step assigned from a list. `pop(0)` and `insert(0, x)` moved
+every item until 0.4.0. A list now keeps room at both ends, so 0.3.0 took 217 million cycles for
+a script of these two, CPython 150 million, and 0.4.0 takes 6 million.
 
 ### How much is left
 
@@ -1730,15 +1730,10 @@ Four general fast paths targeted the largest remaining real-world workloads:
   `FieldMode::TypeOnly` when every read is strictly passed to unshadowed builtin `type(...)`.
   `Expr::Dict` and `Expr::Slice` were added to `expr_safe_calls` so default `{}` arguments
   remain eligible for `try_jsonl_file_loop`.
-- **Fused `findall` filter comprehensions, cached text traits, and parallel `WorkerPred` (`src/py/interp.rs`, `src/py/re.rs`)**:
-  Single-clause list comprehensions `[m for m in re.findall(...) if ...]` (supporting
-  `and`/`or`/`not`, `in`/`not in`, and `search`/`match`/`fullmatch` with zero-allocation
-  cost ordering) filter spans before allocating `Value::str`. `for_text_cached` caches
-  `is_ascii()` and 8-byte-SWAR `WORD_DIFF`/`\u{345}` checks per immutable text, `SimpleAscii`
-  caches the last `(pattern, text)` span list, and `WorkerPred` filters spans across the
-  persistent worker pool with per-worker regex caches and precomputed cache indices.
-  The worker pool cap also increased from 4 to 6 threads and `SimpleAscii::find_all_spans`
-  parallelizes starting at 1 MB.
+- **Fused `findall` filter comprehensions**: gone since 0.4.0. They served the one shape
+  `[m for m in re.findall(...) if ...]` with over 500 lines and three caches. That shape now
+  takes about 1.6 times the cycles it did, 152 million where CPython takes 259 million, and
+  no longer uses several threads.
 - **Monotonic `GlobWalk` subtree pruning (`src/py/fs.rs`, `src/py/interp.rs`)**:
   Loops starting with `if any(seg in p.parts for seg in (...)): continue` (with unshadowed
   builtin `any` and constant non-empty segment names without `/`) pass those segments to
