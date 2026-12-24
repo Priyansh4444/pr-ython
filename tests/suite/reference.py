@@ -34,7 +34,8 @@ def prepare(streams, stdout, directory, count, *rest):
         os.dup2(opened, fd)
         os.close(opened)
     os.chdir(directory)
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+    if sys.platform != "darwin":
+        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
     main = sys.modules["__main__"] = types.ModuleType("__main__")
     main.__builtins__ = sys.modules["builtins"]
     name, sys.path[0] = sys.argv[0], ""

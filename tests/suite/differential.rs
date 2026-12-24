@@ -745,10 +745,11 @@ fn generated(tool: &str, count: usize, percent: usize) {
     let args = [tool.to_str().unwrap(), dir.to_str().unwrap(), "--seed", &seed, "--count", &count.to_string()];
     let made = fixture.output(false, false, &args);
     assert!(made.status.success(), "{made:?}");
-    // At most 2 GiB of address space, so that a runaway allocation fails with `MemoryError`.
+    // At most 2 GiB of address space, so that a runaway allocation fails with `MemoryError`. macOS
+    // has no such limit.
     let run = |tier: &str, args: &[&str]| {
         let mut command = clean_command("sh");
-        command.args(["-c", "ulimit -v 2097152 && exec \"$@\"", "sh", BIN]).args(args).env("PR_YTHON_JIT", tier);
+        command.args(["-c", "ulimit -v 2097152 2>/dev/null; exec \"$@\"", "sh", BIN]).args(args).env("PR_YTHON_JIT", tier);
         command.current_dir(&fixture.0).output().unwrap()
     };
     let mut programs: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
