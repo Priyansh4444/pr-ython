@@ -81,7 +81,7 @@ performance core:
 |---|---:|---:|---:|
 | `nbody` | 72 | 49 | 28 |
 | `plain_class` | 93 | 68 | 41 |
-| `graph_search` | 142 | 106 | 65 |
+| `graph_search` | 145 | 106 | 65 |
 
 The other programs of the suite take as long as before, apart from noise. Most of them spend their
 time outside of such loops, or in the 0.2 ms that starting a process takes.
