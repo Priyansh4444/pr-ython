@@ -653,17 +653,17 @@ A program that goes to CPython counts too, with the reason. All
 
 | Area | Programs | Native | Whole run | Work |
 |---|---:|---:|---:|---:|
-| startup | 6 | 4 | 5.2x | 5.2x |
-| numbers | 13 | 10 | 3.8x | 2.7x |
-| files | 11 | 9 | 3.3x | 2.1x |
+| startup | 6 | 4 | 5.4x | 5.4x |
+| numbers | 13 | 11 | 4.8x | 3.8x |
+| files | 11 | 9 | 3.7x | 2.8x |
+| text | 12 | 12 | 3.5x | 3.0x |
+| containers | 14 | 14 | 3.0x | 2.5x |
 | libraries | 10 | 7 | 2.9x | 2.6x |
-| text | 12 | 12 | 2.9x | 2.4x |
-| programs | 8 | 8 | 2.2x | 1.5x |
-| data | 14 | 8 | 2.0x | 1.6x |
-| containers | 14 | 14 | 1.9x | 1.5x |
-| functions | 13 | 10 | 1.7x | 1.3x |
-| objects | 8 | 6 | 1.2x | 0.9x |
-| all | 109 | 88 | 2.4x | 1.9x |
+| programs | 8 | 8 | 2.8x | 2.1x |
+| functions | 13 | 11 | 2.3x | 1.8x |
+| data | 14 | 9 | 2.1x | 1.8x |
+| objects | 8 | 8 | 1.6x | 1.3x |
+| all | 109 | 93 | 3.0x | 2.5x |
 
 The first run of the suite found loops that were interpreted for one unsupported expression in
 them. They compile now. In ms, where the column before is from a busier machine on which CPython
@@ -680,11 +680,22 @@ took 18 to 38% longer:
 The sort orders pairs of 64 bits and a position, where the 64 bits are the number or the first
 eight characters, and looks at the values only where those are equal.
 
-What is left below CPython's speed are programs of many small steps on objects: generators that
-feed each other (0.4x of the work), a parser of small methods (0.6x), `match` on lists and dicts,
-removing the first item of a list, and attributes of instances. No function stands out in their
-profiles. The time goes to walking the tree one node at a time, so more of them have to become
-machine code, generators first.
+Version 0.4.0 runs five more of the programs natively. Those that gained most, in ms, where CPython
+took 15% longer at the median in the later run, and up to 44%:
+
+| | CPython then | before | CPython now | 0.4.0 |
+|---|---:|---:|---:|---:|
+| `pop(0)` and `insert(0, x)` on a long list | 48.8 | 63.0 | 61.2 | 3.0 |
+| a sum of fractions | 14.0 | 14.7 (in CPython) | 19.6 | 4.4 |
+| generators that feed each other | 22.1 | 34.8 | 28.0 | 18.4 |
+| a class with plain attributes and methods | 27.2 | 28.0 | 38.8 | 15.0 |
+| n bodies as objects | 26.2 | 25.0 | 29.1 | 11.4 |
+| a tree walked with `yield from` | 38.0 | 34.5 | 47.2 | 22.7 |
+
+What is left below CPython's speed, looking at the work alone, are `html.parser` on pages of over
+100 kB (0.6x), a parser of small methods (0.8x), objects that are their own iterators (0.8x) and
+some of `itertools` (0.9x). No function stands out in their profiles. The time goes to walking the
+tree one node at a time and to calls that are not compiled.
 
 ## Native sqlite3, Pillow and urllib.request
 
@@ -760,14 +771,16 @@ A generator keeps the blocks it is in with the state of the statement around eac
 the innermost one. The first version unwound through the enclosing statements at every `yield`.
 Cycles in millions, as above:
 
-| Script | CPython | First version | Now |
-|---|---:|---:|---:|
-| Recursive `yield from` over a tree of 32,767 nodes | 59.3 | 126.6 | 64.0 |
-| Two chained generators over 300,000 numbers | 76.8 | 112.1 | 102.0 |
-| Slices of a list, 133,000 `yield`s | 83.4 | 81.8 | 79.3 |
+| Script | CPython | First version | 0.3.0 | 0.4.0 |
+|---|---:|---:|---:|---:|
+| Recursive `yield from` over a tree | 96 | | 97 | 61 |
+| Generators that feed each other | 67 | | 110 | 49 |
+| Recursive `yield from` over a tree of 32,767 nodes | 59 | 127 | 64 | |
+| Two chained generators over 300,000 numbers | 77 | 112 | 102 | |
 
-Without its start, CPython is still about twice as fast here. Scripts with fewer than some ten
-thousand `yield`s come out ahead.
+Since 0.4.0 a loop, comprehension or function that takes the items of a generator runs the body of
+the generator and gives each item to the consumer where it is made. The generator only keeps its
+state, as described above, when something else asks for the next item.
 
 ## Short loops that start often
 
@@ -1732,8 +1745,8 @@ Four general fast paths targeted the largest remaining real-world workloads:
   remain eligible for `try_jsonl_file_loop`.
 - **Fused `findall` filter comprehensions**: gone since 0.4.0. They served the one shape
   `[m for m in re.findall(...) if ...]` with over 500 lines and three caches. That shape now
-  takes about 1.6 times the cycles it did, 152 million where CPython takes 259 million, and
-  no longer uses several threads.
+  takes about 1.6 times the cycles it did, 152 million where CPython takes 259 million, on one
+  thread instead of several. Thirteen patterns over 4.7 MB took 46 ms before and 42 ms now, and CPython 123 ms.
 - **Monotonic `GlobWalk` subtree pruning (`src/py/fs.rs`, `src/py/interp.rs`)**:
   Loops starting with `if any(seg in p.parts for seg in (...)): continue` (with unshadowed
   builtin `any` and constant non-empty segment names without `/`) pass those segments to
