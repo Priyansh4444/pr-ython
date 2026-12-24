@@ -9,6 +9,8 @@ use super::super::interp::{Interp, Iter, Sources};
 use super::super::objects::ViewKind;
 use super::super::shared::Shared;
 use super::super::value::{Function, Map, Value};
+use super::objects::Creation;
+use super::standing::Tracks;
 use cranelift_module::FuncId;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -375,8 +377,9 @@ pub enum Body<'a> {
     Comp(&'a Comp, Option<Builtin>),
 }
 
-/// The most parts of a tuple that a comprehension makes natively.
-pub const FIELDS: usize = 8;
+/// The most values that native code hands a helper at once: the parts of a tuple that a
+/// comprehension makes, or those of a key and of what is stored under it.
+pub const FIELDS: usize = 16;
 /// Where in them the parts of a tuple to store go. Those of a key come first.
 pub const ITEM: usize = FIELDS / 2;
 
@@ -402,13 +405,14 @@ pub enum Guard {
     Func(u32, usize),
     Undef(u32),
     Module(u32, &'static str),
+    Class(u32, usize),
 }
 
 impl Guard {
     /// The global it is about.
     pub const fn slot(&self) -> u32 {
         match self {
-            Self::Func(slot, _) | Self::Undef(slot) | Self::Module(slot, _) => *slot,
+            Self::Func(slot, _) | Self::Undef(slot) | Self::Module(slot, _) | Self::Class(slot, _) => *slot,
         }
     }
 
@@ -420,6 +424,9 @@ impl Guard {
             Self::Undef(slot) => (*slot, |v, _| matches!(v, Value::Undef)),
             Self::Module(slot, _) => {
                 (*slot, |v, g| matches!((v, g), (Value::Module(m), Self::Module(_, n)) if *m == n))
+            }
+            Self::Class(slot, _) => {
+                (*slot, |v, g| matches!((v, g), (Value::Class(class), Self::Class(_, a)) if addr(&**class) == *a))
             }
         };
         globals.get(index(slot)).is_some_and(|value| ok(value, self))
@@ -956,10 +963,15 @@ pub struct Scope {
     pub emits: bool,
     /// Set while emitting: native code may have to give up where the interpreter cannot go on.
     pub stuck: Cell<bool>,
+    /// Set while emitting: how to find out where the nested loops are, and in how many words.
+    pub tracks: RefCell<Tracks>,
+    pub words: Cell<usize>,
     /// Attributes read or set natively, and what they were when the region was compiled.
     pub attrs: HashMap<usize, Elem>,
     /// Calls whose functions are part of the region.
     pub inlined: HashMap<usize, methods::Inlined>,
+    /// Calls that make an object of a class whose `__init__` is part of the region.
+    pub created: HashMap<usize, Rc<Creation>>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
 }
@@ -1164,29 +1176,15 @@ impl Typer<'_, '_> {
                     t.store(name, ty)
                 })
             }
-            StmtKind::AugAssign(Expr::Sub(seq, at), op, value) => self.tentative(s, |t| {
-                if t.is_table(seq) {
-                    let (elem, ty) = (t.table_item(seq, at)?, t.expr(value)?);
-                    return match (elem, ty) {
-                        (Some(a), Some(b)) if bin_ty(*op, a, b, value)? != a => Err(Reject),
-                        _ => Ok(()),
-                    };
+            StmtKind::AugAssign(target @ Expr::Sub(seq, at), op, value) => self.tentative(s, |t| {
+                if !t.is_item(target) && t.attempt(|t| t.aug_element(seq, at, (*op, value))).is_ok() {
+                    return Ok(());
                 }
-                let elem = t.items(seq)?;
-                // A method that is part of the region could move the items of a row meanwhile.
-                if matches!(**seq, Expr::Sub(..)) && t.inlines(value) {
-                    return Err(Reject);
-                }
-                let ty = t.expr(value)?.map(|ty| bin_ty(*op, elem, ty, value)).transpose()?;
-                t.element(seq, at, ty)
+                t.aug_attribute(target, *op, value)
             }),
-            StmtKind::AugAssign(target @ Expr::Attr(..), op, value) => self.tentative(s, |t| {
-                let old = t.number(target)?;
-                match t.expr(value)? {
-                    Some(ty) if bin_ty(*op, old, ty, value)? != old => Err(Reject),
-                    _ => Ok(()),
-                }
-            }),
+            StmtKind::AugAssign(target @ Expr::Attr(..), op, value) => {
+                self.tentative(s, |t| t.aug_attribute(target, *op, value))
+            }
             StmtKind::AnnAssign(target @ Expr::Name(name), Some(value), _) => {
                 self.typed_or_rebound(s, target, value, |t| {
                     let ty = t.expr(value)?;
@@ -1222,7 +1220,7 @@ impl Typer<'_, '_> {
             StmtKind::Expr(call @ Expr::Call(callee, ..)) => self.tentative(s, |t| {
                 if stores::act(call).is_some() {
                     t.act(call)
-                } else if let Some(made) = t.object_call(call, true) {
+                } else if let Some(made) = t.object_call(call, methods::Use::Nothing) {
                     made.map(drop)
                 } else if matches!(&**callee, Expr::Name(_)) {
                     // A call of a function for its effects, its result dropped.
@@ -1242,6 +1240,24 @@ impl Typer<'_, '_> {
             }
             _ => Err(Reject),
         }
+    }
+
+    /// `seq[at] op= value`, for a sequence that the region knows.
+    fn aug_element(&mut self, seq: &Expr, at: &Expr, (op, value): (BinOp, &Expr)) -> Res<()> {
+        if self.is_table(seq) {
+            let (elem, ty) = (self.table_item(seq, at)?, self.expr(value)?);
+            return match (elem, ty) {
+                (Some(a), Some(b)) if bin_ty(op, a, b, value)? != a => Err(Reject),
+                _ => Ok(()),
+            };
+        }
+        let elem = self.items(seq)?;
+        // A method that is part of the region could move the items of a row meanwhile.
+        if matches!(seq, Expr::Sub(..)) && self.inlines(value) {
+            return Err(Reject);
+        }
+        let ty = self.expr(value)?.map(|ty| bin_ty(op, elem, ty, value)).transpose()?;
+        self.element(seq, at, ty)
     }
 
     /// The branches of a returned conditional count as returns of their own: in a recursive
@@ -1291,29 +1307,38 @@ impl Typer<'_, '_> {
             return self.rebind(s, targets, value);
         }
         if targets.iter().any(|t| matches!(t, Expr::Sub(..))) {
-            return self.tentative(s, |t| {
-                if let [Expr::Sub(dict, key)] = targets
-                    && t.is_table(dict)
-                {
-                    t.item(value)?;
-                    return t.thing(key);
+            return self.tentative(s, |t| match targets {
+                [target] if t.is_item(target) || t.attempt(|t| t.set_elements(targets, value)).is_err() => {
+                    t.set_attribute(target, value)
                 }
-                let nested = |target: &Expr| matches!(target, Expr::Sub(seq, _) if matches!(**seq, Expr::Sub(..)));
-                if targets.len() > 1 && targets.iter().any(nested) {
-                    return Err(Reject);
-                }
-                let ty = t.expr(value)?;
-                targets.iter().try_for_each(|target| match target {
-                    Expr::Name(n) => t.store(n, ty),
-                    Expr::Sub(seq, at) => t.element(seq, at, ty),
-                    _ => Err(Reject),
-                })
+                [_] => Ok(()),
+                _ => t.set_elements(targets, value),
             });
         }
         if let [target @ Expr::Attr(..)] = targets {
             return self.tentative(s, |t| t.set_attribute(target, value));
         }
         self.attempt(|t| t.assign_names(targets, value)).or_else(|Reject| self.rebind(s, targets, value))
+    }
+
+    /// An assignment to items of sequences that the region knows.
+    fn set_elements(&mut self, targets: &[Expr], value: &Expr) -> Res<()> {
+        if let [Expr::Sub(dict, key)] = targets
+            && self.is_table(dict)
+        {
+            self.item(value)?;
+            return self.thing(key);
+        }
+        let nested = |target: &Expr| matches!(target, Expr::Sub(seq, _) if matches!(**seq, Expr::Sub(..)));
+        if targets.len() > 1 && targets.iter().any(nested) {
+            return Err(Reject);
+        }
+        let ty = self.expr(value)?;
+        targets.iter().try_for_each(|target| match target {
+            Expr::Name(n) => self.store(n, ty),
+            Expr::Sub(seq, at) => self.element(seq, at, ty),
+            _ => Err(Reject),
+        })
     }
 
     /// An assignment of numbers to variables, or of a tuple of them to variables and items of lists.
@@ -1513,7 +1538,7 @@ impl Typer<'_, '_> {
     /// Whether `e` calls a method that is part of the region.
     fn inlines(&mut self, e: &Expr) -> bool {
         let mut found = false;
-        visit(e, &mut |e| found |= matches!(e, Expr::Call(..)) && self.object_call(e, false).is_some());
+        visit(e, &mut |e| found |= matches!(e, Expr::Call(..)) && self.object_call(e, methods::Use::Number).is_some());
         found
     }
 
@@ -1845,23 +1870,15 @@ impl Typer<'_, '_> {
                 Ok(ty) => ty,
                 Err(Reject) => self.compare_whole(expr, first, rest).map(Some)?,
             },
-            Expr::Sub(target, at) => {
-                if self.is_table(target) {
-                    return self.table_item(target, at);
-                }
-                let elem = match &**target {
-                    Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
-                    Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
-                    Expr::Sub(..) if self.row(target)? == Row::Str => Ty::Char,
-                    _ => self.items(target)?,
-                };
-                self.index(at)?;
-                Some(elem)
-            }
+            Expr::Sub(..) if self.is_item(expr) => Some(self.number(expr)?),
+            Expr::Sub(target, at) => match self.attempt(|t| t.subscript(target, at)) {
+                Ok(ty) => ty,
+                Err(Reject) => Some(self.number(expr)?),
+            },
             Expr::Call(..) if let Some(get) = stores::get(expr).filter(|(dict, ..)| self.is_table(dict)) => {
                 self.table_get(get)?
             }
-            Expr::Call(callee, args, _) => match self.object_call(expr, false) {
+            Expr::Call(callee, args, _) => match self.object_call(expr, methods::Use::Number) {
                 Some(made) => made?,
                 None => self.call(callee, args)?,
             },
@@ -1869,6 +1886,21 @@ impl Typer<'_, '_> {
             _ => return Err(Reject),
         };
         self.known(ty)
+    }
+
+    /// `target[at]`, for a sequence that the region knows.
+    fn subscript(&mut self, target: &Expr, at: &Expr) -> Res<Option<Ty>> {
+        if self.is_table(target) {
+            return self.table_item(target, at);
+        }
+        let elem = match target {
+            Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => ty,
+            Expr::Name(name) if self.seq(name).is_ok_and(|seq| seq == Seq::Str) => Ty::Char,
+            Expr::Sub(..) if self.row(target)? == Row::Str => Ty::Char,
+            _ => self.items(target)?,
+        };
+        self.index(at)?;
+        Ok(Some(elem))
     }
 
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<Option<Ty>> {
@@ -1981,8 +2013,7 @@ impl Typer<'_, '_> {
                 self.scope.emits = true;
                 continue;
             }
-            let whole = matches!(field, Expr::Attr(..)) && self.attribute(field)? == Elem::Any;
-            if whole || self.expr(field)?.is_some_and(Ty::text) {
+            if self.whole(field)? || self.expr(field)?.is_some_and(Ty::text) {
                 self.scope.emits = true;
             }
         }
@@ -1995,18 +2026,22 @@ impl Typer<'_, '_> {
     fn source(&mut self, iter: &Expr, hold: bool) -> Res<(Item<Elem>, bool)> {
         let one = |ty| Item::One(Elem::Num(ty));
         let (f, args) = match iter {
-            Expr::Name(name) => {
-                if let Some((_, ty)) = self.w.const_tuple(name) {
-                    return Ok((one(ty), true));
-                }
+            Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => return Ok((one(ty), true)),
+            Expr::Name(name) if !self.keeps(name) => {
                 let item = match self.seq(name)? {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
                     Seq::Str => one(Ty::Char),
+                    Seq::Items | Seq::Rows(_) if hold => Item::One(Elem::Any),
                     Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => return Err(Reject),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));
+            }
+            Expr::Name(_) | Expr::Attr(..) | Expr::Sub(..) if hold => {
+                self.taken(iter)?;
+                self.hold(iter, hold);
+                return Ok((Item::One(Elem::Any), false));
             }
             Expr::Tuple(_) | Expr::List(_) => {
                 let part = |(_, ty)| one(ty);

@@ -7,9 +7,8 @@ signatures with random arguments, many of them wrong, and mix in inheritance, `s
 properties, operators, attributes that hide methods, closures and short generator expressions.
 Each program is deterministic, and a budget of calls ends those that recurse.
 """
-import argparse
-import random
-from pathlib import Path
+
+from fuzzing import write_programs
 
 VALUES = ["0", "1", "-2", "3", "2**62", "1.5", "-0.0", "'a'", "'bc'", "''", "None", "True", "[1, 2]", "(3, 4)", "{'x': 1}", "[]"]
 PARAMETERS = ["a", "b", "c", "d", "x", "y"]
@@ -211,17 +210,5 @@ class Gen:
         return "\n".join(lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("out", type=Path)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--count", type=int, default=1000)
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for index in range(args.count):
-        program = Gen(random.Random(f"{args.seed}:{index}")).program()
-        (args.out / f"o{index:05}.py").write_text(program)
-
-
 if __name__ == "__main__":
-    main()
+    write_programs(__doc__, lambda rng: Gen(rng).program())

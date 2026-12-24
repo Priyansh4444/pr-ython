@@ -10,10 +10,10 @@ and tuples that unpack what they get, ints that overflow 64 bits, floats at nan/
 non-ASCII strings, caught and uncaught exceptions, and set and dict output. `cargo test` runs a
 fixed seed; pass other seeds to soak.
 """
-import argparse
-import random
+
 import re
-from pathlib import Path
+
+from fuzzing import write_programs
 
 INTS = ["0", "1", "-1", "2", "7", "-13", "255", "1000003", "2**31", "2**62", "2**63 - 1", "-2**63", "10**18", "3"]
 FLOATS = ["0.0", "-0.0", "0.5", "1.5", "-2.25", "1e-300", "1e300", "3.141592653589793", "0.1", "float('inf')", "float('nan')", "1/3"]
@@ -24,10 +24,6 @@ ERRORS = "(ZeroDivisionError, IndexError, OverflowError, ValueError, TypeError, 
 class Gen:
     def __init__(self, rng):
         self.r = rng
-        # Draws of its own, so that seeds keep the programs they had but for the walrus targets.
-        state = rng.getstate()
-        self.walrus = random.Random(rng.random())
-        rng.setstate(state)
         self.lines = []
         self.depth = 0
         self.names = 0
@@ -180,10 +176,10 @@ class Gen:
         if source.startswith(("list", "[")) and self.r.random() < 0.3:
             self.emit(f"Z[{self.r.choice([0, 3, size // 2, size - 1])}] = {self.pick('2.5', '7', 'True', '2**70', 'None')}")
         conditions = "".join(f" if {self.condition()}" for _ in range(self.r.choice([0, 0, 1, 1, 2])))
-        item, kept = self.item(), self.walrus.random() < 0.15
+        item, kept = self.item(), self.r.random() < 0.15
         if kept:
-            item = self.walrus.choice([f"(w := {item})", "(w := (w or 0) + v % 7)", "(w := v)"])
-            conditions += self.walrus.choice(["", "", " if (w := v) != 3", " if w != v or v"])
+            item = self.r.choice([f"(w := {item})", "(w := (w or 0) + v % 7)", "(w := v)"])
+            conditions += self.r.choice(["", "", " if (w := v) != 3", " if w != v or v"])
         body = f"{item} for v in Z{conditions}"
         which = self.pick("[]", "[]", "sum", "sum", "min", "max", "any", "all")
         body = f"[{body}]" if which == "[]" else f"{which}({body})"
@@ -403,17 +399,5 @@ class Gen:
         return "\n".join(self.lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("out", type=Path)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--count", type=int, default=100)
-    opts = parser.parse_args()
-    opts.out.mkdir(parents=True, exist_ok=True)
-    for n in range(opts.count):
-        rng = random.Random(opts.seed * 1_000_003 + n)
-        (opts.out / f"fuzz_{opts.seed}_{n:05}.py").write_text(Gen(rng).program())
-
-
 if __name__ == "__main__":
-    main()
+    write_programs(__doc__, lambda rng: Gen(rng).program())

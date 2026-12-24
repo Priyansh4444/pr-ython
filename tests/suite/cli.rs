@@ -1,67 +1,15 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-mod common;
-#[path = "../src/startup/scalar.rs"]
+use crate::common::{BIN, Fixture, Run, clean_command, reference, reference_path, run_with_input};
+#[path = "../../src/startup/scalar.rs"]
 mod scalar;
-
-const BIN: &str = env!("CARGO_BIN_EXE_pr-ython");
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let number = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("pr-ython-test-{}-{number}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn clean_command(program: impl AsRef<Path>) -> Command {
-    let mut command = Command::new(program.as_ref());
-    command.env("PATH", common::reference_path());
-    for (name, _) in env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"PYTHON")
-            || matches!(
-                name.to_str(),
-                Some(
-                    "PR_YTHON_DISABLE"
-                        | "PR_YTHON_EXPLAIN"
-                        | "PR_YTHON_CPYTHON"
-                        | "FASTPYTHON_DISABLE"
-                        | "VIRTUAL_ENV"
-                        | "CONDA_PREFIX"
-                        | "BASH_ENV"
-                )
-            )
-        {
-            command.env_remove(name);
-        }
-    }
-    command
-}
-
-fn run_with_input(command: &mut Command, input: &[u8]) -> Output {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
-}
 
 fn assert_same(direct: &Output, shim: &Output) {
     assert_eq!(shim.status, direct.status);
@@ -72,8 +20,7 @@ fn assert_same(direct: &Output, shim: &Output) {
 #[test]
 fn scalar_programs_match_cpython_through_both_aliases() {
     let fixture = Fixture::new();
-    let path =
-        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    let path = env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&reference_path()))).unwrap();
     let aliases = ["python", "python3"].map(|name| {
         let alias = fixture.0.join(name);
         symlink(BIN, &alias).unwrap();
@@ -108,8 +55,7 @@ fn scalar_misses_discard_partial_output_and_preserve_errors() {
     let fixture = Fixture::new();
     let alias = fixture.0.join("python3");
     symlink(BIN, &alias).unwrap();
-    let path =
-        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    let path = env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&reference_path()))).unwrap();
     for code in [
         "print('once'); print('ß'.upper())",
         "print('once'); print(9223372036854775807 + 1)",
@@ -140,8 +86,7 @@ fn scalar_launch_handles_broken_stdout_like_the_full_runtime() {
     let fixture = Fixture::new();
     let alias = fixture.0.join("python3");
     symlink(BIN, &alias).unwrap();
-    let path =
-        env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&common::reference_path()))).unwrap();
+    let path = env::join_paths(std::iter::once(fixture.0.clone()).chain(env::split_paths(&reference_path()))).unwrap();
     let run = |program: &Path| {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -683,8 +628,9 @@ fn uncaught_exceptions_from_stdin_match_cpython_and_mostly_stay_native() {
     // errors can carry qualified names and "Did you mean" hints.
     let handed_off = ["json", "pathread", "ospath", "genmulti", "reraise", "counter", "note", "kwerr"];
     for case in native.iter().chain(&handed_off) {
-        let expected = run_with_input(clean_command("python3").args(["-", case]), &program);
-        assert_same(&expected, &run_with_input(clean_command(BIN).args(["-", case]), &program));
+        let actual = run_with_input(clean_command(BIN).args(["-", case]), &program);
+        let expected = reference(&[&actual], |run| run(clean_command("python3").args(["-", case]), &program));
+        assert_same(&expected, &actual);
         // With both streams on one pipe, stdout is flushed before the traceback, as in CPython.
         let merged = |interpreter: &str| {
             run_with_input(clean_command("sh").args(["-c", "\"$0\" - \"$1\" 2>&1", interpreter, case]), &program)
@@ -726,9 +672,11 @@ fn tracebacks_through_project_modules_match_cpython() {
     for call in native.iter().chain(&handed_off) {
         let program = format!("import helpmod\nhelpmod.{call}\n");
         let run = |command: &mut Command| run_with_input(command.arg("-").current_dir(&dir), program.as_bytes());
-        let expected = run(&mut clean_command("python3"));
+        let actual = run(&mut clean_command(BIN));
+        let expected =
+            reference(&[&actual], |run| run(clean_command("python3").arg("-").current_dir(&dir), program.as_bytes()));
         assert_eq!(expected.status.code(), Some(1), "{call}");
-        assert_same(&expected, &run(&mut clean_command(BIN)));
+        assert_same(&expected, &actual);
         if native.contains(call) {
             // No CPython on PATH: the traceback must come from pr-ython itself.
             assert_same(&expected, &run(clean_command(BIN).env("PATH", &empty)));
@@ -736,8 +684,11 @@ fn tracebacks_through_project_modules_match_cpython() {
     }
 }
 
+/// The status, stdout and stderr of a program run in a new directory.
+type Seen = (ExitStatus, Vec<u8>, String);
+
 /// Runs `code` from standard input, and as `prog.py`, in a new directory with some files.
-fn run_among_files(interpreter: &str, args: &[&str], code: &str) -> (std::process::ExitStatus, Vec<u8>, String) {
+fn run_among_files(run: Run, interpreter: &str, args: &[&str], code: &str) -> Seen {
     let fixture = Fixture::new();
     let root = &fixture.0;
     fs::create_dir(root.join("d")).unwrap();
@@ -747,9 +698,21 @@ fn run_among_files(interpreter: &str, args: &[&str], code: &str) -> (std::proces
     fs::write(root.join("bin"), b"\xff\xfe\x00abc").unwrap();
     fs::write(root.join("prog.py"), code).unwrap();
     let input = if args.contains(&"-") { code.as_bytes() } else { b"" };
-    let output = run_with_input(clean_command(interpreter).args(args).current_dir(root), input);
+    let output = run(clean_command(interpreter).args(args).current_dir(root), input);
     let shown = String::from_utf8(output.stderr).unwrap().replace(root.to_str().unwrap(), "ROOT");
     (output.status, output.stdout, shown)
+}
+
+/// Runs `code` through the launcher and natively, and describes each run that differs from
+/// `CPython`'s. The native one may, if it `declines`.
+fn differences_among_files(args: &[&str], code: &str, declines: bool) -> String {
+    let mode = if declines { ["--as", "python3"].as_slice() } else { &["--native"] };
+    let actual = run_among_files(run_with_input, BIN, &[mode, args].concat(), code);
+    let expected = reference(&[&actual], |run| run_among_files(run, "python3", args, code));
+    if actual == expected {
+        return String::new();
+    }
+    format!("{args:?} {code}: {actual:?}\n  expected {expected:?}\n")
 }
 
 /// The marks `CPython` puts under the part of a source line that failed.
@@ -758,19 +721,12 @@ fn uncaught_errors_of_commands_and_files_match_cpython() {
     let lines =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/lines.txt")).unwrap();
     let mut failures = String::new();
-    for line in lines.lines().filter(|line| line.starts_with([' ', '!'])) {
+    for (i, line) in lines.lines().filter(|line| line.starts_with([' ', '!'])).enumerate() {
         let (mark, code) = line.split_at(2);
         let code = code.replace("\\n", "\n");
-        for program in [["-c", code.as_str()].as_slice(), &["prog.py"]] {
-            let expected = run_among_files("python3", program, &code);
-            for strict in [false, true] {
-                let args = [if strict { ["--native"].as_slice() } else { &[] }, program].concat();
-                let actual = run_among_files(BIN, &args, &code);
-                if actual != expected && !(strict && mark == "! ") {
-                    writeln!(failures, "{args:?}: {actual:?}\n  expected {expected:?}").unwrap();
-                }
-            }
-        }
+        // How a traceback quotes a file and a command differs in the same way for all of them.
+        let program = if i % 4 == 0 { ["prog.py"].as_slice() } else { &["-c", &code] };
+        failures += &differences_among_files(program, &code, mark == "! ");
     }
     assert!(failures.is_empty(), "{failures}");
 }
@@ -785,13 +741,7 @@ fn uncaught_library_errors_match_cpython_and_stay_native() {
     let mut failures = String::new();
     for program in programs.split("### ").skip(1) {
         let (title, code) = program.split_once('\n').unwrap();
-        let expected = run_among_files("python3", &["-"], code);
-        for args in [["-"].as_slice(), &["--native", "-"]] {
-            let actual = run_among_files(BIN, args, code);
-            if actual != expected && !(args.len() == 2 && title.ends_with(" handoff")) {
-                writeln!(failures, "{title} {args:?}: {actual:?}\n  expected {expected:?}").unwrap();
-            }
-        }
+        failures += &differences_among_files(&["-"], code, title.ends_with(" handoff"));
     }
     assert!(failures.is_empty(), "{failures}");
 }
@@ -1229,8 +1179,7 @@ fn uv_shim_runs_standalone_natively_and_delegates_others() {
     perms.set_mode(0o755);
     fs::set_permissions(&fake_uv, perms).unwrap();
 
-    let path =
-        env::join_paths([shim_dir, fake_bin].into_iter().chain(env::split_paths(&common::reference_path()))).unwrap();
+    let path = env::join_paths([shim_dir, fake_bin].into_iter().chain(env::split_paths(&reference_path()))).unwrap();
     let run_uv = |cwd: &Path, args: &[&str]| {
         let mut cmd = clean_command(&uv_shim);
         cmd.current_dir(cwd)

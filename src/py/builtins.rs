@@ -1926,7 +1926,17 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         }
         _ => {}
     }
-    if name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
+    // A member of an enumeration can be a string or number with attributes of its own.
+    let lacks = match obj {
+        Value::Range(_) => !name.starts_with("__") && !matches!(name, "count" | "index" | "start" | "stop" | "step"),
+        _ => super::methods::has(obj, name) == Some(false) && !super::enums::mixed(),
+    };
+    if lacks {
+        let message = format!("'{}' object has no attribute '{name}'", obj.type_name());
+        return Err(Interp::exc(ExcKind::AttributeError, message));
+    }
+    let function = matches!(obj, Value::Builtin(function) if !function.contains('.'));
+    if function || name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
         return unsupported(format!("attribute {name}"));
     }
     Ok(bound_method(obj, name))
