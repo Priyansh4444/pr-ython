@@ -4440,12 +4440,6 @@ impl Interp {
             });
         }
         let first = comp.fors.first().ok_or_else(|| Ex::Unsupported("empty comprehension".into()))?;
-        if comp.kind == CompKind::List
-            && let [clause] = comp.fors.as_slice()
-            && let Some(values) = self.try_fused_findall_comp(clause, &comp.elt, f)
-        {
-            return values;
-        }
         let iterable = match Self::last_use(&first.iter, f) {
             Some(generator) => generator,
             None => self.eval(&first.iter, f)?,
@@ -4477,117 +4471,6 @@ impl Interp {
         }
         let mut cursor = self.cursor(iterable)?;
         self.materialize_comp(comp, &mut frame, 0, &mut cursor)
-    }
-
-    fn try_fused_findall_comp(&mut self, clause: &CompFor, elt: &Expr, f: &Frame) -> Option<R<Value>> {
-        let Expr::Name(target) = &clause.target else { return None };
-        let Expr::Name(elt_name) = elt else { return None };
-        if elt_name.id != target.id {
-            return None;
-        }
-        let [cond] = clause.ifs.as_slice() else { return None };
-        let Expr::Call(callee, args, _) = &clause.iter else { return None };
-        let Expr::Attr(recv, attr) = callee.as_ref() else { return None };
-        if attr.id.as_ref() != "findall" {
-            return None;
-        }
-        let (pat_val, text_val) = match args.as_slice() {
-            [Arg::Pos(pat_e), Arg::Pos(text_e)] => {
-                self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()))?;
-                let pat = self.peek_pure_value(pat_e, f)?;
-                let text = self.peek_pure_value(text_e, f)?;
-                (pat, text)
-            }
-            [Arg::Pos(text_e)] => {
-                let pat = self.peek(recv, f, |v| {
-                    matches!(v, Value::Obj(o) if matches!(o.as_ref(), Obj::Pattern(_))).then(|| v.clone())
-                })?;
-                let text = self.peek_pure_value(text_e, f)?;
-                (pat, text)
-            }
-            _ => return None,
-        };
-        let Value::Str(text) = text_val else { return None };
-        let pat = super::re::findall_pattern_for_filter(self, &pat_val)?;
-        let mut pred = self.compile_match_pred(cond, &target.id, &text, f)?;
-        match super::re::findall_filtered(&pat, &text, &mut pred) {
-            Ok(Some(list)) => Some(Ok(list)),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        }
-    }
-
-    fn peek_pure_value(&self, expr: &Expr, f: &Frame) -> Option<Value> {
-        match expr {
-            Expr::Const(v @ Value::Str(_)) => Some(v.clone()),
-            Expr::Name(name) => self.peek_name(name, f, |v| Some(v.clone())),
-            _ => None,
-        }
-    }
-
-    fn compile_match_pred(
-        &mut self,
-        expr: &Expr,
-        target: &Text,
-        sample_text: &Text,
-        f: &Frame,
-    ) -> Option<super::re::MatchPred> {
-        use super::re::MatchPred;
-        match expr {
-            Expr::And(a, b) => Some(MatchPred::and(
-                self.compile_match_pred(a, target, sample_text, f)?,
-                self.compile_match_pred(b, target, sample_text, f)?,
-            )),
-            Expr::Or(a, b) => Some(MatchPred::or(
-                self.compile_match_pred(a, target, sample_text, f)?,
-                self.compile_match_pred(b, target, sample_text, f)?,
-            )),
-            Expr::Unary(UnaryOp::Not, inner) => {
-                Some(MatchPred::Not(Box::new(self.compile_match_pred(inner, target, sample_text, f)?)))
-            }
-            Expr::Compare(left, ops) => {
-                let [(CmpOp::In | CmpOp::NotIn, Expr::Name(rhs))] = ops.as_slice() else { return None };
-                if rhs.id != *target {
-                    return None;
-                }
-                let negated = matches!(ops.first(), Some((CmpOp::NotIn, _)));
-                if matches!(left.as_ref(), Expr::Name(n) if n.id == *target) {
-                    return None;
-                }
-                let Value::Str(needle) = self.peek_pure_value(left, f)? else { return None };
-                Some(MatchPred::contains(&needle, negated))
-            }
-            Expr::Call(callee, args, _) => {
-                let Expr::Attr(recv, attr) = callee.as_ref() else { return None };
-                let fname = attr.id.as_ref();
-                if !matches!(fname, "search" | "match" | "fullmatch") {
-                    return None;
-                }
-                match args.as_slice() {
-                    [Arg::Pos(pat_e), Arg::Pos(Expr::Name(arg))] if arg.id == *target => {
-                        if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target)
-                            || matches!(pat_e, Expr::Name(n) if n.id == *target)
-                        {
-                            return None;
-                        }
-                        self.peek(recv, f, |v| matches!(v, Value::Module(m) if **m == "re").then_some(()))?;
-                        let pat_val = self.peek_pure_value(pat_e, f)?;
-                        MatchPred::compile_regex(self, &pat_val, fname, sample_text)
-                    }
-                    [Arg::Pos(Expr::Name(arg))] if arg.id == *target => {
-                        if matches!(recv.as_ref(), Expr::Name(n) if n.id == *target) {
-                            return None;
-                        }
-                        let pat_val = self.peek(recv, f, |v| {
-                            matches!(v, Value::Obj(o) if matches!(o.as_ref(), Obj::Pattern(_))).then(|| v.clone())
-                        })?;
-                        MatchPred::compile_regex(self, &pat_val, fname, sample_text)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     fn int_comp(&self, clause: &CompFor, elt: &Expr, iterable: &Value, frame: &Frame) -> Option<Vec<Value>> {
