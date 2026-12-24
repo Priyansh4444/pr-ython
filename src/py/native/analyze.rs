@@ -942,6 +942,10 @@ pub struct Scope {
     pub rereads: HashSet<usize>,
     /// Assignments that unpack a tuple or list natively.
     pub unpacks: HashSet<usize>,
+    /// Assignments that natively give an indexed variable a row of a list of lists.
+    pub picks: HashSet<usize>,
+    /// Indexed variables that a loop over a list of lists binds, one row after the other.
+    pub rows: HashSet<Key>,
     /// Comparisons of what is no number.
     pub wholes: HashSet<usize>,
     /// What the root goes over.
@@ -962,6 +966,21 @@ pub struct Scope {
     pub inlined: HashMap<usize, methods::Inlined>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
+}
+
+impl Scope {
+    /// Whether native code does anything in a loop but go around.
+    pub fn gains(&self, stmt: &Stmt) -> bool {
+        let any = |body: &[Stmt]| body.iter().any(|stmt| self.gains(stmt));
+        match &stmt.kind {
+            StmtKind::Pass | StmtKind::Break | StmtKind::Continue => false,
+            StmtKind::For(_, _, body, orelse) => any(body) || any(orelse),
+            StmtKind::If(cond, body, orelse) | StmtKind::While(cond, body, orelse) => {
+                !self.tests.contains(&addr(cond)) || any(body) || any(orelse)
+            }
+            _ => !self.callouts.contains(&addr(stmt)),
+        }
+    }
 }
 
 /// A function compiled for one argument signature.
@@ -1283,7 +1302,15 @@ impl Typer<'_, '_> {
             if binds_expr(value) {
                 return Err(Reject);
             }
-            self.changed |= self.scope.callouts.insert(addr(s));
+            match self.picks(s, targets, value) {
+                Some(true) => {}
+                // Whether the region indexes the variable may only come out later.
+                None if !self.strict => {}
+                _ => {
+                    self.scope.picks.remove(&addr(s));
+                    self.changed |= self.scope.callouts.insert(addr(s));
+                }
+            }
             return Ok(());
         }
         // Its targets may have turned out to be variables of the region since.
@@ -1452,6 +1479,37 @@ impl Typer<'_, '_> {
         Ok(all)
     }
 
+    /// Whether native code does `name = rows[at]` for a list that the region indexes. `None` as long
+    /// as the region has no use for the variable.
+    fn picks(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Option<bool> {
+        let ([Expr::Name(name)], Expr::Sub(rows, _)) = (targets, value) else { return Some(false) };
+        if self.scope.callouts.contains(&addr(s)) || !matches!(**rows, Expr::Name(_)) {
+            return Some(false);
+        }
+        match seq_key(name.var.get()).and_then(|key| self.scope.seqs.get(&key)) {
+            None => return None,
+            Some(Seq::List(_)) => {}
+            Some(_) => return Some(false),
+        }
+        if !matches!(self.attempt(|t| t.row(value)), Ok(Row::List(_))) {
+            return Some(false);
+        }
+        self.changed |= self.scope.picks.insert(addr(s));
+        Some(true)
+    }
+
+    /// Indexes a variable natively that a loop over a list of lists binds.
+    fn row_of(&mut self, key: Key) -> Option<Seq> {
+        let seq = Seq::of(self.w.value(key)?)?;
+        if !matches!(seq, Seq::List(_)) || !self.scope.rows.contains(&key) {
+            return None;
+        }
+        self.scope.kept.remove(&key);
+        self.scope.seqs.insert(key, seq);
+        self.changed = true;
+        Some(seq)
+    }
+
     /// The sequence `name` refers to, fixed by its value when the region is compiled.
     fn seq(&mut self, name: &Name) -> Res<Seq> {
         let Binding::Outer(var) = binding(&self.levels, name.var.get())? else { return Err(Reject) };
@@ -1459,6 +1517,9 @@ impl Typer<'_, '_> {
         let known = self.scope.seqs.get(&key).copied();
         if let Some(seq) = known.filter(|seq| !seq.is_loose()) {
             return Ok(seq);
+        }
+        if known.is_none() && self.scope.kept.contains(&key) {
+            return self.row_of(key).ok_or(Reject);
         }
         if known.is_none() && !self.free(key) {
             return Err(Reject);
@@ -1748,7 +1809,11 @@ impl Typer<'_, '_> {
     fn bind(&mut self, target: &Expr, item: Item<Elem>) -> Res<()> {
         targets(target, item, &mut |name, elem| match elem {
             Elem::Num(ty) => self.store(name, Some(ty)),
-            Elem::Any => self.keep(name),
+            Elem::Any => {
+                let key = self.key(name).ok_or(Reject)?;
+                self.changed |= self.scope.rows.insert(key);
+                if matches!(self.scope.seqs.get(&key), Some(Seq::List(_))) { Ok(()) } else { self.keep(name) }
+            }
             Elem::Line => self.bind_line(name),
         })
     }
@@ -2003,7 +2068,8 @@ impl Typer<'_, '_> {
                     Seq::List(ty) => one(ty),
                     Seq::Dict(key, _) => Item::One(key),
                     Seq::Str => one(Ty::Char),
-                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => return Err(Reject),
+                    Seq::Rows(_) => Item::One(Elem::Any),
+                    Seq::Items | Seq::Table(_) | Seq::Set => return Err(Reject),
                 };
                 self.hold(iter, hold);
                 return Ok((item, false));

@@ -8,7 +8,7 @@ use super::super::analyze::{
     Binding, Elem, FIELDS, ITEM, Key, Reject, Res, Seq, Shape, Ty, binding, const_ty, seq_key, visit,
 };
 use super::super::stores::{FOUND, LIST, SLOT, TUPLE, change, lack};
-use super::super::{CMPS, KEPT, expose, field, tag};
+use super::super::{CMPS, KEPT, expose, field, layout, tag};
 use super::{Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
@@ -466,6 +466,7 @@ impl Emitter<'_, '_, '_> {
         match &s.kind {
             _ if self.fresh_list(s).is_some() => true,
             _ if self.scope.callouts.contains(&super::addr(s)) => false,
+            _ if self.scope.picks.contains(&super::addr(s)) => true,
             StmtKind::Expr(e) => act(e).is_some() || self.probes(e),
             StmtKind::Return(Some(e)) | StmtKind::Assert(e, ..) => self.probes(e),
             StmtKind::Assign(targets, value) if let [Expr::Sub(..)] = targets.as_slice() => {
@@ -516,6 +517,47 @@ impl Emitter<'_, '_, '_> {
         self.helper(field::STORE, &[kind, word, to])?;
         self.check();
         self.commit();
+        Ok(())
+    }
+
+    /// `name = rows[at]` for a list that the region indexes.
+    pub(super) fn pick_row(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
+        let ([target @ Expr::Name(name)], Expr::Sub(rows, at)) = (targets, value) else { return Err(Reject) };
+        let key = self.key(name).ok_or(Reject)?;
+        if self.relied_on(key) {
+            return self.callout_stmt(s);
+        }
+        let (_, seq) = self.slot_of(target)?;
+        let (_, slot) = self.slot_of(rows)?;
+        let i = self.index(at)?;
+        let rows = self.place_in(slot)?;
+        let (other, join) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.set_cold_block(other);
+        let at = self.element_at(rows, i, layout::LIST, other);
+        self.pick(at, key, seq)?;
+        self.builder.ins().jump(join, &[]);
+        // The interpreter raises the error, or assigns whatever else is there.
+        self.builder.switch_to_block(other);
+        let code = self.int(9);
+        self.helper(field::FAIL, &[code])?;
+        self.give_up();
+        self.builder.ins().jump(self.err, &[]);
+        self.builder.switch_to_block(join);
+        self.commit();
+        Ok(())
+    }
+
+    /// Binds a variable that the region indexes to the value at an address.
+    pub(super) fn pick(&mut self, at: Cv, (global, slot): Key, seq: usize) -> Res<()> {
+        let to = i64::from(slot).saturating_mul(2).saturating_add(i64::from(global));
+        let args = [at, self.int(to), self.slot(seq)?];
+        self.helper(field::PICK, &args)?;
+        let cells = *self.cells.get(seq).ok_or(Reject)?;
+        for (word, var) in [cells.cell, cells.data, cells.len].into_iter().enumerate() {
+            let at = field::FIELDS.saturating_add(Self::offset(word)?);
+            let value = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, at);
+            self.builder.def_var(var, value);
+        }
         Ok(())
     }
 
