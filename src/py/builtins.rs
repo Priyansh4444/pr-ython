@@ -620,13 +620,8 @@ fn aggregate(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> R<V
             !range_contains(start, end, step, 0)
         }));
     }
-    let mut iterator = interp.item_stream(source)?;
-    while let Some(value) = iterator.next(interp)? {
-        if interp.truthy(&value)? == want {
-            return Ok(Value::Bool(want));
-        }
-    }
-    Ok(Value::Bool(!want))
+    let whole = interp.each(source, |interp, value| Ok(interp.truthy(&value)? != want))?;
+    Ok(Value::Bool(whole != want))
 }
 
 /// `reversed` of an object whose class says what that is, or that there is no such thing.
@@ -918,7 +913,7 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     }
     if matches!(result, Value::Str(_) | Value::Bytes(_)) {
         // Constructing the iterator precedes the type check and may itself raise.
-        interp.item_stream(source)?;
+        interp.cursor(source.clone())?;
         if matches!(result, Value::Bytes(_)) {
             return Err(Interp::type_error("sum() can't sum bytes [use b''.join(seq) instead]"));
         }
@@ -948,11 +943,18 @@ fn sum(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
         return Ok(total);
     }
     if matches!(source, Value::Set(_) | Value::FrozenSet(_)) {
-        let mut items = interp.collect_unordered(source)?.into_iter();
-        return sum_items(interp, result, true, |_| Ok(items.next()));
+        let mut sum = Sum::new(result);
+        for item in interp.collect_unordered(source)? {
+            if matches!((&sum, &item), (Sum::Float(_), _) | (_, Value::Float(_))) {
+                return unsupported("float sum over a set");
+            }
+            sum.add(interp, item)?;
+        }
+        return sum.finish();
     }
-    let mut items = interp.item_stream(source)?;
-    sum_items(interp, result, false, |interp| items.next(interp))
+    let mut sum = Sum::new(result);
+    interp.each(source, |interp, item| sum.add(interp, item).map(|()| true))?;
+    sum.finish()
 }
 
 /// The sum of a generator's items, for those that need not run to find it.
@@ -966,35 +968,45 @@ fn sum_at_once(interp: &mut Interp, items: &GenState, start: &Value) -> Option<R
     if !matches!(start, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
         return None;
     }
-    Interp::sum_row_fields(items, |rows| sum_items(interp, start.clone(), false, |_| rows.next().transpose())).map(Ok)
+    let reduce = |rows: &mut dyn Iterator<Item = R<Value>>| {
+        let mut sum = Sum::new(start.clone());
+        for item in rows {
+            sum.add(interp, item?)?;
+        }
+        sum.finish()
+    };
+    Interp::sum_row_fields(items, reduce).map(Ok)
 }
 
 /// Calls a builtin whose only argument is a generator expression written in the call.
-pub fn reduce(interp: &mut Interp, builtin: Reducer, items: &mut GenState) -> R<Value> {
+pub fn reduce(interp: &mut Interp, builtin: Reducer, items: GenState) -> R<Value> {
+    if matches!(builtin, Reducer::Sum)
+        && let Some(total) = sum_at_once(interp, &items, &Value::Int(0))
+    {
+        return total;
+    }
+    let items = Interp::make_iter(Iter::Gen(Box::new(items)));
     match builtin {
         Reducer::Sum => {
-            let zero = Value::Int(0);
-            sum_at_once(interp, items, &zero)
-                .unwrap_or_else(|| sum_items(interp, zero, false, |interp| interp.gen_next(items)))
+            let mut sum = Sum::Int(0);
+            interp.each(&items, |interp, item| sum.add(interp, item).map(|()| true))?;
+            sum.finish()
         }
         Reducer::Min | Reducer::Max => {
             let (name, op) = if matches!(builtin, Reducer::Max) { ("max", CmpOp::Gt) } else { ("min", CmpOp::Lt) };
             let mut best = None;
-            while let Some(item) = interp.gen_next(items)? {
+            interp.each(&items, |interp, item| {
                 if best.as_ref().map_or(Ok(true), |best| interp.compare(op, &item, best))? {
                     best = Some(item);
                 }
-            }
+                Ok(true)
+            })?;
             best.ok_or_else(|| Interp::exc(ExcKind::ValueError, format!("{name}() iterable argument is empty")))
         }
         _ => {
             let want = matches!(builtin, Reducer::Any);
-            while let Some(value) = interp.gen_until(items, want)? {
-                if interp.truthy(&value)? == want {
-                    return Ok(Value::Bool(want));
-                }
-            }
-            Ok(Value::Bool(!want))
+            let whole = interp.each(&items, |interp, value| Ok(interp.truthy(&value)? != want))?;
+            Ok(Value::Bool(whole != want))
         }
     }
 }
@@ -1055,78 +1067,78 @@ impl FloatSum {
     }
 }
 
-fn sum_items(
-    interp: &mut Interp,
-    mut result: Value,
-    unordered: bool,
-    mut next: impl FnMut(&mut Interp) -> R<Option<Value>>,
-) -> R<Value> {
-    if let Value::Int(mut total) = result {
-        loop {
-            match next(interp)? {
-                Some(v @ (Value::Int(_) | Value::Bool(_))) => {
-                    let Some(sum) = total.checked_add(as_int(&v)) else {
-                        result = super::bigint::promote(BinOp::Add, total, as_int(&v))?;
-                        break;
-                    };
-                    total = sum;
+/// What `sum` has added up so far.
+enum Sum {
+    Int(i64),
+    Float(FloatSum),
+    /// Up to `CPython` 3.15.2 a bool is added to a float like any int. Later releases finish the
+    /// compensation there and add plainly from then on, which is the second number.
+    AfterBool(FloatSum, f64),
+    Other(Value),
+}
+
+impl Sum {
+    fn new(start: Value) -> Self {
+        match start {
+            Value::Int(total) => Self::Int(total),
+            Value::Float(total) => Self::Float(FloatSum::new(total)),
+            other => Self::Other(other),
+        }
+    }
+
+    fn add(&mut self, interp: &mut Interp, item: Value) -> R<()> {
+        let number = matches!(item, Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_));
+        match (&mut *self, &item) {
+            (Self::Int(total), Value::Int(_) | Value::Bool(_)) => {
+                let item = as_int(&item);
+                match total.checked_add(item) {
+                    Some(sum) => *total = sum,
+                    None => *self = Self::new(super::bigint::promote(BinOp::Add, *total, item)?),
                 }
-                Some(other) => {
-                    result = interp.binop(BinOp::Add, Value::Int(total), other)?;
-                    break;
-                }
-                None => return Ok(Value::Int(total)),
+                return Ok(());
             }
-        }
-    }
-    if let Value::Float(total) = result {
-        if unordered {
-            return unsupported("float sum over a set");
-        }
-        let mut sum = FloatSum::new(total);
-        loop {
-            match next(interp)? {
-                Some(Value::Float(value)) => sum.add(value),
-                Some(v @ (Value::Int(_) | Value::BigInt(_))) => sum.add(as_float(&v)?),
-                Some(Value::Bool(first)) => {
-                    // Up to CPython 3.15.2 a bool is added like any int. Later releases finish the
-                    // compensation there and add plainly from then on.
-                    let mut plain = sum.finish() + f64::from(first);
-                    sum.add(f64::from(first));
-                    let other = loop {
-                        match next(interp)? {
-                            Some(v @ (Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_))) => {
-                                let value = as_float(&v)?;
-                                plain += value;
-                                sum.add(value);
-                            }
-                            other => break other,
-                        }
-                    };
-                    if plain.to_bits() != sum.finish().to_bits() && !plain.is_nan() {
-                        return unsupported("a float sum that CPython releases round differently");
-                    }
-                    match other {
-                        Some(other) => result = interp.binop(BinOp::Add, Value::new_float(plain), other)?,
-                        None => return Ok(Value::new_float(plain)),
-                    }
-                    break;
-                }
-                other => {
-                    let total = Value::new_float(sum.finish());
-                    match other {
-                        Some(other) => result = interp.binop(BinOp::Add, total, other)?,
-                        None => return Ok(total),
-                    }
-                    break;
-                }
+            (Self::Float(sum), Value::Float(item)) => {
+                sum.add(*item);
+                return Ok(());
             }
+            (Self::Float(sum), Value::Bool(item)) => {
+                let item = f64::from(*item);
+                let plain = sum.finish() + item;
+                sum.add(item);
+                *self = Self::AfterBool(std::mem::replace(sum, FloatSum::new(0.0)), plain);
+                return Ok(());
+            }
+            (Self::Float(sum), _) if number => {
+                sum.add(as_float(&item)?);
+                return Ok(());
+            }
+            (Self::AfterBool(sum, plain), _) if number => {
+                let item = as_float(&item)?;
+                *plain += item;
+                sum.add(item);
+                return Ok(());
+            }
+            _ => {}
         }
+        // Only what starts out as integers may go on as floats.
+        let ints = matches!(self, Self::Int(_));
+        let total = std::mem::replace(self, Self::Int(0)).finish()?;
+        let total = interp.binop(BinOp::Add, total, item)?;
+        *self = if ints { Self::new(total) } else { Self::Other(total) };
+        Ok(())
     }
-    while let Some(value) = next(interp)? {
-        result = interp.binop(BinOp::Add, result, value)?;
+
+    fn finish(self) -> R<Value> {
+        Ok(match self {
+            Self::Int(total) => Value::Int(total),
+            Self::Float(sum) => Value::new_float(sum.finish()),
+            Self::AfterBool(sum, plain) if plain.to_bits() != sum.finish().to_bits() && !plain.is_nan() => {
+                return unsupported("a float sum that CPython releases round differently");
+            }
+            Self::AfterBool(_, plain) => Value::new_float(plain),
+            Self::Other(total) => total,
+        })
     }
-    Ok(result)
 }
 
 /// Compare only like scalar types while borrowing the input.
@@ -1198,10 +1210,7 @@ fn min_max(interp: &mut Interp, is_max: bool, args: Vec<Value>, mut kw: Kw) -> R
             }
         }
         [source] => {
-            let mut items = interp.item_stream(source)?;
-            while let Some(item) = items.next(interp)? {
-                visit(interp, item)?;
-            }
+            interp.each(source, |interp, item| visit(interp, item).map(|()| true))?;
         }
         _ if default.is_some() => {
             return Err(Interp::type_error(format!(

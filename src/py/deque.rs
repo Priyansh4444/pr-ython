@@ -187,11 +187,10 @@ fn extend(interp: &mut Interp, target: &RefCell<Deque>, items: &Value, side: Sid
         }
         return Ok(());
     }
-    let mut items = interp.item_stream(items)?;
-    while let Some(item) = items.next(interp)? {
+    interp.each_value(items, |_, item| {
         target.borrow_mut().push(item, side);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `a + b` and the operators `CPython` is left to answer.

@@ -73,6 +73,7 @@ mod resolve;
 mod sets;
 mod shared;
 mod signals;
+mod sinks;
 mod slots;
 mod sort;
 mod sqlite;

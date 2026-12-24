@@ -24,11 +24,13 @@ pub struct Name {
     pub id: Text,
     pub var: Cell<Var>,
     pub dict_index: Cell<usize>,
+    /// Whether nothing else mentions this local variable, and this runs once in a call at most.
+    pub only: Cell<bool>,
 }
 
 impl Name {
     pub const fn new(id: Text) -> Self {
-        Self { id, var: Cell::new(Var::Unresolved), dict_index: Cell::new(usize::MAX) }
+        Self { id, var: Cell::new(Var::Unresolved), dict_index: Cell::new(usize::MAX), only: Cell::new(false) }
     }
 }
 

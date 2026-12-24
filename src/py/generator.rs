@@ -27,7 +27,7 @@ pub struct Generator {
     frame: Frame,
     /// The line of the `yield` it waits at.
     line: u32,
-    /// The blocks it is in, outermost first.
+    /// The blocks it is in, outermost first, once it has started.
     levels: Vec<Level>,
     waiting: Waiting,
     /// Whether it is one of `WAITING`.
@@ -138,9 +138,18 @@ impl Waiting {
 }
 
 impl Generator {
-    pub fn new(def: Rc<FuncDef>, frame: Frame) -> Self {
-        let levels = vec![Level::new(&def.body, Around::Function)];
-        Self { def, frame, line: 0, levels, waiting: Waiting::Start, waits: false }
+    pub const fn new(def: Rc<FuncDef>, frame: Frame) -> Self {
+        Self { def, frame, line: 0, levels: Vec::new(), waiting: Waiting::Start, waits: false }
+    }
+
+    /// Whether it has yet to start, and never notices if it is given up.
+    pub fn is_plain(&self) -> bool {
+        matches!(self.waiting, Waiting::Start) && !self.def.notices
+    }
+
+    /// The function and the frame to run it in.
+    pub fn parts(&mut self) -> (&FuncDef, &mut Frame) {
+        (&self.def, &mut self.frame)
     }
 
     fn set_waits(&mut self, waits: bool) {
@@ -276,6 +285,9 @@ impl Interp {
         }
         generator.set_waits(false);
         let Generator { def, frame, line, levels, waiting, .. } = generator;
+        if levels.is_empty() {
+            levels.push(Level::new(&def.body, Around::Function));
+        }
         let handling = self.handling.len();
         let result = self.run_generator(def, frame, levels, waiting);
         self.handling.truncate(handling);

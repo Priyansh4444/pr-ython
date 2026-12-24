@@ -15,13 +15,14 @@ use super::library::Trace;
 use super::native::standing::{self, Standing};
 use super::objects::{Obj, ViewKind};
 use super::shared::{Shared, Text};
+use super::sinks::Sink;
 use super::value::{
     ClassObj, Dict, DictKind, ExcKind, ExcObj, Function, Key, KeyRef, KeySet, ListItems, Map, Seen, StrKey, TupleKey,
     TypeKind, Value, py_eq, range_contains, range_len, range_value, same_or_eq, set_is_ordered,
 };
 use num_traits::{AsPrimitive, ToPrimitive};
 use smallvec::{SmallVec, smallvec};
-use std::cell::{RefCell, RefMut};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -111,16 +112,27 @@ pub struct Frame {
     pub inlined: Option<Rc<Comp>>,
     /// Whether an inner scope assigns variables of this one.
     pub reassigned: bool,
+    /// What a `yield` calls, unless it leaves the frame.
+    pub sink: Option<Sink>,
 }
 
 impl Frame {
     #[inline]
     pub fn new(closure: Closure) -> Self {
-        Self { slots: Slots::new(), closure, owner: None, inlined: None, reassigned: false }
+        Self { slots: Slots::new(), closure, owner: None, inlined: None, reassigned: false, sink: None }
     }
 
     pub fn empty() -> Self {
         Self::new(Closure::default())
+    }
+
+    /// Makes room for all variables of a call, which costs little here where the frame stays.
+    #[inline]
+    fn make_room(&mut self, scope: &ScopeInfo) {
+        let needed = slot_index(scope.slots.get());
+        if needed > self.slots.inline_size() {
+            self.slots.reserve(needed);
+        }
     }
 }
 
@@ -428,9 +440,17 @@ fn next_of(iter: &Value) -> Option<R<Option<Value>>> {
 }
 
 pub struct GenState {
-    comp: Rc<Comp>,
-    frame: Frame,
-    stack: SmallVec<[Cursor; 1]>,
+    pub(super) comp: Rc<Comp>,
+    pub(super) frame: Frame,
+    /// Where the loop of each clause is, as far as they have started.
+    pub(super) stack: SmallVec<[Cursor; 1]>,
+}
+
+impl GenState {
+    /// Whether the next item of the first clause comes next.
+    pub fn is_between_items(&self) -> bool {
+        self.stack.len() == 1
+    }
 }
 
 /// Where a dict has a key.
@@ -481,7 +501,7 @@ pub(super) enum Cursor {
 }
 
 impl Cursor {
-    fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
+    pub(super) fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
         match self {
             Self::Simple(iter) => iter.next_simple().unwrap_or_else(|| unsupported("invalid private iterator")),
             Self::Shared(value) => interp.next(value),
@@ -544,29 +564,6 @@ impl Cursor {
             Self::Simple(iter) => iter.remaining(),
             Self::Shared(value) => remaining(value),
             Self::SplitLines(_) => 0,
-        }
-    }
-}
-
-enum ItemSource<'a> {
-    Cursor(Cursor),
-    Generator(RefMut<'a, Iter>),
-}
-
-pub(super) struct ItemStream<'a>(ItemSource<'a>);
-
-impl ItemStream<'_> {
-    pub(super) fn next(&mut self, interp: &mut Interp) -> R<Option<Value>> {
-        match &mut self.0 {
-            ItemSource::Cursor(cursor) => cursor.next(interp),
-            ItemSource::Generator(state) => {
-                let Iter::Gen(generator) = &mut **state else { return Ok(None) };
-                let result = interp.gen_next(generator);
-                if !matches!(result, Ok(Some(_))) {
-                    **state = Iter::GenDone;
-                }
-                result
-            }
         }
     }
 }
@@ -852,6 +849,8 @@ pub struct Interp {
     /// The empty tuple.
     no_items: Shared<Value>,
     pub handling: Vec<Rc<ExcObj>>,
+    /// How many frames of generators are not in `stack` while their consumers run.
+    pub waiting_frames: usize,
     /// What the iterator returned that ended last, for whoever asks right after that.
     pub returned: Value,
     pub(super) raised: Raised,
@@ -917,6 +916,7 @@ impl Interp {
             stack: Vec::new(),
             no_items: Shared::from([]),
             handling: Vec::new(),
+            waiting_frames: 0,
             returned: Value::None,
             raised: Raised::Within,
             argv: Value::list(argv.into_iter().map(Value::string).collect()),
@@ -1190,11 +1190,13 @@ impl Interp {
         let slot = slot_index(slot);
         match self.globals.get(slot) {
             Some(Value::Undef) => {
-                let builtin = self.builtins.get(slot).cloned().flatten();
-                if builtin.is_none() && self.imports.in_library(self.line()) {
+                if let Some(Some(builtin)) = self.builtins.get(slot) {
+                    return Ok(builtin.clone());
+                }
+                if self.imports.in_library(self.line()) {
                     return unsupported(format!("name '{}' in the library", name.id));
                 }
-                builtin.ok_or_else(|| Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)))
+                Err(Self::exc(ExcKind::NameError, format!("name '{}' is not defined", name.id)))
             }
             Some(other) => Ok(other.clone()),
             None => unsupported("invalid global slot"),
@@ -1264,6 +1266,17 @@ impl Interp {
             }
             Var::Unresolved => {}
         }
+    }
+
+    /// `a, b = x, y`, which makes no tuple.
+    fn assign_side_by_side(&mut self, targets: &[Expr], values: &[Expr], f: &mut Frame) -> Option<R<()>> {
+        if targets.len() != values.len() || targets.iter().chain(values).any(|e| matches!(e, Expr::Starred(_))) {
+            return None;
+        }
+        let values = values.iter().map(|value| self.eval(value, f)).collect::<R<Items>>();
+        Some(values.and_then(|values| {
+            targets.iter().zip(values).try_for_each(|(target, value)| self.assign(target, value, f))
+        }))
     }
 
     fn assign_stmt(&mut self, targets: &[Expr], value: &Expr, frame: &mut Frame) -> R<()> {
@@ -1820,6 +1833,11 @@ impl Interp {
                     return Ok(Flow::Normal);
                 }
                 self.set_line(stmt.line);
+                if let (Expr::Tuple(targets), Expr::Tuple(values)) = (target, value)
+                    && let Some(result) = self.assign_side_by_side(targets, values, f)
+                {
+                    return result.map(|()| Flow::Normal);
+                }
                 if let (Expr::Name(name), Expr::Bin(BinOp::Add, left, right)) = (target, value)
                     && let Expr::Name(added) = &**left
                     && added.var.get() == name.var.get()
@@ -1865,6 +1883,14 @@ impl Interp {
             StmtKind::Pass => Ok(Flow::Normal),
             StmtKind::Continue => Ok(Flow::Continue),
             StmtKind::Break => Ok(Flow::Break),
+            StmtKind::Yield { targets, value, from } => {
+                self.set_line(stmt.line);
+                let Some(sent) = self.yield_into(value.as_ref(), *from, f)? else {
+                    return Ok(Flow::Return(Value::None));
+                };
+                targets.iter().try_for_each(|target| self.assign(target, sent.clone(), f))?;
+                Ok(Flow::Normal)
+            }
             _ => self.other_stmt(stmt, f),
         }
     }
@@ -1908,7 +1934,8 @@ impl Interp {
             | StmtKind::If(..)
             | StmtKind::Pass
             | StmtKind::Break
-            | StmtKind::Continue => return self.stmt(stmt, f),
+            | StmtKind::Continue
+            | StmtKind::Yield { .. } => return self.stmt(stmt, f),
             StmtKind::Raise(exc, cause) => {
                 let error = self.raise(exc.as_ref(), cause.as_ref(), f)?;
                 self.raised = Raised::Here;
@@ -1967,7 +1994,6 @@ impl Interp {
                     return Err(py_error(ExcKind::AssertionError, args, true));
                 }
             }
-            StmtKind::Yield { .. } => return unsupported("yield outside a generator"),
             StmtKind::Global(_) | StmtKind::Nonlocal(_) | StmtKind::AnnAssign(_, None, _) | StmtKind::Assert(..) => {}
         }
         Ok(Flow::Normal)
@@ -2038,9 +2064,26 @@ impl Interp {
         self.block(orelse, f)
     }
 
+    /// The generator in a local variable that nothing reads after this, moved out of there.
+    fn last_use(expr: &Expr, f: &mut Frame) -> Option<Value> {
+        let Expr::Name(name) = expr else { return None };
+        let (true, Var::Local(slot)) = (name.only.get(), name.var.get()) else { return None };
+        let held = f.slots.get_mut(slot_index(slot))?;
+        let Value::Iter(iter) = held else { return None };
+        let plain = iter.try_borrow().is_ok_and(|iter| match &*iter {
+            Iter::Function(generator) => generator.is_plain(),
+            Iter::Gen(_) => true,
+            _ => false,
+        });
+        plain.then(|| std::mem::replace(held, Value::Undef))
+    }
+
     /// Only a private result from the built-in str method may skip building the list.
     /// Evaluate receivers exactly once, including instances with custom methods.
     fn loop_source(&mut self, expr: &Expr, f: &mut Frame) -> R<LoopSource> {
+        if let Some(generator) = Self::last_use(expr, f) {
+            return Ok(LoopSource::Iterable(generator));
+        }
         if let Expr::Call(method, args, line) = expr
             && args.is_empty()
             && let Expr::Attr(obj, attr) = &**method
@@ -2312,6 +2355,11 @@ impl Interp {
         (body, orelse): (&[Stmt], &[Stmt]),
         f: &mut Frame,
     ) -> R<Flow> {
+        if let Some(source) = it.shared()
+            && let Some(result) = self.loop_into(stmt, target, source, (body, orelse), f)
+        {
+            return result;
+        }
         let mut count = 0;
         loop {
             if let Some(visit) = super::native::Visit::after(count)
@@ -2648,7 +2696,8 @@ impl Interp {
         kwargs: Keywords,
     ) -> R<Value> {
         let args = args.into_iter();
-        let mut frame = Self::call_frame(func);
+        let mut frame = Frame::new(func.closure.clone());
+        frame.make_room(&func.def.scope);
         let bound = receiver.is_some();
         if let Some(receiver) = receiver {
             frame.slots.push(receiver);
@@ -2682,17 +2731,6 @@ impl Interp {
             _ => false,
         };
         if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
-    }
-
-    /// The frame for a call, without the arguments.
-    #[inline]
-    fn call_frame(func: &Function) -> Frame {
-        let mut frame = Frame::new(func.closure.clone());
-        let needed = slot_index(func.def.scope.slots.get());
-        if needed > frame.slots.inline_size() {
-            frame.slots.reserve(needed);
-        }
-        frame
     }
 
     /// Runs a function, its arguments at the start of the slots.
@@ -2829,13 +2867,14 @@ impl Interp {
         }
     }
 
-    fn assign_attr(&mut self, obj: &Expr, name: &AttrName, value: Value, f: &mut Frame) -> R<()> {
-        let mut value = Some(value);
-        self.peek(obj, f, |obj| match obj {
+    fn assign_attr(&mut self, obj: &Expr, name: &AttrName, mut value: Value, f: &mut Frame) -> R<()> {
+        let written = self.peek(obj, f, |obj| match obj {
             Value::Instance(instance) => instance.write(name, &mut value),
             _ => None,
         });
-        let Some(value) = value else { return Ok(()) };
+        if written.is_some() {
+            return Ok(());
+        }
         let obj = self.eval(obj, f)?;
         self.write_attr(&obj, name, value)
     }
@@ -3886,8 +3925,8 @@ impl Interp {
                     let reducer = super::native::Builtin::reducer(name);
                     match (self.generator(comp, f, reducer, false)?, reducer) {
                         (Generated::Answer(answer), _) => return self.invocation(line, |_| Ok(answer)),
-                        (Generated::State(mut items), Some(reducer)) => {
-                            return self.invocation(line, |this| super::builtins::reduce(this, reducer, &mut items));
+                        (Generated::State(items), Some(reducer)) => {
+                            return self.invocation(line, |this| super::builtins::reduce(this, reducer, items));
                         }
                         (Generated::State(items), None) => Self::make_iter(Iter::Gen(Box::new(items))),
                     }
@@ -4024,7 +4063,8 @@ impl Interp {
             CallFit::General => return self.call_in_place(func, receiver, args, line, f),
             CallFit::No => {}
         }
-        let mut frame = Self::call_frame(func);
+        let mut frame = Frame::new(func.closure.clone());
+        frame.make_room(&func.def.scope);
         frame.slots.extend(receiver);
         let kw = self.eval_args(args, &mut frame.slots, f)?;
         self.invocation(line, |this| this.invoke_frame(func, bound != 0, &mut frame, kw))
@@ -4042,11 +4082,8 @@ impl Interp {
     ) -> R<Value> {
         let def = &func.def;
         let mut frame = Frame::new(func.closure.clone());
+        frame.make_room(&def.scope);
         let slots = &mut frame.slots;
-        let needed = slot_index(def.scope.slots.get());
-        if needed > slots.inline_size() {
-            slots.reserve(needed);
-        }
         let free = receiver.is_none();
         if let Some(receiver) = receiver {
             slots.push(receiver);
@@ -4061,7 +4098,7 @@ impl Interp {
             kw_start = i.saturating_add(1);
         }
         let provided = slots.len();
-        slots.resize(needed, Value::Undef);
+        slots.resize(slot_index(def.scope.slots.get()), Value::Undef);
         for (k, arg) in args.iter().skip(kw_start).enumerate() {
             if let (Arg::Kw(_, expr), Some(&slot_idx)) = (arg, kw_slots.get(k)) {
                 let value = self.eval(expr, f)?;
@@ -4100,11 +4137,8 @@ impl Interp {
         let def = &func.def;
         // Made where it stays: a call costs little more than this.
         let mut frame = Frame::new(func.closure.clone());
+        frame.make_room(&def.scope);
         let slots = &mut frame.slots;
-        let needed = slot_index(def.scope.slots.get());
-        if needed > slots.inline_size() {
-            slots.reserve(needed);
-        }
         let free = receiver.is_none();
         if let Some(receiver) = receiver {
             slots.push(receiver);
@@ -4412,7 +4446,10 @@ impl Interp {
         {
             return values;
         }
-        let iterable = self.eval(&first.iter, f)?;
+        let iterable = match Self::last_use(&first.iter, f) {
+            Some(generator) => generator,
+            None => self.eval(&first.iter, f)?,
+        };
         if comp.kind == CompKind::List
             && let [clause] = comp.fors.as_slice()
             && let Some(values) = plain_attr_comp(clause, &comp.elt, &iterable)
@@ -4435,16 +4472,11 @@ impl Interp {
             {
                 return Ok(made);
             }
-            if let Some(result) = self.enumerated_comp(comp, clause, &mut cursor, &mut frame) {
-                return result;
-            }
             let capacity = if clause.ifs.is_empty() { cursor.capacity() } else { 0 };
-            return self.materialize_comp(comp, &mut frame, capacity, |this, frame| {
-                this.comp_item(clause, &comp.elt, &mut cursor, frame)
-            });
+            return self.materialize_comp(comp, &mut frame, capacity, &mut cursor);
         }
-        let mut stack = smallvec![self.cursor(iterable)?];
-        self.materialize_comp(comp, &mut frame, 0, |this, frame| this.nested_comp_item(comp, frame, &mut stack))
+        let mut cursor = self.cursor(iterable)?;
+        self.materialize_comp(comp, &mut frame, 0, &mut cursor)
     }
 
     fn try_fused_findall_comp(&mut self, clause: &CompFor, elt: &Expr, f: &Frame) -> Option<R<Value>> {
@@ -4556,31 +4588,6 @@ impl Interp {
             }
             _ => None,
         }
-    }
-
-    fn enumerated_comp(
-        &mut self,
-        comp: &Comp,
-        clause: &CompFor,
-        cursor: &mut Cursor,
-        frame: &mut Frame,
-    ) -> Option<R<Value>> {
-        let (Expr::Tuple(targets) | Expr::List(targets)) = &clause.target else { return None };
-        let [Expr::Name(index), Expr::Name(item)] = targets.as_slice() else { return None };
-        let Iter::Enumerate(inner, start) = cursor.private()? else { return None };
-        let mut current = Some(*start);
-        Some(self.materialize_comp(comp, frame, 0, |this, frame| {
-            while let Some(next) = this.next(inner)? {
-                let n = current.ok_or_else(integer_overflow)?;
-                current = n.checked_add(1);
-                this.store(index, Value::Int(n), frame);
-                this.store(item, next, frame);
-                if this.comp_conditions(clause, frame)? {
-                    return this.eval(&comp.elt, frame).map(Some);
-                }
-            }
-            Ok(None)
-        }))
     }
 
     fn int_comp(&self, clause: &CompFor, elt: &Expr, iterable: &Value, frame: &Frame) -> Option<Vec<Value>> {
@@ -4700,37 +4707,35 @@ impl Interp {
         reduce(&mut values).ok()
     }
 
-    fn materialize_comp(
-        &mut self,
-        comp: &Comp,
-        frame: &mut Frame,
-        capacity: usize,
-        mut next: impl FnMut(&mut Self, &mut Frame) -> R<Option<Value>>,
-    ) -> R<Value> {
+    fn materialize_comp(&mut self, comp: &Comp, frame: &mut Frame, capacity: usize, cursor: &mut Cursor) -> R<Value> {
         match comp.kind {
             CompKind::List => {
                 let mut out = Vec::with_capacity(capacity);
-                while let Some(value) = next(self, frame)? {
-                    out.push(value);
-                }
+                self.comp_items(&comp.fors, cursor, frame, &mut |this, frame| {
+                    out.push(this.eval(&comp.elt, frame)?);
+                    Ok(true)
+                })?;
                 Ok(Value::list(out))
             }
             CompKind::Set => {
                 let mut out = KeySet::default();
-                while let Some(value) = next(self, frame)? {
-                    out.insert(self.key(value)?);
-                }
+                self.comp_items(&comp.fors, cursor, frame, &mut |this, frame| {
+                    let item = this.eval(&comp.elt, frame)?;
+                    out.insert(this.key(item)?);
+                    Ok(true)
+                })?;
                 Ok(Value::set(out))
             }
             CompKind::Dict => {
                 let capacity = capacity.min(1 << 20);
                 let mut out = Map::with_capacity(capacity);
-                let value_expr =
-                    comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
-                while let Some(key) = next(self, frame)? {
-                    let value = self.eval(value_expr, frame)?;
-                    out.insert(self.key(key)?, value);
-                }
+                let value = comp.value.as_ref().ok_or_else(|| Ex::Unsupported("missing comprehension value".into()))?;
+                self.comp_items(&comp.fors, cursor, frame, &mut |this, frame| {
+                    let key = this.eval(&comp.elt, frame)?;
+                    let value = this.eval(value, frame)?;
+                    out.insert(this.key(key)?, value);
+                    Ok(true)
+                })?;
                 // Most keys came up more than once.
                 if out.len() < capacity >> 2 {
                     out.shrink_to_fit();
@@ -4750,7 +4755,7 @@ impl Interp {
         Ok(None)
     }
 
-    fn comp_conditions(&mut self, clause: &CompFor, frame: &mut Frame) -> R<bool> {
+    pub(super) fn comp_conditions(&mut self, clause: &CompFor, frame: &mut Frame) -> R<bool> {
         for cond in &clause.ifs {
             if !self.test(cond, frame)? {
                 return Ok(false);
@@ -4764,20 +4769,6 @@ impl Interp {
         self.in_generator(g.comp.lines, |this| this.gen_item(g))
     }
 
-    /// The next item that is as true as `truth`, or whose class has to be asked, which happens
-    /// outside the generator's frame.
-    pub(super) fn gen_until(&mut self, g: &mut GenState, truth: bool) -> R<Option<Value>> {
-        self.in_generator(g.comp.lines, |this| {
-            loop {
-                let item = this.gen_item(g)?;
-                if item.as_ref().and_then(plain_truth) != Some(!truth) {
-                    return Ok(item);
-                }
-                this.set_line(g.comp.lines.0);
-            }
-        })
-    }
-
     fn gen_item(&mut self, g: &mut GenState) -> R<Option<Value>> {
         if let [clause] = g.comp.fors.as_slice()
             && let Some(cursor) = g.stack.first_mut()
@@ -4788,7 +4779,7 @@ impl Interp {
         }
     }
 
-    fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub(super) fn in_generator<T>(&mut self, (start, end): (u32, u32), run: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.stack.push(("<genexpr>", start));
         let result = run(self).map_err(|error| self.escape(error));
         if let Err(Ex::Py(exc)) = &result {
@@ -4853,18 +4844,6 @@ impl Interp {
         }
         Self::simple_iter(&value)
             .map_or_else(|| self.iter_value(&value).map(Cursor::Shared), |iter| Ok(Cursor::Simple(iter)))
-    }
-
-    pub(super) fn item_stream<'a>(&mut self, value: &'a Value) -> R<ItemStream<'a>> {
-        // A generator passed by expression has no alias that can resume it.
-        if let Value::Iter(cell) = value
-            && Rc::strong_count(cell) == 1
-            && let Ok(iter) = cell.try_borrow_mut()
-            && matches!(*iter, Iter::Gen(_))
-        {
-            return Ok(ItemStream(ItemSource::Generator(iter)));
-        }
-        self.cursor(value.clone()).map(|cursor| ItemStream(ItemSource::Cursor(cursor)))
     }
 
     pub fn make_iter(iter: Iter) -> Value {
@@ -5085,11 +5064,7 @@ impl Interp {
         if !matches!(value, Value::Iter(_) | Value::Instance(_)) {
             return self.collect_values(value)?.into_iter().try_for_each(|item| add(self, item));
         }
-        let mut stream = self.item_stream(value)?;
-        while let Some(item) = stream.next(self)? {
-            add(self, item)?;
-        }
-        Ok(())
+        self.each(value, |this, item| add(this, item).map(|()| true)).map(drop)
     }
 
     pub fn extend_list(&mut self, list: &RefCell<ListItems>, source: &Value) -> R<()> {
@@ -5146,11 +5121,11 @@ impl Interp {
                 })
             }
             _ => {
-                let mut it = self.item_stream(value)?;
                 let mut out = Vec::new();
-                while let Some(v) = it.next(self)? {
-                    out.push(v);
-                }
+                self.each(value, |_, item| {
+                    out.push(item);
+                    Ok(true)
+                })?;
                 Ok(out)
             }
         }
@@ -5158,13 +5133,11 @@ impl Interp {
 
     /// The first `count` items of an iterable, and the next if there is one.
     fn first(&mut self, value: &Value, count: usize) -> R<Vec<Value>> {
-        let mut it = self.item_stream(value)?;
         let mut items = Vec::with_capacity(count);
-        while items.len() <= count
-            && let Some(item) = it.next(self)?
-        {
+        self.each(value, |_, item| {
             items.push(item);
-        }
+            Ok(items.len() <= count)
+        })?;
         Ok(items)
     }
 
@@ -5233,19 +5206,19 @@ impl Interp {
         if is_mapping_class(value) {
             return unsupported("a class with a method keys as a mapping");
         }
-        let mut stream = self.item_stream(value)?;
         let mut index = 0usize;
-        while let Some(item) = stream.next(self)? {
-            let items = super::strings::iterable_of(self, &item, "object is not iterable")?;
+        self.each(value, |this, item| {
+            let items = super::strings::iterable_of(this, &item, "object is not iterable")?;
             let [key, value] = <[Value; 2]>::try_from(items).map_err(|items| {
                 let message =
                     format!("dictionary update sequence element #{index} has length {}; 2 is required", items.len());
                 Self::exc(ExcKind::ValueError, message)
             })?;
-            add(self.key(key)?, value);
+            add(this.key(key)?, value);
             index = index.saturating_add(1);
-        }
-        Ok(())
+            Ok(true)
+        })
+        .map(drop)
     }
 
     // -------------------------------------------------------------- conversions

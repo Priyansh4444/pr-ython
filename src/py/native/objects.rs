@@ -101,11 +101,11 @@ pub extern "C" fn h_assign(ctx: *mut Ctx, tag: i64, object: i64, kind: i64, key:
     // SAFETY: called only from native code with its live context.
     let (ctx, interp) = unsafe { parts(ctx) };
     let [of_value, value] = ctx.fields.get(FIELDS.saturating_sub(1)).copied().unwrap_or_default();
-    let done = make(ctx, interp, of_value, value).and_then(|value| {
+    let done = make(ctx, interp, of_value, value).and_then(|mut value| {
         // It may be held by the very attribute that is set.
         let object = fetch(ctx, interp, tag, object)?.into_owned();
         match &object {
-            Value::Instance(object) if kind == NAME => object.write(name(key), &mut Some(value)),
+            Value::Instance(object) if kind == NAME => object.write(name(key), &mut value),
             object => set_item(ctx, interp, object, (kind, key), value),
         }
     });

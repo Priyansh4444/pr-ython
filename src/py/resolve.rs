@@ -126,6 +126,10 @@ struct Scope<'a> {
     globals: HashSet<Text>,
     nonlocals: HashSet<Text>,
     kind: ScopeKind,
+    /// The local variables it mentions, once for each time.
+    mentions: Vec<u32>,
+    /// The names it loops over outside of any other loop.
+    looped: Vec<&'a Name>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -758,7 +762,11 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_name(&mut self, name: &Name) -> Result<(), String> {
-        name.var.set(self.lookup(&name.id)?);
+        let var = self.lookup(&name.id)?;
+        if let (Var::Local(slot), Some(scope)) = (var, self.scopes.last_mut()) {
+            scope.mentions.push(slot);
+        }
+        name.var.set(var);
         Ok(())
     }
 
@@ -813,7 +821,16 @@ impl<'a> Resolver<'a> {
             self.module_bound.insert(name.clone());
         }
         info.slots.set(slot_index(map.len())?);
-        self.scopes.push(Scope { names: map, info, free: HashMap::default(), globals, nonlocals, kind });
+        self.scopes.push(Scope {
+            names: map,
+            info,
+            free: HashMap::default(),
+            globals,
+            nonlocals,
+            kind,
+            mentions: Vec::new(),
+            looped: Vec::new(),
+        });
         Ok(())
     }
 
@@ -861,7 +878,14 @@ impl<'a> Resolver<'a> {
         for name in params() {
             self.bind_name(name)?;
         }
-        self.scoped_block(&def.body)?;
+        let scope = self.scoped_block(&def.body)?;
+        for name in &scope.looped {
+            if let Var::Local(slot) = name.var.get() {
+                // One is the parameter or assignment.
+                let only = scope.mentions.iter().filter(|mentioned| **mentioned == slot).count() == 2;
+                name.only.set(only && !scope.info.cells.borrow().contains(&slot));
+            }
+        }
         Ok(())
     }
 
@@ -899,7 +923,7 @@ impl<'a> Resolver<'a> {
                 self.loop_blocks(a, b)?;
             }
             StmtKind::For(t, iter, a, b) => {
-                self.expr(iter)?;
+                self.looped(iter)?;
                 self.target(t)?;
                 self.loop_blocks(a, b)?;
             }
@@ -1152,9 +1176,17 @@ impl<'a> Resolver<'a> {
         visit_children(expr, &mut |child| self.expr(child))
     }
 
+    /// What a loop or comprehension goes over.
+    fn looped(&mut self, iterable: &'a Expr) -> Result<(), String> {
+        if let (Expr::Name(name), 0, Some(scope)) = (iterable, self.loop_depth, self.scopes.last_mut()) {
+            scope.looped.push(name);
+        }
+        self.expr(iterable)
+    }
+
     fn comprehension(&mut self, comp: &'a Comp) -> Result<(), String> {
         self.has_jit_sites = true;
-        self.expr(&first_clause(comp)?.iter)?;
+        self.looped(&first_clause(comp)?.iter)?;
         let mut bindings = Bindings::default();
         for clause in &comp.fors {
             target_bindings(&clause.target, &mut bindings.names);
