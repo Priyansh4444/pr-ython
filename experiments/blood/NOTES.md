@@ -4,6 +4,21 @@
 It has the interpreter's core only. Everything else goes to CPython, as in the Rust version. All measurements are from one Core Ultra laptop, on
 an efficiency core, with other work running (load 13 to 23), so read cycles and instructions, not milliseconds.
 
+**Correction (2026-12-23).** The timings below used Blood's default build against a Rust build with fat LTO. The same source built with
+`BLOOD_CPU=nocona`, `--lto full` and PGO (trained on `parity/programs`) needs 30% fewer cycles. Medians of 7 runs, one performance core, the 11 benchmark programs,
+against pr-ython 0.3.0 (0566a92):
+
+| Cycles of the tuned port compared with | |
+|---|---:|
+| pr-ython with its JIT | 2.09x as many |
+| pr-ython with its JIT and PGO | 2.62x as many |
+| pr-ython without its JIT | 0.72x |
+| pr-ython without its JIT, with PGO | 1.04x |
+| CPython | 1.06x |
+
+Built alike, the two interpreters are about level, and the JIT makes the difference. The verdict stays. Blood 0.0.21 and its `dev` branch (a5b286fe) give the same speed.
+`nocona` matters because the default target copies a 16-byte enum in one move right after two 8-byte stores, which stalls: https://github.com/anomalyco/blood/issues/3179.
+
 ## Verdict
 
 **Don't migrate.** Blood can do this job: an ordinary tree walker came out about as fast as the Rust one without its JIT, without a wrong answer in the
