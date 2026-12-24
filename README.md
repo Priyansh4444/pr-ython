@@ -63,8 +63,8 @@ Files, imports and more complex expressions use the regular launcher.
 
 The language core (functions, closures, comprehensions, generator functions
 and expressions, exceptions, `with`, `match`, f-strings), classes (inheritance, `super()`,
-properties, static and class methods, operator and container protocols,
-context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
+properties, static and class methods, `__slots__`, `__new__`, `__hash__`, operator and
+container protocols, copying, context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
 `getoutput`, and `Popen` without pipes), the numbers of `signal`, `ast.parse` and `compile` to
 check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
@@ -72,13 +72,14 @@ check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
 reading with `zipfile` and `gzip`, and the quoting and query strings of
-`urllib.parse`. `argparse` and the rest of `textwrap` run from the source in the
+`urllib.parse`. `argparse`, `fractions`, `numbers`, `ipaddress`, `html.parser`,
+`graphlib`, `colorsys` and the rest of `textwrap` run from the source in the
 installed CPython's library, of which a function is parsed when the program
 first calls it. Imports of the project's own Python files run natively as well,
 beside the script or in directories it adds to `sys.path`, with packages, their
 submodules and relative imports. Directories without an `__init__.py` and
-`from module import *` still go to CPython. `async`, `complex`, NumPy and
-pandas, among others, run in CPython.
+`from module import *` still go to CPython. `async`, `complex`, `tarfile`, `decimal`,
+`xml`, NumPy and pandas, among others, run in CPython.
 
 Three libraries run natively too, without starting CPython:
 

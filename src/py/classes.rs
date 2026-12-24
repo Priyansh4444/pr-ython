@@ -1256,8 +1256,7 @@ const fn comparison(op: CmpOp) -> (CmpOp, &'static str, &'static str) {
 /// The fields of an object of a dataclass that say what it is equal to.
 pub fn compared_fields(interp: &mut Interp, value: &Value, object: &Rc<Instance>) -> R<Vec<Value>> {
     let Some(info) = object.class.dataclass_info() else { return Ok(Vec::new()) };
-    let fields = info.fields.iter().filter(|field| field.compare);
-    fields.map(|field| instance_attr(interp, value, object, &field.name)).collect()
+    info.compared.iter().map(|name| read_attr(interp, value, object, name)).collect()
 }
 
 /// One direction of a rich comparison, including generated dataclass methods.

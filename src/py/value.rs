@@ -1,7 +1,7 @@
 //! Runtime values with CPython-compatible equality, hashing, ordering and repr.
 
 use super::ast::FuncDef;
-use super::attrs::{AttrMap, Found};
+use super::attrs::{AttrMap, AttrName, Found, intern};
 use super::library::Trace;
 use super::named::Layout;
 use super::shared::{Shared, Text};
@@ -259,12 +259,16 @@ impl Generated {
 #[derive(Debug)]
 pub struct DataclassInfo {
     pub fields: Vec<DataclassField>,
+    /// The names of the fields that say what an object is equal to.
+    pub compared: Vec<AttrName>,
     generated: Generated,
 }
 
 impl DataclassInfo {
-    pub const fn new(fields: Vec<DataclassField>, generated: Generated) -> Self {
-        Self { fields, generated }
+    pub fn new(fields: Vec<DataclassField>, generated: Generated) -> Self {
+        let compared = fields.iter().filter(|field| field.compare);
+        let compared = compared.map(|field| AttrName::new(intern(&field.name))).collect();
+        Self { fields, compared, generated }
     }
 
     pub const fn generates(&self, method: DataclassMethod) -> bool {
