@@ -358,3 +358,45 @@ def empty(a, b):
 
 
 print(empty(ints, ints), empty([], ints), empty(ints, ()), of_items({"k": 5}), started([3], 5))
+
+
+# Lists and strings that the loop reads by position, after they have changed places.
+def swaps(n):
+    a, b, total = [1, 2], [3, 4], 0
+    for _ in range(n):
+        a[0] += 1
+        a, b = b, a
+        total += a[0] % 11
+    return total, a, b
+
+
+def swaps_items(n):
+    pair, x, y, total = ([1], [2]), [0], [0], 0
+    for _ in range(n):
+        x, y = pair
+        x[0] += 1
+        total += x[0] - y[0]
+        y, x = pair
+        total += 3 * x[0] + y[0]
+    return total, pair
+
+
+def swaps_strings(n):
+    s, t, total = "abc", "xyz", 0
+    for k in range(n):
+        if s[k % 3] == "a":
+            total += k
+        s, t = t, s
+    return total, s, t
+
+
+def next_row(n):
+    old, new = [0.0] * 5, [1.0, 0.0, 0.0, 0.0, 2.0]
+    for _ in range(n):
+        for i in range(1, 4):
+            new[i] = (old[i - 1] + old[i + 1]) / 2 + 0.125
+        old, new = new, old
+    return old, new
+
+
+print(swaps(4000), swaps_items(4000), swaps_strings(4000), next_row(1500))
