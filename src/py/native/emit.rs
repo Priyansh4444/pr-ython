@@ -6,7 +6,7 @@ use super::super::shared::{self, ASCII, Text};
 use super::super::value::Value;
 use super::analyze::stores::act;
 use super::analyze::{
-    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Plan, Reject, Res, Row, Scope, Seq,
+    Binding, Builtin, Callee, EMPTY, Elem, Item, Key, Levels, Members, NONE, Param, Plan, Reject, Res, Row, Scope, Seq,
     Session, Shape, Ty, World, addr, arranged, bin_ty, binding, call_ty, comp_items, comparable, const_ty, dict_view,
     enumerate_start, fields, index, literal, own_captures, reduce_ty, reducible, seq_key, single_for, targets,
     text_method, unary_ty, view_item, visit,
@@ -27,6 +27,11 @@ mod stores;
 
 pub const fn clif(ty: Ty) -> Type {
     if matches!(ty, Ty::Float) { types::F64 } else { types::I64 }
+}
+
+/// How a function gets an argument.
+pub const fn passed(param: Param) -> Type {
+    if let Param::Num(ty) = param { clif(ty) } else { types::I64 }
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +159,14 @@ enum Mode {
     Func { ret: Ty, params: usize },
 }
 
+/// What the functions that a statement calls may have done by the time native code gives up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    Nothing,
+    /// They set items of lists, which are in the log, see [`field::LOG_AT`].
+    Logged,
+}
+
 pub struct Emitter<'a, 'w, 'f> {
     builder: FunctionBuilder<'f>,
     sh: Shared<'a, 'w>,
@@ -174,6 +187,7 @@ pub struct Emitter<'a, 'w, 'f> {
     resumes: bool,
     /// Whether the statement being compiled has had no effects yet that it would repeat.
     clean: bool,
+    calls: Calls,
     retries: Vec<Retry>,
     /// The words that say where the nested loops around the statement being compiled are.
     track: Vec<(usize, Word)>,
@@ -194,6 +208,8 @@ pub struct Emitter<'a, 'w, 'f> {
 struct Retry {
     block: Block,
     code: Option<i64>,
+    /// Whether to undo what functions did first.
+    undoes: bool,
     at: i64,
     track: Vec<(usize, Word)>,
 }
@@ -262,6 +278,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
         StmtKind::While(cond, body, orelse) => emitter.finish_region(true, |e| {
             let (bail, done) = (e.builder.create_block(), e.builder.create_block());
             (e.bail, e.resumes) = (Some(bail), true);
+            e.calls = e.passes([cond]);
             (e.err, e.clean) = (e.retry(Some(2), 0)?, true);
             e.while_loop(cond, body, orelse)?;
             e.builder.ins().jump(done, &[]);
@@ -417,7 +434,7 @@ impl Emitter<'_, '_, '_> {
             return Err(Reject);
         }
         self.leave(0)?;
-        for Retry { block, code, at, track } in std::mem::take(&mut self.retries) {
+        for Retry { block, code, undoes, at, track } in std::mem::take(&mut self.retries) {
             self.builder.set_cold_block(block);
             self.builder.switch_to_block(block);
             if let Some(code) = code {
@@ -426,6 +443,9 @@ impl Emitter<'_, '_, '_> {
                 let able = self.builder.ins().icmp_imm_s(IntCC::Equal, err, code);
                 self.builder.ins().brif(able, resume, &[], self.last, &[]);
                 self.builder.switch_to_block(resume);
+            }
+            if undoes {
+                self.helper(field::UNDO, &[])?;
             }
             for (i, word) in track {
                 let value = match word {
@@ -459,7 +479,7 @@ impl Emitter<'_, '_, '_> {
     fn retry(&mut self, code: Option<i64>, at: usize) -> Res<Block> {
         let block = self.builder.create_block();
         let (at, track) = (i64::try_from(at).map_err(|_| Reject)?, self.track.clone());
-        self.retries.push(Retry { block, code, at, track });
+        self.retries.push(Retry { block, code, undoes: self.calls == Calls::Logged && code == Some(2), at, track });
         Ok(block)
     }
 
@@ -580,7 +600,14 @@ pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()
     let (&ctx, args) = params.split_first().ok_or(Reject)?;
     let def = i64::try_from(super::expose(&*plan.def)).map_err(|_| Reject)?;
     let mut emitter = Emitter::new(builder, sh, &plan.scope, ctx, Mode::Func { ret, params: plan.sig.len() });
-    for (i, (&arg, ty)) in (0u32..).zip(args.iter().zip(&plan.sig)) {
+    for (i, (&arg, param)) in (0u32..).zip(args.iter().zip(&plan.sig)) {
+        let ty = match param {
+            Param::Num(ty) => ty,
+            Param::Seq(seq) => {
+                emitter.receive(arg, (false, i), *seq)?;
+                continue;
+            }
+        };
         let slot = emitter.slots.get(&(false, i)).ok_or(Reject)?;
         if slot.ty != *ty {
             return Err(Reject);
@@ -601,6 +628,10 @@ pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()
     let deep = emitter.builder.ins().icmp(IntCC::SignedGreaterThan, depth, limit);
     emitter.fail_if(deep, 1)?;
     emitter.block(&plan.def.body)?;
+    if ret == Ty::Maybe {
+        let none = emitter.constant(&Value::None)?;
+        emitter.ret(none)?;
+    }
     emitter.zero_return(ret);
     emitter.builder.switch_to_block(emitter.err);
     let line = emitter.builder.use_var(emitter.line_var);
@@ -622,7 +653,7 @@ pub fn trampoline(
     mut builder: FunctionBuilder,
     target: TargetFrontendConfig,
     callee: FuncRef,
-    sig: &[Ty],
+    sig: &[Param],
     ret: Ty,
 ) -> Res<()> {
     let entry = builder.create_block();
@@ -631,9 +662,9 @@ pub fn trampoline(
     let params = builder.block_params(entry).to_vec();
     let (&ctx, &args) = (params.first().ok_or(Reject)?, params.get(1).ok_or(Reject)?);
     let mut values = vec![ctx];
-    for (i, ty) in sig.iter().enumerate() {
+    for (i, param) in sig.iter().enumerate() {
         let offset = i32::try_from(i.saturating_mul(8)).map_err(|_| Reject)?;
-        values.push(builder.ins().load(clif(*ty), MemFlagsData::trusted(), args, offset));
+        values.push(builder.ins().load(passed(*param), MemFlagsData::trusted(), args, offset));
     }
     let call = builder.ins().call(callee, &values);
     let result = builder.inst_results(call).first().copied().ok_or(Reject)?;
@@ -685,6 +716,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             bail: None,
             resumes: false,
             clean: false,
+            calls: Calls::Nothing,
             retries: Vec::new(),
             track: Vec::new(),
             unpacks: !scope.kept.is_empty(),
@@ -888,6 +920,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// Fails as "sequence changed" when a slot holds no fitting sequence (cell 0).
     fn present(&mut self, slot: usize) -> Res<()> {
+        // A function's are arguments, which are what it was compiled for.
+        if matches!(self.mode, Mode::Func { .. }) {
+            return Ok(());
+        }
         let cell = self.cell(slot, |c| c.cell)?;
         let gone = self.builder.ins().icmp_imm_s(IntCC::Equal, cell, 0);
         self.fail_if(gone, 4)
@@ -999,6 +1035,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
     fn set_element(&mut self, list: Place, i: Cv, v: V) -> Res<()> {
         let (helper_path, join) = (self.builder.create_block(), self.builder.create_block());
         let at = self.element_at(list, i, value_tag(v.ty), helper_path);
+        let undone = matches!(self.mode, Mode::Func { .. });
+        if undone {
+            self.log(at)?;
+        }
         if v.ty == Ty::Bool {
             self.builder.ins().istore8(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         } else {
@@ -1006,13 +1046,127 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         }
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(helper_path);
-        let (tag, bits) = (self.int(tag(v.ty)), self.bits(v));
+        // No item is set to this type: only an index out of range is an error for the program then.
+        let ty = if undone { Ty::Maybe } else { v.ty };
+        let (tag, bits) = (self.int(tag(ty)), self.bits(v));
         self.helper(field::LIST_SET, &[list.cell, i, tag, bits])?;
         self.check();
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
         self.commit();
         Ok(())
+    }
+
+    /// Notes what the item at `at` is before a function changes it. If compiled code has to give up,
+    /// that is undone, and the interpreter starts again with the statement that led to the call.
+    fn log(&mut self, at: Cv) -> Res<()> {
+        let (full, ready) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.set_cold_block(full);
+        let next = self.word_of(field::LOG_AT);
+        let place = self.var(next);
+        let end = self.word_of(field::LOG_END);
+        let more = self.builder.ins().icmp(IntCC::NotEqual, next, end);
+        self.builder.ins().brif(more, ready, &[], full, &[]);
+        self.builder.switch_to_block(full);
+        self.helper(field::LOG, &[])?;
+        self.check();
+        let next = self.word_of(field::LOG_AT);
+        self.builder.def_var(place, next);
+        self.builder.ins().jump(ready, &[]);
+        self.builder.switch_to_block(ready);
+        let next = self.builder.use_var(place);
+        let old = self.builder.ins().load(types::I64, MemFlagsData::trusted(), at, layout::PAYLOAD);
+        self.builder.ins().store(MemFlagsData::trusted(), at, next, 0);
+        self.builder.ins().store(MemFlagsData::trusted(), old, next, 8);
+        let next = self.builder.ins().iadd_imm_s(next, 16);
+        self.builder.ins().store(MemFlagsData::trusted(), next, self.ctx, field::LOG_AT);
+        Ok(())
+    }
+
+    /// A word of the context.
+    fn word_of(&mut self, field: i32) -> Cv {
+        self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field)
+    }
+
+    /// What the functions that evaluating these expressions calls may do.
+    fn passes<'e>(&self, all: impl IntoIterator<Item = &'e Expr>) -> Calls {
+        let Scope { passes, inlined, created, .. } = self.scope;
+        let mut found = false;
+        for e in all {
+            visit(e, &mut |e| {
+                if let Expr::Call(f, ..) = e {
+                    let at = addr(e);
+                    // The functions that are part of the region may call others.
+                    let within = inlined.contains_key(&at) || created.contains_key(&at);
+                    found |= passes.contains(&addr(&**f)) || within && !passes.is_empty();
+                }
+            });
+        }
+        if found { Calls::Logged } else { Calls::Nothing }
+    }
+
+    /// The same for a statement, without those in it.
+    fn stmt_calls(&self, s: &Stmt) -> Calls {
+        match &s.kind {
+            StmtKind::Expr(e)
+            | StmtKind::Return(Some(e))
+            | StmtKind::Assert(e, ..)
+            | StmtKind::For(_, e, ..)
+            | StmtKind::If(e, ..)
+            | StmtKind::While(e, ..) => self.passes([e]),
+            StmtKind::Assign(targets, value) => self.passes(targets.iter().chain([value])),
+            StmtKind::AugAssign(target, _, value) | StmtKind::AnnAssign(target, Some(value), _) => {
+                self.passes([target, value])
+            }
+            StmtKind::Del(targets) => self.passes(targets),
+            _ => Calls::Nothing,
+        }
+    }
+
+    /// Starts the log anew: compiled code does not go back to before this point.
+    fn start_log(&mut self) {
+        let start = self.word_of(field::LOG_START);
+        self.builder.ins().store(MemFlagsData::trusted(), start, self.ctx, field::LOG_AT);
+    }
+
+    /// Has a function's list or string where the code for sequences looks for it.
+    fn receive(&mut self, arg: Cv, key: Key, seq: Seq) -> Res<()> {
+        let slot = self.seqs.iter().position(|known| *known == (key, seq)).ok_or(Reject)?;
+        let cells = *self.cells.get(slot).ok_or(Reject)?;
+        let load = |this: &mut Self, at: i32| this.builder.ins().load(types::I64, MemFlagsData::trusted(), arg, at);
+        let (cell, data, len) = if seq == Seq::Str {
+            (arg, self.builder.ins().iadd_imm_s(arg, i64::from(layout::ITEMS)), load(self, layout::LEN))
+        } else {
+            let [cell, data, len] = layout::list().ok_or(Reject)?;
+            (self.builder.ins().iadd_imm_s(arg, i64::from(cell)), load(self, data), load(self, len))
+        };
+        for (var, value) in [(cells.cell, cell), (cells.data, data), (cells.len, len)] {
+            self.builder.def_var(var, value);
+        }
+        Ok(())
+    }
+
+    /// An argument for a function: the address of a list or string, or a number.
+    fn param(&mut self, e: &Expr) -> Res<(Cv, Param)> {
+        let (seq, cell) = match (e, self.slot_of(e)) {
+            (Expr::Name(_), Ok((seq @ (Seq::List(_) | Seq::Rows(_)), slot))) => {
+                self.present(slot)?;
+                (seq, self.cell(slot, |c| c.cell)?)
+            }
+            (Expr::Name(_), Ok((Seq::Str, slot))) => {
+                self.present(slot)?;
+                let data = self.cell(slot, |c| c.data)?;
+                let text = self.builder.ins().iadd_imm_s(data, i64::from(layout::ITEMS).saturating_neg());
+                return Ok((text, Param::Seq(Seq::Str)));
+            }
+            (Expr::Sub(rows, _), _) if matches!(self.slot_of(rows), Ok((Seq::Rows(_), _))) => match self.row(e)? {
+                (Row::List(ty), place) => (Seq::List(ty), place.cell),
+                (Row::Str, place) => return Ok((place.cell, Param::Seq(Seq::Str))),
+            },
+            _ => return self.expr(e).map(|v| (v.v, Param::Num(v.ty))),
+        };
+        let [offset, ..] = layout::list().ok_or(Reject)?;
+        Ok((self.builder.ins().iadd_imm_s(cell, i64::from(offset).saturating_neg()), Param::Seq(seq)))
     }
 
     fn list_get(&mut self, target: &Expr, at: &Expr) -> Res<V> {
@@ -1218,10 +1372,16 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if !self.resumes {
             return self.run(s);
         }
-        let outer = (self.err, self.clean);
+        let outer = (self.err, self.clean, self.calls);
+        // A test starts the log itself, each time around in a loop.
+        let test = matches!(s.kind, StmtKind::If(..) | StmtKind::While(..));
+        self.calls = self.stmt_calls(s);
         (self.err, self.clean) = (self.retry(Some(2), addr(s))?, true);
+        if self.calls == Calls::Logged && !test {
+            self.start_log();
+        }
         self.run(s)?;
-        (self.err, self.clean) = outer;
+        (self.err, self.clean, self.calls) = outer;
         Ok(())
     }
 
@@ -1303,7 +1463,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 Ok(())
             }
             StmtKind::Pass | StmtKind::AnnAssign(_, None, _) | StmtKind::Expr(Expr::Const(_)) => Ok(()),
-            StmtKind::Return(None) if self.scope.is_loop => {
+            StmtKind::Return(None) => {
                 let none = self.constant(&Value::None)?;
                 self.ret(none)
             }
@@ -1689,6 +1849,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         };
         if self.scope.tests.contains(&addr(cond)) {
             return callout(self);
+        }
+        if self.resumes && self.passes([cond]) == Calls::Logged {
+            self.start_log();
         }
         if self.leaves() || !self.probes(cond) {
             return self.cond(cond);
@@ -2125,14 +2288,6 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(self.builder.use_var(out))
     }
 
-    /// The arguments of a call, with those of a function in the order of its parameters.
-    fn call_args(&mut self, callee: &Callee, args: &[Arg]) -> Res<Vec<V>> {
-        if let Callee::Func(def) = callee {
-            return arranged(def, args, |e| self.expr(e));
-        }
-        args.iter().map(|arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) }).collect()
-    }
-
     fn call(&mut self, f: &Expr, args: &[Arg]) -> Res<V> {
         if let [Arg::Pos(Expr::Comp(comp))] = args
             && comp.kind == CompKind::Gen
@@ -2152,20 +2307,22 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             return self.text_method(x, method);
         }
         let (callee, _) = self.sh.world.callee(f)?;
-        let values = self.call_args(&callee, args)?;
+        if let Callee::Func(def) = &callee {
+            let (values, sig): (Vec<_>, Vec<_>) = arranged(def, args, |e| self.param(e))?.into_iter().unzip();
+            let i = *self.sh.session.index.get(&(addr(&**def), sig)).ok_or(Reject)?;
+            let ret = self.sh.session.plans.get(i).and_then(|p| p.scope.ret).ok_or(Reject)?;
+            let fref = *self.sh.funcs.get(i).ok_or(Reject)?;
+            let mut all = vec![self.ctx];
+            all.extend(values);
+            let call = self.builder.ins().call(fref, &all);
+            let v = self.builder.inst_results(call).first().copied().ok_or(Reject)?;
+            self.check();
+            return Ok(V { v, ty: ret });
+        }
+        let value = |arg: &Arg| if let Arg::Pos(e) = arg { self.expr(e) } else { Err(Reject) };
+        let values = args.iter().map(value).collect::<Res<Vec<_>>>()?;
         let tys: Vec<Ty> = values.iter().map(|v| v.ty).collect();
         match callee {
-            Callee::Func(def) => {
-                let i = *self.sh.session.index.get(&(addr(&*def), tys)).ok_or(Reject)?;
-                let ret = self.sh.session.plans.get(i).and_then(|p| p.scope.ret).ok_or(Reject)?;
-                let fref = *self.sh.funcs.get(i).ok_or(Reject)?;
-                let mut all = vec![self.ctx];
-                all.extend(values.iter().map(|v| v.v));
-                let call = self.builder.ins().call(fref, &all);
-                let v = self.builder.inst_results(call).first().copied().ok_or(Reject)?;
-                self.check();
-                Ok(V { v, ty: ret })
-            }
             Callee::Builtin(Builtin::Abs) => {
                 let [x] = values.as_slice() else { return Err(Reject) };
                 if x.ty == Ty::Float {
@@ -2224,7 +2381,8 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 | Builtin::Zip
                 | Builtin::Ord
                 | Builtin::Chr,
-            ) => Err(Reject),
+            )
+            | Callee::Func(_) => Err(Reject),
         }
     }
 

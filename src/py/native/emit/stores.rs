@@ -9,7 +9,7 @@ use super::super::analyze::{
 };
 use super::super::stores::{FOUND, LIST, OBJECT, SLOT, TUPLE, change, lack};
 use super::super::{CMPS, KEPT, expose, field, layout, tag};
-use super::{Emitter, Loaded, V};
+use super::{Calls, Emitter, Loaded, V};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
 
@@ -639,6 +639,9 @@ impl Emitter<'_, '_, '_> {
         let able = self.builder.ins().icmp_imm_s(IntCC::Equal, err, 2);
         self.builder.ins().brif(able, again, &[], outer.0, &[]);
         self.builder.switch_to_block(again);
+        if self.calls == Calls::Logged {
+            self.helper(field::UNDO, &[])?;
+        }
         (self.err, self.clean) = outer;
         callout(self, &made)?;
         self.builder.ins().jump(done, &[]);

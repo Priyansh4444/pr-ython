@@ -263,7 +263,7 @@ impl Typer<'_, '_> {
 
     /// A statement that changes a list, dict or set: the call in it.
     pub(super) fn act(&mut self, call: &Expr) -> Res<()> {
-        let (object, act) = act(call).ok_or(Reject)?;
+        let (object, act) = act(call).filter(|_| self.scope.is_loop).ok_or(Reject)?;
         if matches!(act, Act::Pop) && self.list(object).is_ok() {
             return Ok(());
         }
@@ -289,7 +289,7 @@ impl Typer<'_, '_> {
     /// `list.pop()` on its own on the right side of an assignment.
     pub(super) fn popped(&mut self, value: &Expr) -> Option<Res<Ty>> {
         let Some((list, Act::Pop)) = act(value) else { return None };
-        Some(self.list(list))
+        Some(if self.scope.is_loop { self.list(list) } else { Err(Reject) })
     }
 
     /// `dict[key] = value`, where `ty` is that of the value if it is a number.

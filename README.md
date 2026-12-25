@@ -128,7 +128,8 @@ Ambiguous tracebacks can still require CPython.
 Loops and functions that work on `int`, `float` and `bool` compile to
 machine code with [Cranelift](https://cranelift.dev) once they are hot: a
 `for`/`while` loop after 200 iterations (when it has at least 1,000 left or
-keeps recurring), a function after 50 calls with numeric arguments. Compiling
+keeps recurring), a function after 50 calls with numeric arguments, or 1,000 if
+it gets a list or string. Compiling
 takes as long as interpreting a few thousand runs of a short body, so a body
 without loops or calls waits until it has run, or is sure to run, that often.
 A loop that has compiled once runs natively from its first iteration the next
@@ -151,6 +152,12 @@ callouts, so one of them does not stop a loop from compiling. When a compiled lo
 item of another type or an int past 64 bits, the interpreter goes on from that
 statement. Only in a nested loop that has already had effects does the program
 hand off to CPython, as any other unsupported case does.
+
+Functions can take such lists and strings too, and lists of lists: read and set
+their items, loop over them and pass them on, also to themselves. Backtracking,
+quicksort in place and flood fill compile that way. If the code has to give up
+halfway, it first undoes what it did to the lists, and the interpreter starts the
+call again.
 
 The compiled code follows the interpreter exactly. Integer overflow,
 division by zero, `math.sqrt` of a negative number and similar edge cases

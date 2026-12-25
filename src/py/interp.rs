@@ -2738,15 +2738,17 @@ impl Interp {
         self.enter(func, frame)
     }
 
-    /// The result of a call with numbers and single characters alone, if the function is compiled for them.
+    /// The result of a call with numbers, lists and strings alone, if the function is compiled for them.
     #[inline]
     fn call_compiled(&mut self, func: &Function, args: &[Value]) -> Option<R<Value>> {
-        let scalar = |arg: &Value| match arg {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) => true,
-            Value::Str(text) => text.len() <= 1,
-            _ => false,
+        let passed = |arg: &Value| {
+            matches!(arg, Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::List(_) | Value::Str(_))
         };
-        if args.is_empty() || !args.iter().all(scalar) { None } else { super::native::call(self, func, args) }
+        if args.is_empty() || super::native::given_up(func) || !args.iter().all(passed) {
+            None
+        } else {
+            super::native::call(self, func, args)
+        }
     }
 
     /// Runs a function, its arguments at the start of the slots.

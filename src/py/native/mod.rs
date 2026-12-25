@@ -16,7 +16,8 @@ use super::shared::{Shared, Text};
 use super::value::{ExcKind, Function, Key as DictKey, KeySet, ListItems, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{
-    Body, EMPTY, FIELDS, Guard, Key, Known, NONE, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index,
+    Body, EMPTY, FIELDS, Guard, Key, Known, NONE, Param, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr,
+    index,
 };
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{self, AbiParam, types};
@@ -31,9 +32,10 @@ use std::rc::Rc;
 
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
 /// Argument types of a call, kept inline for the usual handful of parameters.
-type Signature = SmallVec<[Ty; 8]>;
-/// A signature a function was compiled for, with its code or `None` if it would not compile.
-type Tried = (Signature, Option<Rc<FnEntry>>);
+type Signature = SmallVec<[Param; 8]>;
+/// The signatures a function was compiled for, each with its code or `None` if it would not compile,
+/// and how many calls came with something that there is no code for.
+type Tried = (Vec<(Signature, Option<Rc<FnEntry>>)>, u32);
 
 /// Loop iterations interpreted before compiling the rest of the loop.
 const HOT_LOOP: u32 = 200;
@@ -48,6 +50,14 @@ const HOT_ITEMS: u32 = 10_000;
 const SHORTEST: u32 = 3;
 /// Times a loop's code may run into something it was not compiled for.
 const MAX_FAILURES: u32 = 8;
+/// How many calls of a function make up for one that its code could not finish.
+const FAILURE: u32 = 64;
+/// Signatures to compile a function for.
+const MAX_SIGNATURES: usize = 4;
+/// Calls to interpret before compiling a function that gets a list or string.
+const HOT_LISTS: u32 = 1000;
+/// How many changes to lists the functions that a statement calls can undo, see [`Ctx::log`].
+const MAX_LOG: usize = 1 << 22;
 /// `FuncDef::native_calls`, `Comp::native_items` or `Stmt::heat` of what the native tier could not
 /// compile.
 const REJECTED: u32 = u32::MAX;
@@ -101,6 +111,7 @@ type Keep = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Find = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
 type Emit = extern "C" fn(*mut Ctx) -> i64;
 type Rounding = extern "C" fn(f64) -> f64;
+type Help0 = extern "C" fn(*mut Ctx) -> i64;
 type Help1 = extern "C" fn(*mut Ctx, i64) -> i64;
 type Help2 = extern "C" fn(*mut Ctx, i64, i64) -> i64;
 type Help3 = extern "C" fn(*mut Ctx, i64, i64, i64) -> i64;
@@ -153,6 +164,12 @@ pub struct Ctx {
     curve: Pow,
     take: Help5,
     pick: Help3,
+    /// Where in [`Self::log`] the next change goes, and where that ends and starts.
+    log_at: i64,
+    log_end: i64,
+    log_start: i64,
+    grow: Help0,
+    undo: Help0,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -173,6 +190,17 @@ pub struct Ctx {
     frames: Vec<(&'static str, u32)>,
     /// The error is in a statement that spans several lines.
     unclear: bool,
+    /// What functions changed in lists, from the start of the statement that called the first of
+    /// them. Where compiled code cannot go on, they are undone and the interpreter does all of it.
+    log: Vec<Change>,
+}
+
+/// An item of a list that a compiled function has set to another number of its type: where it is, and
+/// its payload before.
+#[repr(C)]
+struct Change {
+    at: usize,
+    old: [u8; 8],
 }
 
 /// Field offsets in [`Ctx`] used by generated code.
@@ -216,7 +244,12 @@ pub mod field {
     pub const CURVE: i32 = 288;
     pub const TAKE: i32 = 296;
     pub const PICK: i32 = 304;
-    pub const FIELDS: i32 = 312;
+    pub const LOG_AT: i32 = 312;
+    pub const LOG_END: i32 = 320;
+    pub const LOG_START: i32 = 328;
+    pub const LOG: i32 = 336;
+    pub const UNDO: i32 = 344;
+    pub const FIELDS: i32 = 352;
 }
 
 const _: () = {
@@ -235,7 +268,8 @@ const _: () = {
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
     assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
     assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, take) == 296 && offset_of!(Ctx, pick) == 304);
-    assert!(offset_of!(Ctx, fields) == 312);
+    assert!(offset_of!(Ctx, log_at) == 312 && offset_of!(Ctx, log_end) == 320 && offset_of!(Ctx, log_start) == 328);
+    assert!(offset_of!(Ctx, grow) == 336 && offset_of!(Ctx, undo) == 344 && offset_of!(Ctx, fields) == 352);
 };
 
 /// The result of a comprehension as it grows.
@@ -320,6 +354,11 @@ impl Ctx {
             curve: h_curve,
             take: stores::h_take,
             pick: h_pick,
+            log_at: 0,
+            log_end: 0,
+            log_start: 0,
+            grow: h_log,
+            undo: h_undo,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -333,7 +372,24 @@ impl Ctx {
             reordered: false,
             frames: Vec::new(),
             unclear: false,
+            log: Vec::new(),
         }
+    }
+
+    /// Undoes what compiled functions did to lists since the log was started.
+    fn roll_back(&mut self) {
+        // A change takes 16 bytes.
+        let changes = usize::try_from(self.log_at.wrapping_sub(self.log_start) >> 4).unwrap_or(0);
+        // SAFETY: compiled code wrote that many into the room there is.
+        unsafe { self.log.set_len(changes.min(self.log.capacity())) };
+        for Change { at, old } in self.log.drain(..).rev() {
+            // SAFETY: `at` is where an item of a list is that nothing has resized since. It holds a
+            // number, as it did then, with its payload in the second word.
+            unsafe {
+                std::ptr::with_exposed_provenance_mut::<[u8; 8]>(at).cast::<u8>().add(8).cast::<[u8; 8]>().write(old);
+            }
+        }
+        self.log_at = self.log_start;
     }
 
     fn set_error(&mut self, error: Ex) -> i64 {
@@ -427,6 +483,7 @@ pub mod layout {
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(std::mem::size_of::<Change>() == 16 && std::mem::offset_of!(Change, old) == 8);
 const _: () = assert!(super::shared::LEN == 8 && super::shared::ITEMS == 16 && super::shared::KNOWN == 4);
 const _: () = assert!(std::mem::size_of::<Vec<Value>>() == 24);
 
@@ -618,6 +675,8 @@ struct FnEntry {
     code: Entry,
     ret: Ty,
     guards: Vec<Guard>,
+    /// Goes up with each call that the code could not finish, and down with the others.
+    failures: std::cell::Cell<u32>,
 }
 
 enum Root<'a> {
@@ -629,7 +688,9 @@ pub struct Jit {
     module: Option<JITModule>,
     known: analyze::KnownMap,
     /// Per function: each argument signature tried.
-    entries: HashMap<usize, Vec<Tried>>,
+    entries: HashMap<usize, Tried>,
+    /// The room of the last [`Ctx::log`].
+    log: Vec<Change>,
     /// Compiled versions of each loop, and how many compilations were attempted.
     loops: HashMap<usize, (Vec<Rc<Region>>, u32)>,
     /// Hot executions of short loops, which compile once they recur. For a loop whose body takes a
@@ -652,6 +713,7 @@ impl Jit {
             module: None,
             known: analyze::KnownMap::new(),
             entries: HashMap::default(),
+            log: Vec::new(),
             loops: HashMap::default(),
             visits: HashMap::default(),
             consts: Rc::new([]),
@@ -725,7 +787,7 @@ impl Jit {
             } else {
                 let mut sig = base.clone();
                 sig.params.push(AbiParam::new(types::I64));
-                sig.params.extend(plan.sig.iter().map(|t| AbiParam::new(emit::clif(*t))));
+                sig.params.extend(plan.sig.iter().map(|t| AbiParam::new(emit::passed(*t))));
                 sig.returns.push(AbiParam::new(emit::clif(plan.scope.ret.ok_or(Reject)?)));
                 module.declare_anonymous_function(&sig).map_err(|_| Reject)?
             };
@@ -839,7 +901,7 @@ impl Jit {
         }))
     }
 
-    fn compile_function(&mut self, interp: &Interp, func: &Function, sig: Vec<Ty>) -> Res<Rc<FnEntry>> {
+    fn compile_function(&mut self, interp: &Interp, func: &Function, sig: Vec<Param>) -> Res<Rc<FnEntry>> {
         if !analyze::eligible(func) {
             return Err(Reject);
         }
@@ -851,7 +913,7 @@ impl Jit {
         let ret = session.plans.first().and_then(|p| p.scope.ret).ok_or(Reject)?;
         let guards = session.guards.iter().cloned().collect();
         let code = self.compile(&world, &session, &Root::Func)?;
-        Ok(Rc::new(FnEntry { code, ret, guards }))
+        Ok(Rc::new(FnEntry { code, ret, guards, failures: std::cell::Cell::new(0) }))
     }
 }
 
@@ -1076,6 +1138,7 @@ pub fn comprehension(
     (ctx.ret_bits, ctx.made) = (output, made);
     let status = enter(interp, &region, &frame, Some(source), &mut ctx, &mut SmallVec::new());
     if status != 2 {
+        ctx.roll_back();
         // Types can differ between the items of a list. Do not keep running into it.
         if region.failures.replace(region.failures.get().saturating_add(1)) >= 2 {
             comp.native_items.set(REJECTED);
@@ -1239,6 +1302,12 @@ pub fn run_loop(
     })
 }
 
+/// Whether nothing will compile a function any more.
+#[inline]
+pub fn given_up(func: &Function) -> bool {
+    func.def.native_calls.get() == REJECTED
+}
+
 /// Calls `func` natively once it is hot. `None` means the interpreter should run it.
 pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Value>> {
     let calls = func.def.native_calls.get();
@@ -1247,7 +1316,8 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
             // A short body needs more calls to repay compiling: start so far below `READY`.
             let eager = interp.native.as_ref()?.eager;
             let size = if eager { None } else { analyze::bounded_size(&func.def.body) };
-            READY.saturating_sub(size.map_or(0, break_even))
+            let lists = !eager && args.iter().any(|arg| Ty::held(arg).is_none());
+            READY.saturating_sub(size.map_or(if lists { HOT_LISTS } else { 0 }, break_even))
         } else {
             calls.saturating_add(1)
         };
@@ -1263,45 +1333,89 @@ pub fn call(interp: &mut Interp, func: &Function, args: &[Value]) -> Option<R<Va
     }
     // Parameters the call leaves out take their numeric default values.
     let missing = func.defaults.get(args.len()..).unwrap_or_default();
-    let mut sig = Signature::new();
-    let mut bits: SmallVec<[i64; 8]> = SmallVec::new();
-    for value in args {
-        sig.push(Ty::held(value)?);
-        bits.push(to_bits(value).0);
+    if !missing.iter().all(|default| default.as_ref().is_some_and(|value| Ty::of(value).is_some())) {
+        return None;
     }
-    for default in missing {
-        let value = default.as_ref()?;
-        sig.push(Ty::of(value)?);
-        bits.push(to_bits(value).0);
-    }
-    let tried = interp.native.as_ref()?.entries.get(&def);
-    let entry = if let Some((_, entry)) = tried.and_then(|tried| tried.iter().find(|(s, _)| *s == sig)) {
-        entry.clone()?
+    let values = || args.iter().chain(missing.iter().flatten());
+    let (tried, misfits) =
+        interp.native.as_ref()?.entries.get(&def).map_or((&[][..], 0), |(tried, misfits)| (tried.as_slice(), *misfits));
+    let known = tried.iter().find(|(sig, _)| sig.iter().zip(values()).all(|(param, value)| param.takes(value)));
+    let words = |sig: &[Param]| sig.iter().zip(values()).map(|(param, value)| argument(*param, value)).collect();
+    let (words, entry): (Option<SmallVec<[i64; 8]>>, _) = if let Some((sig, Some(entry))) = known {
+        (words(sig), entry.clone())
     } else {
+        let lists = args.iter().any(|arg| Ty::held(arg).is_none());
+        if misfits >= MAX_FAILURES || lists && known.is_none() && tried.len() >= MAX_SIGNATURES {
+            return None;
+        }
+        let mut sig = if known.is_some() { None } else { values().map(Param::of).collect::<Option<Signature>>() };
         let mut jit = interp.native.take()?;
-        let entry = jit.compile_function(interp, func, sig.to_vec()).ok();
-        let tried = jit.entries.entry(def).or_default();
-        if entry.is_none() && tried.iter().all(|(_, code)| code.is_none()) {
+        let mut entry = sig.as_ref().and_then(|sig| jit.compile_function(interp, func, sig.to_vec()).ok());
+        // Text that happens to have one character may be meant to go over.
+        if let (None, Some(sig)) = (&entry, &mut sig) {
+            let chars = || Param::Num(Ty::Char);
+            if sig.contains(&chars()) {
+                sig.iter_mut().filter(|param| **param == chars()).for_each(|param| *param = Param::Seq(Seq::Str));
+                entry = jit.compile_function(interp, func, sig.to_vec()).ok();
+            }
+        }
+        let (tried, misfits) = jit.entries.entry(def).or_default();
+        let words = sig.as_deref().and_then(words);
+        if let Some(sig) = sig {
+            tried.push((sig, entry.clone()));
+        } else {
+            *misfits = misfits.saturating_add(1);
+        }
+        let hopeless = *misfits >= MAX_FAILURES || tried.len() >= MAX_SIGNATURES;
+        if hopeless && tried.iter().all(|(_, code)| code.is_none()) {
             func.def.native_calls.set(REJECTED);
         }
-        tried.push((sig, entry.clone()));
         interp.native = Some(jit);
-        entry?
+        (words, entry?)
     };
     if !entry.guards.iter().all(|g| g.holds(&interp.globals)) {
         return None;
     }
+    let mut bits = words?;
     let mut ctx = Ctx::new(interp, std::ptr::null_mut(), std::ptr::null());
     // SAFETY: the trampoline reads exactly `bits.len()` arguments of the compiled signature.
     let result = unsafe { (entry.code)(&raw mut ctx, bits.as_mut_ptr()) };
-    if ctx.promoted {
-        // Compiled function bodies have only scalar locals, with no list stores,
-        // global writes or interpreter callouts. Retry with the original arguments
-        // in the interpreter. Never restart a loop region, which can have effects.
-        func.def.native_calls.set(REJECTED);
-        return None;
+    let failures = entry.failures.get();
+    if ctx.err == 2 {
+        // All that a function can do is set items of lists, so the interpreter can start again.
+        ctx.roll_back();
+        entry.failures.set(failures.saturating_add(FAILURE));
+        if ctx.promoted || entry.failures.get() >= MAX_FAILURES.saturating_mul(FAILURE) {
+            func.def.native_calls.set(REJECTED);
+        }
+    } else if failures > 0 {
+        entry.failures.set(failures.saturating_sub(1));
     }
-    Some(if ctx.err == 0 { Ok(from_bits(result, Some(entry.ret))) } else { Err(ctx.take_error(interp)) })
+    if ctx.log.capacity() > 0
+        && let Some(jit) = interp.native.as_mut()
+    {
+        jit.log = std::mem::take(&mut ctx.log);
+    }
+    match ctx.err {
+        0 => Some(Ok(from_bits(result, Some(entry.ret)))),
+        2 => None,
+        _ => Some(Err(ctx.take_error(interp))),
+    }
+}
+
+/// The word a function gets for an argument: a number, or the address of a list's or string's
+/// allocation. `None` while something else uses the list.
+fn argument(param: Param, value: &Value) -> Option<i64> {
+    if let Param::Num(_) = param {
+        return Some(to_bits(value).0);
+    }
+    if let Value::List(items) = value {
+        drop(items.try_borrow_mut().ok()?);
+    }
+    // SAFETY: `Value` is `#[repr(u64)]`, so its payload is its second word. That of a list or string,
+    // which are all that sequence parameters take, is a pointer.
+    let pointer = unsafe { std::ptr::from_ref(value).cast::<*const u8>().add(1).read() };
+    Some(word(pointer.expose_provenance()))
 }
 
 // ------------------------------------------------------------------ helpers called by native code
@@ -1485,6 +1599,39 @@ extern "C" fn h_fail(ctx: *mut Ctx, code: i64) -> i64 {
         _ => Ex::Unsupported("native sequence changed".into()),
     };
     ctx.set_error(error)
+}
+
+/// Makes room for more changes in the log.
+extern "C" fn h_log(ctx: *mut Ctx) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let mut log = std::mem::take(&mut ctx.log);
+    if let Some(jit) = interp.native.as_mut().filter(|_| log.capacity() == 0) {
+        log = std::mem::take(&mut jit.log);
+        log.clear();
+    } else {
+        // SAFETY: compiled code has filled all of it, or it would not need more.
+        unsafe { log.set_len(log.capacity()) };
+    }
+    if log.len() >= MAX_LOG {
+        ctx.log = log;
+        return ctx.set_error(Ex::Unsupported("too many changes to undo".into()));
+    }
+    if log.capacity() == log.len() {
+        log.reserve_exact(log.len().max(256));
+    }
+    let start = log.as_mut_ptr().expose_provenance();
+    let place = |changes: usize| word(start.saturating_add(changes.saturating_mul(size_of::<Change>())));
+    (ctx.log_start, ctx.log_at, ctx.log_end) = (word(start), place(log.len()), place(log.capacity()));
+    ctx.log = log;
+    0
+}
+
+extern "C" fn h_undo(ctx: *mut Ctx) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, _) = unsafe { parts(ctx) };
+    ctx.roll_back();
+    0
 }
 
 extern "C" fn h_unwind(ctx: *mut Ctx, def: i64, line: i64) -> i64 {
@@ -1713,6 +1860,8 @@ extern "C" fn h_list_set(ctx: *mut Ctx, list: i64, at: i64, ty: i64, bits: i64) 
         (Value::Int(old), Some(Ty::Int)) => *old = bits,
         (Value::Bool(old), Some(Ty::Bool)) => *old = bits != 0,
         (Value::Float(old), Some(Ty::Float)) => *old = f64::from_bits(bits.cast_unsigned()),
+        // A function can only undo the change of a number to another of its type.
+        (_, Some(Ty::Maybe)) => return ctx.set_error(Ex::Unsupported("native list element type changed".into())),
         (item, _) => *item = value(ty, bits),
     }
     0

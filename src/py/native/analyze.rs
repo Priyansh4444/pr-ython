@@ -84,7 +84,7 @@ impl Ty {
 pub type Key = (bool, u32);
 
 /// What an item is to a region: a number it computes with, or any value, which it only hands on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Elem {
     Num(Ty),
     Any,
@@ -118,7 +118,7 @@ pub fn targets<'t, T>(target: &'t Expr, item: Item<T>, bind: &mut dyn FnMut(&'t 
 
 /// A sequence the region indexes or iterates over natively. Its value stays in the interpreter's
 /// slot.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Seq {
     /// A list whose elements all had this type when the region was compiled.
     List(Ty),
@@ -137,7 +137,7 @@ pub enum Seq {
 
 /// What the rows of a [`Seq::Rows`] all were when the region was compiled. Those without items fit
 /// any kind.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Row {
     List(Ty),
     /// ASCII strings.
@@ -207,6 +207,34 @@ impl Seq {
                 (first == last).then_some(Self::Dict(first.0, first.1))
             }
             _ => None,
+        }
+    }
+}
+
+/// What a compiled function takes for a parameter: a number, or the address of the allocation of a
+/// list or string. Its caller keeps that alive, and nothing in the function can resize it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Param {
+    Num(Ty),
+    Seq(Seq),
+}
+
+impl Param {
+    /// What to compile a function for that is called with `value`.
+    pub fn of(value: &Value) -> Option<Self> {
+        Ty::held(value).map(Self::Num).or_else(|| Seq::of(value).and_then(Self::passed))
+    }
+
+    /// A sequence that functions can take.
+    const fn passed(seq: Seq) -> Option<Self> {
+        if matches!(seq, Seq::List(_) | Seq::Rows(_) | Seq::Str) { Some(Self::Seq(seq)) } else { None }
+    }
+
+    /// Whether code for this parameter runs with `value`.
+    pub fn takes(self, value: &Value) -> bool {
+        match self {
+            Self::Num(ty) => Ty::held(value) == Some(ty),
+            Self::Seq(seq) => seq.fits(value),
         }
     }
 }
@@ -978,6 +1006,8 @@ pub struct Scope {
     pub created: HashMap<usize, Rc<Creation>>,
     /// Generator expressions reduced natively: their item type, and whether they are never empty.
     pub reductions: HashMap<usize, (Ty, bool)>,
+    /// Calls of functions that get a list, whose items they may set.
+    pub passes: HashSet<usize>,
 }
 
 impl Scope {
@@ -998,7 +1028,7 @@ impl Scope {
 /// A function compiled for one argument signature.
 pub struct Plan {
     pub def: Rc<FuncDef>,
-    pub sig: Vec<Ty>,
+    pub sig: Vec<Param>,
     pub scope: Scope,
     /// Already compiled by an earlier session.
     pub existing: Option<FuncId>,
@@ -1010,17 +1040,17 @@ pub struct Known {
     pub guards: Vec<Guard>,
 }
 
-pub type KnownMap = HashMap<(usize, Vec<Ty>), Known>;
+pub type KnownMap = HashMap<(usize, Vec<Param>), Known>;
 
 #[derive(Default)]
 pub struct Session {
     pub plans: Vec<Plan>,
-    pub index: HashMap<(usize, Vec<Ty>), usize>,
+    pub index: HashMap<(usize, Vec<Param>), usize>,
     pub guards: HashSet<Guard>,
 }
 
 impl Session {
-    pub fn plan(&mut self, def: &Rc<FuncDef>, sig: Vec<Ty>, known: &KnownMap) -> usize {
+    pub fn plan(&mut self, def: &Rc<FuncDef>, sig: Vec<Param>, known: &KnownMap) -> usize {
         let key = (addr(&**def), sig);
         if let Some(&i) = self.index.get(&key) {
             return i;
@@ -1031,8 +1061,11 @@ impl Session {
             scope.ret = Some(k.ret);
             k.id
         });
-        for (i, ty) in (0u32..).zip(&key.1) {
-            scope.types.insert((false, i), *ty);
+        for (i, param) in (0u32..).zip(&key.1) {
+            match *param {
+                Param::Num(ty) => drop(scope.types.insert((false, i), ty)),
+                Param::Seq(seq) => drop(scope.seqs.insert((false, i), seq)),
+            }
         }
         let i = self.plans.len();
         self.plans.push(Plan { def: def.clone(), sig: key.1.clone(), scope, existing });
@@ -1151,10 +1184,10 @@ impl Typer<'_, '_> {
     fn function(&mut self, def: &FuncDef) -> Res<()> {
         let body = def.body.parsed().ok_or(Reject)?;
         self.block(body)?;
-        if self.strict && (self.scope.ret.is_none() || !returns(body)) {
-            return Err(Reject);
+        if !returns(body) {
+            self.gives(Ty::Maybe)?;
         }
-        Ok(())
+        if self.strict && self.scope.ret.is_none() { Err(Reject) } else { Ok(()) }
     }
 
     fn block(&mut self, body: &[Stmt]) -> Res<()> {
@@ -1221,7 +1254,9 @@ impl Typer<'_, '_> {
                 self.block(body)?;
                 self.block(orelse)
             }
-            StmtKind::Return(None) => (self.scope.is_loop && !self.scope.module_level).then_some(()).ok_or(Reject),
+            StmtKind::Return(None) if self.scope.module_level => Err(Reject),
+            StmtKind::Return(None) if self.scope.is_loop => Ok(()),
+            StmtKind::Return(None) => self.gives(Ty::Maybe),
             StmtKind::Assert(cond, ..) if !self.w.interp.optimize => {
                 self.tentative(s, |t| if t.scope.is_loop { t.expr(cond).map(drop) } else { Err(Reject) })
             }
@@ -1287,16 +1322,16 @@ impl Typer<'_, '_> {
             self.returned(then)?;
             return self.returned(other);
         }
-        let ty = self.expr(value)?;
-        match (ty, self.scope.ret) {
-            (Some(t), r) => {
-                let joined = r.map_or(Ok(t), |r| r.join(t))?;
-                self.changed |= r != Some(joined);
-                self.scope.ret = Some(joined);
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        self.expr(value)?.map_or(Ok(()), |ty| self.gives(ty))
+    }
+
+    /// Notes that the function returns a `ty`.
+    fn gives(&mut self, ty: Ty) -> Res<()> {
+        let known = self.scope.ret;
+        let joined = known.map_or(Ok(ty), |known| known.join(ty))?;
+        self.changed |= known != Some(joined);
+        self.scope.ret = Some(joined);
+        Ok(())
     }
 
     fn assign(&mut self, s: &Stmt, targets: &[Expr], value: &Expr) -> Res<()> {
@@ -1357,7 +1392,8 @@ impl Typer<'_, '_> {
             return self.thing(key);
         }
         let nested = |target: &Expr| matches!(target, Expr::Sub(seq, _) if matches!(**seq, Expr::Sub(..)));
-        if targets.len() > 1 && targets.iter().any(nested) {
+        // What a function does to one of them is undone if it cannot go on with the next.
+        if self.scope.is_loop && targets.len() > 1 && targets.iter().any(nested) {
             return Err(Reject);
         }
         let ty = self.expr(value)?;
@@ -2023,9 +2059,12 @@ impl Typer<'_, '_> {
         }
         match self.guard(f)? {
             Callee::Func(def) => {
-                let tys = arranged(&def, args, |e| self.expr(e))?;
-                let Some(tys) = tys.into_iter().collect() else { return Ok(None) };
-                let i = self.session.plan(&def, tys, self.known);
+                let sig = arranged(&def, args, |e| self.param(e))?;
+                let Some(sig) = sig.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+                if sig.iter().any(|param| matches!(param, Param::Seq(Seq::List(_) | Seq::Rows(_)))) {
+                    self.scope.passes.insert(addr(f));
+                }
+                let i = self.session.plan(&def, sig, self.known);
                 Ok(self.session.plans.get(i).and_then(|p| p.scope.ret))
             }
             other => {
@@ -2038,6 +2077,23 @@ impl Typer<'_, '_> {
 }
 
 impl Typer<'_, '_> {
+    /// What a function gets for an argument: the list or string that a variable or a row is, or else
+    /// a number.
+    fn param(&mut self, e: &Expr) -> Res<Option<Param>> {
+        let seq = match e {
+            Expr::Name(name) if !self.holds_text(name) => self.attempt(|t| t.seq(name)).ok(),
+            Expr::Sub(..) => self.attempt(|t| t.row(e)).ok().map(|row| match row {
+                Row::List(ty) => Seq::List(ty),
+                Row::Str => Seq::Str,
+            }),
+            _ => None,
+        };
+        match seq.and_then(Param::passed) {
+            Some(param) => Ok(Some(param)),
+            None => Ok(self.expr(e)?.map(Param::Num)),
+        }
+    }
+
     /// `sum`, `any`, `all`, `min` or `max` of a generator expression, run as a native loop.
     fn reduction(&mut self, f: &Expr, comp: &Comp) -> Res<Option<Ty>> {
         let Callee::Builtin(which) = self.guard(f)? else { return Err(Reject) };
@@ -2090,6 +2146,8 @@ impl Typer<'_, '_> {
     /// bind their names to others. The iterable is evaluated in the enclosing scope.
     fn source(&mut self, iter: &Expr, hold: bool) -> Res<(Item<Elem>, bool)> {
         let one = |ty| Item::One(Elem::Num(ty));
+        // Nothing in a function can resize a list or bind the name of one to another.
+        let hold = hold && self.scope.is_loop;
         let (f, args) = match iter {
             Expr::Name(name) if let Some((_, ty)) = self.w.const_tuple(name) => return Ok((one(ty), true)),
             Expr::Name(name) if !self.keeps(name) => {
