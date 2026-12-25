@@ -174,6 +174,9 @@ pub struct Pattern {
     pub flags: i64,
     /// Whether the pattern may hold a class such as `\w`, which depends on the text.
     pub classes: bool,
+    /// Whether it is for bytes. The source and all that it is matched with are then text whose
+    /// characters have the numbers of the bytes.
+    pub bytes: bool,
     /// The pattern compiled for each kind of text and way of matching it was used with.
     pub matchers: RefCell<Vec<Compiled>>,
     pub group_names: Vec<Option<Text>>,
@@ -190,6 +193,21 @@ pub struct MatchObj {
     pub endpos: Option<usize>,
 }
 
+impl Pattern {
+    /// Part of a text or of bytes as the program sees it.
+    pub fn found(&self, text: &str) -> Value {
+        if self.bytes { Value::Bytes(super::re::encoded(text).into()) } else { Value::str(text) }
+    }
+
+    /// The source as the program gave it.
+    pub fn shown_source(&self) -> Value {
+        match &self.source {
+            Value::Str(source) if self.bytes => self.found(source),
+            source => source.clone(),
+        }
+    }
+}
+
 impl MatchObj {
     pub fn char_pos(&self, byte: usize) -> usize {
         super::strindex::char_index(&self.text, byte)
@@ -201,7 +219,7 @@ impl MatchObj {
             .copied()
             .flatten()
             .and_then(|(start, end)| self.text.get(start..end))
-            .map_or(Value::None, Value::str)
+            .map_or(Value::None, |text| self.pattern.found(text))
     }
 }
 
@@ -379,7 +397,7 @@ impl Obj {
             }
             Self::Pattern(p) => {
                 out.push_str("re.compile(");
-                p.source.repr_into(out, 0);
+                p.shown_source().repr_into(out, 0);
                 if p.flags & !32 != 0 {
                     let _ = write!(out, ", re.{}", flag_names(p.flags));
                 }
@@ -388,7 +406,7 @@ impl Obj {
             Self::Match(m) => {
                 let (start, end) = m.groups.first().copied().flatten().unwrap_or((0, 0));
                 let _ = write!(out, "<re.Match object; span=({}, {}), match=", m.char_pos(start), m.char_pos(end));
-                str_repr(m.text.get(start..end).unwrap_or_default(), out);
+                m.pattern.found(m.text.get(start..end).unwrap_or_default()).repr_into(out, 0);
                 out.push('>');
             }
             Self::Completed(c) => {
