@@ -75,6 +75,7 @@ impl Emitter<'_, '_, '_> {
         let made = native(self)?;
         let done = self.builder.create_block();
         self.builder.ins().jump(done, &[]);
+        self.builder.set_cold_block(failed);
         self.builder.switch_to_block(failed);
         let code = self.int(9);
         self.helper(field::FAIL, &[code])?;

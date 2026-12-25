@@ -785,6 +785,10 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
         let failed = self.failed();
         let ok = self.builder.create_block();
+        // What follows a call of a helper that hardly ever runs hardly ever runs.
+        if self.builder.current_block().is_some_and(|block| self.builder.func.layout.is_cold(block)) {
+            self.builder.set_cold_block(ok);
+        }
         self.builder.ins().brif(err, failed, &[], ok, &[]);
         self.builder.switch_to_block(ok);
     }
@@ -996,6 +1000,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             Place { cell: row, data, len: load(self, row, layout::LEN) }
         };
         self.builder.ins().jump(join, &[]);
+        self.builder.set_cold_block(other);
         self.builder.switch_to_block(other);
         // Nothing in a list has this type, so the helper always leaves an error.
         let none = self.int(tag(Ty::Maybe));
@@ -1047,6 +1052,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let v = self.payload(at, layout::PAYLOAD, ty);
         self.builder.def_var(out, v.v);
         self.builder.ins().jump(join, &[]);
+        self.builder.set_cold_block(helper_path);
         self.builder.switch_to_block(helper_path);
         let tag = self.int(tag(ty));
         let bits = self.helper(field::LIST_GET, &[list.cell, i, tag])?;
@@ -1073,6 +1079,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             self.builder.ins().store(MemFlagsData::trusted(), v.v, at, layout::PAYLOAD);
         }
         self.builder.ins().jump(join, &[]);
+        self.builder.set_cold_block(helper_path);
         self.builder.switch_to_block(helper_path);
         // No item is set to this type: only an index out of range is an error for the program then.
         let ty = if undone { Ty::Maybe } else { v.ty };
@@ -1234,6 +1241,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         let i = self.builder.ins().select(negative, wrapped, i);
         let outside = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
         let (bad, ok) = (self.builder.create_block(), self.builder.create_block());
+        self.builder.set_cold_block(bad);
         self.builder.ins().brif(outside, bad, &[], ok, &[]);
         self.builder.switch_to_block(bad);
         self.give_up();
@@ -2158,7 +2166,6 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.builder.set_cold_block(slow);
         self.builder.switch_to_block(slow);
         let v = self.slow_binop(op, left, right, ty)?;
-        self.builder.set_cold_block(self.builder.current_block().ok_or(Reject)?);
         self.builder.def_var(out, v);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
