@@ -65,6 +65,16 @@ pub fn parse_body(source: &str, later: &Later) -> ParseResult<Vec<Stmt>> {
     if parser.yields || !parser.at(&Tok::Eof) { parser.err("not the body of a function") } else { Ok(body) }
 }
 
+thread_local! {
+    /// The first and the last line of each logical line that has several.
+    static SPANS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether the logical line that this line is in has others.
+pub fn is_in_span(line: u32) -> bool {
+    SPANS.with_borrow(|spans| spans.iter().any(|(first, last)| (*first..=*last).contains(&line)))
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -226,6 +236,9 @@ impl Parser {
         let line = self.line();
         let rest = self.tokens.get(self.pos..).unwrap_or_default();
         let end = rest.iter().find(|token| matches!(token.tok, Tok::Newline)).unwrap_or(&self.end);
+        if end.line != line {
+            SPANS.with_borrow_mut(|spans| spans.push((line, end.line)));
+        }
         (line, end.line != line)
     }
 

@@ -182,6 +182,9 @@ macro_rules! builtin_functions {
 
         pub fn call_builtin($interp: &mut Interp, $name: &'static str, $args: Vec<Value>, $kw: Kw) -> R<Value> {
             let (mut $args, mut $kw) = ($args, $kw);
+            if let Some(result) = super::numpy::builtin($interp, $name, &$args, &$kw) {
+                return result;
+            }
             if super::enums::mixed()
                 && matches!($name, "abs" | "round" | "divmod" | "pow" | "ord" | "chr" | "hex" | "oct" | "bin" | "open" | "exit")
                 && super::enums::unwrap_args(&mut $args, &mut $kw, false)
@@ -204,6 +207,7 @@ builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
+    "slice" => super::extension::Slice::called(args, &kw),
     "sentinel" => Ok(super::extension::wrap(super::extension::Bare)),
     "compile" | "eval" | "exec" | "globals" => super::execute::function(interp, name, args, kw),
     "getattr" | "hasattr" | "setattr" | "delattr" => attribute_builtin(interp, name, &args, &kw),
@@ -1256,6 +1260,10 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
             Ok(false)
         }
         Value::Type(TypeKind::Object) => Ok(true),
+        Value::Type(kind) if let Some(float) = super::numpy::is_python_float(v) => {
+            Ok(float && *kind == TypeKind::Float)
+        }
+        Value::Builtin(name) if let Some(name) = name.strip_prefix("numpy.") => super::numpy::is_instance(v, name),
         Value::Type(kind) if let Some(plain) = super::enums::plain(v) => {
             Ok(builtin_type(&plain).is_some_and(|own| own == *kind))
         }
@@ -1342,6 +1350,7 @@ pub fn type_of(v: &Value) -> R<Value> {
         }
         Value::Instance(instance) => Ok(Value::Class(instance.class.clone())),
         Value::Tuple(items) if let Some(class) = items.class() => Ok(Value::Class(class.clone())),
+        _ if let Some(class) = super::numpy::class_of(v) => Ok(class),
         _ => builtin_type(v).map(Value::Type).ok_or_else(|| Ex::Unsupported("type() of this object".into())),
     }
 }
@@ -1457,9 +1466,10 @@ pub(super) fn str_from_value(interp: &mut Interp, value: &Value) -> R<Value> {
 pub(super) fn float_from_value(value: &Value) -> R<Value> {
     match value {
         Value::Float(_) | Value::Int(_) | Value::BigInt(_) | Value::Bool(_) => as_float(value).map(Value::Float),
-        Value::Instance(_) if let Some(plain) = super::enums::plain(value) => {
+        Value::Instance(_) | Value::Obj(_) if let Some(plain) = super::enums::plain(value) => {
             super::enums::unwrapped(float_from_value(&plain))
         }
+        _ if super::numpy::is_numbers(value) => unsupported("float() of an array"),
         Value::Str(s) => parse_float(s),
         _ if let Some(bytes) = super::bytearray::bytes_of(value) => {
             let invalid = || {
@@ -1509,9 +1519,10 @@ pub(super) fn int_from_value(value: &Value) -> R<Value> {
         Value::BigInt(_) => Ok(value.clone()),
         Value::Int(_) | Value::Bool(_) => Ok(Value::Int(as_int(value))),
         Value::Float(value) => float_to_int(value.trunc()),
-        Value::Instance(_) if let Some(plain) = super::enums::plain(value) => {
+        Value::Instance(_) | Value::Obj(_) if let Some(plain) = super::enums::plain(value) => {
             super::enums::unwrapped(int_from_value(&plain))
         }
+        _ if super::numpy::is_numbers(value) => unsupported("int() of an array"),
         Value::Str(s) => parse_int(s, 10),
         _ if let Some(bytes) = super::bytearray::bytes_of(value) => int_from_bytes(&bytes, 10),
         other => Err(Interp::type_error(format!(
@@ -2286,6 +2297,7 @@ fn call_with_members(interp: &mut Interp, receiver: Value, name: &str, mut args:
                 Obj::Deque(_) | Obj::CsvWriter(_) | Obj::DictWriter(_) | Obj::Random(_) | Obj::Logging(_)
             )
         }
+        _ if super::numpy::is_numbers(&receiver) => true,
         Value::List(_) if matches!(name, "insert" | "pop") => {
             super::enums::unwrap_args(args.get_mut(..1).unwrap_or_default(), &mut kw, false);
             true

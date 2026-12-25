@@ -152,7 +152,9 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
         return Ok(text.to_string());
     }
     if spec.is_empty() {
-        return interp.str_value(value);
+        // A number of a class of its own shows as one of Python's.
+        let plain = if let Value::Obj(object) = value { object.plain() } else { None };
+        return interp.str_value(plain.as_ref().unwrap_or(value));
     }
     if let Some(plain) = super::enums::formatted(interp, value)? {
         return format_value(interp, &plain, spec);

@@ -79,14 +79,14 @@ parsed when the program first calls it. So do the classes of `collections.abc`. 
 `compile` run code that the program makes. Imports of the project's own Python files run natively
 as well, beside the script or in directories it adds to `sys.path`, with packages, their
 submodules, relative imports and `from module import *`. Directories without an `__init__.py`
-still go to CPython. `async`, `complex`, `decimal`, `concurrent.futures`, `socket`, `inspect`,
-NumPy and pandas, among others, run in CPython.
+still go to CPython. `async`, `complex`, `decimal`, `concurrent.futures`, `socket`, `inspect`
+and pandas, among others, run in CPython.
 
 A program with a syntax error does not need CPython either: a port of its tokenizer and of what
 its grammar says about invalid programs finds the same error, message and marks. Tracebacks show
 the same lines, marks and proposals ("Did you mean"), also inside the library.
 
-Three libraries run natively too, without starting CPython:
+Four libraries run natively too, without starting CPython:
 
 - `sqlite3`, with SQLite built in.
 - `urllib.request`: `urlopen` and `Request` over HTTP and HTTPS, with redirects and errors.
@@ -96,8 +96,15 @@ Three libraries run natively too, without starting CPython:
   `ImageOps`, `ImageStat`, `ImageEnhance` and `ImageChops`. Pillow's own Python files run from the
   installation, and what they call in its C library is ported; fonts go through the FreeType and
   HarfBuzz that Pillow brings along. Pixels and files are the same to the last bit.
+- NumPy, if CPython has version 2.5.5 installed, on Linux with glibc and AVX2 but not AVX-512:
+  arrays of whole numbers, floats of 32 and 64 bits and truth values, with views, broadcasting and
+  every kind of index, arithmetic, sums and other statistics, sorting, joining, `where`, `unique`,
+  `pad`, `interp`, reading `.npy` and `.npz` files, and images from and to Pillow. Floats are
+  added in the same order as in NumPy, so results are the same to the last bit, and so is how
+  arrays are shown.
 
-What they lack, such as proxies, GIF files or progressive JPEG files to write, goes to CPython.
+What they lack, such as proxies, GIF files, progressive JPEG files to write, `numpy.random` or matrix
+products, goes to CPython.
 
 | Whole run, median of 31 | CPython 3.15 | pr-ython | |
 |---|---|---|---|
@@ -262,7 +269,7 @@ and reports native errors.
 Native runs bypass CPython startup hooks. Virtual environments and
 `PYTHON*` environment settings select CPython in automatic mode. Native
 source is bounded to 8 MiB. Automatic native file reads use regular files
-up to 64 MiB. Matplotlib, NumPy, pandas, and ReportLab use the
+up to 64 MiB. Matplotlib, pandas, and ReportLab use the
 selected CPython and its installed packages. pr-ython leaves no process running
 between scripts.
 

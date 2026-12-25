@@ -136,6 +136,7 @@ pub struct Imports {
     version: std::cell::OnceCell<Option<(Value, Value)>>,
     /// Whether the Pillow that is ported here is installed, once known.
     pillow: std::cell::Cell<bool>,
+    numpy: std::cell::Cell<bool>,
     /// Whether there are no translations for `gettext`, once known.
     untranslated: std::cell::Cell<bool>,
     /// Whether the program has a `lazy import` of a Python file.
@@ -589,6 +590,12 @@ impl Interp {
             let directories = self.imports.library().map(super::library::packages);
             super::pillow::installed(&directories.unwrap_or_default())?;
             self.imports.pillow.set(true);
+        }
+        if name.starts_with("numpy") && !self.imports.numpy.get() {
+            let directories = self.imports.library().map(super::library::packages);
+            super::numpy::installed(&directories.unwrap_or_default())?;
+            super::enums::mix();
+            self.imports.numpy.set(true);
         }
         self.unshadowed(name)
     }

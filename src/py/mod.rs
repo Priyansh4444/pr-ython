@@ -66,6 +66,7 @@ mod modules;
 mod named;
 mod native;
 mod norm;
+mod numpy;
 mod objects;
 mod ordering;
 mod parser;
@@ -185,6 +186,7 @@ pub fn attr_supported(name: &str) -> bool {
         || logging::ATTRS.contains(&name)
         || sqlite::ATTRS.contains(&name)
         || pillow::ATTRS.contains(&name)
+        || numpy::ATTRS.contains(&name)
         || pillow::drawing::ATTRS.contains(&name)
         || http::ATTRS.contains(&name)
         || tar::ATTRS.contains(&name)

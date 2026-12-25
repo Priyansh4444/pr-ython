@@ -363,6 +363,15 @@ impl Interp {
         self.warn_explicit(Value::str(message), &Category::Builtin(ExcKind::DeprecationWarning), place)
     }
 
+    /// A `RuntimeWarning` by a function in C about the line that runs.
+    pub fn runtime_warning(&mut self, message: &str) -> R<()> {
+        if super::parser::is_in_span(self.line()) {
+            return unsupported("a warning about one of several lines");
+        }
+        let place = self.place(self.line());
+        self.warn_explicit(Value::str(message), &Category::Builtin(ExcKind::RuntimeWarning), place)
+    }
+
     /// The warning about an invalid escape sequence in a source that the program parses.
     pub fn invalid_escape(&mut self, file: &Text, line: u32, letter: char) -> R<()> {
         let matching = |filter: &Filter| matches!(filter.module, Module::Matching(_)) || filter.action == Action::Error;

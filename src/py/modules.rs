@@ -197,6 +197,35 @@ stdlib! { interp, name;
         "apilevel" => Value::str("2.0"),
         "paramstyle" => Value::str("qmark"),
     },
+    "numpy" => [
+        abs, absolute, add, all, allclose, amax, amin, any, arange, arctan, arctan2, argmax, argmin, argsort, argwhere, around,
+        array, array_equal, asarray, ascontiguousarray, atleast_1d, atleast_2d, bincount, bitwise_and, bitwise_not,
+        bitwise_or, bitwise_xor, bool, broadcast_to, ceil, clip, column_stack, concatenate, copy, count_nonzero, cumsum,
+        deg2rad, degrees, diff, divide, dstack, dtype, empty, empty_like, equal, exp, expand_dims, expm1, eye, finfo,
+        flatnonzero, flip, fliplr, flipud, float32, float64, floating, floor, floor_divide, frombuffer, fromfile, full,
+        full_like, generic, greater, greater_equal, hstack, hypot, identity, iinfo, int16, int32, int64, int8, integer, interp,
+        invert, isclose, isfinite, isin, isinf, isnan, less, less_equal, linspace, load, log, log10, log1p, log2,
+        logical_and, logical_not, logical_or, logical_xor, max, maximum, mean, median, meshgrid, min, minimum, mod,
+        moveaxis, multiply, ndarray, ndim, negative, nonzero, not_equal, number, ones, ones_like, pad, percentile,
+        positive, power, prod, ptp, rad2deg, radians, ravel, remainder, repeat, reshape, rint, roll, round,
+        searchsorted, set_printoptions, shape, sign, size, sort, sqrt, square, squeeze, stack, std, subtract, sum,
+        swapaxes, take, tan, tile, transpose, true_divide, trunc, uint16, uint32, uint64, uint8, unique, var, vstack,
+        where, zeros, zeros_like,
+    ] {
+        "__version__" => Value::str(super::numpy::VERSION),
+        "pi" => Value::Float(std::f64::consts::PI),
+        "e" => Value::Float(std::f64::consts::E),
+        "inf" => Value::Float(f64::INFINITY),
+        "nan" => Value::Float(f64::NAN),
+        "newaxis" => Value::None,
+        "bool_" => Value::Builtin(&"numpy.bool"),
+        "double" => Value::Builtin(&"numpy.float64"),
+        "intp" => Value::Builtin(&"numpy.int64"),
+        "linalg" => Value::Module(&"numpy.linalg"),
+        "mgrid" => super::numpy::grid(false),
+        "ogrid" => super::numpy::grid(true),
+    },
+    "numpy.linalg" => [norm],
     "PIL" => [] {
         "__version__" => Value::str(super::pillow::VERSION),
         "Image" => Value::Module(&"PIL.Image"),
@@ -209,7 +238,7 @@ stdlib! { interp, name;
         "HAVE_RAQM" | "HAVE_FRIBIDI" | "HAVE_HARFBUZZ" => super::pillow::drawing::has_raqm(),
     },
     "PIL.Image" => [
-        open, new, merge, Image, alpha_composite, blend, composite, frombytes, getmodebase, _decompression_bomb_check,
+        open, new, merge, Image, alpha_composite, blend, composite, fromarray, frombytes, getmodebase, _decompression_bomb_check,
     ] {
         "__version__" => Value::str(super::pillow::VERSION),
         "NEAREST" | "FLIP_LEFT_RIGHT" => Value::Int(0),
@@ -491,6 +520,7 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
         ("importlib", "machinery") => Some("importlib.machinery"),
         ("xml", "etree") => Some("xml.etree"),
         ("xml.etree", "ElementTree") => Some("xml.etree.ElementTree"),
+        ("numpy", "linalg") => Some("numpy.linalg"),
         ("PIL", "Image") => Some("PIL.Image"),
         ("PIL", "ImageChops") => Some("PIL.ImageChops"),
         ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
@@ -598,7 +628,7 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
         "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
-        | "zlib" | "io" | "sqlite3" | "unicodedata" => true,
+        | "zlib" | "io" | "sqlite3" | "unicodedata" | "numpy" | "numpy.linalg" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode" | "fdopen"),
@@ -636,6 +666,8 @@ const KEEPS_ITEMS: &[&str] = &[
     "enum",
     "functools",
     "heapq",
+    "numpy",
+    "numpy.linalg",
     "itertools",
     "itertools.chain",
     "json",
@@ -735,6 +767,7 @@ fn module_function(
         "glob" => glob_function(func, args, kw),
         "csv" => super::csv::function(interp, func, args, kw),
         "sqlite3" => super::sqlite::function(interp, func, &args, kw),
+        "numpy" | "numpy.linalg" => super::numpy::function(interp, func, args, kw),
         "PIL.Image" => super::pillow::function(func, args, kw),
         "PIL.ImageChops" => super::pillow::chops_function(func, args, kw),
         "PIL._imaging" => super::pillow::drawing::function(func, &args, &kw),
@@ -762,10 +795,7 @@ fn module_function(
         "gettext" => gettext_function(interp, func, &args, &kw),
         "string" => capwords(interp, &args, kw),
         "typing" if func == "overload" => super::builtins::owned_args(args, name).map(|[function]| function),
-        "typing" if func == "cast" => {
-            let [_, value] = exact_args(&args, func)?;
-            Ok(value.clone())
-        }
+        "typing" if func == "cast" => exact_args(&args, func).map(|[_, value]| value.clone()),
         "collections" => super::named::namedtuple(interp, args, kw),
         "typing" if func == "NamedTuple" => super::named::typed(interp, &args, &kw),
         "namedtuple" => super::named::function(interp, func, args, kw),
