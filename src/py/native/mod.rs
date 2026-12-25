@@ -13,7 +13,7 @@ use super::ast::{BinOp, CmpOp, Comp, CompKind, Expr, FuncDef, Module, Stmt, Stmt
 use super::interp::{Ex, Flow, Frame, Interp, Iter, MAX_DEPTH, R};
 use super::library::Trace;
 use super::shared::{Shared, Text};
-use super::value::{ExcKind, Function, Key as DictKey, KeySet, Map, Seen, Value, range_len};
+use super::value::{ExcKind, Function, Key as DictKey, KeySet, ListItems, Map, Seen, Value, range_len};
 pub use analyze::Builtin;
 use analyze::{
     Body, EMPTY, FIELDS, Guard, Key, Known, NONE, Reject, Res, Scope, Seq, Session, Shape, Ty, World, addr, index,
@@ -152,6 +152,7 @@ pub struct Ctx {
     span: Help4,
     curve: Pow,
     take: Help5,
+    pick: Help3,
     /// The parts of the item `emit` takes, each a tag and a word.
     fields: [[i64; 2]; FIELDS],
     made: Made,
@@ -214,7 +215,8 @@ pub mod field {
     pub const SPAN: i32 = 280;
     pub const CURVE: i32 = 288;
     pub const TAKE: i32 = 296;
-    pub const FIELDS: i32 = 304;
+    pub const PICK: i32 = 304;
+    pub const FIELDS: i32 = 312;
 }
 
 const _: () = {
@@ -232,7 +234,8 @@ const _: () = {
     assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
     assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
     assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
-    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, take) == 296 && offset_of!(Ctx, fields) == 304);
+    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, take) == 296 && offset_of!(Ctx, pick) == 304);
+    assert!(offset_of!(Ctx, fields) == 312);
 };
 
 /// The result of a comprehension as it grows.
@@ -316,6 +319,7 @@ impl Ctx {
             span: h_span,
             curve: h_curve,
             take: stores::h_take,
+            pick: h_pick,
             fields: [[0; 2]; FIELDS],
             made: Made::Nothing,
             interp: std::ptr::from_mut(interp),
@@ -372,7 +376,7 @@ impl Ctx {
 /// variants apart, and a `bool`, `int` or `float` payload at offset 8. Compiled code reads and
 /// writes list elements in place with these; [`layout_ok`] checks them before the tier starts.
 pub mod layout {
-    use super::super::value::{Key, Map, Value};
+    use super::super::value::{Key, ListItems, Map, Value};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -395,7 +399,7 @@ pub mod layout {
         let mut items = Vec::with_capacity(5);
         items.extend([const { Value::None }; 3]);
         let data = items.as_ptr().addr();
-        let list = Rc::new(RefCell::new(items));
+        let list = Rc::new(RefCell::new(ListItems::from(items)));
         let (value, cell, vector) = (Value::List(list.clone()), Rc::as_ptr(&list).addr(), list.as_ptr());
         // SAFETY: `Value` is `#[repr(u64)]`, so the pointer in it is its second word. A vector is
         // three words long and made of whole ones, and nothing changes this one.
@@ -564,6 +568,8 @@ pub struct Region {
     vars: Vec<(Key, Ty)>,
     /// Sequences indexed natively, by variable.
     seqs: Vec<(Key, Seq)>,
+    /// Those of them that a loop binds, which need no value on entry.
+    rows: Vec<Key>,
     /// Sequence slots: the named sequences, then those the root goes over, then one for each that
     /// a nested loop does. Each holds (cell, data, length) after the variables; then comes the
     /// root's state.
@@ -596,7 +602,10 @@ impl Region {
 
     fn matches(&self, globals: &[Value], frame: &Frame, shape: &Shape) -> bool {
         self.shape.covers(shape)
-            && self.seqs.iter().all(|(key, seq)| seq.fits(read(globals, frame, *key)))
+            && self.seqs.iter().all(|(key, seq)| match read(globals, frame, *key) {
+                Value::Undef => self.rows.contains(key),
+                value => seq.fits(value),
+            })
             && self.vars.iter().zip(&self.entry).all(|((key, ty), entry)| {
                 let value = read(globals, frame, *key);
                 if matches!(value, Value::Undef) { entry.is_none() } else { entry.is_some() && fits(value, *ty) }
@@ -793,6 +802,13 @@ impl Jit {
         let reduce = if let Body::Comp(_, which) = body { which } else { None };
         let mut scope = Scope { module_level, is_loop: true, shape, ..Scope::default() };
         session.solve(&world, Some((body, &mut scope)), &self.known)?;
+        // The interpreter goes through its own statements faster by itself.
+        if let Body::Loop(stmt) = body
+            && !scope.callouts.is_empty()
+            && !scope.gains(stmt)
+        {
+            return Err(Reject);
+        }
         let mut order: Vec<Key> = scope.types.keys().copied().collect();
         order.sort_unstable();
         let vars = order.iter().map(|k| scope.types.get(k).map(|t| (*k, *t)).ok_or(Reject)).collect::<Res<Vec<_>>>()?;
@@ -805,6 +821,7 @@ impl Jit {
         Ok(Rc::new(Region {
             reduce,
             vars,
+            rows: scope.rows.iter().copied().collect(),
             seqs,
             slots,
             words: scope.words.get(),
@@ -1535,10 +1552,10 @@ extern "C" fn h_emit(ctx: *mut Ctx) -> i64 {
 }
 
 /// The list behind an address from [`h_seqs`]; `None` when the variable no longer holds one.
-fn list_at<'a>(list: i64) -> Option<&'a RefCell<Vec<Value>>> {
+fn list_at<'a>(list: i64) -> Option<&'a RefCell<ListItems>> {
     let list = usize::try_from(list).ok().filter(|l| *l != 0)?;
     // SAFETY: nonzero addresses come from `h_seqs`, which holds the list in `Ctx::held`.
-    Some(unsafe { &*std::ptr::with_exposed_provenance::<RefCell<Vec<Value>>>(list) })
+    Some(unsafe { &*std::ptr::with_exposed_provenance::<RefCell<ListItems>>(list) })
 }
 
 /// A Python index into a sequence of `len` items.
@@ -1760,6 +1777,31 @@ extern "C" fn h_seqs(ctx: *mut Ctx, vars: *mut i64) -> i64 {
         };
         *slot = [cell, data, len].map(|word| i64::try_from(word).unwrap_or(0));
     }
+    0
+}
+
+/// Gives a variable that the region indexes the value at `at`, which a list or tuple has there, and
+/// leaves its (cell, data, length) in the fields. What is no list gets a cell of 0.
+extern "C" fn h_pick(ctx: *mut Ctx, at: i64, to: i64, slot: i64) -> i64 {
+    // SAFETY: called only from native code with its live context.
+    let (ctx, interp) = unsafe { parts(ctx) };
+    let value = kept(at).clone();
+    let list = if matches!(value, Value::List(_)) { value.clone() } else { Value::None };
+    let words = match &list {
+        Value::List(items) => items
+            .try_borrow_mut()
+            .map_or([0; 3], |mut list| [expose(&**items), list.as_mut_ptr().expose_provenance(), list.len()]),
+        _ => [0; 3],
+    };
+    for (word, field) in words.into_iter().zip(ctx.fields.as_flattened_mut()) {
+        *field = i64::try_from(word).unwrap_or(0);
+    }
+    if let Some(held) = usize::try_from(slot).ok().and_then(|slot| ctx.held.get_mut(slot)) {
+        *held = list;
+    }
+    // SAFETY: loop regions always carry their frame.
+    let frame = unsafe { &mut *ctx.frame };
+    write(interp, frame, (to & 1 != 0, u32::try_from(to >> 1).unwrap_or(u32::MAX)), value);
     0
 }
 

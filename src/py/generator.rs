@@ -8,8 +8,8 @@ use super::library::Trace;
 use super::objects::Obj;
 use super::parser::notices_exit;
 use super::value::{ExcKind, ExcObj, Value, mark_unreproducible};
-use smallvec::{SmallVec, smallvec};
 use std::cell::Cell;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 thread_local! {
@@ -27,7 +27,7 @@ pub struct Generator {
     frame: Frame,
     /// The line of the `yield` it waits at.
     line: u32,
-    /// The blocks it is in, outermost first.
+    /// The blocks it is in, outermost first, once it has started.
     levels: Vec<Level>,
     waiting: Waiting,
     /// Whether it is one of `WAITING`.
@@ -41,10 +41,28 @@ pub enum Resume {
     Throw(Rc<ExcObj>),
 }
 
-/// A block, and the statement in it that runs or comes next.
+/// A block of the generator's function, and the statement in it that runs or comes next.
 struct Level {
+    block: NonNull<[Stmt]>,
     at: usize,
     around: Around,
+}
+
+impl Level {
+    fn new(block: &[Stmt], around: Around) -> Self {
+        Self { block: block.into(), at: 0, around }
+    }
+
+    /// The statement in `def`, which is the generator's function.
+    #[inline]
+    fn stmt<'a>(&self, _def: &'a FuncDef) -> Option<&'a Stmt> {
+        // SAFETY: the block is a part of the function, whose statements stay where they are.
+        unsafe { self.block.as_ref() }.get(self.at)
+    }
+
+    const fn go_on(&mut self) {
+        self.at = self.at.saturating_add(1);
+    }
 }
 
 /// What a block is to the statement around it.
@@ -119,13 +137,19 @@ impl Waiting {
     }
 }
 
-/// The statements of each level.
-type Blocks<'a> = SmallVec<[&'a [Stmt]; 8]>;
-
 impl Generator {
-    pub fn new(def: Rc<FuncDef>, frame: Frame) -> Self {
-        let levels = vec![Level { at: 0, around: Around::Function }];
-        Self { def, frame, line: 0, levels, waiting: Waiting::Start, waits: false }
+    pub const fn new(def: Rc<FuncDef>, frame: Frame) -> Self {
+        Self { def, frame, line: 0, levels: Vec::new(), waiting: Waiting::Start, waits: false }
+    }
+
+    /// Whether it has yet to start, and never notices if it is given up.
+    pub fn is_plain(&self) -> bool {
+        matches!(self.waiting, Waiting::Start) && !self.def.notices
+    }
+
+    /// The function and the frame to run it in.
+    pub fn parts(&mut self) -> (&FuncDef, &mut Frame) {
+        (&self.def, &mut self.frame)
     }
 
     fn set_waits(&mut self, waits: bool) {
@@ -139,11 +163,8 @@ impl Generator {
     /// Whether a statement around the `yield` it waits at runs code if the generator is given up.
     #[inline(never)]
     fn would_notice(&self) -> bool {
-        let mut block = Some(&*self.def.body);
         self.levels.iter().zip(self.levels.iter().skip(1)).any(|(outer, level)| {
-            let stmt = block.and_then(|block| block.get(outer.at));
-            block = stmt.and_then(|stmt| level.around.block(stmt));
-            match (&level.around, stmt.map(|stmt| &stmt.kind)) {
+            match (&level.around, outer.stmt(&self.def).map(|stmt| &stmt.kind)) {
                 (Around::With(managers), _) => !managers.iter().all(is_file),
                 (Around::Try, Some(StmtKind::Try { handlers, finally, .. })) => {
                     !finally.is_empty() || handlers.iter().any(notices_exit)
@@ -227,17 +248,16 @@ fn lost<T>() -> R<T> {
 }
 
 /// Starts `block` inside of the current one.
-fn push<'a>(levels: &mut Vec<Level>, blocks: &mut Blocks<'a>, around: Around, stmt: &'a Stmt) -> R<()> {
+fn push(levels: &mut Vec<Level>, around: Around, stmt: &Stmt) -> R<()> {
     let Some(block) = around.block(stmt) else { return lost() };
-    levels.push(Level { at: 0, around });
-    blocks.push(block);
+    levels.push(Level::new(block, around));
     Ok(())
 }
 
 /// The statement around the innermost block.
-fn parent<'a>(levels: &[Level], blocks: &Blocks<'a>) -> Option<&'a Stmt> {
-    let outer = levels.len().checked_sub(2)?;
-    blocks.get(outer)?.get(levels.get(outer)?.at)
+#[inline]
+fn parent<'a>(levels: &[Level], def: &'a FuncDef) -> Option<&'a Stmt> {
+    levels.get(levels.len().checked_sub(2)?)?.stmt(def)
 }
 
 impl Interp {
@@ -265,6 +285,9 @@ impl Interp {
         }
         generator.set_waits(false);
         let Generator { def, frame, line, levels, waiting, .. } = generator;
+        if levels.is_empty() {
+            levels.push(Level::new(&def.body, Around::Function));
+        }
         let handling = self.handling.len();
         let result = self.run_generator(def, frame, levels, waiting);
         self.handling.truncate(handling);
@@ -419,40 +442,30 @@ impl Interp {
         levels: &mut Vec<Level>,
         waiting: &mut Waiting,
     ) -> R<Flow> {
-        let mut blocks: Blocks = smallvec![&*def.body];
-        for (outer, level) in levels.iter().zip(levels.iter().skip(1)) {
-            let stmt = blocks.last().and_then(|block| block.get(outer.at));
-            let Some(block) = stmt.and_then(|stmt| level.around.block(stmt)) else { return lost() };
-            blocks.push(block);
-            if let Some(exc) = level.around.handled() {
-                self.handling.push(exc.clone());
-            }
-        }
+        self.handling.extend(levels.iter().filter_map(|level| level.around.handled().cloned()));
         loop {
-            let (Some(level), Some(block)) = (levels.last_mut(), blocks.last()) else { return lost() };
-            let step = match block.get(level.at) {
+            let Some(level) = levels.last() else { return lost() };
+            let step = match level.stmt(def) {
                 _ if self.out.overflowed => return unsupported("native output buffer limit exceeded"),
-                Some(stmt) if stmt.yields => self.yielding(stmt, f, (levels, &mut blocks), (waiting, def.notices)),
+                Some(stmt) if stmt.yields => self.yielding(stmt, f, levels, (waiting, def.notices)),
                 Some(stmt) => self.stmt(stmt, f).map(|flow| match flow {
                     Flow::Normal => Step::Done,
                     flow => Step::Left(flow),
                 }),
                 None if matches!(level.around, Around::Function) => return Ok(Flow::Normal),
-                None => self.block_ended(f, levels, &mut blocks),
+                None => self.block_ended(def, f, levels),
             };
             let left = match step {
                 Ok(Step::Inside) => continue,
                 Ok(Step::Done) => {
-                    if let Some(level) = levels.last_mut() {
-                        level.at = level.at.saturating_add(1);
-                    }
+                    levels.last_mut().map(Level::go_on);
                     continue;
                 }
                 Ok(Step::Left(Flow::Yield(value))) => return Ok(Flow::Yield(value)),
                 Ok(Step::Left(flow)) => Ok(flow),
                 Err(error) => Err(error),
             };
-            if let Some(end) = self.unwind(left, f, levels, &mut blocks) {
+            if let Some(end) = self.unwind(left, def, f, levels) {
                 return end;
             }
         }
@@ -466,11 +479,11 @@ impl Interp {
     }
 
     /// Starts a statement that yields somewhere, or goes on with the `yield` it waits at.
-    fn yielding<'a>(
+    fn yielding(
         &mut self,
-        stmt: &'a Stmt,
+        stmt: &Stmt,
         f: &mut Frame,
-        (levels, blocks): (&mut Vec<Level>, &mut Blocks<'a>),
+        levels: &mut Vec<Level>,
         (waiting, notices): (&mut Waiting, bool),
     ) -> R<Step> {
         self.set_line(stmt.line);
@@ -542,7 +555,7 @@ impl Interp {
             },
             _ => return unsupported("yield in this statement"),
         };
-        push(levels, blocks, around, stmt)?;
+        push(levels, around, stmt)?;
         Ok(Step::Inside)
     }
 
@@ -625,8 +638,8 @@ impl Interp {
     }
 
     /// Goes on after the last statement of a block inside of another.
-    fn block_ended(&mut self, f: &mut Frame, levels: &mut Vec<Level>, blocks: &mut Blocks) -> R<Step> {
-        let Some(stmt) = parent(levels, blocks) else { return lost() };
+    fn block_ended(&mut self, def: &FuncDef, f: &mut Frame, levels: &mut Vec<Level>) -> R<Step> {
+        let Some(stmt) = parent(levels, def) else { return lost() };
         let Some(level) = levels.last_mut() else { return lost() };
         let again = match (&stmt.kind, &mut level.around) {
             (StmtKind::While(cond, ..), Around::While) => {
@@ -643,11 +656,11 @@ impl Interp {
             level.at = 0;
             return Ok(Step::Inside);
         }
-        let around = self.leave_block(f, levels, blocks);
+        let around = self.leave_block(stmt, f, levels);
         again?;
         match around {
             Some(Around::While | Around::For(_) | Around::Try) => {
-                push(levels, blocks, Around::Branch(false), stmt)?;
+                push(levels, Around::Branch(false), stmt)?;
                 Ok(Step::Inside)
             }
             Some(Around::With(managers)) => {
@@ -660,23 +673,21 @@ impl Interp {
                 (*before).map(|flow| if matches!(flow, Flow::Normal) { Step::Done } else { Step::Left(flow) })
             }
             _ if finally(stmt).is_some() => {
-                push(levels, blocks, Around::Finally(Box::new(Ok(Flow::Normal))), stmt)?;
+                push(levels, Around::Finally(Box::new(Ok(Flow::Normal))), stmt)?;
                 Ok(Step::Inside)
             }
             _ => Ok(Step::Done),
         }
     }
 
-    /// Removes the innermost block. What was caught for it is handled then.
-    fn leave_block(&mut self, f: &mut Frame, levels: &mut Vec<Level>, blocks: &mut Blocks) -> Option<Around> {
-        let stmt = parent(levels, blocks);
-        blocks.pop();
+    /// Removes the innermost block, which is in `stmt`. What was caught for it is handled then.
+    fn leave_block(&mut self, stmt: &Stmt, f: &mut Frame, levels: &mut Vec<Level>) -> Option<Around> {
         let around = levels.pop()?.around;
         if around.handled().is_some() {
             self.handling.pop();
         }
         if let Around::Handler(at, _) = &around
-            && let Some(StmtKind::Try { handlers, .. }) = stmt.map(|stmt| &stmt.kind)
+            && let StmtKind::Try { handlers, .. } = &stmt.kind
             && let Some(name) = handlers.get(*at).and_then(|handler| handler.name.as_ref())
         {
             self.store(name, Value::Undef, f);
@@ -687,30 +698,23 @@ impl Interp {
     /// Leaves blocks up to the one that takes the error, `break` or `continue`. Returns what the
     /// function ends with if there is none.
     #[inline(never)]
-    fn unwind(
-        &mut self,
-        mut left: R<Flow>,
-        f: &mut Frame,
-        levels: &mut Vec<Level>,
-        blocks: &mut Blocks,
-    ) -> Option<R<Flow>> {
+    fn unwind(&mut self, mut left: R<Flow>, def: &FuncDef, f: &mut Frame, levels: &mut Vec<Level>) -> Option<R<Flow>> {
         loop {
             let mut ended = false;
             if let Err(error) = left {
-                let stmt = blocks.last().zip(levels.last()).and_then(|(block, level)| block.get(level.at));
-                left = Err(match stmt {
+                left = Err(match levels.last().and_then(|level| level.stmt(def)) {
                     Some(stmt) => self.leave(stmt, error),
                     None => error,
                 });
             }
-            if let Some(Level { at, around: Around::While | Around::For(_) }) = levels.last_mut()
+            if let Some(Level { at, around: Around::While | Around::For(_), .. }) = levels.last_mut()
                 && matches!(left, Ok(Flow::Continue))
             {
                 *at = usize::MAX;
                 return None;
             }
-            let Some(stmt) = parent(levels, blocks) else { return Some(left) };
-            let around = self.leave_block(f, levels, blocks);
+            let Some(stmt) = parent(levels, def) else { return Some(left) };
+            let around = self.leave_block(stmt, f, levels);
             if let Some(Around::For(items)) = &around
                 && any_waits()
             {
@@ -719,15 +723,13 @@ impl Interp {
             left = match (around, left) {
                 (None | Some(Around::Function), left) => return Some(left),
                 (Some(Around::While | Around::For(_)), Ok(Flow::Break)) => {
-                    if let Some(level) = levels.last_mut() {
-                        level.at = level.at.saturating_add(1);
-                    }
+                    levels.last_mut().map(Level::go_on);
                     return None;
                 }
                 (Some(Around::Try), Err(Ex::Py(exc))) => {
                     let StmtKind::Try { handlers, .. } = &stmt.kind else { return Some(lost()) };
                     match self.handler(handlers, &exc, f) {
-                        Ok(Some(at)) => return push(levels, blocks, Around::Handler(at, exc), stmt).err().map(Err),
+                        Ok(Some(at)) => return push(levels, Around::Handler(at, exc), stmt).err().map(Err),
                         Ok(None) => Err(Ex::Py(exc)),
                         Err(error) => Err(error),
                     }
@@ -735,9 +737,7 @@ impl Interp {
                 (Some(Around::With(managers)), left) => {
                     let left = self.leave_managers(&managers, left, stmt.line);
                     if matches!(left, Ok(Flow::Normal)) {
-                        if let Some(level) = levels.last_mut() {
-                            level.at = level.at.saturating_add(1);
-                        }
+                        levels.last_mut().map(Level::go_on);
                         return None;
                     }
                     left
@@ -754,7 +754,7 @@ impl Interp {
             if let Err(Ex::Py(exc)) = &left {
                 self.handle(exc);
             }
-            return push(levels, blocks, Around::Finally(Box::new(left)), stmt).err().map(Err);
+            return push(levels, Around::Finally(Box::new(left)), stmt).err().map(Err);
         }
     }
 }

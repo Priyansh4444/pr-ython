@@ -1356,6 +1356,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         if self.scope.callouts.contains(&addr(s)) {
             return self.callout_stmt(s);
         }
+        if self.scope.picks.contains(&addr(s)) {
+            return self.pick_row(s, targets, value);
+        }
         if let [Expr::Name(name)] = targets
             && let Some(key) = self.key(name).filter(|key| self.scope.kept.contains(key))
         {
@@ -1633,6 +1636,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             }
             Loaded::At(at) => {
                 let (global, slot) = self.key(name).ok_or(Reject)?;
+                if let Some(seq) = self.seqs.iter().position(|(key, _)| *key == (global, slot)) {
+                    return self.pick(at, (global, slot), seq);
+                }
                 let (global, slot) = (self.int(i64::from(global)), self.int(i64::from(slot)));
                 self.helper(field::KEEP, &[at, global, slot]).map(drop)
             }
@@ -2600,7 +2606,11 @@ impl Emitter<'_, '_, '_> {
                     Seq::List(ty) => Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Num(ty))))),
                     Seq::Dict(key, _) => self.view_source(slot, at, ViewKind::Keys, &Item::One(key)),
                     Seq::Str => Ok(Source::Chars(slot, at)),
-                    Seq::Items | Seq::Rows(_) | Seq::Table(_) | Seq::Set => Err(Reject),
+                    Seq::Rows(_) => {
+                        self.unpacks = true;
+                        Ok(Source::Entries(Self::items(slot, at, Item::One(Elem::Any))))
+                    }
+                    Seq::Items | Seq::Table(_) | Seq::Set => Err(Reject),
                 };
             }
             Expr::Tuple(_) | Expr::List(_) => {

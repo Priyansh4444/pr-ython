@@ -271,7 +271,7 @@ pub fn inplace(op: BinOp, target: &Buffer, value: &Value) -> Option<R<()>> {
 fn thawed(value: Value) -> Value {
     match value {
         Value::Bytes(bytes) => wrap(bytes.to_vec()),
-        Value::List(items) => Value::list(items.take().into_iter().map(thawed).collect()),
+        Value::List(items) => Value::list(items.take().into_vec().into_iter().map(thawed).collect()),
         Value::Tuple(items) => Value::tuple(items.iter().cloned().map(thawed).collect()),
         other => other,
     }

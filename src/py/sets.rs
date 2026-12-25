@@ -27,17 +27,17 @@ pub fn collect(interp: &mut Interp, value: &Value) -> R<KeySet> {
         Value::Dict(dict) if matches!(dict.borrow().kind, DictKind::Plain) => set.merge_dict(&dict.borrow().map),
         Value::List(items) => {
             for item in &*items.borrow() {
-                set.insert(Interp::key(item.clone())?);
+                set.insert(interp.key(item.clone())?);
             }
         }
         Value::Tuple(items) => {
             for item in &**items {
-                set.insert(Interp::key(item.clone())?);
+                set.insert(interp.key(item.clone())?);
             }
         }
         _ => {
             for item in interp.collect_values(value)? {
-                set.insert(Interp::key(item)?);
+                set.insert(interp.key(item)?);
             }
         }
     }
@@ -66,8 +66,9 @@ fn update(interp: &mut Interp, set: &RefCell<KeySet>, source: &Value) -> R<()> {
         Value::Dict(dict) if matches!(dict.borrow().kind, DictKind::Plain) => {
             set.borrow_mut().merge_dict(&dict.borrow().map);
         }
-        _ => interp.each_value(source, |_, item| {
-            set.borrow_mut().insert(Interp::key(item)?);
+        _ => interp.each_value(source, |interp, item| {
+            let key = interp.key(item)?;
+            set.borrow_mut().insert(key);
             Ok(())
         })?,
     }
@@ -81,8 +82,9 @@ fn subtract(interp: &mut Interp, set: &RefCell<KeySet>, source: &Value) -> R<()>
         Value::Set(other) => set.borrow_mut().subtract(&other.borrow()),
         Value::FrozenSet(other) => set.borrow_mut().subtract(other),
         _ => {
-            interp.each_value(source, |_, item| {
-                set.borrow_mut().remove(&Interp::key(item)?);
+            interp.each_value(source, |interp, item| {
+                let key = interp.key(item)?;
+                set.borrow_mut().remove(&key);
                 Ok(())
             })?;
             set.borrow_mut().discard_all(std::iter::empty());
@@ -114,7 +116,7 @@ fn intersection(interp: &mut Interp, set: &KeySet, source: &Value) -> R<KeySet> 
     }
     let mut result = KeySet::default();
     for item in interp.collect_values(source)? {
-        let key = Interp::key(item)?;
+        let key = interp.key(item)?;
         if set.contains(&key) {
             result.insert(key);
         }
@@ -202,11 +204,13 @@ pub fn method(interp: &mut Interp, receiver: &Value, set: &RefCell<KeySet>, name
     match name {
         "add" => {
             let ([value], _) = positional(args, 1, name)?;
-            set.borrow_mut().insert(Interp::key(value.clone())?);
+            let key = interp.key(value.clone())?;
+            set.borrow_mut().insert(key);
         }
         "remove" | "discard" => {
             let ([value], _) = positional(args, 1, name)?;
-            if !set.borrow_mut().remove(&Interp::key_ref(value)?) && name == "remove" {
+            let key = interp.key_ref(value)?;
+            if !set.borrow_mut().remove(&key) && name == "remove" {
                 return Err(missing_key(value));
             }
         }

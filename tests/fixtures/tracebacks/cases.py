@@ -77,3 +77,17 @@ if case == "counter":
     import collections; collections.Counter(5)
 if case == "sysexit": print("out"); sys.exit("bye")
 if case == "printed": print("before"); [][1]
+def made(n):
+    for i in range(n):
+        yield 1 / (n - 2 - i)
+def handed(items):
+    yield from items
+def consume(items):
+    for item in items:
+        if item < 0.75:
+            raise ValueError(item)
+if case == "genloop": consume(x + 1 for x in made(3))
+if case == "genbody": consume(handed(made(4)))
+if case == "genfrom": list(handed(handed(made(3))))
+if case == "genstop": sum(next(iter([])) for x in handed([1]))
+if case == "gencomp": [consume([x]) for x in handed([1, 0.5])]

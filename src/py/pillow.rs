@@ -16,7 +16,7 @@ use super::extension::{Extension, cast, wrap};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{FileKind, Obj};
 use super::shared::Text;
-use super::value::{ExcKind, Value};
+use super::value::{ExcKind, Key, Value};
 use files::{Info, Problem};
 use num_traits::AsPrimitive;
 use raster::{Mode, Palette, Pixel, Raster, Source};
@@ -388,7 +388,7 @@ fn open(args: Vec<Value>, kw: Kw) -> R<Value> {
     }
     let mut entries = super::value::Map::default();
     for (name, value) in &info.entries {
-        entries.insert(Interp::key(Value::str(name))?, value.clone());
+        entries.insert(Key(Value::str(name)), value.clone());
     }
     Ok(wrap(Image {
         mode: Cell::new(mode),
@@ -458,7 +458,7 @@ impl Image {
         let core = Rc::new(RefCell::new(unread.load(&mut info)?));
         if let Value::Dict(known) = &self.info {
             for (name, value) in info.entries {
-                known.borrow_mut().map.insert(Interp::key(Value::string(name))?, value);
+                known.borrow_mut().map.insert(Key(Value::string(name)), value);
             }
         }
         self.opaque.set(self.opaque.get() || info.opaque);
@@ -480,7 +480,7 @@ impl Image {
 
     fn set_transparency(&self, value: Option<Value>) -> R<()> {
         let Value::Dict(info) = &self.info else { return unsupported("the info of this image") };
-        let key = Interp::key(Value::str("transparency"))?;
+        let key = Key(Value::str("transparency"));
         let mut info = info.borrow_mut();
         match value {
             Some(value) => {
