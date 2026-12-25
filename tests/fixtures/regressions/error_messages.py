@@ -222,3 +222,8 @@ try:
     raise ValueError from 1
 except TypeError as error:
     print(error)
+for spec in " ", "+", "-", " 5", " #":
+    try:
+        format("abc", spec)
+    except ValueError as error:
+        print(error)
