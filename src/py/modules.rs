@@ -83,12 +83,14 @@ stdlib! { interp, name;
         "byteorder" => Value::str("little"),
         "executable" => interp.executable()?,
         "maxsize" => Value::Int(i64::MAX),
+        "version" => interp.version_text()?,
+        "stdlib_module_names" => standard_modules(),
         "version_info" => interp.version()?.0,
         "hexversion" => interp.version()?.1,
     },
     "os" => [
         getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count, close, fdopen,
-        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link, get_terminal_size, uname, scandir, chmod, access, truncate, utime,
+        stat, lstat, fspath, system, chdir, kill, readlink, symlink, link, get_terminal_size, uname, popen, wait4, scandir, chmod, access, truncate, utime,
         removedirs, sched_getaffinity, sched_setaffinity, process_cpu_count, fsencode, fsdecode, urandom, isatty, umask,
         strerror, getppid, getuid, geteuid, getgid, getegid, getpgrp, getloadavg, write, _exit,
     ] {
@@ -213,6 +215,7 @@ stdlib! { interp, name;
         where, zeros, zeros_like,
     ] {
         "__version__" => Value::str(super::numpy::VERSION),
+        "__file__" => interp.file_of("numpy")?,
         "pi" => Value::Float(std::f64::consts::PI),
         "e" => Value::Float(std::f64::consts::E),
         "inf" => Value::Float(f64::INFINITY),
@@ -228,6 +231,7 @@ stdlib! { interp, name;
     "numpy.linalg" => [norm],
     "PIL" => [] {
         "__version__" => Value::str(super::pillow::VERSION),
+        "__file__" => interp.file_of("PIL")?,
         "Image" => Value::Module(&"PIL.Image"),
         "ImageChops" => Value::Module(&"PIL.ImageChops"),
         "_imagingft" => Value::Module(&"PIL._imagingft"),
@@ -394,8 +398,15 @@ stdlib! { interp, name;
     ] {
         "TYPE_CHECKING" => Value::Bool(false),
     },
-    "types" => [SimpleNamespace] {
+    "types" => [SimpleNamespace, MappingProxyType] {
         "ModuleType" => Value::Type(TypeKind::Module),
+    },
+    "resource" => [getrusage, getpagesize] {
+        "RUSAGE_SELF" => Value::Int(0),
+        "RUSAGE_CHILDREN" => Value::Int(-1),
+    },
+    "mmap" => [mmap] {
+        "ACCESS_READ" | "PROT_READ" => Value::Int(1),
     },
     "copy" => [copy, deepcopy],
     "base64" => [
@@ -436,7 +447,7 @@ stdlib! { interp, name;
         "URLError" => Value::ExcType(ExcKind::UrlError),
         "HTTPError" => Value::ExcType(ExcKind::HttpError),
     },
-    "urllib.request" => [urlopen, Request],
+    "urllib.request" => [urlopen, urlretrieve, Request],
     "urllib.parse" => [
         quote, quote_plus, unquote, unquote_plus, unquote_to_bytes, urlencode, parse_qs, parse_qsl,
     ],
@@ -490,9 +501,15 @@ stdlib! { interp, name;
         "SEEK_CUR" => Value::Int(1),
         "SEEK_END" => Value::Int(2),
     },
-    "struct" => [pack, unpack, unpack_from, iter_unpack, calcsize] {
+    "struct" => [pack, pack_into, unpack, unpack_from, iter_unpack, calcsize] {
         "error" => Value::ExcType(ExcKind::StructError),
     },
+}
+
+/// `sys.stdlib_module_names`.
+fn standard_modules() -> Value {
+    let names = super::installed::STANDARD.iter().chain(super::installed::PRIVATE);
+    Value::FrozenSet(Rc::new(names.map(|name| Key(Value::str(name))).collect()))
 }
 
 /// `gettext` without a catalog, which returns the messages as they are.
@@ -628,7 +645,7 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
         "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
-        | "zlib" | "io" | "sqlite3" | "unicodedata" | "numpy" | "numpy.linalg" => true,
+        | "zlib" | "io" | "sqlite3" | "unicodedata" | "numpy" | "numpy.linalg" | "resource" | "mmap" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
         "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode" | "fdopen"),
@@ -806,12 +823,8 @@ fn module_function(
         "abc" => super::abc::function(func, args, &kw),
         "collections.abc" => super::abcs::function(func, &args, &kw),
         "typing" => unsupported(format!("calling typing.{func}")),
-        "types" => {
-            if !args.is_empty() {
-                return unsupported("SimpleNamespace positional argument");
-            }
-            Ok(Value::Obj(Rc::new(Obj::Namespace(RefCell::new(kw)))))
-        }
+        "types" if func == "MappingProxyType" => super::proxy::new(args, &kw),
+        "types" if args.is_empty() => Ok(Value::Obj(Rc::new(Obj::Namespace(RefCell::new(kw))))),
         "copy" => super::copying::function(interp, func, &args, &kw),
         "base64" => base64_function(func, &args, &kw),
         "hashlib" => hashlib_function(func, args, kw),
@@ -833,8 +846,10 @@ fn module_function(
         "importlib" | "importlib.util" | "importlib.machinery" => super::loading::function(interp, func, args, &kw),
         "urllib.parse" => super::urls::function(interp, func, args, kw),
         "urllib.request" => super::http::function(interp, func, args, kw),
-        "zipfile" => super::archive::zipfile_function(func, &args, &kw),
+        "zipfile" => super::archive::zipfile_function(interp, func, args, kw),
         "stat" => stat_function(func, &args, &kw),
+        "resource" => super::resource::function(func, &args, &kw),
+        "mmap" => super::mapping::new(args, kw),
         "tarfile" => super::tar::function(func, args, kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
         "zlib" => super::archive::zlib_function(func, &args, kw),
@@ -960,13 +975,14 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
         Obj::Member(member) => Ok(member.attr(name)),
         Obj::File(f) => Ok(match name {
             "name" | "mode"
-                if f.borrow().kind == FileKind::Memory || !f.borrow().binary && f.borrow().kind != FileKind::Disk =>
+                if matches!(f.borrow().kind, FileKind::Memory | FileKind::Pipe)
+                    || !f.borrow().binary && f.borrow().kind != FileKind::Disk =>
             {
                 return unsupported(format!("{name} of this file object"));
             }
             "name" => Some(match f.borrow().origin {
                 Origin::Descriptor(descriptor) => Value::Int(i64::from(descriptor)),
-                Origin::Path | Origin::Temporary(_) => Value::Str(f.borrow().path.clone()),
+                Origin::Path | Origin::Temporary(_) | Origin::Program(_) => Value::Str(f.borrow().path.clone()),
             }),
             "mode" => Some(Value::Str(f.borrow().mode.clone())),
             "closed" => Some(Value::Bool(f.borrow().closed)),

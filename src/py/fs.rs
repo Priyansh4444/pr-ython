@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
@@ -477,7 +478,7 @@ fn check_encoding(encoding: Option<Value>) -> R<()> {
     }
 }
 
-fn errors_arg(errors: Option<Value>) -> R<Option<Text>> {
+pub fn errors_arg(errors: Option<Value>) -> R<Option<Text>> {
     match errors {
         None | Some(Value::None) => Ok(None),
         Some(Value::Str(e)) if matches!(&*e, "strict" | "replace" | "ignore") => Ok(Some(e)),
@@ -679,7 +680,7 @@ pub fn open_path(
             // `tell()` counts from the start of the file. A pipe has no position.
             let _ = handle.seek(SeekFrom::End(0));
         }
-        return Ok(written_to(interp, obj, handle));
+        return Ok(written_to(interp, obj, std::io::BufWriter::new(handle)));
     }
     Ok(Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(obj))))))
 }
@@ -708,6 +709,7 @@ pub fn new_file(path: &str, mode: &str, [encoding, errors, newline]: [Option<Val
         pos: 0,
         rest: None,
         writer: None,
+        handle: None,
         closed: false,
         fault: None,
         origin: Origin::Path,
@@ -716,8 +718,8 @@ pub fn new_file(path: &str, mode: &str, [encoding, errors, newline]: [Option<Val
 }
 
 /// The value for `file`, whose contents go to `handle`.
-pub fn written_to(interp: &mut Interp, mut file: FileObj, handle: fs::File) -> Value {
-    file.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
+pub fn written_to(interp: &mut Interp, mut file: FileObj, writer: std::io::BufWriter<fs::File>) -> Value {
+    file.writer = Some(writer);
     let file = Rc::new(Obj::File(Box::new(RefCell::new(file))));
     interp.track_writer(&file);
     Value::Obj(file)
@@ -740,6 +742,52 @@ pub struct Unread {
     translate: bool,
 }
 
+impl Unread {
+    /// The unread output of a program.
+    pub const fn pipe(file: fs::File, text: bool, errors: Option<Text>) -> Self {
+        Self { file, raw: Vec::new(), binary: !text, errors, translate: text }
+    }
+
+    pub fn into_parts(self) -> (Vec<u8>, fs::File) {
+        (self.raw, self.file)
+    }
+}
+
+/// How much of the start of a text can be decoded without the rest, unless it is no UTF-8.
+fn settled(head: &[u8], translate: bool) -> Option<usize> {
+    let mut cut = simdutf8::compat::from_utf8(head).map_or_else(|e| e.valid_up_to(), |_| head.len());
+    if head.len().saturating_sub(cut) > 3 {
+        return None;
+    }
+    if translate && cut > 0 && head.get(cut.saturating_sub(1)) == Some(&b'\r') {
+        cut = cut.saturating_sub(1);
+    }
+    Some(cut)
+}
+
+/// Reads what a pipe holds, as soon as that is anything, in place of what was used of it.
+fn load_more(file: &mut FileObj) -> R<()> {
+    let Some(rest) = &mut file.rest else { return Ok(()) };
+    let mut room = vec![0; 64 << 10];
+    let count = super::process::read_some(&mut rest.file, &mut room).map_err(|e| Interp::os_error_bare(&e))?;
+    rest.raw.extend_from_slice(room.get(..count).unwrap_or_default());
+    file.data.drain(..std::mem::take(&mut file.pos));
+    let whole = rest.binary || count == 0;
+    let cut = if whole { rest.raw.len() } else { settled(&rest.raw, rest.translate).unwrap_or(rest.raw.len()) };
+    let after = rest.raw.split_off(cut);
+    let ready = std::mem::replace(&mut rest.raw, after);
+    if rest.binary {
+        file.data.extend_from_slice(&ready);
+    } else {
+        let text = decode_text(ready, rest.errors.as_deref(), rest.translate)?;
+        file.data.extend_from_slice(text.as_bytes());
+    }
+    if count == 0 {
+        file.rest = None;
+    }
+    Ok(())
+}
+
 /// The first `PEEK` bytes of `path`, decoded up to a point where decoding the rest separately
 /// gives the same text as decoding the whole file, or `None` to read it all now.
 fn open_lazily(path: &str, binary: bool, errors: Option<Text>, translate: bool) -> R<Option<(Vec<u8>, Box<Unread>)>> {
@@ -750,16 +798,8 @@ fn open_lazily(path: &str, binary: bool, errors: Option<Text>, translate: bool) 
         .map_err(|e| Interp::os_error(&e, path))?;
     let mut head = Vec::new();
     (&file).take(PEEK).read_to_end(&mut head).map_err(|e| Interp::os_error(&e, path))?;
-    let mut cut = head.len();
-    if !binary {
-        cut = simdutf8::compat::from_utf8(&head).map_or_else(|e| e.valid_up_to(), |_| head.len());
-        if head.len().saturating_sub(cut) > 3 {
-            return Ok(None);
-        }
-        if translate && cut > 0 && head.get(cut.saturating_sub(1)) == Some(&b'\r') {
-            cut = cut.saturating_sub(1);
-        }
-    }
+    let cut = if binary { Some(head.len()) } else { settled(&head, translate) };
+    let Some(cut) = cut else { return Ok(None) };
     let raw = head.split_off(cut);
     let data = if binary { head } else { decode_text(head, errors.as_deref(), translate)?.into_bytes() };
     Ok(Some((data, Box::new(Unread { file, raw, binary, errors, translate }))))
@@ -806,11 +846,14 @@ pub fn load_rest(file: &mut FileObj) -> R<()> {
 pub fn close_file(file: &mut FileObj) -> std::io::Result<()> {
     file.closed = true;
     file.rest = None;
+    file.handle = None;
     let flushed = file.writer.take().map_or(Ok(()), |mut writer| writer.flush());
     if let Origin::Temporary(removal) = &mut file.origin {
         *removal = None;
     }
-    flushed
+    let Origin::Program(child) = &mut file.origin else { return flushed };
+    let ended = child.wait().map(drop);
+    flushed.and(ended)
 }
 
 /// The error of `operation` on a closed file. Each type of file words it in its own way.
@@ -870,12 +913,16 @@ pub fn file_write(obj: &Rc<Obj>, data: &Value) -> R<Value> {
         file.pos = start.saturating_add(bytes.len());
         return int_size(count);
     }
-    let path = f.path.clone();
     let Some(writer) = f.writer.as_mut() else {
         return unsupported("write to a file opened for reading");
     };
-    writer.write_all(bytes).map_err(|e| Interp::os_error(&e, &path))?;
+    writer.write_all(bytes).map_err(|e| file_error(&f, &e))?;
     int_size(count)
+}
+
+/// An error of an open file, which has a name unless it is a pipe.
+pub fn file_error(file: &FileObj, error: &std::io::Error) -> Ex {
+    if file.kind == FileKind::Pipe { Interp::os_error_bare(error) } else { Interp::os_error(error, &file.path) }
 }
 
 fn readable_file<'a>(file: &'a RefCell<FileObj>, operation: &str) -> R<RefMut<'a, FileObj>> {
@@ -913,8 +960,8 @@ fn seek(file: &RefCell<FileObj>, operation: &str, offset: i64, whence: i64) -> R
         let position = writer.seek(target).map_err(|e| Interp::os_error_bare(&e))?;
         return i64::try_from(position).map(Value::Int).map_err(|_| Ex::Unsupported("file position".into()));
     }
-    if file.fault.is_some() {
-        return unsupported("seek() in a damaged file");
+    if file.fault.is_some() || file.kind == FileKind::Pipe {
+        return unsupported("seek() in a damaged file or a pipe");
     }
     load_rest(&mut file)?;
     let items = |data: &[u8]| if binary { data.len() } else { super::builtins::char_len(text_file_slice(data)) };
@@ -940,20 +987,32 @@ fn seek(file: &RefCell<FileObj>, operation: &str, offset: i64, whence: i64) -> R
     int_size(target)
 }
 
+/// The length in bytes of this many characters, if there are as many.
+fn characters(text: &str, count: usize) -> Option<usize> {
+    let length = super::builtins::byte_offset(text, count);
+    (length < text.len() || super::builtins::char_len(text) == count).then_some(length)
+}
+
 fn line_len(data: &[u8]) -> usize {
     memchr::memchr(b'\n', data).map_or(data.len(), |i| i.saturating_add(1))
 }
 
 /// The length of the next line of a file.
 fn file_line_len(line_end: LineEnd, data: &[u8]) -> usize {
+    whole_line(line_end, data).unwrap_or(data.len())
+}
+
+/// The length of the next line, unless it may go on after `data`.
+fn whole_line(line_end: LineEnd, data: &[u8]) -> Option<usize> {
     if line_end == LineEnd::Newline {
-        return line_len(data);
+        return memchr::memchr(b'\n', data).map(|at| at.saturating_add(1));
     }
-    match memchr::memchr2(b'\r', b'\n', data) {
-        None => data.len(),
-        Some(i) if data.get(i) == Some(&b'\r') && data.get(i.saturating_add(1)) == Some(&b'\n') => i.saturating_add(2),
-        Some(i) => i.saturating_add(1),
+    let end = memchr::memchr2(b'\r', b'\n', data)?;
+    let after = end.saturating_add(1);
+    if data.get(end) == Some(&b'\n') {
+        return Some(after);
     }
+    data.get(after).map(|next| if *next == b'\n' { after.saturating_add(1) } else { after })
 }
 
 fn remaining_file(file: &mut FileObj) -> R<&[u8]> {
@@ -961,15 +1020,19 @@ fn remaining_file(file: &mut FileObj) -> R<&[u8]> {
     file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))
 }
 
-fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> usize) -> R<&[u8]> {
-    let rest = file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
-    let mut length = limit(rest);
-    if length == rest.len() && file.rest.is_some() {
-        // The read reaches the end of what was read so far, so it may need more.
-        load_rest(file)?;
+/// Reads as much as `limit` finds in what follows, which is all of it if that is not enough.
+fn read_file_slice(file: &mut FileObj, limit: impl Fn(&[u8]) -> Option<usize>) -> R<&[u8]> {
+    let mut length = limit(file.data.get(file.pos..).unwrap_or_default());
+    while length.is_none() && file.rest.is_some() {
+        if file.kind == FileKind::Pipe {
+            load_more(file)?;
+        } else {
+            load_rest(file)?;
+        }
         length = limit(file.data.get(file.pos..).unwrap_or_default());
     }
     let rest = file.data.get(file.pos..).ok_or_else(|| Ex::Unsupported("invalid file position".into()))?;
+    let length = length.unwrap_or(rest.len());
     let bytes = rest.get(..length).ok_or_else(|| Ex::Unsupported("invalid file read length".into()))?;
     file.pos = file.pos.saturating_add(length);
     Ok(bytes)
@@ -992,7 +1055,7 @@ pub fn file_readline(obj: &Rc<Obj>) -> R<Option<Value>> {
     let mut file = readable_file(file, "readline")?;
     let binary = file.binary;
     let line_end = file.line_end;
-    let line = read_file_slice(&mut file, |rest| file_line_len(line_end, rest))?;
+    let line = read_file_slice(&mut file, |rest| whole_line(line_end, rest))?;
     Ok((!line.is_empty()).then(|| bytes_or_text(binary, line)))
 }
 
@@ -1007,7 +1070,7 @@ pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool)
     let line_end = file.line_end;
     let mut count = 0usize;
     loop {
-        match read_file_slice(&mut file, |rest| file_line_len(line_end, rest)) {
+        match read_file_slice(&mut file, |rest| whole_line(line_end, rest)) {
             Ok([]) => return Some(Ok(count)),
             Ok(line) => count = count.wrapping_add(usize::from(matches(text_file_slice(line)))),
             Err(error) => return Some(Err(error)),
@@ -1016,6 +1079,7 @@ pub(super) fn count_text_lines(obj: &Obj, mut matches: impl FnMut(&str) -> bool)
 }
 
 /// Read-only POSIX memory mapping with automatic `munmap` on drop.
+#[derive(Debug)]
 pub struct MappedFile {
     ptr: *mut u8,
     len: usize,
@@ -1027,14 +1091,14 @@ unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
-    fn map_read_only(file: &fs::File, len: usize) -> Option<Self> {
-        use std::os::unix::io::AsRawFd;
+    /// The first `len` bytes of the open file with this number, which is a regular file that is at
+    /// least as long.
+    pub fn map_read_only(file: i32, len: usize) -> Option<Self> {
         if len == 0 {
             return None;
         }
-        // SAFETY: `file` is a valid open read-only regular file descriptor of length `len`.
-        let ptr =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        // SAFETY: this maps new memory and leaves the program's own alone.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file, 0) };
         if ptr == libc::MAP_FAILED {
             return None;
         }
@@ -1045,7 +1109,7 @@ impl MappedFile {
         Some(Self { ptr: ptr.cast(), len })
     }
 
-    const fn as_slice(&self) -> &[u8] {
+    pub const fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` points to `len` valid readable bytes until `Drop`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -1091,7 +1155,7 @@ pub(super) fn take_text_data_for_scan(obj: &Obj) -> Option<(ScanBuf, usize, bool
     const MMAP_THRESHOLD: u64 = 1 << 20;
     let Obj::File(cell) = obj else { return None };
     let mut file = readable_file(cell, "iter").ok()?;
-    if file.binary || file.line_end != LineEnd::Newline || file.fault.is_some() {
+    if file.binary || file.line_end != LineEnd::Newline || file.fault.is_some() || file.kind == FileKind::Pipe {
         return None;
     }
     if file.pos == 0
@@ -1102,7 +1166,7 @@ pub(super) fn take_text_data_for_scan(obj: &Obj) -> Option<(ScanBuf, usize, bool
             && meta.is_file()
             && meta.len() >= MMAP_THRESHOLD
             && let Ok(len) = usize::try_from(meta.len())
-            && let Some(map) = MappedFile::map_read_only(&rest_box.file, len)
+            && let Some(map) = MappedFile::map_read_only(rest_box.file.as_raw_fd(), len)
         {
             let old = std::mem::take(&mut file.data);
             recycle_read_buf(old);
@@ -1209,12 +1273,12 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
                 None
             };
             let data = read_file_slice(&mut file, |rest| match size {
-                _ if name == "readline" => file_line_len(line_end, rest),
+                _ if name == "readline" => whole_line(line_end, rest),
                 Some(n) if n >= 0 => {
                     let n = usize::try_from(n).unwrap_or(usize::MAX);
-                    if binary { n.min(rest.len()) } else { super::builtins::byte_offset(text_file_slice(rest), n) }
+                    if binary { (n <= rest.len()).then_some(n) } else { characters(text_file_slice(rest), n) }
                 }
-                _ => rest.len(),
+                _ => None,
             })?;
             Ok(bytes_or_text(binary, data))
         }
@@ -1233,7 +1297,15 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
             let mut file = file.borrow_mut();
             let result =
                 if name == "close" { close_file(&mut file) } else { file.writer.as_mut().map_or(Ok(()), Write::flush) };
-            result.map(|()| Value::None).map_err(|e| Interp::os_error(&e, &file.path))
+            result.map_err(|e| file_error(&file, &e))?;
+            match &mut file.origin {
+                Origin::Program(child) if name == "close" => super::process::popen_status(child),
+                _ => Ok(Value::None),
+            }
+        }
+        "fileno" if file.borrow().kind == FileKind::Disk => {
+            let [] = exact_args(args, name)?;
+            file_number(&mut file.borrow_mut())
         }
         "seekable" if !file.borrow().closed => Ok(Value::Bool(true)),
         "readable" | "writable" if file.borrow().kind == FileKind::Memory => Ok(Value::Bool(true)),
@@ -1241,6 +1313,28 @@ pub fn file_method(interp: &mut Interp, obj: &Rc<Obj>, name: &str, args: Vec<Val
         "__enter__" => Ok(Value::Obj(obj.clone())),
         _ => unsupported(format!("file method {name}")),
     }
+}
+
+/// `file.fileno()`. A file that is read is open only while its contents are fetched, so that it is
+/// opened again for this.
+fn file_number(file: &mut FileObj) -> R<Value> {
+    if file.closed {
+        return Err(closed_error(file, "fileno"));
+    }
+    if file.writer.is_none() && file.handle.is_none() {
+        let fetched = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+        let again = fs::File::open(&*file.path).and_then(|again| Ok((again.metadata()?, again)));
+        let unchanged = |size: u64| if file.rest.is_some() { size >= fetched } else { size == fetched };
+        match again {
+            Ok((known, again)) if file.pos == 0 && known.is_file() && unchanged(known.len()) => {
+                file.handle = Some(again);
+            }
+            _ => return unsupported("the number of a file that was read from"),
+        }
+    }
+    let written = file.writer.as_ref().map(|writer| writer.get_ref().as_raw_fd());
+    let number = written.or_else(|| file.handle.as_ref().map(AsRawFd::as_raw_fd));
+    number.map_or_else(|| unsupported("the number of this file"), |number| Ok(Value::Int(number.into())))
 }
 
 pub fn path_attr(_interp: &Interp, p: &Text, name: &str) -> R<Option<Value>> {
@@ -2809,6 +2903,8 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             stat_at(&system_path(&path, name)?, name == "stat")
         }
         "fspath" => Ok(Value::string(one_path(args, name)?)),
+        "popen" => super::process::popen(interp, args, kw),
+        "wait4" => super::process::wait_for(&args, &kw),
         "system" => {
             let cmd = one_path(args, name)?;
             interp.commit()?;

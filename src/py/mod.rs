@@ -61,6 +61,7 @@ mod lexer;
 mod library;
 mod loading;
 mod logging;
+mod mapping;
 mod methods;
 mod modules;
 mod named;
@@ -76,9 +77,11 @@ mod pprint;
 mod printable;
 mod process;
 mod proposals;
+mod proxy;
 mod random;
 mod re;
 mod resolve;
+mod resource;
 mod sets;
 mod shared;
 mod signals;
@@ -100,6 +103,7 @@ mod tree;
 mod unicode;
 mod urls;
 mod value;
+mod version;
 mod warnings;
 mod zones;
 
@@ -193,6 +197,9 @@ pub fn attr_supported(name: &str) -> bool {
         || etree::ATTRS.contains(&name)
         || tree::ATTRS.contains(&name)
         || process::ATTRS.contains(&name)
+        || archive::ATTRS.contains(&name)
+        || mapping::ATTRS.contains(&name)
+        || resource::FIELDS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
 }

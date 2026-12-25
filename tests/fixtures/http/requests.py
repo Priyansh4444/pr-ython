@@ -1,8 +1,11 @@
 # urllib.request over HTTP: requests, responses, redirections and errors. Its argument is the server.
+import hashlib
 import json
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 site = sys.argv[1]
@@ -125,3 +128,17 @@ for attempt in range(3):
         print(get("/missing" if attempt < 2 else "/json").status)
     except Exception as error:
         print(attempt, f"{type(error).__name__}: {error}")
+
+# To a file.
+with tempfile.TemporaryDirectory() as folder:
+    target = Path(folder) / "answer"
+    for path in ["/large", "/lines", "/chunks", "/empty", "/moved"]:
+        name, headers = urllib.request.urlretrieve(site + path, target)
+        print(name is target, headers.get("Content-Type"))
+        show(hashlib.sha256(target.read_bytes()).hexdigest() if path == "/large" else target.read_bytes())
+    print(urllib.request.urlretrieve(site + "/echo", folder + "/sent", data=b"a=1")[0] == folder + "/sent")
+    show(Path(folder, "sent").read_text())
+    try:
+        urllib.request.urlretrieve(site + "/missing", folder + "/none")
+    except urllib.error.HTTPError as error:
+        print(error, Path(folder, "none").exists())

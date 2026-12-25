@@ -20,6 +20,24 @@ pub const DOTALL: i64 = 16;
 pub const UNICODE: i64 = 32;
 pub const VERBOSE: i64 = 64;
 pub const ASCII: i64 = 256;
+/// Stands for a pattern of bytes among the flags of patterns that are kept.
+const BYTES: i64 = 1 << 32;
+
+/// Bytes as text whose characters have their numbers.
+fn decoded(bytes: &[u8]) -> Text {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.is_ascii() => Text::from(text),
+        _ => Text::from(bytes.iter().copied().map(char::from).collect::<String>()),
+    }
+}
+
+/// The bytes that such a text stands for.
+pub fn encoded(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect()
+}
 
 /// The characters that `\w`, `\d`, `\s` and their relatives stand for, chosen by the text to be
 /// searched. A full Unicode class is most of the cost of compiling a pattern, and nearly all text
@@ -341,7 +359,14 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
         'v' => out.push_str("\\x0b"),
         'a' => out.push_str("\\x07"),
         'b' if in_class => out.push_str("\\x08"),
-        '0'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
+        '0' => {
+            let rest = chars.as_str();
+            let digits = rest.bytes().take(2).take_while(|digit| matches!(digit, b'0'..=b'7')).count();
+            let code = u32::from_str_radix(rest.get(..digits).unwrap_or_default(), 8).unwrap_or(0);
+            chars.by_ref().take(digits).for_each(drop);
+            write!(out, "\\x{{{code:x}}}").map_err(|_| "cannot write a character code")?;
+        }
+        '1'..='9' | 'N' if in_class => return Err(format!("escape \\{c} in class")),
         'Z' | 'z' if !in_class => out.push_str("\\z"),
         '1'..='9' if chars.as_str().starts_with(|next: char| next.is_ascii_digit()) => {
             return Err("multi-digit backreference".into());
@@ -356,7 +381,7 @@ fn pattern_escape(chars: &mut Chars<'_>, out: &mut String, in_class: bool, class
         }
         'n' | 't' | 'r' => push_escape(out, c),
         'b' | 'B' | 'A' | '1'..='9' if !in_class => push_escape(out, c),
-        '0' | 'N' => return Err(format!("escape \\{c}")),
+        'N' => return Err(format!("escape \\{c}")),
         c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
         c if in_class => {
             if c.is_ascii_punctuation() {
@@ -379,7 +404,17 @@ pub fn compile(interp: &mut Interp, pattern: &Value, flags: i64, anchor: Option<
             }
             Ok(p.clone())
         }
-        Value::Bytes(_) => unsupported("bytes regular expressions"),
+        Value::Bytes(source) => {
+            let source = decoded(source);
+            let escapes = |letter| source.contains(letter);
+            if flags & UNICODE != 0 || ["\\u", "\\U", "\\N"].into_iter().any(escapes) {
+                return unsupported("a pattern of bytes with Unicode");
+            }
+            if flags & IGNORECASE != 0 && (escapes("\\x") || escapes("(?")) {
+                return unsupported("a pattern of bytes in either case with these escapes");
+            }
+            cached_pattern(interp, &source, flags | BYTES, anchor)
+        }
         // An unhashable one fails earlier, in the cache of compiled patterns.
         _ => Err(Interp::exc_inexact(ExcKind::TypeError, "first argument must be string or compiled pattern")),
     }
@@ -422,6 +457,7 @@ fn needs_python_words(source: &str, text: &Text) -> bool {
 fn for_text(p: &Pattern, text: &Text, anchor: Option<bool>) -> R<Rc<Matcher>> {
     // Fast path: default Unicode pattern with no \w/\d/\s/\b classes always uses Classes::Ascii.
     if p.flags & (ASCII | IGNORECASE) == 0
+        && !p.bytes
         && !p.classes
         && let Some((first_key, first)) = p.matchers.borrow().first()
         && *first_key == (Classes::Ascii, anchor)
@@ -429,10 +465,10 @@ fn for_text(p: &Pattern, text: &Text, anchor: Option<bool>) -> R<Rc<Matcher>> {
         return Ok(first.clone());
     }
     let Value::Str(source) = &p.source else { return unsupported("bytes pattern") };
-    let classes = if p.flags & ASCII != 0 {
+    let classes = if p.flags & ASCII != 0 || p.bytes {
         if text.is_ascii() {
             Classes::Flagged
-        } else if p.flags & IGNORECASE != 0 {
+        } else if p.flags & IGNORECASE != 0 && !p.bytes {
             return unsupported("ASCII-only case folding");
         } else {
             Classes::FlaggedInAny
@@ -532,7 +568,7 @@ fn has_char_class(source: &str) -> bool {
 }
 
 fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option<bool>) -> R<Rc<Pattern>> {
-    if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE | ASCII | VERBOSE) != 0
+    if flags & !(IGNORECASE | MULTILINE | DOTALL | UNICODE | ASCII | VERBOSE | BYTES) != 0
         || flags & (UNICODE | ASCII) == UNICODE | ASCII
     {
         return unsupported("regex flags");
@@ -551,11 +587,13 @@ fn cached_pattern(interp: &mut Interp, source: &Text, flags: i64, anchor: Option
     if flags & IGNORECASE != 0 && !source.is_ascii() {
         return unsupported("case-insensitive non-ASCII pattern");
     }
-    let classes = if flags & ASCII == 0 { Classes::Ascii } else { Classes::Flagged };
+    let bytes = flags & BYTES != 0;
+    let classes = if flags & (ASCII | BYTES) == 0 { Classes::Ascii } else { Classes::Flagged };
     let matcher = compile_source(source, flags, classes, anchor)?;
     let pattern = Rc::new(Pattern {
         source: Value::Str(source.clone()),
-        flags: if flags & ASCII == 0 { flags | UNICODE } else { flags },
+        flags: if flags & (ASCII | BYTES) == 0 { flags | UNICODE } else { flags & !BYTES },
+        bytes,
         group_names: matcher.group_names(),
         classes: has_char_class(source),
         matchers: RefCell::new(vec![((classes, anchor), Rc::new(matcher))]),
@@ -1971,10 +2009,21 @@ fn all_matches<T>(pattern: &Rc<Pattern>, text: &Text, limit: usize, mut map: imp
     Ok(out)
 }
 
-fn text_arg(v: &Value) -> R<Text> {
+/// What a pattern is matched with, or replaces matches with.
+fn text_arg(p: &Pattern, v: &Value) -> R<Text> {
+    let mixed = |pattern: &str, subject: &str| {
+        Err(Interp::exc(ExcKind::TypeError, format!("cannot use a {pattern} pattern on a {subject} object")))
+    };
     match v {
+        Value::Str(_) if p.bytes => mixed("bytes", "string-like"),
         Value::Str(s) => Ok(s.clone()),
-        _ if super::bytearray::bytes_of(v).is_some() => unsupported("bytes regex subject"),
+        _ if let Some(bytes) = super::mapping::bytes_like(v)? => {
+            if p.bytes {
+                Ok(decoded(&bytes))
+            } else {
+                mixed("string", "bytes-like")
+            }
+        }
         other => Err(Interp::exc(
             ExcKind::TypeError,
             format!("expected string or bytes-like object, got '{}'", other.type_name()),
@@ -2018,7 +2067,12 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
                 let name = s.type_name();
                 return Err(Interp::type_error(format!("decoding to str: need a bytes-like object, {name} found")));
             };
-            let s = text_arg(s)?;
+            let bytes = super::bytearray::bytes_of(s);
+            let s = match (s, &bytes) {
+                (Value::Str(s), _) => s.clone(),
+                (_, Some(bytes)) => decoded(bytes),
+                _ => return unsupported("re.escape() of this object"),
+            };
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
                 if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
@@ -2026,7 +2080,7 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
                 }
                 out.push(c);
             }
-            Ok(Value::string(out))
+            Ok(if bytes.is_some() { Value::Bytes(encoded(&out).into()) } else { Value::string(out) })
         }
         "purge" => {
             interp.regex_cache.clear();
@@ -2041,7 +2095,7 @@ pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw
             {
                 let anchor = (name != "search").then_some(name == "fullmatch");
                 let p = compile(interp, pattern, 0, anchor)?;
-                let text = text_arg(string)?;
+                let text = text_arg(&p, string)?;
                 let matcher = for_text(&p, &text, anchor)?;
                 let found = capture_match(&p, &matcher, &text, 0)?;
                 return Ok(found.map_or(Value::None, make_match));
@@ -2126,6 +2180,9 @@ pub fn pattern_is_match(p: &Rc<Pattern>, name: &str, text: &Text) -> Option<bool
         "fullmatch" => Some(true),
         _ => return None,
     };
+    if p.bytes {
+        return None;
+    }
     let matcher = for_text(p, text, anchor).ok()?;
     match &*matcher {
         Matcher::AltSpan(fast, _, _) => Some(fast.find_spans(text.as_bytes(), 0).is_some()),
@@ -2205,7 +2262,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             let bounds =
                 [args.next().or_else(|| take_kw(&mut kw, "pos")), args.next().or_else(|| take_kw(&mut kw, "endpos"))];
             no_kw(&kw, name)?;
-            let text = text_arg(&string)?;
+            let text = text_arg(p, &string)?;
             if bounds.iter().any(Option::is_some) {
                 return match_between(p, name, &text, &bounds);
             }
@@ -2219,7 +2276,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             if args.len() > 0 {
                 return unsupported(format!("{name} pos"));
             }
-            let text = text_arg(&string)?;
+            let text = text_arg(p, &string)?;
             if name == "finditer" {
                 // Lazily, as CPython does, when no later match can be unsupported.
                 if empty_retry_safe(p) {
@@ -2236,7 +2293,7 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             {
                 return Ok(list);
             }
-            let empty = Value::str("");
+            let empty = p.found("");
             let items = all_matches(p, &text, 0, |m| match groups {
                 0 => m.group(0),
                 1 => group_or(&m, 1, &empty),
@@ -2248,19 +2305,19 @@ pub fn pattern_method(interp: &mut Interp, p: &Rc<Pattern>, name: &str, args: Ve
             let limit = args.next().or_else(|| take_kw(&mut kw, "maxsplit"));
             no_kw(&kw, name)?;
             let limit = int_arg(limit, "maxsplit")?;
-            let text = text_arg(&string)?;
+            let text = text_arg(p, &string)?;
             if limit < 0 {
-                return Ok(Value::list(vec![Value::Str(text)]));
+                return Ok(Value::list(vec![p.found(&text)]));
             }
             let mut values = Vec::new();
             let mut last = 0;
             for m in all_matches(p, &text, usize::try_from(limit).unwrap_or(usize::MAX), std::convert::identity)? {
                 let (start, end) = whole_match(&m)?;
-                values.push(Value::str(text_span(&text, last..start)?));
+                values.push(p.found(text_span(&text, last..start)?));
                 values.extend((1..m.groups.len()).map(|g| m.group(g)));
                 last = end;
             }
-            values.push(Value::str(text_span(&text, last..)?));
+            values.push(p.found(text_span(&text, last..)?));
             Ok(Value::list(values))
         }
         _ => super::builtins::no_method(interp, &Value::Obj(Rc::new(Obj::Pattern(p.clone()))), name),
@@ -2280,7 +2337,7 @@ fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
                 let spans = fast.find_all_spans(hay);
                 let mut items = Vec::with_capacity(spans.len());
                 for (start, end) in spans {
-                    items.push(Value::str(text_span(text, start..end)?));
+                    items.push(p.found(text_span(text, start..end)?));
                 }
                 return Ok(Some(Value::list(items)));
             }
@@ -2293,7 +2350,7 @@ fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
                     pos = pos.saturating_add(ch.len_utf8());
                     must_advance = false;
                 } else {
-                    items.push(Value::str(text_span(text, start..end)?));
+                    items.push(p.found(text_span(text, start..end)?));
                     pos = end;
                     must_advance = start == end;
                 }
@@ -2316,7 +2373,7 @@ fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
                         must_advance = false;
                     } else {
                         match text_span(text, start..end) {
-                            Ok(slice) => items.push(Value::str(slice)),
+                            Ok(slice) => items.push(p.found(slice)),
                             Err(err) => {
                                 result = Err(err);
                                 break;
@@ -2335,9 +2392,15 @@ fn findall_zero_group(p: &Rc<Pattern>, text: &Text) -> R<Option<Value>> {
     }
 }
 
+/// The result of `sub` or `subn`.
+fn substituted(p: &Pattern, name: &str, text: Text, count: usize) -> R<Value> {
+    let text = if p.bytes { p.found(&text) } else { Value::Str(text) };
+    Ok(if name == "subn" { Value::pair(text, size_int(count)?) } else { text })
+}
+
 fn substitute_template(p: &Rc<Pattern>, name: &str, text: Text, limit: Option<usize>, parts: &[Part<'_>]) -> R<Value> {
     let Some(limit) = limit else {
-        return Ok(if name == "subn" { Value::tuple(vec![Value::Str(text), Value::Int(0)]) } else { Value::Str(text) });
+        return substituted(p, name, text, 0);
     };
     let mut scan = Scan::new(p.clone(), text.clone())?;
     let mut count = 0usize;
@@ -2397,11 +2460,10 @@ fn substitute_template(p: &Rc<Pattern>, name: &str, text: Text, limit: Option<us
         }
     }
     if count == 0 {
-        return Ok(if name == "subn" { Value::tuple(vec![Value::Str(text), Value::Int(0)]) } else { Value::Str(text) });
+        return substituted(p, name, text, 0);
     }
     out.push_str(text_span(&text, last..)?);
-    let result = Value::string(out);
-    Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result })
+    substituted(p, name, out.into(), count)
 }
 
 fn substitute(
@@ -2418,20 +2480,19 @@ fn substitute(
     let (Some(repl), Some(string)) = (repl, string) else {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "sub() missing required argument"));
     };
-    if super::bytearray::of(&repl).is_some() {
-        return unsupported("bytes replacement");
-    }
     if !matches!(repl, Value::Str(_) | Value::Bytes(_)) && !super::builtins::callable(&repl) {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "decoding to str: need a bytes-like object"));
     }
     // A count of 0 replaces every match; a negative count replaces none.
     let limit = usize::try_from(int_arg(count, "count")?).ok();
-    let text = text_arg(&string)?;
-    let template = match &repl {
-        Value::Str(r) => Some(parse_template(p, r)?),
-        Value::Bytes(_) => return unsupported("bytes replacement"),
+    let text = text_arg(p, &string)?;
+    let source = match &repl {
+        Value::Str(source) if !p.bytes => Some(source.clone()),
+        Value::Bytes(source) if p.bytes => Some(decoded(source)),
+        Value::Str(_) | Value::Bytes(_) => return unsupported("a replacement of another type than the pattern"),
         _ => None,
     };
+    let template = source.as_ref().map(|source| parse_template(p, source)).transpose()?;
     if let Some(parts) = &template {
         return substitute_template(p, name, text, limit, parts);
     }
@@ -2446,7 +2507,12 @@ fn substitute(
         let (start, end) = whole_match(&m)?;
         out.push_str(text_span(&text, last..start)?);
         let value = interp.call(repl.clone(), vec![make_match(m)], Vec::new())?;
-        let Value::Str(s) = value else {
+        let made = match &value {
+            Value::Bytes(made) if p.bytes => Some(decoded(made)),
+            Value::Str(made) if !p.bytes => Some(made.clone()),
+            _ => None,
+        };
+        let Some(s) = made else {
             return Err(Interp::exc_inexact(
                 ExcKind::TypeError,
                 format!("expected str instance, {} found", value.type_name()),
@@ -2456,8 +2522,7 @@ fn substitute(
         last = end;
     }
     out.push_str(text_span(&text, last..)?);
-    let result = Value::string(out);
-    Ok(if name == "subn" { Value::tuple(vec![result, size_int(count)?]) } else { result })
+    substituted(p, name, out.into(), count)
 }
 
 enum Part<'a> {
@@ -2625,7 +2690,8 @@ fn closing(source: &str, verbose: bool) -> Option<Vec<usize>> {
 
 pub fn match_attr(m: &MatchObj, name: &str) -> Option<Value> {
     Some(match name {
-        "string" => Value::Str(m.text.clone()),
+        "string" if !m.pattern.bytes => Value::Str(m.text.clone()),
+        "string" => m.pattern.found(&m.text),
         "re" => Value::Obj(Rc::new(Obj::Pattern(m.pattern.clone()))),
         "pos" => size_int(m.pos).ok()?,
         "lastindex" => last_group(m).map_or(Value::None, |group| size_int(group).unwrap_or(Value::None)),
@@ -2695,7 +2761,7 @@ pub fn match_method(m: &MatchObj, name: &str, args: Vec<Value>, mut kw: Kw) -> R
 
 pub fn pattern_attr(p: &Pattern, name: &str) -> Option<Value> {
     Some(match name {
-        "pattern" => p.source.clone(),
+        "pattern" => p.shown_source(),
         "flags" => Value::Int(p.flags),
         "groups" => size_int(p.group_names.len().saturating_sub(1)).ok()?,
         _ => return None,

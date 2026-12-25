@@ -10,6 +10,7 @@ use super::value::{
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
+use std::process::Child;
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -103,6 +104,8 @@ pub enum FileKind {
     Gzip,
     /// `BytesIO` and `StringIO`.
     Memory,
+    /// An end of a pipe to a program.
+    Pipe,
 }
 
 #[derive(Debug)]
@@ -119,6 +122,8 @@ pub struct FileObj {
     /// The unread rest of a large file opened for reading before any side effect.
     pub rest: Option<Box<super::fs::Unread>>,
     pub writer: Option<std::io::BufWriter<std::fs::File>>,
+    /// The open file itself, once the program asked for the number of a file that it reads.
+    pub handle: Option<std::fs::File>,
     pub closed: bool,
     /// Why the contents cannot be decompressed, which the first read reports.
     pub fault: Option<Text>,
@@ -134,6 +139,8 @@ pub enum Origin {
     Temporary(Option<super::tempfile::Removal>),
     /// A file descriptor, which is the name of the file.
     Descriptor(i32),
+    /// `os.popen`, with the program that writes to the pipe.
+    Program(Child),
 }
 
 impl Drop for FileObj {
@@ -148,7 +155,15 @@ impl Drop for FileObj {
 impl FileObj {
     /// A file object for contents that are in memory.
     pub fn in_memory(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Value {
-        Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(Self {
+        Self::new(kind, path, binary, data).into_value()
+    }
+
+    pub fn into_value(self) -> Value {
+        Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(self)))))
+    }
+
+    pub fn new(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Self {
+        Self {
             kind,
             path,
             mode: Text::from(if binary { "rb" } else { "r" }),
@@ -159,10 +174,11 @@ impl FileObj {
             pos: 0,
             rest: None,
             writer: None,
+            handle: None,
             closed: false,
             fault: None,
             origin: Origin::Path,
-        })))))
+        }
     }
 }
 
@@ -174,6 +190,9 @@ pub struct Pattern {
     pub flags: i64,
     /// Whether the pattern may hold a class such as `\w`, which depends on the text.
     pub classes: bool,
+    /// Whether it is for bytes. The source and all that it is matched with are then text whose
+    /// characters have the numbers of the bytes.
+    pub bytes: bool,
     /// The pattern compiled for each kind of text and way of matching it was used with.
     pub matchers: RefCell<Vec<Compiled>>,
     pub group_names: Vec<Option<Text>>,
@@ -190,6 +209,21 @@ pub struct MatchObj {
     pub endpos: Option<usize>,
 }
 
+impl Pattern {
+    /// Part of a text or of bytes as the program sees it.
+    pub fn found(&self, text: &str) -> Value {
+        if self.bytes { Value::Bytes(super::re::encoded(text).into()) } else { Value::str(text) }
+    }
+
+    /// The source as the program gave it.
+    pub fn shown_source(&self) -> Value {
+        match &self.source {
+            Value::Str(source) if self.bytes => self.found(source),
+            source => source.clone(),
+        }
+    }
+}
+
 impl MatchObj {
     pub fn char_pos(&self, byte: usize) -> usize {
         super::strindex::char_index(&self.text, byte)
@@ -201,7 +235,7 @@ impl MatchObj {
             .copied()
             .flatten()
             .and_then(|(start, end)| self.text.get(start..end))
-            .map_or(Value::None, Value::str)
+            .map_or(Value::None, |text| self.pattern.found(text))
     }
 }
 
@@ -228,10 +262,12 @@ impl Obj {
             Self::File(f) => {
                 let file = f.borrow();
                 match (file.kind, file.binary) {
+                    _ if matches!(file.origin, Origin::Program(_)) => "os._wrap_close",
                     (FileKind::Memory, true) => "_io.BytesIO",
                     (FileKind::Memory, false) => "_io.StringIO",
                     (_, false) => "_io.TextIOWrapper",
-                    (FileKind::Disk, true) => "_io.BufferedReader",
+                    (FileKind::Pipe, true) if !file.reading => "_io.BufferedWriter",
+                    (FileKind::Disk | FileKind::Pipe, true) => "_io.BufferedReader",
                     (FileKind::Member, true) => "ZipExtFile",
                     (FileKind::Tar, true) => "ExFileObject",
                     (FileKind::Gzip, true) => "GzipFile",
@@ -379,7 +415,7 @@ impl Obj {
             }
             Self::Pattern(p) => {
                 out.push_str("re.compile(");
-                p.source.repr_into(out, 0);
+                p.shown_source().repr_into(out, 0);
                 if p.flags & !32 != 0 {
                     let _ = write!(out, ", re.{}", flag_names(p.flags));
                 }
@@ -388,7 +424,7 @@ impl Obj {
             Self::Match(m) => {
                 let (start, end) = m.groups.first().copied().flatten().unwrap_or((0, 0));
                 let _ = write!(out, "<re.Match object; span=({}, {}), match=", m.char_pos(start), m.char_pos(end));
-                str_repr(m.text.get(start..end).unwrap_or_default(), out);
+                m.pattern.found(m.text.get(start..end).unwrap_or_default()).repr_into(out, 0);
                 out.push('>');
             }
             Self::Completed(c) => {

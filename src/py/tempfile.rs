@@ -220,7 +220,7 @@ fn named_temporary_file(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<
     let (handle, path) = pattern.file(interp)?;
     file.path = path.into();
     file.origin = Origin::Temporary(delete.then(|| Removal(file.path.clone())));
-    Ok(super::fs::written_to(interp, file, handle))
+    Ok(super::fs::written_to(interp, file, std::io::BufWriter::new(handle)))
 }
 
 /// `os.close()` and `os.fdopen()` of a descriptor from `mkstemp`.
@@ -244,7 +244,7 @@ pub fn descriptor_function(interp: &mut Interp, name: &str, args: Vec<Value>, mu
         return unsupported("options of os.fdopen");
     }
     file.origin = Origin::Descriptor(number);
-    Ok(super::fs::written_to(interp, file, handle))
+    Ok(super::fs::written_to(interp, file, std::io::BufWriter::new(handle)))
 }
 
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

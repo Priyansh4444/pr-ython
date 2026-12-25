@@ -134,6 +134,7 @@ pub struct Imports {
     cpython: Option<PathBuf>,
     library: std::cell::OnceCell<Option<PathBuf>>,
     version: std::cell::OnceCell<Option<(Value, Value)>>,
+    version_text: std::cell::OnceCell<Option<Value>>,
     /// Whether the Pillow that is ported here is installed, once known.
     pillow: std::cell::Cell<bool>,
     numpy: std::cell::Cell<bool>,
@@ -411,7 +412,7 @@ impl Interp {
     /// Prepares the modules a program imports, or says why it cannot run natively.
     pub fn prepare_imports(&mut self, program: &mut Resolved, search: Option<&Path>, cpython: Option<&Path>) -> R<()> {
         self.imports.cpython = cpython.map(Path::to_path_buf);
-        self.imports.extends = program.extends_path;
+        self.imports.extends = program.system.extends_path;
         if let Some(directory) = search {
             let Some(directory) = directory.to_str() else { return unsupported("the script directory's name") };
             self.imports.path = Some(Value::list(vec![Value::str(directory), Value::None]));
@@ -489,14 +490,15 @@ impl Interp {
         if let Some(attribute) = &resolved.missing {
             return unsupported(format!("{attribute} is not provided natively"));
         }
-        let version = |name: &str| matches!(name, "version_info" | "hexversion");
-        if resolved
-            .attrs
-            .iter()
-            .chain(resolved.imports.iter().filter_map(|import| import.member.as_ref()))
-            .any(|name| version(name))
-        {
-            self.version()?;
+        if resolved.system.shows_version {
+            self.version_text()?;
+        }
+        let members = resolved.imports.iter().filter_map(|import| import.member.as_ref());
+        for name in resolved.attrs.iter().chain(members) {
+            match &**name {
+                "version_info" | "hexversion" => drop(self.version()?),
+                _ => {}
+            }
         }
         features.add(resolved);
         self.imports.resources.add(resolved.resources);
@@ -900,6 +902,12 @@ impl Interp {
         Ok(Some(Found { file }))
     }
 
+    /// `__file__` of an installed package.
+    pub fn file_of(&self, package: &str) -> R<Value> {
+        let file = self.locate(package)?.and_then(|found| found.file).and_then(|file| Some(file.to_str()?.to_owned()));
+        file.map(Value::string).ok_or_else(|| Ex::Unsupported(format!("the file of {package}")))
+    }
+
     fn require_now(&mut self, import: &Import) -> R<()> {
         let mut features = std::mem::take(&mut self.imports.features);
         let found = self.require(import, &mut features);
@@ -1209,8 +1217,16 @@ impl Interp {
 
     /// `sys.version_info` and `sys.hexversion`.
     pub fn version(&self) -> R<(Value, Value)> {
-        let version = self.imports.version.get_or_init(|| super::named::version(self.imports.library()?));
+        let version = self.imports.version.get_or_init(|| super::version::info(self.imports.library()?));
         version.clone().ok_or_else(|| Ex::Unsupported("the version of the reference interpreter".into()))
+    }
+
+    /// `sys.version`.
+    pub fn version_text(&self) -> R<Value> {
+        let text = self.imports.version_text.get_or_init(|| {
+            super::version::text(self.imports.cpython.as_deref()?, self.imports.library()?).map(Value::string)
+        });
+        text.clone().ok_or_else(|| Ex::Unsupported("sys.version of the reference interpreter".into()))
     }
 
     /// `sys.path`, where the program only adds to it or looks for an entry.

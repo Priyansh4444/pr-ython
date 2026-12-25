@@ -24,7 +24,7 @@ pub fn of(value: &Value) -> Option<&Buffer> {
     }
 }
 
-fn change(buffer: &Buffer) -> R<RefMut<'_, Vec<u8>>> {
+pub fn change(buffer: &Buffer) -> R<RefMut<'_, Vec<u8>>> {
     buffer.try_borrow_mut().map_err(|_| Ex::Unsupported("changing a bytearray in use".into()))
 }
 

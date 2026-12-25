@@ -66,12 +66,12 @@ and expressions, exceptions, `with`, `match`, f-strings), classes (inheritance, 
 properties, static and class methods, `__slots__`, `__new__`, `__hash__`, operator and
 container protocols, copying, context managers, exception subclasses), decorators, `dataclasses`, plus `json`, `re`, `pathlib`, `os`,
 `os.path`, `sys`, `subprocess` (`run`, `check_output`, `call`, `check_call`,
-`getoutput`, and `Popen` without pipes), the numbers of `signal`, `ast.parse` and `compile` to
+`getoutput`, and `Popen` with and without pipes), the numbers of `signal`, `ast.parse` and `compile` to
 check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
-reading with `zipfile`, `gzip` and `tarfile`, `xml.etree.ElementTree`, `ast`, `importlib`,
+reading with `gzip` and `tarfile`, reading and writing with `zipfile`, read-only `mmap`, `resource`, `xml.etree.ElementTree`, `ast`, `importlib`,
 `pprint`, `unicodedata`, `zoneinfo`, `tempfile` and `atexit`. `argparse`, `fractions`, `numbers`,
 `ipaddress`, `html.parser`, `urllib.parse`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
 rest of `textwrap` run from the source in the installed CPython's library, of which a function is

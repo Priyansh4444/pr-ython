@@ -2671,11 +2671,11 @@ impl Interp {
         if let Value::Obj(obj) = manager
             && let Obj::File(file) = &**obj
         {
-            let path = file.borrow().path.clone();
-            if let Err(error) = super::modules::close_file(&mut file.borrow_mut())
+            let mut file = file.borrow_mut();
+            if let Err(error) = super::modules::close_file(&mut file)
                 && result.is_ok()
             {
-                return Err(Self::os_error(&error, &path));
+                return Err(super::fs::file_error(&file, &error));
             }
         }
         result

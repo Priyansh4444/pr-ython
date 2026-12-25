@@ -33,13 +33,21 @@ pub struct Resolved {
     pub assigned: Vec<(String, Text)>,
     /// Library modules of which it uses more than what is built in.
     pub from_source: Vec<Text>,
-    /// Whether it adds to `sys.path`.
-    pub extends_path: bool,
+    pub system: System,
     pub resources: Resources,
     pub logs: Logs,
     /// The names of the classes that its own derive from.
     pub bases: Vec<Text>,
     pub made: MadeCode,
+}
+
+/// What a program does with the module `sys`.
+#[derive(Clone, Copy, Default)]
+pub struct System {
+    /// Whether it adds to `sys.path`.
+    pub extends_path: bool,
+    /// Whether it reads `sys.version`.
+    pub shows_version: bool,
 }
 
 /// How a program runs code that it makes, with `exec` and `eval`.
@@ -285,6 +293,13 @@ impl<'a> Modules<'a> {
             .collect()
     }
 
+    /// Whether the program reads `sys.version`.
+    fn shows_version(&self, imports: &[Import]) -> bool {
+        let member = |import: &Import| &*import.module == "sys" && import.member.as_deref() == Some("version");
+        let of_sys = |expr: &Expr| self.module(expr).is_some_and(|module| &*module == "sys");
+        imports.iter().any(member) || self.reads.iter().any(|(expr, attr)| *attr == "version" && of_sys(expr))
+    }
+
     /// Whether the program reads `sys.path` to add to it or to look for an entry.
     fn extends_path(&self) -> bool {
         self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
@@ -381,7 +396,10 @@ pub fn resolve_at(module: &Module, known: Slots, first: usize, library: bool) ->
         missing: resolver.modules.missing(&resolver.imports),
         assigned: resolver.modules.assigned(),
         from_source: resolver.modules.partly_built_in(),
-        extends_path: resolver.modules.extends_path(),
+        system: System {
+            extends_path: resolver.modules.extends_path(),
+            shows_version: resolver.modules.shows_version(&resolver.imports),
+        },
         slots: resolver.globals,
         globals: resolver.global_order,
         imports: resolver.imports,
