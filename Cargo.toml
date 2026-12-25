@@ -2,7 +2,7 @@
 name = "pr-ython"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 description = "Drop-in python/python3 launcher that runs a Python subset natively with CPython fallback"
 
 [features]
@@ -36,11 +36,11 @@ crc32fast = "1.5"
 # isle-split-match generates Cranelift's largest function, the rewrite rules, in pieces. LLVM
 # spends a sixth less work on this crate, and compiled programs run the same instructions. Of the
 # default features, `timing` is left out: it reads the clock around every pass.
-cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "unwind", "host-arch", "isle-split-match"] }
-cranelift-frontend = "0.138"
-cranelift-jit = "0.138"
-cranelift-module = "0.138"
-cranelift-native = "0.138"
+cranelift-codegen = { version = "0.139.1", default-features = false, features = ["std", "unwind", "host-arch", "isle-split-match"] }
+cranelift-frontend = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-native = "0.139.1"
 num-bigint = "0.4.8"
 num-integer = "0.1.46"
 num-rational = "0.4.2"

@@ -193,7 +193,7 @@ curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.
 ```
 
 The installer downloads a release binary and checks its sha256, or builds
-from source with Rust 1.97+ when no release fits. It puts `python3` (and
+from source with Rust 1.98+ when no release fits. It puts `python3` (and
 `python`, if you already have one) shims in `~/.local/share/pr-ython/shims`,
 smoke-tests them, and only then adds that directory to the front of PATH in
 your bash, zsh and fish startup files, inside a marked block. Every program

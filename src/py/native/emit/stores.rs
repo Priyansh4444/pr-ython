@@ -547,6 +547,7 @@ impl Emitter<'_, '_, '_> {
         self.pick(at, key, seq)?;
         self.builder.ins().jump(join, &[]);
         // The interpreter raises the error, or assigns whatever else is there.
+        self.builder.set_cold_block(other);
         self.builder.switch_to_block(other);
         let code = self.int(9);
         self.helper(field::FAIL, &[code])?;
