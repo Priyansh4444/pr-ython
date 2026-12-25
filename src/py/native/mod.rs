@@ -125,7 +125,7 @@ pub struct Ctx {
     /// 1 for an error, 2 where native code gives up, 3 where it does after a statement that the
     /// interpreter ran.
     err: i64,
-    depth: i64,
+    /// How many levels deep compiled functions may call each other.
     limit: i64,
     ret_tag: i64,
     ret_bits: i64,
@@ -206,70 +206,69 @@ struct Change {
 /// Field offsets in [`Ctx`] used by generated code.
 pub mod field {
     pub const ERR: i32 = 0;
-    pub const DEPTH: i32 = 8;
-    pub const LIMIT: i32 = 16;
-    pub const RET_TAG: i32 = 24;
-    pub const RET_BITS: i32 = 32;
-    pub const BINOP: i32 = 40;
-    pub const COMPARE: i32 = 48;
-    pub const CALL1: i32 = 56;
-    pub const CALLOUT: i32 = 64;
-    pub const FAIL: i32 = 72;
-    pub const UNWIND: i32 = 80;
-    pub const LIST_GET: i32 = 88;
-    pub const LIST_SET: i32 = 96;
-    pub const SEQS: i32 = 104;
-    pub const HOLD: i32 = 112;
-    pub const NEW_NAN: i32 = 120;
-    pub const POW: i32 = 128;
-    pub const KEEP: i32 = 136;
-    pub const EMIT: i32 = 144;
-    pub const FIND: i32 = 152;
-    pub const LOOK: i32 = 160;
-    pub const LACK: i32 = 168;
-    pub const PUT: i32 = 176;
-    pub const CHANGE: i32 = 184;
-    pub const APPEND: i32 = 192;
-    pub const GATHER: i32 = 200;
-    pub const POP: i32 = 208;
-    pub const SIZE: i32 = 216;
-    pub const ATTR: i32 = 224;
-    pub const ASSIGN: i32 = 232;
-    pub const STORE: i32 = 240;
-    pub const METHOD: i32 = 248;
-    pub const ADDRESS: i32 = 256;
-    pub const UNPACK: i32 = 264;
-    pub const SAME: i32 = 272;
-    pub const SPAN: i32 = 280;
-    pub const CURVE: i32 = 288;
-    pub const TAKE: i32 = 296;
-    pub const PICK: i32 = 304;
-    pub const LOG_AT: i32 = 312;
-    pub const LOG_END: i32 = 320;
-    pub const LOG_START: i32 = 328;
-    pub const LOG: i32 = 336;
-    pub const UNDO: i32 = 344;
-    pub const FIELDS: i32 = 352;
+    pub const LIMIT: i32 = 8;
+    pub const RET_TAG: i32 = 16;
+    pub const RET_BITS: i32 = 24;
+    pub const BINOP: i32 = 32;
+    pub const COMPARE: i32 = 40;
+    pub const CALL1: i32 = 48;
+    pub const CALLOUT: i32 = 56;
+    pub const FAIL: i32 = 64;
+    pub const UNWIND: i32 = 72;
+    pub const LIST_GET: i32 = 80;
+    pub const LIST_SET: i32 = 88;
+    pub const SEQS: i32 = 96;
+    pub const HOLD: i32 = 104;
+    pub const NEW_NAN: i32 = 112;
+    pub const POW: i32 = 120;
+    pub const KEEP: i32 = 128;
+    pub const EMIT: i32 = 136;
+    pub const FIND: i32 = 144;
+    pub const LOOK: i32 = 152;
+    pub const LACK: i32 = 160;
+    pub const PUT: i32 = 168;
+    pub const CHANGE: i32 = 176;
+    pub const APPEND: i32 = 184;
+    pub const GATHER: i32 = 192;
+    pub const POP: i32 = 200;
+    pub const SIZE: i32 = 208;
+    pub const ATTR: i32 = 216;
+    pub const ASSIGN: i32 = 224;
+    pub const STORE: i32 = 232;
+    pub const METHOD: i32 = 240;
+    pub const ADDRESS: i32 = 248;
+    pub const UNPACK: i32 = 256;
+    pub const SAME: i32 = 264;
+    pub const SPAN: i32 = 272;
+    pub const CURVE: i32 = 280;
+    pub const TAKE: i32 = 288;
+    pub const PICK: i32 = 296;
+    pub const LOG_AT: i32 = 304;
+    pub const LOG_END: i32 = 312;
+    pub const LOG_START: i32 = 320;
+    pub const LOG: i32 = 328;
+    pub const UNDO: i32 = 336;
+    pub const FIELDS: i32 = 344;
 }
 
 const _: () = {
     use std::mem::offset_of;
-    assert!(offset_of!(Ctx, depth) == 8 && offset_of!(Ctx, limit) == 16 && offset_of!(Ctx, ret_tag) == 24);
-    assert!(offset_of!(Ctx, ret_bits) == 32 && offset_of!(Ctx, binop) == 40 && offset_of!(Ctx, compare) == 48);
-    assert!(offset_of!(Ctx, call1) == 56 && offset_of!(Ctx, callout) == 64 && offset_of!(Ctx, fail) == 72);
-    assert!(offset_of!(Ctx, unwind) == 80 && offset_of!(Ctx, list_get) == 88 && offset_of!(Ctx, list_set) == 96);
-    assert!(offset_of!(Ctx, seqs) == 104 && offset_of!(Ctx, hold) == 112);
-    assert!(offset_of!(Ctx, new_nan) == 120 && offset_of!(Ctx, pow) == 128);
-    assert!(offset_of!(Ctx, keep) == 136 && offset_of!(Ctx, emit) == 144 && offset_of!(Ctx, find) == 152);
-    assert!(offset_of!(Ctx, look) == 160 && offset_of!(Ctx, lack) == 168 && offset_of!(Ctx, put) == 176);
-    assert!(offset_of!(Ctx, change) == 184 && offset_of!(Ctx, append) == 192 && offset_of!(Ctx, gather) == 200);
-    assert!(offset_of!(Ctx, pop) == 208 && offset_of!(Ctx, size) == 216);
-    assert!(offset_of!(Ctx, attr) == 224 && offset_of!(Ctx, assign) == 232 && offset_of!(Ctx, store) == 240);
-    assert!(offset_of!(Ctx, method) == 248 && offset_of!(Ctx, address) == 256);
-    assert!(offset_of!(Ctx, unpack) == 264 && offset_of!(Ctx, same) == 272 && offset_of!(Ctx, span) == 280);
-    assert!(offset_of!(Ctx, curve) == 288 && offset_of!(Ctx, take) == 296 && offset_of!(Ctx, pick) == 304);
-    assert!(offset_of!(Ctx, log_at) == 312 && offset_of!(Ctx, log_end) == 320 && offset_of!(Ctx, log_start) == 328);
-    assert!(offset_of!(Ctx, grow) == 336 && offset_of!(Ctx, undo) == 344 && offset_of!(Ctx, fields) == 352);
+    assert!(offset_of!(Ctx, limit) == 8 && offset_of!(Ctx, ret_tag) == 16);
+    assert!(offset_of!(Ctx, ret_bits) == 24 && offset_of!(Ctx, binop) == 32 && offset_of!(Ctx, compare) == 40);
+    assert!(offset_of!(Ctx, call1) == 48 && offset_of!(Ctx, callout) == 56 && offset_of!(Ctx, fail) == 64);
+    assert!(offset_of!(Ctx, unwind) == 72 && offset_of!(Ctx, list_get) == 80 && offset_of!(Ctx, list_set) == 88);
+    assert!(offset_of!(Ctx, seqs) == 96 && offset_of!(Ctx, hold) == 104);
+    assert!(offset_of!(Ctx, new_nan) == 112 && offset_of!(Ctx, pow) == 120);
+    assert!(offset_of!(Ctx, keep) == 128 && offset_of!(Ctx, emit) == 136 && offset_of!(Ctx, find) == 144);
+    assert!(offset_of!(Ctx, look) == 152 && offset_of!(Ctx, lack) == 160 && offset_of!(Ctx, put) == 168);
+    assert!(offset_of!(Ctx, change) == 176 && offset_of!(Ctx, append) == 184 && offset_of!(Ctx, gather) == 192);
+    assert!(offset_of!(Ctx, pop) == 200 && offset_of!(Ctx, size) == 208);
+    assert!(offset_of!(Ctx, attr) == 216 && offset_of!(Ctx, assign) == 224 && offset_of!(Ctx, store) == 232);
+    assert!(offset_of!(Ctx, method) == 240 && offset_of!(Ctx, address) == 248);
+    assert!(offset_of!(Ctx, unpack) == 256 && offset_of!(Ctx, same) == 264 && offset_of!(Ctx, span) == 272);
+    assert!(offset_of!(Ctx, curve) == 280 && offset_of!(Ctx, take) == 288 && offset_of!(Ctx, pick) == 296);
+    assert!(offset_of!(Ctx, log_at) == 304 && offset_of!(Ctx, log_end) == 312 && offset_of!(Ctx, log_start) == 320);
+    assert!(offset_of!(Ctx, grow) == 328 && offset_of!(Ctx, undo) == 336 && offset_of!(Ctx, fields) == 344);
 };
 
 /// The result of a comprehension as it grows.
@@ -316,7 +315,6 @@ impl Ctx {
         let limit = MAX_DEPTH.saturating_sub(interp.stack.len());
         Self {
             err: 0,
-            depth: 0,
             limit: i64::try_from(limit).unwrap_or(0),
             ret_tag: 0,
             ret_bits: 0,
@@ -786,7 +784,7 @@ impl Jit {
                 id
             } else {
                 let mut sig = base.clone();
-                sig.params.push(AbiParam::new(types::I64));
+                sig.params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
                 sig.params.extend(plan.sig.iter().map(|t| AbiParam::new(emit::passed(*t))));
                 sig.returns.push(AbiParam::new(emit::clif(plan.scope.ret.ok_or(Reject)?)));
                 module.declare_anonymous_function(&sig).map_err(|_| Reject)?

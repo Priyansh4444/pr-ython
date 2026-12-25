@@ -156,7 +156,7 @@ pub struct Shared<'a, 'w> {
 
 enum Mode {
     Loop { exit: Block, status: Variable, vars: Cv, order: Vec<Key>, module_level: bool },
-    Func { ret: Ty, params: usize },
+    Func { ret: Ty, params: usize, left: Cv },
 }
 
 /// What the functions that a statement calls may have done by the time native code gives up.
@@ -194,6 +194,8 @@ pub struct Emitter<'a, 'w, 'f> {
     /// Whether a nested loop goes over something other than a range or a list.
     unpacks: bool,
     line_var: Variable,
+    /// The last block that [`Self::failed`] made, for errors that go to this block in this line.
+    leaving: Option<(Block, Block, i64)>,
     /// The line being compiled, negative when the statement spans several.
     line: i64,
     sigs: HashMap<usize, SigRef>,
@@ -590,16 +592,18 @@ const fn next_slot(slot: &mut usize) -> usize {
     std::mem::replace(slot, next)
 }
 
-/// A native function: `fn(ctx, args...) -> ret`.
+/// A native function: `fn(ctx, left, args...) -> ret`, which may call others `left` levels deep. Less than
+/// 0 is beyond the interpreter's recursion limit.
 pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()> {
     let ret = plan.scope.ret.ok_or(Reject)?;
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let params = builder.block_params(entry).to_vec();
-    let (&ctx, args) = params.split_first().ok_or(Reject)?;
+    let [ctx, left, args @ ..] = params.as_slice() else { return Err(Reject) };
+    let (ctx, left) = (*ctx, *left);
     let def = i64::try_from(super::expose(&*plan.def)).map_err(|_| Reject)?;
-    let mut emitter = Emitter::new(builder, sh, &plan.scope, ctx, Mode::Func { ret, params: plan.sig.len() });
+    let mut emitter = Emitter::new(builder, sh, &plan.scope, ctx, Mode::Func { ret, params: plan.sig.len(), left });
     for (i, (&arg, param)) in (0u32..).zip(args.iter().zip(&plan.sig)) {
         let ty = match param {
             Param::Num(ty) => ty,
@@ -620,12 +624,7 @@ pub fn function(mut builder: FunctionBuilder, sh: Shared, plan: &Plan) -> Res<()
         }
     }
     emitter.line = plan.def.body.first().map_or(0, line_of);
-    // Depth check against the interpreter's recursion limit.
-    let depth = emitter.builder.ins().load(types::I64, MemFlagsData::trusted(), ctx, field::DEPTH);
-    let depth = emitter.builder.ins().iadd_imm_s(depth, 1);
-    emitter.builder.ins().store(MemFlagsData::trusted(), depth, ctx, field::DEPTH);
-    let limit = emitter.builder.ins().load(types::I64, MemFlagsData::trusted(), ctx, field::LIMIT);
-    let deep = emitter.builder.ins().icmp(IntCC::SignedGreaterThan, depth, limit);
+    let deep = emitter.builder.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
     emitter.fail_if(deep, 1)?;
     emitter.block(&plan.def.body)?;
     if ret == Ty::Maybe {
@@ -661,7 +660,9 @@ pub fn trampoline(
     builder.switch_to_block(entry);
     let params = builder.block_params(entry).to_vec();
     let (&ctx, &args) = (params.first().ok_or(Reject)?, params.get(1).ok_or(Reject)?);
-    let mut values = vec![ctx];
+    let left = builder.ins().load(types::I64, MemFlagsData::trusted(), ctx, field::LIMIT);
+    let left = builder.ins().iadd_imm_s(left, -1);
+    let mut values = vec![ctx, left];
     for (i, param) in sig.iter().enumerate() {
         let offset = i32::try_from(i.saturating_mul(8)).map_err(|_| Reject)?;
         values.push(builder.ins().load(passed(*param), MemFlagsData::trusted(), args, offset));
@@ -721,6 +722,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             track: Vec::new(),
             unpacks: !scope.kept.is_empty(),
             line_var,
+            leaving: None,
             line: 0,
             sigs: HashMap::new(),
             mode,
@@ -781,11 +783,37 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn catch(&mut self) {
         let err = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::ERR);
-        let line = self.builder.ins().iconst(types::I64, self.line);
-        self.builder.def_var(self.line_var, line);
+        let failed = self.failed();
         let ok = self.builder.create_block();
-        self.builder.ins().brif(err, self.err, &[], ok, &[]);
+        self.builder.ins().brif(err, failed, &[], ok, &[]);
         self.builder.switch_to_block(ok);
+    }
+
+    /// A block that leaves with an error in the current line. It is off the path of code that goes on,
+    /// which has no use for the line.
+    fn failed(&mut self) -> Block {
+        if let Some((block, err, line)) = self.leaving
+            && (err, line) == (self.err, self.line)
+        {
+            return block;
+        }
+        let current = self.builder.current_block();
+        let block = self.builder.create_block();
+        self.builder.set_cold_block(block);
+        self.builder.switch_to_block(block);
+        let line = self.int(self.line);
+        self.builder.def_var(self.line_var, line);
+        self.builder.ins().jump(self.err, &[]);
+        if let Some(current) = current {
+            self.builder.switch_to_block(current);
+        }
+        self.leaving = Some((block, self.err, self.line));
+        block
+    }
+
+    /// How many levels deep functions may call each other from here.
+    fn levels_left(&mut self) -> Cv {
+        if let Mode::Func { left, .. } = self.mode { left } else { self.word_of(field::LIMIT) }
     }
 
     fn fail_if(&mut self, cond: Cv, code: i64) -> Res<()> {
@@ -1620,9 +1648,6 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
                 if !ret.takes(v.ty) {
                     return Err(Reject);
                 }
-                let depth = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::DEPTH);
-                let depth = self.builder.ins().iadd_imm_s(depth, -1);
-                self.builder.ins().store(MemFlagsData::trusted(), depth, self.ctx, field::DEPTH);
                 self.builder.ins().return_(&[v.v]);
                 let dead = self.builder.create_block();
                 self.builder.switch_to_block(dead);
@@ -2312,7 +2337,9 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
             let i = *self.sh.session.index.get(&(addr(&**def), sig)).ok_or(Reject)?;
             let ret = self.sh.session.plans.get(i).and_then(|p| p.scope.ret).ok_or(Reject)?;
             let fref = *self.sh.funcs.get(i).ok_or(Reject)?;
-            let mut all = vec![self.ctx];
+            let left = self.levels_left();
+            let left = self.builder.ins().iadd_imm_s(left, -1);
+            let mut all = vec![self.ctx, left];
             all.extend(values);
             let call = self.builder.ins().call(fref, &all);
             let v = self.builder.inst_results(call).first().copied().ok_or(Reject)?;
