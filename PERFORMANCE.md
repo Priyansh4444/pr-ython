@@ -697,6 +697,35 @@ What is left below CPython's speed, looking at the work alone, are `html.parser`
 some of `itertools` (0.9x). No function stands out in their profiles. The time goes to walking the
 tree one node at a time and to calls that are not compiled.
 
+## All recorded scripts
+
+`tools/corpus.py` replays the scripts that agents on one machine passed to `python` with `-c` or on
+standard input, 14,830 of them, in a sandbox that cannot change anything: once in CPython and once in
+pr-ython, comparing output, errors and exit status. Version 0.5.0 runs 14,089 of the 14,655 whose
+output does not vary without CPython, where 0.4.0 ran 13,173. Each was then timed three times
+as a new process, while other work ran on the machine:
+
+| | Scripts | CPython | pr-ython | Median speedup |
+|---|---:|---:|---:|---:|
+| run by pr-ython, median | 14,089 | 28.6 ms | 0.8 ms | 35.6x |
+| handed to CPython, median | 566 | 45.8 ms | 48.1 ms | 1.0x |
+| all together | 14,655 | 935 s | 526 s | 34.9x |
+
+The sum moves less than the median because most of it is waiting: scripts that start other programs,
+sleep or use the network take 392 of the 448 seconds of the native ones.
+
+Of the native scripts 13,094 are more than ten times as fast, and 40 were slower. Timed again five
+times, 29 of those still were, by up to 66%. They fall in three groups:
+
+- loops over pixels or characters that stay in the interpreter, because their functions return
+  tuples or call `min` and `max` on mixed numbers;
+- scripts that fail at the very end inside Pillow, which run again in CPython for its traceback;
+- scripts that wait for other programs, where the difference is noise.
+
+The changes that brought scripts over were mostly missing pieces of the library rather than speed:
+syntax errors with CPython's messages, tracebacks through the standard library, Pillow's drawing,
+fonts and filters, `argparse`, `zoneinfo`, `tarfile` and `ast`.
+
 ## Native sqlite3, Pillow and urllib.request
 
 Scripts with these libraries went to CPython, where importing them takes longer than most of the

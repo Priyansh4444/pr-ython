@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import random
 rnd = random.Random(3)
-names = ["America/Los_Angeles", "Europe/London", "Europe/Dublin", "Asia/Kolkata", "UTC", "Australia/Lord_Howe", "America/Sao_Paulo", "Africa/Casablanca", "Asia/Tokyo", "Pacific/Apia", "Antarctica/Troll", "EST5EDT", "America/Nuuk"]
+names = ["America/Los_Angeles", "Europe/London", "Europe/Dublin", "Asia/Kolkata", "UTC", "Australia/Lord_Howe", "America/Sao_Paulo", "Africa/Casablanca", "Asia/Tokyo", "Pacific/Apia", "Antarctica/Troll", "Etc/GMT+5", "America/Nuuk"]
 for n in names:
     z = ZoneInfo(n)
     print(repr(z), z)
