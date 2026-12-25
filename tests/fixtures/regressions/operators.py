@@ -136,3 +136,22 @@ y *= u
 print(x, y, 1.0 in range(2), 2.5 in range(3), "a" in range(2))
 for case in [("a", "+", Plain()), (b"a", "+", Plain()), ([1], "*", Plain()), (Plain(), "*", (1,))]:
     print(case[1], message(case))
+
+# A count beyond 64 bits is an integer too, but no size.
+for repeat in (
+    lambda: "a" * 2**70, lambda: 2**70 * [1], lambda: (1,) * -(2**70), lambda: b"x" * 2**70, lambda: "" * 2**64,
+):
+    try:
+        print(repeat())
+    except OverflowError as error:
+        print(type(error).__name__, error)
+text = "ab"
+try:
+    text *= 2**70
+except OverflowError as error:
+    print(error, text)
+items = [1]
+try:
+    items *= 2**70
+except OverflowError as error:
+    print(error, items)

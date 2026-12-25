@@ -7020,6 +7020,10 @@ pub fn sequence_error(op: BinOp, left: &Value, right: &Value) -> Option<Ex> {
             } else {
                 return None;
             };
+            if matches!(other, Value::BigInt(_)) {
+                let message = "cannot fit 'int' into an index-sized integer";
+                return Some(Interp::exc(ExcKind::OverflowError, message));
+            }
             format!("can't multiply sequence by non-int of type '{}'", other.type_name())
         }
         _ => return None,
