@@ -1,0 +1,232 @@
+/// The command line: `pryblood [--native] (-c CODE | FILE.py | -) [ARG ...]`. Ports the core of `main.rs`.
+///
+/// A program runs with its output held back. If something in it is unsupported, the output is dropped and
+/// CPython starts over with the same arguments and input.
+namespace pryblood
+
+/// Python calls that surely fit on the stack once `roomy_stack` has run.
+pub const MAX_DEPTH: u64 = 2900
+/// Linux keeps at least 128 MB free below the main stack, so it can grow this far.
+priv const STACK: u64 = 120 << 20
+priv const RLIMIT_STACK: i32 = 3
+
+extern service Posix {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn lseek(fd: i32, at: i64, whence: i32) -> i64 = "lseek"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    // These take a pointer to two words. The length that Blood passes behind it goes unread.
+    fn getrlimit(which: i32, mut limit: [u64]) -> i32 = "getrlimit"
+    fn setrlimit(which: i32, limit: [u64]) -> i32 = "setrlimit"
+}
+
+priv enum Outcome { Exit(u8), Fallback(str) }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } { provide { std.Unsafe } { provide { Libm, Posix, Memory, Native } { start() } } }
+
+priv fn start() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, Libm, Posix, Memory, Native } {
+    let args = std.os.args()
+    let strict = args.len() > 0 && args[0] == "--native"
+    let first: u64 = if strict { 1 } else { 0 }
+    let input = std.bytes.Bytes.new()
+    let limits: Vec<u64> = [0, 0]
+    let roomy = roomy_stack(mut limits)
+    let outcome = if roomy { launch(args, first, mut input) } else { Outcome.Fallback("the stack cannot grow") }
+    match outcome {
+        .Exit(code) => code
+        .Fallback(reason) => {
+            if strict {
+                std.sys.Stdio.eprintln("error[PRY001]: not runnable natively: $reason")
+                return 127
+            }
+            if std.sys.Env.var("PR_YTHON_EXPLAIN") is .Some(_) {
+                std.sys.Stdio.eprintln("  note: pr-ython native runtime declined: $reason")
+            }
+            // CPython looks at the limit to tell how deep it may go.
+            if roomy { let _ = Posix.setrlimit(RLIMIT_STACK, limits) }
+            hand_over(args, input)
+        }
+    }
+}
+
+/// Lets the stack grow to `STACK`: Blood cannot tell how much of it is left. `limits` gets the old ones.
+priv fn roomy_stack(mut limits: Vec<u64>) -> bool needs { Posix } {
+    if Posix.getrlimit(RLIMIT_STACK, mut limits) != 0 { return false }
+    if limits[0] >= STACK { return true }
+    let wanted: Vec<u64> = [STACK, limits[1]]
+    Posix.setrlimit(RLIMIT_STACK, wanted) == 0
+}
+
+/// Whether CPython would behave differently because of a variable, which it is left to deal with.
+priv fn native_environment() -> bool needs { std.sys.Env } {
+    for pair in std.sys.Env.vars_bytes() {
+        let name = pair.key.view_of()
+        if name.len() >= 6 && name[0..6] == b"PYTHON" && name != b"PYTHONDONTWRITEBYTECODE" && name != b"PYTHONUNBUFFERED" { return false }
+    }
+    true
+}
+
+priv fn launch(args: Vec<str>, first: u64, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm, Memory, Native } {
+    if !native_environment() { return .Fallback("a PYTHON variable is set") }
+    for a in std.os.args_bytes() { if !std.bytes.is_valid_utf8(a.view_of()) { return .Fallback("an argument that is not UTF-8") } }
+    let argv: Vec<str> = []
+    let source: str = ""
+    let from_input = false
+    if args.len() <= first || args[first] == "-" {
+        if std.sys.Stdio.is_tty(0) { return .Fallback("no program") }
+        while true {
+            let n = std.sys.Stdio.read_in(mut input) ?? { return .Fallback("no input to read") }
+            if n == 0 { break }
+        }
+        source = std.text.from_utf8_slice(input.view_of()) ?? { return .Fallback("a program that is not UTF-8") }
+        from_input = true
+        argv.push(if args.len() > first { "-" } else { "" })
+        for i in first + 1..args.len() { argv.push(args[i].clone()) }
+    } else if args[first] == "-c" {
+        if args.len() < first + 2 { return .Fallback("no program") }
+        source = args[first + 1].clone()
+        argv.push("-c")
+        for i in first + 2..args.len() { argv.push(args[i].clone()) }
+    } else if args[first].starts_with("-") {
+        return .Fallback("the option ${args[first]}")
+    } else {
+        source = std.sys.Fs.read_text(args[first]) ?? { return .Fallback("a program that cannot be read as UTF-8") }
+        for i in first..args.len() { argv.push(args[i].clone()) }
+    }
+    if source.contains("\0") || source.starts_with("\u{feff}") || other_encoding(source) { return .Fallback("the encoding of the program") }
+    run_program(source, move argv, from_input, mut input)
+}
+
+/// Whether one of the first two lines may declare an encoding.
+priv fn other_encoding(source: str) -> bool {
+    let end: u64 = 0
+    for _ in 0..2 {
+        let at = std.bytes.find_byte(source, end, source.len(), '\n')
+        let line: view str = source[end..at]
+        if line.trim().starts_with("#") && line.contains("coding") && !line.contains("utf-8") { return true }
+        end = if at < source.len() { at + 1 } else { at }
+    }
+    false
+}
+
+/// Makes the tree walker run everything.
+priv fn without(mut p: Prog) {
+    for _ in 0..p.defs.len() + 1 { p.flat.entries.push(Start { at: NIL, from: 0, to: 0, regs: 0, slots: 0, params: 0, plain: false }) }
+}
+
+priv fn run_module(mut it: Interp, p: Prog) -> Result<Flow, Ex> needs { Rt } {
+    let entry = p.flat.entries[p.defs.len()]
+    if entry.at == NIL { return try run_block(mut it, p, p.body) }
+    let v = run_flat(mut it, p, entry)
+    if v is .Undef { return .Err(it.why) }
+    .Ok(.Normal)
+}
+
+priv fn run_program(source: str, move argv: Vec<str>, from_input: bool, mut input: std.bytes.Bytes) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Libm, Memory, Native } {
+    let h = Heap.new()
+    h.files.push(standard_file("<stdin>", "r", 0))
+    h.files.push(standard_file("<stdout>", "w", 1))
+    h.files.push(standard_file("<stderr>", "w", 2))
+    // What follows the program on standard input is nothing.
+    if from_input { h.files[0].reading = false }
+    let parsed = parse_module(mut h, source) catch { Refuse { line, msg } => { return .Fallback("line $line: $msg") } }
+    let prog = resolve(mut h, move parsed) catch { Refuse { line, msg } => { return .Fallback("line $line: $msg") } }
+    // Off, the tree walker runs everything, which is how a fault of the flat code shows.
+    if std.sys.Env.var("PRYBLOOD_FLAT") is .Some(v) && v == "0" { without(mut prog) } else { flatten(mut prog, source.contains(":=")) }
+    let it = Interp.new(move h, prog, move argv)
+    if std.sys.Env.var("PRYBLOOD_GC_STRESS") is .Some(_) {
+        it.h.floor = 0
+        it.h.limit = 0
+    }
+    // For tests: 0 is off, another number is how often a loop runs before it is compiled, and `check` looks
+    // before each use whether machine code still knows where the lists are.
+    if std.sys.Env.var("PRYBLOOD_JIT") is .Some(v) {
+        for w in v.split(",") { if w == "check" { it.j.check = true } else if w == "stats" { it.j.stats = true } else { it.j.set(parse_count(w)) } }
+    }
+    let result = run_module(mut it, prog)
+    if it.j.stats { std.sys.Stdio.eprintln("JIT: ${it.j.compiled} compiled, ${it.j.runs} runs, ${it.j.stops} stops, ${it.j.used} bytes") }
+    if !from_input { input.push_bytes(it.h.files[0].data.view_of()) }
+    let code: u8 = 0
+    if result is .Err(e) {
+        if e is .Unsupported { return .Fallback(it.reason.clone()) }
+        let .Exc(id) = it.exc else { return .Fallback("a lost exception") }
+        if !is_kind(it.h.excs.items[id.to_u64()].kind, S_SYSTEMEXIT) {
+            // Only CPython shows a traceback as CPython does.
+            let name = it.type_name(it.exc)
+            return .Fallback("uncaught $name")
+        }
+        match exit_code(it, id) {
+            .None => {}
+            .Int(n) => { code = (n & 255).to_u8() }
+            .Bool(b) => { code = if b { 1 } else { 0 } }
+            .Str(s) => {
+                let text = it.h.text(s).to_owned()
+                it.h.files[2].data.push_str(text)
+                it.h.files[2].data.push_str("\n")
+                code = 1
+            }
+            _ => { return .Fallback("an exit status that is no number") }
+        }
+    }
+    if it.h.files[2].data.len() > 0 { std.sys.Stdio.write_err_bytes(it.h.files[2].data.view_of()) ?? {} }
+    if it.out.len() > 0 { std.sys.Stdio.write_out(it.out) ?? { return .Exit(120) } }
+    .Exit(code)
+}
+
+/// The interpreter that takes over: `PR_YTHON_CPYTHON`, or the first `python3` on the path that is neither
+/// this program nor a shim of pr-ython.
+priv fn find_python() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("PR_YTHON_CPYTHON") is .Some(path) { return .Some(path) }
+    let own = std.sys.Process.self_path() ?? ""
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    for dir in path.split(":") {
+        if dir.len() == 0 || dir.contains("/pr-ython/") { continue }
+        let candidate = "$dir/python3"
+        if candidate != own && (std.sys.Fs.exists(candidate) ?? false) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn hand_over(args: Vec<str>, input: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, Posix } {
+    if input.len() > 0 && !replay(input) {
+        std.sys.Stdio.eprintln("error[PRY002]: could not hand standard input to CPython")
+        return 126
+    }
+    for a in std.os.args_bytes() {
+        if !std.bytes.is_valid_utf8(a.view_of()) {
+            std.sys.Stdio.eprintln("error[PRY002]: an argument is not UTF-8")
+            return 126
+        }
+    }
+    let .Some(python) = find_python() else {
+        std.sys.Stdio.eprintln("error[PRY002]: no python3 on the path")
+        return 127
+    }
+    let words: Vec<str> = [python.clone()]
+    for a in args { words.push(a.clone()) }
+    std.sys.exec_replace(python, words, std.sys.Env.snapshot()) ?? {}
+    std.sys.Stdio.eprintln("error[PRY002]: could not start $python")
+    126
+}
+
+/// Makes the bytes read already the standard input again.
+priv fn replay(input: std.bytes.Bytes) -> bool needs { Posix } {
+    let fd = Posix.memfd_create(c"stdin", 0)
+    if fd < 0 { return false }
+    let at: u64 = 0
+    while at < input.len() {
+        let n = Posix.write(fd, input.view_of()[at..input.len()])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    Posix.lseek(fd, 0, 0) == 0 && Posix.dup2(fd, 0) == 0
+}
+
+priv fn parse_count(s: view str) -> u32 {
+    let n: u32 = 0
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        if c >= '0' && c <= '9' && n < 1_000_000 { n = n * 10 + (c - '0').to_u32() }
+    }
+    if n == 0 { 0xffff_ffff } else { n }
+}

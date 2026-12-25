@@ -1,0 +1,227 @@
+/// Writes x86-64 instructions, only the forms that `jit.blood` needs.
+namespace pryblood
+
+pub const RAX: u32 = 0
+pub const RCX: u32 = 1
+pub const RDX: u32 = 2
+/// The first register of the frame.
+pub const RBX: u32 = 3
+pub const RSP: u32 = 4
+pub const RBP: u32 = 5
+/// How many more calls may be made.
+pub const R13: u32 = 13
+/// The table of lists, `Heap.heads`.
+pub const R14: u32 = 14
+/// `Jit.ctx`.
+pub const R15: u32 = 15
+
+// Conditions of jumps, as in their opcodes.
+pub const O: u32 = 0
+pub const B: u32 = 2
+pub const AE: u32 = 3
+pub const E: u32 = 4
+pub const NE: u32 = 5
+pub const BE: u32 = 6
+pub const A: u32 = 7
+pub const S: u32 = 8
+pub const NS: u32 = 9
+pub const P: u32 = 10
+pub const NP: u32 = 11
+pub const L: u32 = 12
+pub const GE: u32 = 13
+pub const LE: u32 = 14
+pub const G: u32 = 15
+
+pub struct Asm {
+    pub out: Vec<u8>
+    /// While types are still being worked out, nothing is written.
+    pub on: bool
+}
+
+pub fn Asm.here(a: Asm) -> u64 { a.out.len() }
+
+@inline
+pub fn Asm.byte(mut a: Asm, x: u32) { if a.on { a.out.push((x & 0xff).to_u8()) } }
+
+pub fn Asm.word(mut a: Asm, x: i64) {
+    let u = x.cast_unsigned()
+    for k in 0..4 { a.byte(((u >> (8 * k)) & 0xff).to_u32()) }
+}
+
+pub fn Asm.quad(mut a: Asm, x: u64) { for k in 0..8 { a.byte(((x >> (8 * k)) & 0xff).to_u32()) } }
+
+/// Fills in the distance of a jump whose last four bytes are at `at`.
+pub fn Asm.patch(mut a: Asm, at: u64, to: u64) {
+    if !a.on { return }
+    let d = (to.to_i64() - at.to_i64() - 4).cast_unsigned()
+    for k in 0..4 { a.out[at + k] = ((d >> (8 * k)) & 0xff).to_u8() }
+}
+
+priv fn Asm.rex(mut a: Asm, wide: bool, reg: u32, rm: u32) {
+    let r = (if wide { 8u32 } else { 0u32 }) | ((reg >> 3) << 2) | (rm >> 3)
+    if r != 0 { a.byte(0x40 | r) }
+}
+
+/// `op reg, rm` between registers. An opcode above 255 is one of two bytes, 0F first; one above 65535 has a prefix.
+pub fn Asm.rr(mut a: Asm, wide: bool, op: u32, reg: u32, rm: u32) {
+    if op > 0xffff { a.byte(op >> 16) }
+    a.rex(wide, reg, rm)
+    if op > 0xff { a.byte(0x0f) }
+    a.byte(op)
+    a.byte(0xc0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+/// `op reg, [base + at]`, or the other way round if that is what the opcode means.
+pub fn Asm.rm(mut a: Asm, wide: bool, op: u32, reg: u32, base: u32, at: i64) {
+    if op > 0xffff { a.byte(op >> 16) }
+    a.rex(wide, reg, base)
+    if op > 0xff { a.byte(0x0f) }
+    a.byte(op)
+    let small = at >= -128 && at < 128
+    a.byte((if small { 0x40u32 } else { 0x80u32 }) | ((reg & 7) << 3) | (base & 7))
+    if small { a.byte((at & 0xff).to_u32()) } else { a.word(at) }
+}
+
+pub fn Asm.mov(mut a: Asm, to: u32, from: u32) { if to != from { a.rr(true, 0x89, from, to) } }
+pub fn Asm.load(mut a: Asm, to: u32, base: u32, at: i64) { a.rm(true, 0x8b, to, base, at) }
+pub fn Asm.load32(mut a: Asm, to: u32, base: u32, at: i64) { a.rm(false, 0x8b, to, base, at) }
+pub fn Asm.load8(mut a: Asm, to: u32, base: u32, at: i64) { a.rm(false, 0x1b6, to, base, at) }
+pub fn Asm.store(mut a: Asm, base: u32, at: i64, from: u32) { a.rm(true, 0x89, from, base, at) }
+/// Four bytes of memory become a constant.
+pub fn Asm.store_tag(mut a: Asm, base: u32, at: i64, tag: u32) {
+    a.rm(false, 0xc7, 0, base, at)
+    a.word(tag.to_i64())
+}
+/// Eight bytes of memory become a constant that fits 31 bits.
+pub fn Asm.store_small(mut a: Asm, base: u32, at: i64, n: i64) {
+    a.rm(true, 0xc7, 0, base, at)
+    a.word(n)
+}
+pub fn Asm.cmp_tag(mut a: Asm, base: u32, at: i64, tag: u32) {
+    a.rm(false, 0x83, 7, base, at)
+    a.byte(tag)
+}
+/// Compares four bytes of memory with a constant.
+pub fn Asm.cmp32(mut a: Asm, base: u32, at: i64, n: u32) {
+    a.rm(false, 0x81, 7, base, at)
+    a.word(n.to_i64())
+}
+pub fn Asm.cmp_zero(mut a: Asm, base: u32, at: i64) {
+    a.rm(true, 0x83, 7, base, at)
+    a.byte(0)
+}
+
+pub fn Asm.constant(mut a: Asm, to: u32, n: i64) {
+    if n == 0 {
+        a.rr(false, 0x31, to, to)
+    } else if n > 0 && n <= 0x7fff_ffff {
+        a.rex(false, 0, to)
+        a.byte(0xb8 | (to & 7))
+        a.word(n)
+    } else if n >= -0x8000_0000 && n < 0 {
+        a.rr(true, 0xc7, 0, to)
+        a.word(n)
+    } else {
+        a.rex(true, 0, to)
+        a.byte(0xb8 | (to & 7))
+        a.quad(n.cast_unsigned())
+    }
+}
+
+/// `add`, `or`, `and`, `sub`, `xor` or `cmp` with a constant, by the number that x86 gives them.
+pub fn Asm.with(mut a: Asm, which: u32, reg: u32, n: i64) {
+    if n >= -128 && n < 128 {
+        a.rr(true, 0x83, which, reg)
+        a.byte((n & 0xff).to_u32())
+    } else {
+        a.rr(true, 0x81, which, reg)
+        a.word(n)
+    }
+}
+pub const ADD: u32 = 0
+pub const AND: u32 = 4
+pub const SUB: u32 = 5
+pub const CMP: u32 = 7
+
+/// 4 is to the left, 5 to the right, 7 to the right with the sign.
+pub fn Asm.shift(mut a: Asm, which: u32, reg: u32, n: u32) {
+    if n == 0 { return }
+    a.rr(true, 0xc1, which, reg)
+    a.byte(n)
+}
+pub fn Asm.lea(mut a: Asm, to: u32, base: u32, at: i64) { a.rm(true, 0x8d, to, base, at) }
+
+/// Jumps that `patch` completes; they give the place to patch.
+pub fn Asm.jcc(mut a: Asm, cond: u32) -> u64 {
+    a.byte(0x0f)
+    a.byte(0x80 | cond)
+    a.word(0)
+    a.here().saturating_sub(4)
+}
+pub fn Asm.jmp(mut a: Asm) -> u64 {
+    a.byte(0xe9)
+    a.word(0)
+    a.here().saturating_sub(4)
+}
+pub fn Asm.call(mut a: Asm) -> u64 {
+    a.byte(0xe8)
+    a.word(0)
+    a.here().saturating_sub(4)
+}
+pub fn Asm.call_reg(mut a: Asm, reg: u32) { a.rr(false, 0xff, 2, reg) }
+pub fn Asm.land(mut a: Asm, at: u64) {
+    let here = a.here()
+    a.patch(at, here)
+}
+
+// Numbers of 64-bit floating point.
+pub const ADDSD: u32 = 0xf2_0158
+pub const MULSD: u32 = 0xf2_0159
+pub const SUBSD: u32 = 0xf2_015c
+pub const DIVSD: u32 = 0xf2_015e
+pub const UCOMISD: u32 = 0x66_012e
+priv const MOVSD: u32 = 0xf2_0110
+priv const MOVSD_OUT: u32 = 0xf2_0111
+priv const CVTSI2SD: u32 = 0xf2_012a
+
+pub fn Asm.fmov(mut a: Asm, to: u32, from: u32) { if to != from { a.rr(false, 0x128, to, from) } }
+pub fn Asm.fload(mut a: Asm, to: u32, base: u32, at: i64) { a.rm(false, MOVSD, to, base, at) }
+pub fn Asm.fstore(mut a: Asm, base: u32, at: i64, from: u32) { a.rm(false, MOVSD_OUT, from, base, at) }
+/// The bits of a register for whole numbers.
+pub fn Asm.fbits(mut a: Asm, to: u32, from: u32) { a.rr(true, 0x66_016e, to, from) }
+pub fn Asm.bits(mut a: Asm, to: u32, from: u32) { a.rr(true, 0x66_017e, from, to) }
+pub fn Asm.fzero(mut a: Asm, x: u32) { a.rr(false, 0x157, x, x) }
+/// The nearest number to a whole one.
+pub fn Asm.convert(mut a: Asm, to: u32, from: u32) {
+    a.fzero(to)
+    a.rr(true, CVTSI2SD, to, from)
+}
+
+/// Multiplier and shift that divide by a positive number that is no power of two (Hacker's Delight, 10-1).
+pub fn magic(d: u64) -> (i64, u32) {
+    let two63: u64 = 0x8000_0000_0000_0000
+    let anc = two63 - 1 - two63 % d
+    let p: u32 = 63
+    let q1 = two63 / anc
+    let r1 = two63 - q1 * anc
+    let q2 = two63 / d
+    let r2 = two63 - q2 * d
+    while true {
+        p += 1
+        q1 = q1.wrapping_mul(2)
+        r1 = r1.wrapping_mul(2)
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1)
+            r1 -= anc
+        }
+        q2 = q2.wrapping_mul(2)
+        r2 = r2.wrapping_mul(2)
+        if r2 >= d {
+            q2 = q2.wrapping_add(1)
+            r2 -= d
+        }
+        let delta = d - r2
+        if !(q1 < delta || (q1 == delta && r1 == 0)) { break }
+    }
+    (q2.wrapping_add(1).cast_signed(), p - 64)
+}

@@ -1,0 +1,544 @@
+/// Methods of lists, dicts, sets, tuples and numbers. Ports `methods.rs` and `sets.rs`.
+namespace pryblood
+
+/// The value of a keyword argument, or `Undef`.
+pub fn keyword(it: Interp, name: u32, at: u64, count: u64, kws: u64) -> Value {
+    let names = it.kwn.len() - kws
+    for k in 0..kws { if it.kwn[names + k] == name { return it.stack[at + count + k] } }
+    .Undef
+}
+
+/// Refuses keyword arguments by other names than these.
+pub fn known(mut it: Interp, who: view str, kws: u64, names: [u32]) fails { Ex } {
+    let from = it.kwn.len() - kws
+    for k in 0..kws {
+        let name = it.kwn[from + k]
+        let found = false
+        for n in names { if n == name { found = true } }
+        if !found {
+            let (f, text) = (who.to_owned(), it.h.names.text(name).to_owned())
+            fail it.type_error("$f() got an unexpected keyword argument '$text'")
+        }
+    }
+}
+
+/// Whether values of a builtin type have a method by that name, supported or not.
+pub fn type_has(sym: u32, name: u32) -> bool {
+    match sym {
+        S_STR => (name >= S_JOIN && name <= S_ENCODE) || (name >= S_EXPANDTABS && name <= S_MAKETRANS) || name == S_FORMAT || name == S_INDEX || name == S_COUNT
+        S_LIST => (name >= S_APPEND && name <= S_COPY)
+        S_TUPLE | S_RANGE => name == S_INDEX || name == S_COUNT
+        S_DICT => (name >= S_GET && name <= S_FROMKEYS) || name == S_POP || name == S_CLEAR || name == S_COPY
+        S_DEFAULTDICT => type_has(S_DICT, name)
+        S_COUNTER => type_has(S_DICT, name) || name == S_MOST_COMMON || name == S_ELEMENTS || name == S_SUBTRACT || name == S_TOTAL
+        S_ORDEREDDICT => type_has(S_DICT, name) || name == S_MOVE_TO_END
+        S_SET => (name >= S_ADD && name <= S_SYMMETRIC_DIFFERENCE_UPDATE) || name == S_REMOVE || name == S_POP || name == S_CLEAR || name == S_COPY || name == S_UPDATE
+        S_FROZENSET => (name >= S_UNION && name <= S_ISDISJOINT) || name == S_COPY
+        S_INT | S_BOOL => (name >= S_BIT_LENGTH && name <= S_FROM_BYTES) || name == S_CONJUGATE || name == S_IS_INTEGER || name == S_AS_INTEGER_RATIO
+        S_FLOAT => name == S_IS_INTEGER || name == S_HEX || name == S_CONJUGATE || name == S_AS_INTEGER_RATIO
+        S_GENERATOR => name == S_SEND || name == S_THROW || name == S_CLOSE
+        _ => false
+    }
+}
+
+pub fn call_method(mut it: Interp, p: Prog, v: Value, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .List(id) => list_method(mut it, p, v, id, name, at, count, kws)?
+        .Str(id) => {
+            if !type_has(S_STR, name) { fail missing_method(mut it, v, name) }
+            str_method(mut it, p, id, name, at, count, kws)?
+        }
+        .Dict(id) => dict_method(mut it, p, v, id, name, at, count, kws)?
+        .Set(id) => set_method(mut it, p, v, id, name, at, count, kws)?
+        .Tuple(_) | .Range(_) => {
+            if kws > 0 { fail it.unsupported("keyword arguments of such a method") }
+            let kind = it.type_name(v)
+            let what = it.h.names.text(name).to_owned()
+            if !type_has(S_TUPLE, name) { fail missing_method(mut it, v, name) }
+            if v is .Range(_) || count > 1 && name == S_INDEX { fail it.unsupported("such a method of a range or tuple") }
+            arity(mut it, "$kind.$what", count, 1, 1)?
+            sequence_find(mut it, p, v, it.stack[at], name, 0, MISSING)?
+        }
+        .File(id) => file_method(mut it, p, id, name, at, count, kws)?
+        .Super(_) => call_super(mut it, p, v, name, at, count, kws)?
+        .Property(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            if count != 1 { fail it.unsupported("arguments of a property's method") }
+            let f = it.stack[at]
+            .Property(if name == S_SETTER { it.h.link(pair.a, f) } else { it.h.link(f, pair.b) })
+        }
+        .Type(sym) => type_method(mut it, p, sym, name, at, count, kws)?
+        .ExcType(_) => {
+            if name == D_INIT && count > 0 && kws == 0 && it.stack[at] is .Exc(id) {
+                it.h.excs.items[id.to_u64()].args = it.stack.slice(at + 1, at + count)
+                return .None
+            }
+            fail it.unsupported("a method of an exception type")
+        }
+        .Int(_) | .Float(_) | .Bool(_) => number_method(mut it, v, name, count)?
+        .Iter(id) => {
+            if it.h.iters.items[id.to_u64()] is .Coro { .. } || it.h.iters.items[id.to_u64()] is .Gen { .. } { return generator_method(mut it, p, v, id, name, at, count)? }
+            fail it.unsupported("a method of an iterator")
+        }
+        _ => { fail it.unsupported("a method of that") }
+    }
+}
+
+priv fn missing_method(mut it: Interp, v: Value, name: u32) -> Ex {
+    if it.h.names.text(name).starts_with("__") { return it.unsupported("a special method of a builtin type") }
+    no_attribute(mut it, v, name)
+}
+
+/// A method called on the type: `str.upper(x)`, `dict.fromkeys(...)`.
+priv fn type_method(mut it: Interp, p: Prog, sym: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    if name == S_FROMKEYS && kws == 0 && sym == S_DICT {
+        arity(mut it, "fromkeys", count, 1, 2)?
+        let out = it.h.new_dict(.Plain)
+        it.stack.push(.Dict(out))
+        let value: Value = if count > 1 { it.stack[at + 1] } else { .None }
+        for k in gather(mut it, p, it.stack[at], false)? { dict_store(mut it, out, k, value)? }
+        return .Dict(out)
+    }
+    if name == S_MAKETRANS && sym == S_STR && kws == 0 { return make_table(mut it, at, count)? }
+    if count == 0 || !is_instance_of(it, it.stack[at], .Type(sym)) || name == S_FROMKEYS || name == S_FROM_BYTES || name == S_FROMHEX { fail it.unsupported("a method of a type") }
+    call_method(mut it, p, it.stack[at], name, at + 1, count - 1, kws)?
+}
+
+priv fn number_method(mut it: Interp, v: Value, name: u32, count: u64) -> Value fails { Ex } {
+    if count > 0 { fail it.unsupported("arguments of a number's method") }
+    if v is .Float(x) {
+        if name == S_IS_INTEGER { return .Bool(x - x == 0.0 && (x.abs() >= 9.007199254740992e15 || x.to_i64().to_f64() == x)) }
+        if type_has(S_FLOAT, name) { fail it.unsupported("that method of float") }
+        fail missing_method(mut it, v, name)
+    }
+    let n = as_int(v) ?? 0
+    match name {
+        S_BIT_LENGTH => .Int(64 - n.unsigned_abs().leading_zeros().to_i64())
+        S_BIT_COUNT => .Int(n.unsigned_abs().popcount().to_i64())
+        S_CONJUGATE => .Int(n)
+        S_IS_INTEGER => .Bool(true)
+        _ => {
+            if type_has(S_INT, name) { fail it.unsupported("that method of int") }
+            fail missing_method(mut it, v, name)
+        }
+    }
+}
+
+/// `index` and `count` of lists and tuples.
+priv fn sequence_find(mut it: Interp, p: Prog, v: Value, item: Value, name: u32, from: u64, to: u64) -> Value needs { Rt } fails { Ex } {
+    let n: i64 = 0
+    let i = from
+    while i < it.h.items(v).len() && i < to {
+        let x = it.h.items(v)[i]
+        let r = try { it.h.same_or_eq(x, item)? } catch { e => { same(mut it, p, x, item)? } }
+        if r {
+            if name == S_INDEX { return .Int(i.to_i64()) }
+            n += 1
+        }
+        i += 1
+    }
+    if name == S_COUNT { return .Int(n) }
+    fail it.value_error(if v is .List(_) { "list.index(x): x not in list" } else { "tuple.index(x): x not in tuple" })
+}
+
+priv fn list_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let l = id.to_u64()
+    if name == S_APPEND && count == 1 && kws == 0 {
+        it.h.lists.items[l].push(it.stack[at])
+        it.h.touch(id)
+        it.h.debt += 16
+        return .None
+    }
+    if name == S_SORT {
+        known(mut it, "sort", kws, [S_KEY, S_REVERSE])?
+        if count > 0 { fail it.type_error("sort() takes no positional arguments") }
+        let key = keyword(it, S_KEY, at, count, kws)
+        let reverse = keyword(it, S_REVERSE, at, count, kws)
+        let backwards = !(reverse is .Undef) && truthy(mut it, p, reverse)?
+        let items = std.mem.replace(mut it.h.lists.items[l], [])
+        it.h.touch(id)
+        // Whatever fails, the list keeps its items; CPython leaves it partly sorted.
+        let kept = items.clone()
+        let top = it.stack.len()
+        it.stack.append_copy(items)
+        match (try sort_values(mut it, p, move items, if key is .Undef { .None } else { key }, backwards)) {
+            .Ok(sorted) => {
+                if it.h.lists.items[l].len() > 0 { fail it.unsupported("a list that changes while it is sorted") }
+                it.h.lists.items[l] = move sorted
+                it.h.touch(id)
+            }
+            .Err(e) => {
+                it.h.lists.items[l] = move kept
+                it.h.touch(id)
+                fail e
+            }
+        }
+        it.stack.truncate(top)
+        return .None
+    }
+    if kws > 0 { fail it.unsupported("keyword arguments of a list method") }
+    match name {
+        S_APPEND => {
+            arity(mut it, "list.append", count, 1, 1)?
+            .None
+        }
+        S_EXTEND => {
+            arity(mut it, "list.extend", count, 1, 1)?
+            let more = gather(mut it, p, it.stack[at], false)?
+            it.h.debt += more.len() * 16
+            it.h.lists.items[l].append_copy(more)
+            it.h.touch(id)
+            .None
+        }
+        S_POP => {
+            arity(mut it, "pop", count, 0, 1)?
+            let n = it.h.lists.items[l].len()
+            if n == 0 { fail it.raise(S_INDEXERROR, "pop from empty list") }
+            let i = if count > 0 { index_arg(mut it, it.stack[at])? } else { -1 }
+            if i < 0 { i += n.to_i64() }
+            if i < 0 || i >= n.to_i64() { fail it.raise(S_INDEXERROR, "pop index out of range") }
+            let x = it.h.lists.items[l][i.to_u64()]
+            if i.to_u64() == n - 1 {
+                it.h.lists.items[l].truncate(n - 1)
+                it.h.touch(id)
+            } else {
+                let _ = it.h.lists.items[l].remove_copy(i.to_u64()) ?? .None
+                it.h.touch(id)
+            }
+            x
+        }
+        S_INSERT => {
+            arity(mut it, "insert", count, 2, 2)?
+            let i = index_arg(mut it, it.stack[at])?
+            let n = it.h.lists.items[l].len().to_i64()
+            if i < 0 { i = if i + n < 0 { 0 } else { i + n } }
+            if i > n { i = n }
+            it.h.debt += 16
+            let x = it.stack[at + 1]
+            it.h.lists.items[l].insert_copy(i.to_u64(), x) ?? { fail it.unsupported("an insertion") }
+            it.h.touch(id)
+            .None
+        }
+        S_REMOVE => {
+            arity(mut it, "list.remove", count, 1, 1)?
+            let item = it.stack[at]
+            let i: u64 = 0
+            while i < it.h.lists.items[l].len() {
+                let x = it.h.lists.items[l][i]
+                if same(mut it, p, x, item)? {
+                    let _ = it.h.lists.items[l].remove_copy(i) ?? .None
+                    it.h.touch(id)
+                    return .None
+                }
+                i += 1
+            }
+            fail it.value_error("list.remove(x): x not in list")
+        }
+        S_CLEAR => {
+            arity(mut it, "list.clear", count, 0, 0)?
+            it.h.lists.items[l] = []
+            it.h.touch(id)
+            .None
+        }
+        S_COPY => {
+            arity(mut it, "list.copy", count, 0, 0)?
+            it.h.list(it.h.lists.items[l].clone())
+        }
+        S_REVERSE => {
+            arity(mut it, "list.reverse", count, 0, 0)?
+            it.h.lists.items[l].reverse()
+            it.h.touch(id)
+            .None
+        }
+        S_COUNT => {
+            arity(mut it, "list.count", count, 1, 1)?
+            sequence_find(mut it, p, v, it.stack[at], name, 0, MISSING)?
+        }
+        S_INDEX => {
+            arity(mut it, "index", count, 1, 3)?
+            let n = it.h.lists.items[l].len().to_i64()
+            let (from, to) = (0i64, n)
+            if count > 1 { from = index_arg(mut it, it.stack[at + 1])? }
+            if count > 2 { to = index_arg(mut it, it.stack[at + 2])? }
+            if from < 0 { from = if from + n < 0 { 0 } else { from + n } }
+            if to < 0 { to = if to + n < 0 { 0 } else { to + n } }
+            sequence_find(mut it, p, v, it.stack[at], name, from.to_u64(), to.to_u64())?
+        }
+        _ => { fail missing_method(mut it, v, name) }
+    }
+}
+
+priv fn dict_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let d = id.to_u64()
+    if name == S_GET && kws == 0 {
+        arity(mut it, "get", count, 1, 2)?
+        let found = dict_load(mut it, id, it.stack[at])?
+        if !(found is .Undef) { return found }
+        return if count > 1 { it.stack[at + 1] } else { .None }
+    }
+    if name == S_UPDATE {
+        arity(mut it, "update", count, 0, 1)?
+        let kind = it.h.dicts.items[d].kind
+        if kind == DictKind.Counter {
+            if count > 0 { counter_count(mut it, p, id, it.stack[at], 1)? }
+            if kws > 0 { fail it.unsupported("keyword arguments of a counter") }
+            return .None
+        }
+        if count > 0 { dict_update(mut it, p, id, it.stack[at])? }
+        dict_keywords(mut it, id, at, count, kws)?
+        return .None
+    }
+    if name == S_MOVE_TO_END && kws <= 1 && count == 1 {
+        known(mut it, "move_to_end", kws, [S_LAST])?
+        let last = keyword(it, S_LAST, at, count, kws)
+        if !(last is .Undef) && !truthy(mut it, p, last)? { fail it.unsupported("moving a key to the front") }
+        let key = it.stack[at]
+        let value = dict_pop(mut it, id, key)?
+        if value is .Undef { fail it.raise_with(S_KEYERROR, key) }
+        dict_store(mut it, id, key, value)?
+        return .None
+    }
+    if kws > 0 { fail it.unsupported("keyword arguments of a dict method") }
+    match name {
+        S_KEYS | S_VALUES | S_ITEMS => {
+            if count > 0 { fail it.unsupported("arguments of a view") }
+            .View(it.h.link(v, .Int(match name { S_KEYS => 0, S_VALUES => 1, _ => 2 })))
+        }
+        S_SETDEFAULT => {
+            arity(mut it, "setdefault", count, 1, 2)?
+            let key = it.stack[at]
+            let found = dict_load(mut it, id, key)?
+            if !(found is .Undef) { return found }
+            let value: Value = if count > 1 { it.stack[at + 1] } else { .None }
+            dict_store(mut it, id, key, value)?
+            value
+        }
+        S_POP => {
+            arity(mut it, "pop", count, 1, 2)?
+            let key = it.stack[at]
+            let gone: Value = if it.h.dict_len(id) == 0 { .Undef } else { dict_pop(mut it, id, key)? }
+            if !(gone is .Undef) { return gone }
+            if count > 1 { return it.stack[at + 1] }
+            fail it.raise_with(S_KEYERROR, key)
+        }
+        S_POPITEM => {
+            if count > 0 { fail it.unsupported("arguments of popitem") }
+            let n = it.h.dicts.items[d].entries.len()
+            if n == 0 { fail it.raise(S_KEYERROR, "popitem(): dictionary is empty") }
+            let e = it.h.dict_remove_at(id, n - 1)
+            it.h.pair(e.key, e.value)
+        }
+        S_CLEAR => {
+            if count > 0 { fail it.unsupported("arguments of clear") }
+            it.h.dict_clear(id)
+            .None
+        }
+        S_COPY => {
+            if count > 0 { fail it.unsupported("arguments of copy") }
+            let out = it.h.new_dict(it.h.dicts.items[d].kind)
+            it.h.dicts.items[out.to_u64()].factory = it.h.dicts.items[d].factory
+            dict_copy_into(mut it, out, id)?
+            .Dict(out)
+        }
+        S_MOST_COMMON if it.h.dicts.items[d].kind == DictKind.Counter => {
+            let all = most_common(mut it, id)?
+            let n = all.len()
+            if count > 0 && !(it.stack[at] is .None) {
+                let want = index_arg(mut it, it.stack[at])?
+                if want < 0 { want = 0 }
+                if want.to_u64() < n { n = want.to_u64() }
+            }
+            let out: Vec<Value> = []
+            for e in all[0..n] { out.push(it.h.pair(e.key, e.value)) }
+            it.h.list(move out)
+        }
+        S_ELEMENTS if it.h.dicts.items[d].kind == DictKind.Counter => {
+            let values: Vec<Value> = []
+            for e in it.h.entries(id) {
+                for _ in 0..(if as_int(e.value) is .Some(n) && n > 0 { n.to_u64() } else { 0 }) { values.push(e.key) }
+            }
+            it.h.iter(.Values { values: move values, at: 0, set: NIL, used: 0 })
+        }
+        S_TOTAL if it.h.dicts.items[d].kind == DictKind.Counter => {
+            let sum: i64 = 0
+            for e in it.h.entries(id) { sum += as_int(e.value) ?? { fail it.unsupported("a counter of something else than integers") } }
+            .Int(sum)
+        }
+        S_SUBTRACT if it.h.dicts.items[d].kind == DictKind.Counter => {
+            arity(mut it, "subtract", count, 1, 1)?
+            counter_count(mut it, p, id, it.stack[at], -1)?
+            .None
+        }
+        _ => {
+            if type_has(type_sym(it.h, v), name) { fail it.unsupported("that method of dict") }
+            fail missing_method(mut it, v, name)
+        }
+    }
+}
+
+/// Sets items from keyword arguments.
+pub fn dict_keywords(mut it: Interp, id: u32, at: u64, count: u64, kws: u64) fails { Ex } {
+    let names = it.kwn.len() - kws
+    for k in 0..kws {
+        let key = it.h.name_str(it.kwn[names + k])
+        dict_store(mut it, id, key, it.stack[at + count + k])?
+    }
+}
+
+/// Counts the elements of an iterable, or adds the counts of a mapping.
+pub fn counter_count(mut it: Interp, p: Prog, id: u32, from: Value, sign: i64) needs { Rt } fails { Ex } {
+    if from is .Dict(other) {
+        for e in it.h.entries(other) {
+            let old = dict_load(mut it, id, e.key)?
+            let .Some(n) = as_int(e.value) else { fail it.unsupported("a counter of something else than integers") }
+            let before: i64 = if old is .Undef { 0 } else { as_int(old) ?? { fail it.unsupported("a counter of something else than integers") } }
+            dict_store(mut it, id, e.key, .Int(before + n * sign))?
+        }
+        return
+    }
+    let items = gather(mut it, p, from, false)?
+    for x in items {
+        let hash = try { it.h.hash(x)? } catch { e => { fail it.no_key(e, x, "dict key") } }
+        let at = try { it.h.dict_find(id, x, hash)? } catch { e => { fail it.no_key(e, x, "dict key") } }
+        if at == MISSING {
+            try { it.h.dict_put(id, x, hash, .Int(sign))? } catch { e => { fail it.no_key(e, x, "dict key") } }
+        } else {
+            let .Some(n) = as_int(it.h.dicts.items[id.to_u64()].entries[at].value) else { fail it.unsupported("a counter of something else than integers") }
+            it.h.dicts.items[id.to_u64()].entries[at].value = .Int(n + sign)
+        }
+    }
+}
+
+/// Fails the way some methods of sets do, which do not say what the value was for.
+priv fn hashable(mut it: Interp, x: Value) fails { Ex } { let _ = try { it.h.hash(x)? } catch { e => { fail it.no_key(e, x, "") } } }
+
+/// The set with the members of any iterable, for the methods that take one.
+priv fn as_set(mut it: Interp, p: Prog, v: Value, plain: bool) -> u32 needs { Rt } fails { Ex } {
+    if v is .Set(id) { return id }
+    let set = SetObj.new()
+    for x in gather(mut it, p, v, false)? {
+        if plain { hashable(mut it, x)? }
+        add_to_set(mut it, mut set, x)?
+    }
+    let made = it.h.set(move set)
+    if made is .Set(id) { id } else { 0 }
+}
+
+priv fn set_method(mut it: Interp, p: Prog, v: Value, id: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let s = id.to_u64()
+    if !type_has(type_sym(it.h, v), name) { fail missing_method(mut it, v, name) }
+    if kws > 0 { fail it.unsupported("keyword arguments of a set method") }
+    match name {
+        S_ADD => {
+            arity(mut it, "set.add", count, 1, 1)?
+            set_store(mut it, id, it.stack[at])?
+            .None
+        }
+        S_DISCARD | S_REMOVE => {
+            arity(mut it, "set.${it.h.names.text(name)}", count, 1, 1)?
+            let item = it.stack[at]
+            if item is .Set(_) { fail it.unsupported("looking for a set in a set") }
+            let hash = try { it.h.hash(item)? } catch { e => { fail it.no_key(e, item, "set element") } }
+            let set = std.mem.replace(mut it.h.sets.items[s], SetObj.new())
+            let there: Result<bool, NoKey> = try it.h.set_remove(mut set, item, hash)
+            it.h.sets.items[s] = move set
+            let .Ok(found) = there else { fail it.unsupported("a set of such members") }
+            if name == S_REMOVE && !found { fail it.raise_with(S_KEYERROR, item) }
+            .None
+        }
+        S_POP => {
+            if !it.h.sets.items[s].ordered() { fail it.unsupported("the order of a set of strings") }
+            let x = it.h.sets.items[s].pop()
+            if x is .Undef { fail it.raise(S_KEYERROR, "pop from an empty set") }
+            x
+        }
+        S_CLEAR => {
+            it.h.sets.items[s] = SetObj.new()
+            .None
+        }
+        S_COPY => {
+            if it.h.sets.items[s].frozen { return v }
+            let copy = it.h.set_copy(it.h.sets.items[s]) ?? { fail it.unsupported("a set of such members") }
+            it.h.set(move copy)
+        }
+        S_UNION | S_INTERSECTION | S_DIFFERENCE | S_SYMMETRIC_DIFFERENCE => {
+            let out: Value = v
+            if name == S_SYMMETRIC_DIFFERENCE { arity(mut it, "set.symmetric_difference", count, 1, 1)? }
+            if count == 0 {
+                if it.h.sets.items[s].frozen { return v }
+                let copy = it.h.set_copy(it.h.sets.items[s]) ?? { fail it.unsupported("a set of such members") }
+                return it.h.set(move copy)
+            }
+            let op: BinOp = match name { S_UNION => .BitOr, S_INTERSECTION => .BitAnd, S_DIFFERENCE => .Sub, _ => .BitXor }
+            for i in 0..count {
+                it.stack.push(out)
+                if name == S_INTERSECTION && !(it.stack[at + i] is .Set(_)) {
+                    // The order comes from how CPython walks the iterable.
+                    let result = SetObj.new()
+                    let .Set(mine) = out else { fail it.unsupported("no set") }
+                    for x in gather(mut it, p, it.stack[at + i], false)? {
+                        hashable(mut it, x)?
+                        if contains(mut it, p, .Set(mine), x)? { add_to_set(mut it, mut result, x)? }
+                    }
+                    result.frozen = it.h.sets.items[s].frozen
+                    out = it.h.set(move result)
+                    continue
+                }
+                if (name == S_DIFFERENCE || name == S_UNION) && !(it.stack[at + i] is .Set(_) || it.stack[at + i] is .Dict(_)) {
+                    let .Set(mine) = out else { fail it.unsupported("no set") }
+                    let fresh = it.h.set_copy(it.h.sets.items[mine.to_u64()]) ?? { fail it.unsupported("a set of such members") }
+                    fresh.frozen = it.h.sets.items[s].frozen
+                    out = it.h.set(move fresh)
+                    it.stack.push(out)
+                    let .Set(copy) = out else { fail it.unsupported("no set") }
+                    if name == S_UNION {
+                        for x in gather(mut it, p, it.stack[at + i], false)? { set_store(mut it, copy, x)? }
+                        continue
+                    }
+                    let other = as_set(mut it, p, it.stack[at + i], false)?
+                    set_op_in_place(mut it, .Sub, copy, other)?
+                    continue
+                }
+                let other = as_set(mut it, p, it.stack[at + i], false)?
+                if out is .Set(mine) { out = set_op(mut it, op, mine, other)? }
+            }
+            out
+        }
+        S_UPDATE | S_INTERSECTION_UPDATE | S_DIFFERENCE_UPDATE | S_SYMMETRIC_DIFFERENCE_UPDATE => {
+            let op: BinOp = match name { S_UPDATE => .BitOr, S_INTERSECTION_UPDATE => .BitAnd, S_DIFFERENCE_UPDATE => .Sub, _ => .BitXor }
+            for i in 0..count {
+                let from = it.stack[at + i]
+                if name == S_UPDATE && !(from is .Set(_)) {
+                    for x in gather(mut it, p, from, false)? { set_store(mut it, id, x)? }
+                    continue
+                }
+                let other = as_set(mut it, p, from, name == S_INTERSECTION_UPDATE)?
+                set_op_in_place(mut it, op, id, other)?
+            }
+            .None
+        }
+        _ => {
+            arity(mut it, "set.${it.h.names.text(name)}", count, 1, 1)?
+            if name == S_ISSUPERSET && !(it.stack[at] is .Set(_)) {
+                for x in gather(mut it, p, it.stack[at], false)? { if !contains(mut it, p, v, x)? { return .Bool(false) } }
+                return .Bool(true)
+            }
+            let other = as_set(mut it, p, it.stack[at], name == S_ISSUBSET)?
+            let a = it.h.sets.items[s]
+            let b = it.h.sets.items[other.to_u64()]
+            let r = match name {
+                S_ISSUBSET => try it.h.set_within(a, b)
+                S_ISSUPERSET => try it.h.set_within(b, a)
+                _ => {
+                    let common = try it.h.set_and(a, b)
+                    match common {
+                        .Ok(set) => Result<bool, NoKey>.Ok(set.used == 0)
+                        .Err(e) => Result<bool, NoKey>.Err(e)
+                    }
+                }
+            }
+            let .Ok(yes) = r else { fail it.unsupported("a set of such members") }
+            .Bool(yes)
+        }
+    }
+}

@@ -1,0 +1,1001 @@
+/// Compiles functions and the module's body to flat code for registers, which `vm.blood` runs.
+///
+/// A register is a place on `it.stack`: first the slots that the resolver gave out, then constants of
+/// loops, then temporaries. So the collector sees them all, and what this compiler does not know (`Eval`,
+/// `Exec`, `StoreX`) the tree walker of `interp.blood` does in the same frame.
+namespace pryblood
+
+@derive(Copy, Eq)
+pub enum Code {
+    LoadK
+    Move
+    Check
+    LoadCell
+    StoreCell
+    LoadFree
+    StoreFree
+    LoadG
+    StoreG
+    Clear
+    Add
+    Sub
+    Mul
+    Div
+    FloorDiv
+    Mod
+    BitAnd
+    BitOr
+    BitXor
+    AddI
+    SubI
+    MulI
+    FloorDivI
+    ModI
+    BitAndI
+    RShiftI
+    Bin
+    Unary
+    Not
+    Cmp
+    JLt
+    JLe
+    JGt
+    JGe
+    JEq
+    JNe
+    JLtI
+    JLeI
+    JGtI
+    JGeI
+    JEqI
+    JNeI
+    JNone
+    JTrue
+    Jmp
+    Loop
+    ForPrep
+    ForIter
+    GetItem
+    GetItemI
+    SetItem
+    GetAttr
+    SetAttr
+    Method
+    CallM
+    Call
+    CallK
+    Return
+    List
+    Tuple
+    Dict
+    Set
+    DictPut
+    ListAdd
+    SetAdd
+    Unpack
+    AssertFail
+    Eval
+    EvalSet
+    StoreX
+    Exec
+    Halt
+}
+
+/// `c` of a jump is the distance from the next instruction, plus 32768. A number of 32 bits is in `b` and `c`.
+@derive(Copy)
+pub struct Ins { pub op: Code, pub n: u8, pub a: u16, pub b: u16, pub c: u16 }
+
+@derive(Copy)
+pub struct Start {
+    /// Where the code starts, or `NIL` if the tree walker runs this.
+    pub at: u32
+    /// All of its code, wherever it starts.
+    pub from: u32
+    pub to: u32
+    pub regs: u32
+    pub slots: u32
+    pub params: u32
+    /// Its frame is made by copying as many arguments as it has parameters.
+    pub plain: bool
+}
+
+pub struct Flat {
+    pub code: Vec<Ins>
+    pub consts: Vec<Value>
+    pub exprs: Vec<Expr>
+    /// Statements for the tree walker, each a block of its own.
+    pub blocks: Vec<Vec<Stmt>>
+    pub kws: Vec<Vec<u32>>
+    /// By function, then one for the module's body.
+    pub entries: Vec<Start>
+}
+
+pub fn Flat.new() -> Flat { Flat { code: [], consts: [], exprs: [], blocks: [], kws: [], entries: [] } }
+
+/// Constants of loops that get a register each.
+priv const PINS: u32 = 8
+priv const FAR: u64 = 32768
+
+priv struct Compiler {
+    f: Flat
+    cells: Vec<bool>
+    /// The slot surely has a value here.
+    bound: Vec<bool>
+    /// Something may delete it.
+    loose: Vec<bool>
+    slots: u32
+    pins: Vec<Value>
+    pinned: u32
+    next: u32
+    high: u32
+    loops: u32
+    breaks: Vec<Vec<u64>>
+    continues: Vec<Vec<u64>>
+    /// The program has `:=`, so an operand may change a variable read before it.
+    careful: bool
+    failed: bool
+}
+
+/// Fills `p.flat`.
+pub fn flatten(mut p: Prog, careful: bool) {
+    let c = Compiler {
+        f: Flat.new(), cells: [], bound: [], loose: [], slots: 0, pins: [], pinned: 0, next: 0, high: 0, loops: 0
+        breaks: [], continues: [], careful, failed: false
+    }
+    for d in p.defs {
+        let extra: u64 = (if d.vararg != NIL { 1 } else { 0 }) + (if d.kwarg != NIL { 1 } else { 0 })
+        let from = c.f.code.len().to_u32()
+        let at = if d.generator { NIL } else { unit(mut c, p, d.body, d.slots, d.params.len() + extra, d.cells) }
+        let params = d.params.len()
+        c.f.entries.push(Start {
+            at, from, to: c.f.code.len().to_u32(), regs: c.high, slots: d.slots, params: params.to_u32()
+            plain: at != NIL && d.cells.len() == 0 && d.positional.to_u64() == params && extra == 0
+        })
+    }
+    let from = c.f.code.len().to_u32()
+    let at = unit(mut c, p, p.body, p.slots, 0, p.cells)
+    c.f.entries.push(Start { at, from, to: c.f.code.len().to_u32(), regs: c.high, slots: p.slots, params: 0, plain: false })
+    p.flat = std.mem.replace(mut c.f, Flat.new())
+}
+
+/// Compiles one body and says where it starts, or `NIL` if some number in it is too large.
+priv fn unit(mut c: Compiler, p: Prog, body: Vec<Stmt>, slots: u32, given: u64, cells: Vec<u32>) -> u32 {
+    let from = c.f.code.len()
+    let n = slots.to_u64()
+    c.cells = Vec.filled(n, false)
+    c.loose = Vec.filled(n, false)
+    c.bound = Vec.filled(n, false)
+    for s in cells { c.cells[s.to_u64()] = true }
+    find_loose(mut c.loose, body)
+    for i in 0..given { c.bound[i] = !c.loose[i] }
+    c.slots = slots
+    c.pins = []
+    c.loops = 0
+    c.failed = false
+    c.pinned = if has_loop(body) { PINS } else { 0 }
+    c.next = slots + c.pinned
+    c.high = c.next
+    let _ = flat_block(mut c, p, body)
+    let none = c.next
+    c.need(none + 1)
+    let k = c.constant(.None)
+    c.wide(.LoadK, 0, none, k)
+    c.emit(.Return, 0, none, 0, 0)
+    let start = from
+    if c.pins.len() > 0 {
+        start = c.f.code.len()
+        for i in 0..c.pins.len() {
+            let k = c.constant(c.pins[i])
+            c.wide(.LoadK, 0, slots + i.to_u32(), k)
+        }
+        let j = c.jump(.Jmp, 0, 0, 0)
+        c.aim(j, from)
+    }
+    if c.failed || c.high > 30000 || from > 0xffff_0000 {
+        c.f.code.truncate(from)
+        return NIL
+    }
+    start.to_u32()
+}
+
+priv fn has_loop(body: Vec<Stmt>) -> bool {
+    for s in body {
+        match s.kind {
+            .For(_, _, _, _) | .While(_, _, _) => { return true }
+            .If(_, yes, no) => { if has_loop(yes) || has_loop(no) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn loosen(mut loose: Vec<bool>, e: Expr) {
+    match e {
+        .Local { slot, .. } => { loose[slot.to_u64()] = true }
+        .Tuple(items) => { for i in items { loosen(mut loose, i) } }
+        _ => {}
+    }
+}
+
+/// The slots that `del` or the end of an `except` clause may empty.
+priv fn find_loose(mut loose: Vec<bool>, body: Vec<Stmt>) {
+    for s in body {
+        match s.kind {
+            .Del(targets) => { for t in targets { loosen(mut loose, t) } }
+            .If(_, a, b) | .While(_, a, b) | .For(_, _, a, b) => {
+                find_loose(mut loose, a)
+                find_loose(mut loose, b)
+            }
+            .Try { body: a, handlers, orelse: b, finally: d } => {
+                find_loose(mut loose, a)
+                find_loose(mut loose, b)
+                find_loose(mut loose, d)
+                for h in handlers {
+                    loosen(mut loose, h.name)
+                    find_loose(mut loose, h.body)
+                }
+            }
+            .With(_, a) => { find_loose(mut loose, a) }
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------------------------ emitting
+
+priv fn Compiler.small(mut c: Compiler, n: u32) -> u16 {
+    if n > 0xffff {
+        c.failed = true
+        return 0
+    }
+    n.to_u16()
+}
+
+priv fn Compiler.emit(mut c: Compiler, op: Code, n: u8, a: u32, b: u32, d: u32) {
+    let (x, y, z) = (c.small(a), c.small(b), c.small(d))
+    c.f.code.push(Ins { op, n, a: x, b: y, c: z })
+}
+
+priv fn Compiler.wide(mut c: Compiler, op: Code, n: u8, a: u32, big: u32) { c.emit(op, n, a, big & 0xffff, big >> 16) }
+
+/// Emits a jump that `aim` completes.
+priv fn Compiler.jump(mut c: Compiler, op: Code, n: u8, a: u32, b: u32) -> u64 {
+    c.emit(op, n, a, b, 0)
+    c.f.code.len() - 1
+}
+
+priv fn Compiler.aim(mut c: Compiler, at: u64, to: u64) {
+    let far = to + FAR
+    if far < at + 1 || far - at - 1 > 0xffff {
+        c.failed = true
+        return
+    }
+    c.f.code[at].c = (far - at - 1).to_u16()
+}
+
+priv fn Compiler.land(mut c: Compiler, jumps: Vec<u64>) {
+    let here = c.f.code.len()
+    for j in jumps { c.aim(j, here) }
+}
+
+priv fn Compiler.constant(mut c: Compiler, v: Value) -> u32 {
+    c.f.consts.push(v)
+    c.f.consts.len().to_u32() - 1
+}
+
+priv fn Compiler.need(mut c: Compiler, n: u32) { if n > c.high { c.high = n } }
+
+/// A new temporary. `c.next` goes back to give it up.
+priv fn Compiler.temp(mut c: Compiler) -> u32 {
+    let t = c.next
+    c.next += 1
+    c.need(c.next)
+    t
+}
+
+/// Whether a register is a variable, which only the last instruction of an expression may write.
+priv fn Compiler.visible(c: Compiler, r: u32) -> bool { r < c.slots }
+
+priv fn Compiler.move_to(mut c: Compiler, dst: u32, src: u32) { if dst != src { c.emit(.Move, 0, dst, src, 0) } }
+
+priv fn Compiler.eval(mut c: Compiler, e: Expr, dst: u32) {
+    c.f.exprs.push(e.clone())
+    c.wide(.Eval, 0, dst, c.f.exprs.len().to_u32() - 1)
+}
+
+// ------------------------------------------------------------------ expressions
+
+/// The constant of an instruction that has room for one.
+priv fn immediate(e: Expr) -> Option<u32> {
+    if e is .Const(v) && v is .Int(n) && n >= -32768 && n < 32768 { return .Some((n + 32768).to_u32()) }
+    .None
+}
+
+priv fn same_bits(a: Value, b: Value) -> bool {
+    if a is .Int(x) && b is .Int(y) { return x == y }
+    if a is .Float(x) && b is .Float(y) { return x.to_bits() == y.to_bits() }
+    false
+}
+
+/// A register that holds the value of an expression: that of a variable itself, else a new temporary.
+priv fn register(mut c: Compiler, p: Prog, e: Expr) -> u32 {
+    if e is .Local { slot, sym } && !c.cells[slot.to_u64()] && !c.careful {
+        if !c.bound[slot.to_u64()] {
+            c.wide(.Check, 0, slot, sym)
+            c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+        }
+        return slot
+    }
+    if e is .Const(v) && c.loops > 0 && (v is .Int(_) || v is .Float(_)) {
+        for i in 0..c.pins.len() { if same_bits(c.pins[i], v) { return c.slots + i.to_u32() } }
+        if c.pins.len() < c.pinned.to_u64() {
+            c.pins.push(v)
+            return c.slots + c.pins.len().to_u32() - 1
+        }
+    }
+    let t = c.temp()
+    into(mut c, p, e, t)
+    t
+}
+
+/// Emits code that puts the value of an expression in a register, which is written once and last.
+priv fn into(mut c: Compiler, p: Prog, e: Expr, dst: u32) {
+    let top = c.next
+    match e {
+        .Const(v) => {
+            let k = c.constant(v)
+            c.wide(.LoadK, 0, dst, k)
+        }
+        .Local { slot, sym } => {
+            if c.cells[slot.to_u64()] {
+                c.emit(.LoadCell, 0, dst, slot, sym)
+            } else {
+                if !c.bound[slot.to_u64()] {
+                    c.wide(.Check, 0, slot, sym)
+                    c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+                }
+                c.move_to(dst, slot)
+            }
+        }
+        .Global { slot, .. } => { c.wide(.LoadG, 0, dst, slot) }
+        .Free { at, sym } => { c.emit(.LoadFree, 0, dst, at, sym) }
+        .Bin(op, a, b) => {
+            let x = register(mut c, p, a)
+            flat_binary(mut c, p, op, 0, dst, x, b)
+        }
+        .Cmp(op, a, b) => {
+            let x = register(mut c, p, a)
+            let y = register(mut c, p, b)
+            c.emit(.Cmp, cmp_number(op), dst, x, y)
+        }
+        .Unary(op, a) => {
+            let x = register(mut c, p, a)
+            match op {
+                .Not => { c.emit(.Not, 0, dst, x, 0) }
+                .Neg => { c.emit(.Unary, 0, dst, x, 0) }
+                .Pos => { c.emit(.Unary, 1, dst, x, 0) }
+                .Invert => { c.emit(.Unary, 2, dst, x, 0) }
+            }
+        }
+        .Sub(a, b) => {
+            if b is .Slice(_, _, _) {
+                c.eval(e, dst)
+            } else {
+                let x = register(mut c, p, a)
+                item_of(mut c, p, dst, x, b)
+            }
+        }
+        .Attr { obj, name } => {
+            let o = register(mut c, p, obj)
+            c.emit(.GetAttr, 0, dst, o, name)
+        }
+        .Call(f, args) => {
+            if args.len() > 200 { c.eval(e, dst) } else {
+                let base = c.temp()
+                into(mut c, p, f, base)
+                for a in args {
+                    let t = c.temp()
+                    into(mut c, p, a, t)
+                }
+                c.emit(.Call, args.len().to_u8(), base, 0, dst)
+            }
+        }
+        .CallAttr { obj, name, args } => {
+            if args.len() > 200 { c.eval(e, dst) } else {
+                let base = c.temp()
+                let me = c.temp()
+                let o = register(mut c, p, obj)
+                c.emit(.Method, args.len().to_u8(), base, o, name)
+                c.next = me + 1
+                for a in args {
+                    let t = c.temp()
+                    into(mut c, p, a, t)
+                }
+                c.emit(.CallM, args.len().to_u8(), base, name, dst)
+            }
+        }
+        .CallX(f, args) => {
+            let names: Vec<u32> = []
+            let simple = args.len() <= 100
+            for a in args {
+                match a {
+                    .Pos(_) => { if names.len() > 0 { simple = false } }
+                    .Kw(name, _) => { names.push(name) }
+                    _ => { simple = false }
+                }
+            }
+            if !simple { c.eval(e, dst) } else {
+                let base = c.temp()
+                into(mut c, p, f, base)
+                for a in args {
+                    let t = c.temp()
+                    match a {
+                        .Pos(x) | .Kw(_, x) => { into(mut c, p, x, t) }
+                        _ => {}
+                    }
+                }
+                let positional = args.len() - names.len()
+                c.f.kws.push(move names)
+                c.emit(.CallK, positional.to_u8(), base, c.f.kws.len().to_u32() - 1, dst)
+            }
+        }
+        .And(_, _) | .Or(_, _) => { either(mut c, p, e, dst) }
+        .IfExp(cond, yes, no) => {
+            let out: Vec<u64> = []
+            condition(mut c, p, cond, false, mut out)
+            let before = c.bound.clone()
+            into(mut c, p, yes, dst)
+            let done = c.jump(.Jmp, 0, 0, 0)
+            c.land(out)
+            c.bound = before.clone()
+            into(mut c, p, no, dst)
+            c.bound = move before
+            c.land([done])
+        }
+        .Chain(first, links) => {
+            let x = register(mut c, p, first)
+            let t = c.temp()
+            let out: Vec<u64> = []
+            let before = c.bound.clone()
+            for i in 0..links.len() {
+                let y = register(mut c, p, links[i].right)
+                c.emit(.Cmp, cmp_number(links[i].op), t, x, y)
+                if i + 1 < links.len() { out.push(c.jump(.JTrue, 0, t, 0)) }
+                x = y
+            }
+            c.bound = move before
+            c.land(out)
+            c.move_to(dst, t)
+        }
+        .Tuple(items) | .List(items) => {
+            if !plain_items(items) { c.eval(e, dst) } else {
+                let from = c.next
+                for i in items {
+                    let t = c.temp()
+                    into(mut c, p, i, t)
+                }
+                c.emit(if e is .List(_) { Code.List } else { Code.Tuple }, 0, dst, from, items.len().to_u32())
+            }
+        }
+        .Dict(items) => {
+            let simple = items.len() <= 200
+            for i in items { if i.key is .Missing { simple = false } }
+            if !simple { c.eval(e, dst) } else {
+                let d = c.temp()
+                c.emit(.Dict, 0, d, 0, 0)
+                let inner = c.next
+                for i in items {
+                    let k = register(mut c, p, i.key)
+                    let v = register(mut c, p, i.value)
+                    c.emit(.DictPut, 0, d, k, v)
+                    c.next = inner
+                }
+                c.move_to(dst, d)
+            }
+        }
+        .Comp(id) => { flat_comp(mut c, p, e, id, dst) }
+        _ => { c.eval(e, dst) }
+    }
+    c.next = top
+}
+
+priv fn plain_items(items: Vec<Expr>) -> bool {
+    if items.len() > 200 { return false }
+    for i in items { if i is .Starred(_) { return false } }
+    true
+}
+
+/// The value of `and` or `or`. What is known to be true or false is not asked again, as in CPython, where
+/// one jump goes on to the next.
+priv fn either(mut c: Compiler, p: Prog, e: Expr, dst: u32) {
+    let t = if c.visible(dst) { c.temp() } else { dst }
+    let yes: Vec<u64> = []
+    let no: Vec<u64> = []
+    logic(mut c, p, e, t, mut yes, mut no)
+    c.land(yes)
+    c.land(no)
+    c.move_to(dst, t)
+}
+
+/// Puts the value of an expression in `t`. `yes` and `no` get the jumps away with a value that is true or false.
+priv fn logic(mut c: Compiler, p: Prog, e: Expr, t: u32, mut yes: Vec<u64>, mut no: Vec<u64>) {
+    match e {
+        .And(a, b) => {
+            let on: Vec<u64> = []
+            logic(mut c, p, a, t, mut on, mut no)
+            no.push(c.jump(.JTrue, 0, t, 0))
+            let before = c.bound.clone()
+            c.land(on)
+            logic(mut c, p, b, t, mut yes, mut no)
+            c.bound = move before
+        }
+        .Or(a, b) => {
+            let on: Vec<u64> = []
+            logic(mut c, p, a, t, mut yes, mut on)
+            yes.push(c.jump(.JTrue, 1, t, 0))
+            let before = c.bound.clone()
+            c.land(on)
+            logic(mut c, p, b, t, mut yes, mut no)
+            c.bound = move before
+        }
+        _ => { into(mut c, p, e, t) }
+    }
+}
+
+priv fn item_of(mut c: Compiler, p: Prog, dst: u32, x: u32, index: Expr) {
+    if immediate(index) is .Some(k) {
+        c.emit(.GetItemI, 0, dst, x, k)
+    } else {
+        let y = register(mut c, p, index)
+        c.emit(.GetItem, 0, dst, x, y)
+    }
+}
+
+/// `dst = x op b`, or with `assign` 1 `x op= b`.
+priv fn flat_binary(mut c: Compiler, p: Prog, op: BinOp, assign: u8, dst: u32, x: u32, b: Expr) {
+    if immediate(b) is .Some(k) {
+        let short = match op {
+            .Add => Code.AddI
+            .Sub => Code.SubI
+            .Mul => Code.MulI
+            .FloorDiv => Code.FloorDivI
+            .Mod => Code.ModI
+            .BitAnd => Code.BitAndI
+            .RShift => Code.RShiftI
+            _ => Code.Halt
+        }
+        if short != Code.Halt {
+            c.emit(short, assign, dst, x, k)
+            return
+        }
+    }
+    let y = register(mut c, p, b)
+    let long = match op {
+        .Add => Code.Add
+        .Sub => Code.Sub
+        .Mul => Code.Mul
+        .Div => Code.Div
+        .FloorDiv => Code.FloorDiv
+        .Mod => Code.Mod
+        .BitAnd => Code.BitAnd
+        .BitOr => Code.BitOr
+        .BitXor => Code.BitXor
+        _ => Code.Bin
+    }
+    let n = if long == Code.Bin { bin_number(op) * 2 + assign } else { assign }
+    c.emit(long, n, dst, x, y)
+}
+
+priv const BIN_OPS: [BinOp; 13] = [.Add, .Sub, .Mul, .Div, .FloorDiv, .Mod, .Pow, .LShift, .RShift, .BitAnd, .BitOr, .BitXor, .MatMul]
+priv const CMP_OPS: [CmpOp; 10] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .NotIn, .Is, .IsNot]
+
+priv fn bin_number(op: BinOp) -> u8 {
+    for i in 0..13 { if BIN_OPS[i] == op { return i.to_u8() } }
+    0
+}
+priv fn cmp_number(op: CmpOp) -> u8 {
+    for i in 0..10 { if CMP_OPS[i] == op { return i.to_u8() } }
+    0
+}
+pub fn bin_op(n: u8) -> BinOp { BIN_OPS[n.to_u64()] }
+pub fn cmp_op(n: u8) -> CmpOp { CMP_OPS[n.to_u64()] }
+
+/// Emits code that jumps if the truth of an expression is `sense`, and else goes on.
+priv fn condition(mut c: Compiler, p: Prog, e: Expr, sense: bool, mut out: Vec<u64>) {
+    let top = c.next
+    let n: u8 = if sense { 1 } else { 0 }
+    match e {
+        .Unary(op, a) if op == UnaryOp.Not => { condition(mut c, p, a, !sense, mut out) }
+        .And(a, b) | .Or(a, b) => {
+            // What `a` alone decides: false for `and`, true for `or`.
+            let decides = e is .Or(_, _)
+            let over: Vec<u64> = []
+            if decides == sense { condition(mut c, p, a, sense, mut out) } else { condition(mut c, p, a, decides, mut over) }
+            let before = c.bound.clone()
+            condition(mut c, p, b, sense, mut out)
+            c.bound = move before
+            c.land(over)
+        }
+        .Cmp(op, a, b) => {
+            let x = register(mut c, p, a)
+            compare_jump(mut c, p, op, x, b, n, mut out)
+        }
+        .Chain(first, links) => {
+            let x = register(mut c, p, first)
+            let over: Vec<u64> = []
+            let before = c.bound.clone()
+            for i in 0..links.len() {
+                let last = i + 1 == links.len()
+                let y = register(mut c, p, links[i].right)
+                if last || !sense {
+                    fused(mut c, links[i].op, x, y, n, mut out)
+                } else {
+                    fused(mut c, links[i].op, x, y, 0, mut over)
+                }
+                x = y
+            }
+            c.bound = move before
+            c.land(over)
+        }
+        _ => {
+            let x = register(mut c, p, e)
+            out.push(c.jump(.JTrue, n, x, 0))
+        }
+    }
+    c.next = top
+}
+
+priv fn compare_jump(mut c: Compiler, p: Prog, op: CmpOp, x: u32, b: Expr, n: u8, mut out: Vec<u64>) {
+    if (op == CmpOp.Is || op == CmpOp.IsNot) && b is .Const(v) && v is .None {
+        out.push(c.jump(.JNone, if op == CmpOp.Is { n } else { 1 - n }, x, 0))
+        return
+    }
+    if immediate(b) is .Some(k) {
+        let short = match op {
+            .Lt => Code.JLtI
+            .Le => Code.JLeI
+            .Gt => Code.JGtI
+            .Ge => Code.JGeI
+            .Eq => Code.JEqI
+            .Ne => Code.JNeI
+            _ => Code.Halt
+        }
+        if short != Code.Halt {
+            out.push(c.jump(short, n, x, k))
+            return
+        }
+    }
+    let y = register(mut c, p, b)
+    fused(mut c, op, x, y, n, mut out)
+}
+
+priv fn fused(mut c: Compiler, op: CmpOp, x: u32, y: u32, n: u8, mut out: Vec<u64>) {
+    let long = match op {
+        .Lt => Code.JLt
+        .Le => Code.JLe
+        .Gt => Code.JGt
+        .Ge => Code.JGe
+        .Eq => Code.JEq
+        .Ne => Code.JNe
+        _ => Code.Halt
+    }
+    if long != Code.Halt {
+        out.push(c.jump(long, n, x, y))
+        return
+    }
+    let t = c.temp()
+    c.emit(.Cmp, cmp_number(op), t, x, y)
+    out.push(c.jump(.JTrue, n, t, 0))
+}
+
+priv fn flat_comp(mut c: Compiler, p: Prog, e: Expr, id: u32, dst: u32) {
+    let k = p.comps[id.to_u64()]
+    if k.kind == CompKind.Gen || k.cells.len() > 0 {
+        c.eval(e, dst)
+        return
+    }
+    let s = c.temp()
+    into(mut c, p, k.fors[0].iter, s)
+    if k.slots > 0 { c.emit(.Clear, 0, k.first_slot, k.slots, 0) }
+    for i in 0..k.slots { c.bound[(k.first_slot + i).to_u64()] = false }
+    let _ = c.temp()
+    let _ = c.temp()
+    let out = c.temp()
+    c.emit(match k.kind { .Dict => Code.Dict, .Set => Code.Set, _ => Code.List }, 0, out, 0, 0)
+    c.loops += 1
+    clause(mut c, p, k, 0, s, out)
+    c.loops -= 1
+    c.move_to(dst, out)
+}
+
+/// One `for` of a comprehension, whose iterable is in the register `s`, with what is behind it.
+priv fn clause(mut c: Compiler, p: Prog, k: Comp, at: u64, s: u32, out: u32) {
+    let before = c.bound.clone()
+    let top = c.next
+    let prep = c.jump(.ForPrep, 0, s, 0)
+    let start = c.f.code.len()
+    let dst = loop_target(mut c, p, k.fors[at].target)
+    let skip: Vec<u64> = []
+    for cond in k.fors[at].ifs { condition(mut c, p, cond, false, mut skip) }
+    if at + 1 < k.fors.len() {
+        let inner = c.temp()
+        let _ = c.temp()
+        let _ = c.temp()
+        into(mut c, p, k.fors[at + 1].iter, inner)
+        clause(mut c, p, k, at + 1, inner, out)
+    } else {
+        let v = register(mut c, p, k.elt)
+        match k.kind {
+            .Dict => {
+                let value = register(mut c, p, k.value)
+                c.emit(.DictPut, 0, out, v, value)
+            }
+            .Set => { c.emit(.SetAdd, 0, out, v, 0) }
+            _ => { c.emit(.ListAdd, 0, out, v, 0) }
+        }
+    }
+    c.land(skip)
+    c.land([prep])
+    let j = c.jump(.ForIter, 0, s, dst)
+    c.aim(j, start)
+    c.next = top
+    c.bound = move before
+}
+
+/// At the start of a loop's body: puts the item where it belongs, and says where `ForIter` leaves it.
+priv fn loop_target(mut c: Compiler, p: Prog, target: Expr) -> u32 {
+    if target is .Local { slot, .. } && !c.cells[slot.to_u64()] {
+        c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+        return slot
+    }
+    let t = c.temp()
+    put(mut c, p, target, t)
+    t
+}
+
+// ------------------------------------------------------------------ statements
+
+/// Emits code that assigns a register.
+priv fn put(mut c: Compiler, p: Prog, target: Expr, src: u32) {
+    let top = c.next
+    match target {
+        .Local { slot, .. } => {
+            if c.cells[slot.to_u64()] {
+                c.emit(.StoreCell, 0, src, slot, 0)
+            } else {
+                c.move_to(slot, src)
+                c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+            }
+        }
+        .Global { slot, .. } => { c.wide(.StoreG, 0, src, slot) }
+        .Free { at, .. } => { c.emit(.StoreFree, 0, src, at, 0) }
+        .Attr { obj, name } => {
+            let o = register(mut c, p, obj)
+            c.emit(.SetAttr, 0, o, src, name)
+        }
+        .Sub(obj, index) if !(index is .Slice(_, _, _)) => {
+            let o = register(mut c, p, obj)
+            let i = register(mut c, p, index)
+            c.emit(.SetItem, 0, o, i, src)
+        }
+        .Tuple(items) if plain_items(items) => {
+            let from = c.next
+            for _ in items { let _ = c.temp() }
+            c.emit(.Unpack, 0, src, from, items.len().to_u32())
+            for i in 0..items.len() { put(mut c, p, items[i], from + i.to_u32()) }
+        }
+        _ => {
+            c.f.exprs.push(target.clone())
+            c.wide(.StoreX, 0, src, c.f.exprs.len().to_u32() - 1)
+        }
+    }
+    c.next = top
+}
+
+/// Leaves a statement to the tree walker. Two jumps follow, for a `break` and a `continue` in it.
+priv fn exec(mut c: Compiler, s: Stmt) {
+    let one: Vec<Stmt> = [s.clone()]
+    c.f.blocks.push(move one)
+    c.wide(.Exec, 0, 0, c.f.blocks.len().to_u32() - 1)
+    let depth = c.breaks.len()
+    if depth == 0 {
+        c.emit(.Halt, 0, 0, 0, 0)
+        c.emit(.Halt, 0, 0, 0, 0)
+        return
+    }
+    let j = c.jump(.Jmp, 0, 0, 0)
+    c.breaks[depth - 1].push(j)
+    let k = c.jump(.Jmp, 0, 0, 0)
+    c.continues[depth - 1].push(k)
+}
+
+/// Compiles statements, and says whether their end can be reached.
+priv fn flat_block(mut c: Compiler, p: Prog, body: Vec<Stmt>) -> bool {
+    for s in body {
+        let top = c.next
+        let on = flat_statement(mut c, p, s)
+        c.next = top
+        if !on { return false }
+    }
+    true
+}
+
+priv fn flat_statement(mut c: Compiler, p: Prog, s: Stmt) -> bool {
+    match s.kind {
+        .Expr(e) => { let _ = register(mut c, p, e) }
+        .Assign(targets, value) => { assign(mut c, p, targets, value) }
+        .AugAssign(target, op, value) => { augmented(mut c, p, s, target, op, value) }
+        .If(cond, yes, no) => {
+            let out: Vec<u64> = []
+            condition(mut c, p, cond, false, mut out)
+            let before = c.bound.clone()
+            let on = flat_block(mut c, p, yes)
+            if no.len() == 0 {
+                c.land(out)
+                c.bound = move before
+                return true
+            }
+            let after = std.mem.replace(mut c.bound, move before)
+            let done: Vec<u64> = []
+            if on { done.push(c.jump(.Jmp, 0, 0, 0)) }
+            c.land(out)
+            let other = flat_block(mut c, p, no)
+            c.land(done)
+            if on && other {
+                for i in 0..after.len() { if !after[i] { c.bound[i] = false } }
+            } else if on {
+                c.bound = move after
+            }
+            return on || other
+        }
+        .While(cond, body, orelse) => {
+            c.breaks.push([])
+            c.continues.push([])
+            c.loops += 1
+            let before = c.bound.clone()
+            let start = c.f.code.len()
+            let out: Vec<u64> = []
+            condition(mut c, p, cond, false, mut out)
+            let _ = flat_block(mut c, p, body)
+            let next = c.continues.pop() ?? []
+            c.land(next)
+            let j = c.jump(.Loop, 0, 0, 0)
+            c.aim(j, start)
+            c.land(out)
+            c.loops -= 1
+            c.bound = move before
+            finish_loop(mut c, p, orelse)
+        }
+        .For(target, source, body, orelse) => {
+            let at = c.temp()
+            let _ = c.temp()
+            let _ = c.temp()
+            if source is .Set(_) {
+                c.f.exprs.push(source.clone())
+                c.wide(.EvalSet, 0, at, c.f.exprs.len().to_u32() - 1)
+            } else {
+                into(mut c, p, source, at)
+            }
+            c.breaks.push([])
+            c.continues.push([])
+            c.loops += 1
+            let before = c.bound.clone()
+            let prep = c.jump(.ForPrep, 0, at, 0)
+            let start = c.f.code.len()
+            let dst = loop_target(mut c, p, target)
+            let _ = flat_block(mut c, p, body)
+            let next = c.continues.pop() ?? []
+            c.land(next)
+            c.land([prep])
+            let j = c.jump(.ForIter, 0, at, dst)
+            c.aim(j, start)
+            c.loops -= 1
+            c.bound = move before
+            finish_loop(mut c, p, orelse)
+        }
+        .Break => {
+            let j = c.jump(.Jmp, 0, 0, 0)
+            let depth = c.breaks.len()
+            c.breaks[depth - 1].push(j)
+            return false
+        }
+        .Continue => {
+            let j = c.jump(.Jmp, 0, 0, 0)
+            let depth = c.continues.len()
+            c.continues[depth - 1].push(j)
+            return false
+        }
+        .Pass => {}
+        .Return(e) => {
+            let r = register(mut c, p, e)
+            c.emit(.Return, 0, r, 0, 0)
+            return false
+        }
+        .Assert(cond, message) => {
+            let ok: Vec<u64> = []
+            condition(mut c, p, cond, true, mut ok)
+            let before = c.bound.clone()
+            if message is .Missing {
+                c.emit(.AssertFail, 0, 0, 0, 0)
+            } else {
+                let r = register(mut c, p, message)
+                c.emit(.AssertFail, 1, r, 0, 0)
+            }
+            c.bound = move before
+            c.land(ok)
+        }
+        _ => {
+            exec(mut c, s)
+            if s.kind is .Raise(_, _) { return false }
+        }
+    }
+    true
+}
+
+priv fn finish_loop(mut c: Compiler, p: Prog, orelse: Vec<Stmt>) {
+    let outs = c.breaks.pop() ?? []
+    let before = c.bound.clone()
+    let _ = flat_block(mut c, p, orelse)
+    c.bound = move before
+    c.land(outs)
+}
+
+priv fn assign(mut c: Compiler, p: Prog, targets: Vec<Expr>, value: Expr) {
+    if targets.len() == 1 {
+        let target = targets[0]
+        if target is .Local { slot, .. } && !c.cells[slot.to_u64()] {
+            into(mut c, p, value, slot)
+            c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+            return
+        }
+        if target is .Tuple(goals) && value is .Tuple(items) && goals.len() == items.len() && plain_items(goals) && plain_items(items) {
+            // No tuple is needed, but copies are: a target may be what a later value came from.
+            let from = c.next
+            for i in items {
+                let t = c.temp()
+                into(mut c, p, i, t)
+            }
+            for i in 0..goals.len() { put(mut c, p, goals[i], from + i.to_u32()) }
+            return
+        }
+    }
+    let v = register(mut c, p, value)
+    if targets.len() > 1 && c.visible(v) {
+        let t = c.temp()
+        c.move_to(t, v)
+        v = t
+    }
+    for t in targets { put(mut c, p, t, v) }
+}
+
+priv fn augmented(mut c: Compiler, p: Prog, s: Stmt, target: Expr, op: BinOp, value: Expr) {
+    match target {
+        .Local { slot, .. } if !c.cells[slot.to_u64()] => {
+            let x = register(mut c, p, target)
+            flat_binary(mut c, p, op, 1, slot, x, value)
+            c.bound[slot.to_u64()] = !c.loose[slot.to_u64()]
+        }
+        .Local { .. } | .Global { .. } | .Free { .. } => {
+            let t = c.temp()
+            into(mut c, p, target, t)
+            flat_binary(mut c, p, op, 1, t, t, value)
+            put(mut c, p, target, t)
+        }
+        .Attr { obj, name } => {
+            let o = register(mut c, p, obj)
+            let t = c.temp()
+            c.emit(.GetAttr, 0, t, o, name)
+            flat_binary(mut c, p, op, 1, t, t, value)
+            c.emit(.SetAttr, 0, o, t, name)
+        }
+        .Sub(obj, index) if !(index is .Slice(_, _, _)) => {
+            let o = register(mut c, p, obj)
+            let i = register(mut c, p, index)
+            let t = c.temp()
+            c.emit(.GetItem, 0, t, o, i)
+            flat_binary(mut c, p, op, 1, t, t, value)
+            c.emit(.SetItem, 0, o, i, t)
+        }
+        _ => { exec(mut c, s) }
+    }
+}

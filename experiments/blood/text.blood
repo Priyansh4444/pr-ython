@@ -1,0 +1,365 @@
+/// `str`, `repr` and `print`. Ports the text half of `interp.rs` and `strings.rs`.
+namespace pryblood
+
+pub fn push_int(mut out: str, n: i64) { std.text.push_i64(mut out, n) }
+
+/// `repr` of a string.
+pub fn push_quoted(mut out: str, text: view str, ascii: bool) {
+    let bytes: [u8] = text
+    let plain = true
+    let (single, double) = (false, false)
+    for b in bytes {
+        if b == '\'' {
+            single = true
+        } else if b == '"' {
+            double = true
+        } else if b < 32 || b >= 127 || b == '\\' {
+            plain = false
+        }
+    }
+    let quote: view str = if single && !double { "\"" } else { "'" }
+    out.push(quote)
+    if plain && !(single && double) {
+        out.push(text)
+        out.push(quote)
+        return
+    }
+    for c in text.chars() {
+        match c {
+            10 => { out.push("\\n") }
+            13 => { out.push("\\r") }
+            9 => { out.push("\\t") }
+            92 => { out.push("\\\\") }
+            39 => { out.push(if single && double { "\\'" } else { "'" }) }
+            _ => {
+                if c >= 128 && !ascii && is_printable(c) {
+                    out.push_scalar(c)
+                } else if c < 32 || c == 127 || (c >= 128 && c < 256) {
+                    out.push("\\x")
+                    push_hex(mut out, c, 2)
+                } else if c < 127 {
+                    out.push_scalar(c)
+                } else if c < 0x10000 {
+                    out.push("\\u")
+                    push_hex(mut out, c, 4)
+                } else {
+                    out.push("\\U")
+                    push_hex(mut out, c, 8)
+                }
+            }
+        }
+    }
+    out.push(quote)
+}
+
+pub fn push_hex(mut out: str, value: u32, width: u32) {
+    let left = width
+    while left > 0 {
+        left -= 1
+        let d = (value >> (left * 4)) & 15
+        out.push_scalar(if d < 10 { 48 + d } else { 87 + d })
+    }
+}
+
+/// Appends `str(v)`.
+pub fn push_str_of(mut it: Interp, p: Prog, v: Value, mut out: str) needs { Rt } fails { Ex } {
+    match v {
+        .Str(id) => { out.push(it.h.text(id)) }
+        .Int(n) => { std.text.push_i64(mut out, n) }
+        .Inst(id) => {
+            let f = special(mut it, v, D_STR)
+            if f is .Undef { return push_repr(mut it, p, v, mut out)? }
+            let r = call1(mut it, p, f, v)?
+            let .Str(s) = r else {
+                let (who, name) = (it.type_name(v), it.type_name(r))
+                fail it.type_error("$who.__str__() must return a str, not $name")
+            }
+            out.push(it.h.text(s))
+        }
+        .Exc(id) => { push_exception(mut it, p, id, mut out)? }
+        _ => { push_repr(mut it, p, v, mut out)? }
+    }
+}
+
+/// `str(exception)`.
+priv fn push_exception(mut it: Interp, p: Prog, id: u32, mut out: str) needs { Rt } fails { Ex } {
+    let class = it.h.excs.items[id.to_u64()].class
+    if class != NIL {
+        let f = class_get(mut it, class, D_STR)
+        if !(f is .Undef) {
+            let r = call1(mut it, p, f, .Exc(id))?
+            let .Str(s) = r else { fail it.unsupported("a __str__ that returns no string") }
+            out.push(it.h.text(s))
+            return
+        }
+    }
+    let e = it.h.excs.items[id.to_u64()]
+    if e.vague { fail it.unsupported("showing an exception whose message is not known exactly") }
+    let n = e.args.len()
+    if n == 0 { return }
+    if is_kind(e.kind, S_OSERROR) && n >= 2 {
+        let code = e.args[0]
+        let text = e.args[1]
+        let path = attr_of(e.attrs, S_FILENAME)
+        out.push("[Errno ")
+        push_str_of(mut it, p, code, mut out)?
+        out.push("] ")
+        push_str_of(mut it, p, text, mut out)?
+        if !(path is .Undef) && !(path is .None) {
+            out.push(": ")
+            push_repr(mut it, p, path, mut out)?
+        }
+        return
+    }
+    let first = e.args[0]
+    if n == 1 {
+        if is_kind(e.kind, S_KEYERROR) { return push_repr(mut it, p, first, mut out)? }
+        return push_str_of(mut it, p, first, mut out)?
+    }
+    let args = e.args.clone()
+    push_sequence(mut it, p, args, "(", ")", mut out)?
+}
+
+priv fn push_sequence(mut it: Interp, p: Prog, items: Vec<Value>, open: view str, close: view str, mut out: str) needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.append_copy(items)
+    out.push(open)
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        push_repr(mut it, p, items[i], mut out)?
+    }
+    out.push(close)
+    it.stack.truncate(top)
+}
+
+/// Whether a container is being shown already, which it then contains.
+priv fn enter_shown(mut it: Interp, v: Value) -> bool fails { Ex } {
+    for s in it.shown { if is_same(s, v) { return true } }
+    if it.shown.len() > 200 { fail it.unsupported("a deeply nested repr") }
+    it.shown.push(v)
+    false
+}
+
+priv fn leave_shown(mut it: Interp) { it.shown.truncate(it.shown.len() - 1) }
+
+/// Appends `repr(v)`.
+pub fn push_repr(mut it: Interp, p: Prog, v: Value, mut out: str) needs { Rt } fails { Ex } {
+    match v {
+        .None => { out.push("None") }
+        .Ellipsis => { out.push("Ellipsis") }
+        .NotImplemented => { out.push("NotImplemented") }
+        .Bool(b) => { out.push(if b { "True" } else { "False" }) }
+        .Int(n) => { std.text.push_i64(mut out, n) }
+        .Float(x) => { push_float(mut out, x) }
+        .Str(id) => { push_quoted(mut out, it.h.text(id), false) }
+        .List(id) => {
+            if enter_shown(mut it, v)? {
+                out.push("[...]")
+                return
+            }
+            it.stack.push(v)
+            out.push("[")
+            let i: u64 = 0
+            while i < it.h.lists.items[id.to_u64()].len() {
+                if i > 0 { out.push(", ") }
+                push_repr(mut it, p, it.h.lists.items[id.to_u64()][i], mut out)?
+                i += 1
+            }
+            out.push("]")
+            it.pop()
+            leave_shown(mut it)
+        }
+        .Tuple(id) => {
+            it.stack.push(v)
+            out.push("(")
+            let n = it.h.tuples.items[id.to_u64()].len()
+            for i in 0..n {
+                if i > 0 { out.push(", ") }
+                push_repr(mut it, p, it.h.tuples.items[id.to_u64()][i], mut out)?
+            }
+            out.push(if n == 1 { ",)" } else { ")" })
+            it.pop()
+        }
+        .Dict(id) => { push_dict(mut it, p, id, mut out)? }
+        .Set(id) => {
+            let set = it.h.sets.items[id.to_u64()]
+            let frozen = set.frozen
+            if set.used == 0 {
+                out.push(if frozen { "frozenset()" } else { "set()" })
+                return
+            }
+            if !set.ordered() { fail it.unsupported("the order of a set of strings") }
+            let members: Vec<Value> = []
+            for m in set.members() { members.push(m.key) }
+            it.stack.push(v)
+            push_sequence(mut it, p, members, if frozen { "frozenset({" } else { "{" }, if frozen { "})" } else { "}" }, mut out)?
+            it.pop()
+        }
+        .Range(id) => {
+            let r = it.h.ranges.items[id.to_u64()]
+            out.push("range(${r.start}, ${r.stop}")
+            if r.step != 1 { out.push(", ${r.step}") }
+            out.push(")")
+        }
+        .Type(sym) => {
+            out.push("<class '")
+            out.push(match sym { S_COUNTER | S_DEFAULTDICT | S_ORDEREDDICT => "collections.", _ => "" })
+            out.push(it.h.names.text(sym))
+            out.push("'>")
+        }
+        .ExcType(sym) => {
+            out.push("<class '")
+            out.push(it.h.names.text(sym))
+            out.push("'>")
+        }
+        .Class(id) => {
+            out.push("<class '__main__.")
+            out.push(it.h.names.text(it.h.classes[id.to_u64()].qualname))
+            out.push("'>")
+        }
+        .Builtin(sym) => {
+            out.push("<built-in function ")
+            out.push(it.h.names.text(sym))
+            out.push(">")
+        }
+        .Module(sym) => { fail it.unsupported("the repr of a module") }
+        .Inst(id) => {
+            let f = special(mut it, v, D_REPR)
+            if f is .Undef {
+                if it.h.classes[it.h.insts.items[id.to_u64()].class.to_u64()].dataclass { return push_dataclass(mut it, p, v, mut out)? }
+                fail it.unsupported("a repr with an address")
+            }
+            let r = call1(mut it, p, f, v)?
+            let .Str(s) = r else {
+                let (who, name) = (it.type_name(v), it.type_name(r))
+                fail it.type_error("$who.__repr__() must return a str, not $name")
+            }
+            out.push(it.h.text(s))
+        }
+        .Exc(id) => {
+            let e = it.h.excs.items[id.to_u64()]
+            if e.class != NIL {
+                let class = e.class
+                let f = class_get(mut it, class, D_REPR)
+                if !(f is .Undef) {
+                    let r = call1(mut it, p, f, v)?
+                    let .Str(s) = r else { fail it.unsupported("a __repr__ that returns no string") }
+                    out.push(it.h.text(s))
+                    return
+                }
+            }
+            if e.vague { fail it.unsupported("showing an exception whose message is not known exactly") }
+            out.push(it.type_name(v))
+            let args = it.h.excs.items[id.to_u64()].args.clone()
+            push_sequence(mut it, p, args, "(", ")", mut out)?
+        }
+        .View(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            let .Dict(d) = pair.a else { fail it.unsupported("a view of that") }
+            out.push(match pair.b { .Int(0) => "dict_keys(", .Int(1) => "dict_values(", _ => "dict_items(" })
+            let items: Vec<Value> = []
+            for e in it.h.entries(d) {
+                items.push(match pair.b {
+                    .Int(0) => e.key
+                    .Int(1) => e.value
+                    _ => it.h.pair(e.key, e.value)
+                })
+            }
+            push_sequence(mut it, p, items, "[", "])", mut out)?
+        }
+        _ => { fail it.unsupported("a repr with an address") }
+    }
+}
+
+priv fn push_dict(mut it: Interp, p: Prog, id: u32, mut out: str) needs { Rt } fails { Ex } {
+    let v: Value = .Dict(id)
+    let kind = it.h.dicts.items[id.to_u64()].kind
+    if enter_shown(mut it, v)? {
+        if kind != DictKind.Plain { fail it.unsupported("such a dict inside itself") }
+        out.push("{...}")
+        return
+    }
+    it.stack.push(v)
+    let empty = it.h.dict_len(id) == 0
+    match kind {
+        .Plain => {}
+        .Default => {
+            out.push("defaultdict(")
+            let factory = it.h.dicts.items[id.to_u64()].factory
+            push_repr(mut it, p, factory, mut out)?
+            out.push(", ")
+        }
+        .Counter => { out.push("Counter(") }
+        .Ordered => { out.push("OrderedDict(") }
+    }
+    if !(empty && (kind == DictKind.Counter || kind == DictKind.Ordered)) {
+        out.push("{")
+        if kind == DictKind.Counter {
+            // The most common first.
+            let first = true
+            for e in most_common(mut it, id)? {
+                if !first { out.push(", ") }
+                first = false
+                push_repr(mut it, p, e.key, mut out)?
+                out.push(": ")
+                push_repr(mut it, p, e.value, mut out)?
+            }
+        } else {
+            let at = it.h.dict_next(id, 0)
+            let first = true
+            while at != MISSING && at < it.h.dicts.items[id.to_u64()].entries.len() {
+                let e = it.h.dicts.items[id.to_u64()].entries[at]
+                if !first { out.push(", ") }
+                first = false
+                push_repr(mut it, p, e.key, mut out)?
+                out.push(": ")
+                push_repr(mut it, p, e.value, mut out)?
+                at = it.h.dict_next(id, at + 1)
+            }
+        }
+        out.push("}")
+    }
+    if kind != DictKind.Plain { out.push(")") }
+    it.pop()
+    leave_shown(mut it)
+}
+
+/// The entries of a counter by falling count, those with the same in their order.
+pub fn most_common(mut it: Interp, id: u32) -> Vec<Entry> fails { Ex } {
+    let all = it.h.entries(id)
+    for e in all { if as_int(e.value) is .None { fail it.unsupported("a counter of something else than integers") } }
+    all.sort_by { a, b => (as_int(b.value) ?? 0).cmp(as_int(a.value) ?? 0) }
+    all
+}
+
+pub fn text_of(mut it: Interp, p: Prog, v: Value) -> str needs { Rt } fails { Ex } {
+    let out: str = ""
+    push_str_of(mut it, p, v, mut out)?
+    out
+}
+
+pub fn repr_text(mut it: Interp, p: Prog, v: Value) -> str needs { Rt } fails { Ex } {
+    let out: str = ""
+    push_repr(mut it, p, v, mut out)?
+    out
+}
+
+pub fn repr_of_ascii(text: view str) -> str {
+    // Only what is outside ASCII is written differently.
+    let out: str = ""
+    for c in text.chars() {
+        if c < 128 {
+            out.push_scalar(c)
+        } else if c < 256 {
+            out.push("\\x")
+            push_hex(mut out, c, 2)
+        } else if c < 0x10000 {
+            out.push("\\u")
+            push_hex(mut out, c, 4)
+        } else {
+            out.push("\\U")
+            push_hex(mut out, c, 8)
+        }
+    }
+    out
+}

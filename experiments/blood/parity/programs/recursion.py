@@ -1,0 +1,11 @@
+def ack(m, n): return n + 1 if m == 0 else ack(m - 1, 1) if n == 0 else ack(m - 1, ack(m, n - 1))
+print(ack(2, 6))
+def hanoi(n, a, b, c): return [] if n == 0 else hanoi(n - 1, a, c, b) + [(a, c)] + hanoi(n - 1, b, a, c)
+print(len(hanoi(8, "a", "b", "c")), hanoi(3, 1, 2, 3))
+def depth(n): return 0 if n == 0 else 1 + depth(n - 1)
+print(depth(400))
+def perms(s): return [s] if len(s) < 2 else [c + p for i, c in enumerate(s) for p in perms(s[:i] + s[i + 1:])]
+print(perms("abcd")[:7], len(perms("abcde")))
+def even(n): return True if n == 0 else odd(n - 1)
+def odd(n): return False if n == 0 else even(n - 1)
+print(even(500), odd(301))

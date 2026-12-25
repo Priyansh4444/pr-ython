@@ -1,0 +1,2106 @@
+/// Compiles hot loops and functions from flat code to machine code.
+///
+/// The registers of flat code are in memory, so machine code can stop before any instruction: it writes
+/// back what it keeps in the processor's registers, and `run_flat` goes on from there. So whatever is not
+/// compiled, not of the expected type, or about to fail is left to the interpreter. Machine code allocates
+/// nothing, so no collection happens while it runs.
+///
+/// `step` does an instruction twice: first only for what it does to the types, until these settle, and then
+/// for its code. One function for both, so they cannot disagree.
+namespace pryblood
+
+pub extern service Memory {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn mprotect(at: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn memcpy(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+}
+
+pub extern service Native {
+    @c_symbol("pow") fn pow_at() -> std.ffi.CFn<fn(f64, f64) -> f64>
+    /// Runs machine code, and says whether it stopped somewhere instead of returning.
+    @indirect fn enter(f: u64, ctx: u64, base: u64, calls: u64, entry: u64) -> u64
+    // Where something is, by a function that returns its argument.
+    @indirect fn place(f: u64, @ptr items: [Value]) -> u64
+    @indirect fn words(f: u64, @ptr items: [u64]) -> u64
+    @indirect fn table(f: u64, @ptr items: [Head]) -> u64
+}
+
+priv const REGION: u64 = 16 << 20
+
+// Tags of values, which their order in `Value` gives.
+priv const UNDEF: u8 = 0
+priv const NONE: u8 = 1
+priv const BOOL: u8 = 4
+priv const INT: u8 = 5
+priv const FLOAT: u8 = 6
+priv const LIST: u8 = 8
+priv const FUNC: u8 = 13
+priv const BUILTIN: u8 = 16
+priv const TYPE: u8 = 17
+/// Any value, which is in memory.
+priv const ANY: u8 = 254
+/// Never there, or never read again. In a profile: never seen.
+priv const BOT: u8 = 255
+
+// Words of `Jit.ctx`.
+priv const HEADS: i64 = 0
+priv const LIMIT: i64 = 8
+priv const GLOBALS: i64 = 16
+priv const EXIT_PC: i64 = 24
+priv const REASON: i64 = 32
+priv const UNWIND: i64 = 40
+priv const TURNS: i64 = 48
+priv const RESULT: i64 = 56
+priv const FRESULT: i64 = 64
+/// Where the next item that is appended goes, and where there is no more room.
+priv const LATER: i64 = 72
+priv const LATER_END: i64 = 80
+
+// Why machine code stopped.
+priv const PLAIN: u32 = 0
+/// A value was not of the type that it always had.
+priv const TYPED: u32 = 1
+/// Nobody looked where the list is since it changed.
+priv const STALE: u32 = 2
+/// The types at the entry are others.
+priv const MISS: u32 = 3
+/// The profile never saw this instruction.
+priv const UNSEEN: u32 = 4
+
+/// A call in machine code: what `run_flat` would have put on `frames`.
+@derive(Copy)
+pub struct Site { pc: u32, func: u32, def: u32 }
+
+/// A compiled function.
+pub struct Unit {
+    /// Where it starts when its caller has made sure of the types, or 0.
+    fast: u64
+    entry: u64
+    params: Vec<u8>
+    ret: u8
+}
+
+pub struct Jit {
+    pub on: bool
+    pub check: bool
+    pub stats: bool
+    /// How often a loop or function runs before it counts as hot.
+    pub patience: u32
+    /// For how many instructions it is watched then.
+    pub window: u32
+    /// By the instruction that heads a loop, and by function: how many more times until something is due.
+    pub heat: Vec<u32>
+    pub calls: Vec<u32>
+    /// 0 for new, 1 for watched, 2 for compiled.
+    phase: Vec<u8>
+    call_phase: Vec<u8>
+    entry: Vec<u64>
+    entries: Vec<u32>
+    turns: Vec<u64>
+    call_entries: Vec<u32>
+    call_exits: Vec<u32>
+    tries: Vec<u8>
+    call_tries: Vec<u8>
+    /// The types that each instruction saw in its three registers and gave.
+    pub ka: Vec<u8>
+    pub kb: Vec<u8>
+    pub kc: Vec<u8>
+    pub kr: Vec<u8>
+    fails: Vec<u8>
+    units: Vec<Unit>
+    sites: Vec<Site>
+    page: u64
+    pub used: u64
+    start: u64
+    ident: u64
+    ctx: Vec<u64>
+    unwind: Vec<u64>
+    /// Items that machine code appended: a list, and what it gets. Until they are there nobody may look.
+    later: Vec<Value>
+    /// Where the interpreter goes on.
+    pub pc: u64
+    pub top: u64
+    /// Watching ended before the code did.
+    pub handed: bool
+    pub compiled: u32
+    pub stops: u64
+    pub runs: u64
+}
+
+priv const NEVER: u32 = 0xffff_ffff
+
+pub fn Jit.new(p: Prog) -> Jit {
+    let n = p.flat.code.len()
+    let d = p.defs.len()
+    Jit {
+        on: true, check: false, stats: false, patience: 400, window: 3000, heat: Vec.filled(n, 400), calls: Vec.filled(d, 200), phase: Vec.filled(n, 0), call_phase: Vec.filled(d, 0)
+        entry: Vec.filled(n, 0), entries: Vec.filled(n, 0), turns: Vec.filled(n, 0), call_entries: Vec.filled(d, 0), call_exits: Vec.filled(d, 0)
+        tries: Vec.filled(n, 0), call_tries: Vec.filled(d, 0), ka: Vec.filled(n, BOT), kb: Vec.filled(n, BOT), kc: Vec.filled(n, BOT), kr: Vec.filled(n, BOT)
+        fails: Vec.filled(n, 0), units: [Unit { fast: 0, entry: 0, params: [], ret: BOT } for _ in 0..d], sites: []
+        page: 0, used: 0, start: 0, ident: 0, ctx: Vec.filled(16, 0), unwind: [], later: [], pc: 0, top: 0, handed: false, compiled: 0, stops: 0, runs: 0
+    }
+}
+
+/// Off, or due at once.
+pub fn Jit.set(mut j: Jit, patience: u32) {
+    j.patience = patience
+    j.window = if patience < 300 { patience * 10 + 20 } else { 3000 }
+    for i in 0..j.heat.len() { j.heat[i] = patience }
+    for i in 0..j.calls.len() { j.calls[i] = if patience == NEVER { NEVER } else { patience / 2 } }
+}
+
+@inline
+pub fn tag_of(v: Value) -> u8 {
+    match v {
+        .Undef => UNDEF
+        .None => NONE
+        .Bool(_) => BOOL
+        .Int(_) => INT
+        .Float(_) => FLOAT
+        .List(_) => LIST
+        .Func(_) => FUNC
+        .Builtin(_) => BUILTIN
+        .Type(_) => TYPE
+        _ => ANY
+    }
+}
+
+@inline
+pub fn merged(old: u8, new: u8) -> u8 { if old == BOT || old == new { new } else { ANY } }
+
+/// Notes the types that an instruction is about to see.
+pub fn watch(mut it: Interp, pc: u64, i: Ins) {
+    let n = it.stack.len()
+    let (a, b, c) = (it.base + i.a.to_u64(), it.base + i.b.to_u64(), it.base + i.c.to_u64())
+    if a < n { it.j.ka[pc] = merged(it.j.ka[pc], tag_of(it.stack[a])) }
+    if b < n { it.j.kb[pc] = merged(it.j.kb[pc], tag_of(it.stack[b])) }
+    if c < n { it.j.kc[pc] = merged(it.j.kc[pc], tag_of(it.stack[c])) }
+}
+
+/// Notes the type of what the instruction at `pc` gave, if `next` is where it went on with that.
+pub fn watched(mut it: Interp, p: Prog, pc: u64, next: u64) {
+    let i = p.flat.code[pc]
+    let r = match i.op {
+        .GetItem | .GetItemI | .LoadG => i.a
+        .ForIter => {
+            if next == pc + 1 { return }
+            i.b
+        }
+        _ => { return }
+    }
+    it.j.kr[pc] = merged(it.j.kr[pc], tag_of(it.stack[it.base + r.to_u64()]))
+}
+
+// ------------------------------------------------------------------ what instructions read and write
+
+/// Registers read: three, and those from `from` to `to`. Written: `def`, and those from `dfrom` to `dto`.
+@derive(Copy)
+priv struct Uses { a: u32, b: u32, c: u32, from: u32, to: u32, def: u32, dfrom: u32, dto: u32, all: bool }
+
+priv fn flow_of(p: Prog, i: Ins) -> Uses {
+    let f = Uses { a: NIL, b: NIL, c: NIL, from: 0, to: 0, def: NIL, dfrom: 0, dto: 0, all: false }
+    let (a, b, c) = (i.a.to_u32(), i.b.to_u32(), i.c.to_u32())
+    match i.op {
+        .LoadK | .LoadG | .LoadFree | .Dict | .Set => { f.def = a }
+        .Move | .LoadCell | .GetAttr | .GetItemI | .Unary | .Not | .AddI | .SubI | .MulI | .FloorDivI | .ModI | .BitAndI | .RShiftI => {
+            f.b = b
+            f.def = a
+        }
+        .Check | .StoreFree | .StoreG | .JLtI | .JLeI | .JGtI | .JGeI | .JEqI | .JNeI | .JNone | .JTrue | .Return => { f.a = a }
+        .StoreCell | .JLt | .JLe | .JGt | .JGe | .JEq | .JNe | .SetAttr | .ListAdd | .SetAdd => {
+            f.a = a
+            f.b = b
+        }
+        .Clear => {
+            f.dfrom = a
+            f.dto = a + b
+        }
+        .Add | .Sub | .Mul | .Div | .FloorDiv | .Mod | .BitAnd | .BitOr | .BitXor | .Bin | .Cmp | .GetItem => {
+            f.b = b
+            f.c = c
+            f.def = a
+        }
+        .Jmp | .Loop | .Halt => {}
+        .ForPrep => {
+            f.a = a
+            f.dfrom = a + 1
+            f.dto = a + 3
+        }
+        .ForIter => {
+            f.from = a
+            f.to = a + 3
+        }
+        .SetItem | .DictPut => {
+            f.a = a
+            f.b = b
+            f.c = c
+        }
+        .Method => {
+            f.b = b
+            f.dfrom = a
+            f.dto = a + 2
+        }
+        .CallM => {
+            f.from = a
+            f.to = a + 2 + i.n.to_u32()
+            f.def = c
+        }
+        .Call => {
+            f.from = a
+            f.to = a + 1 + i.n.to_u32()
+            f.def = c
+        }
+        .CallK => {
+            f.from = a
+            f.to = a + 1 + i.n.to_u32() + p.flat.kws[i.b.to_u64()].len().to_u32()
+            f.def = c
+        }
+        .List | .Tuple => {
+            f.from = b
+            f.to = b + c
+            f.def = a
+        }
+        .Unpack => {
+            f.a = a
+            f.dfrom = b
+            f.dto = b + c
+        }
+        .AssertFail => { if i.n != 0 { f.a = a } }
+        .Eval | .EvalSet => {
+            f.all = true
+            f.def = a
+        }
+        .StoreX => {
+            f.all = true
+            f.a = a
+        }
+        .Exec => { f.all = true }
+    }
+    f
+}
+
+priv fn jumps(op: Code) -> bool {
+    match op {
+        .JLt | .JLe | .JGt | .JGe | .JEq | .JNe | .JLtI | .JLeI | .JGtI | .JGeI | .JEqI | .JNeI | .JNone | .JTrue | .Jmp | .Loop | .ForPrep | .ForIter => true
+        _ => false
+    }
+}
+
+/// Whether what follows can be reached.
+priv fn falls(op: Code) -> bool {
+    match op {
+        .Jmp | .Loop | .ForPrep | .Return | .AssertFail | .Halt => false
+        _ => true
+    }
+}
+
+priv fn target_of(pc: u64, i: Ins) -> u64 { pc + 1 + i.c.to_u64() - 32768 }
+
+// ------------------------------------------------------------------ the compiler
+
+/// The types of the registers at one place.
+priv struct State {
+    live: bool
+    kind: Vec<u8>
+    /// Which function or builtin, for those.
+    which: Vec<u32>
+    /// Memory has the value too.
+    clean: Vec<bool>
+}
+
+priv struct Stop { at: u64, pc: u64, why: u32, state: u64 }
+priv struct Detour { at: u64, to: u64, state: u64 }
+priv struct Goto { at: u64, to: u64 }
+
+priv const NO_HOME: u8 = 255
+
+priv struct Gen {
+    a: Asm
+    /// Instructions of the whole function, then of the part that is compiled.
+    from: u64
+    to: u64
+    lo: u64
+    hi: u64
+    regs: u64
+    slots: u64
+    /// The function, when this compiles all of one.
+    def: u32
+    ret: u8
+    s: State
+    before: State
+    into: Vec<State>
+    is_target: Vec<bool>
+    used: Vec<bool>
+    changed: bool
+    /// By instruction, a bit for each register that is read later.
+    words: u64
+    live: Vec<u64>
+    /// The registers of the processor.
+    home: Vec<u8>
+    fhome: Vec<u8>
+    weight: Vec<u64>
+    fweight: Vec<u64>
+    w: u64
+    depth: Vec<u8>
+    label: Vec<u64>
+    saved: Vec<State>
+    stops: Vec<Stop>
+    detours: Vec<Detour>
+    gotos: Vec<Goto>
+    /// Calls of itself, which go to where it starts.
+    selves: Vec<u64>
+    calls: Vec<Goto>
+    returns: bool
+    /// Some loop goes round without the interpreter.
+    turns: bool
+    params: Vec<u8>
+    /// Where C has `pow`.
+    pow: u64
+}
+
+priv fn State.new(n: u64) -> State { State { live: false, kind: Vec.filled(n, BOT), which: Vec.filled(n, 0), clean: Vec.filled(n, false) } }
+priv fn State.twin(s: State) -> State { State { live: s.live, kind: s.kind.clone(), which: s.which.clone(), clean: s.clean.clone() } }
+
+priv fn at(v: u32) -> i64 { v.to_i64() * 16 }
+priv fn concrete(k: u8) -> bool { k == INT || k == FLOAT || k == BOOL || k == LIST }
+
+priv fn Gen.is_live(g: Gen, pc: u64, v: u64) -> bool { (g.live[(pc - g.from) * g.words + v / 64] >> (v % 64)) & 1 != 0 }
+
+priv fn Gen.liveness(mut g: Gen, p: Prog) {
+    let n = g.to - g.from
+    g.words = g.regs / 64 + 1
+    g.live = Vec.filled((n + 1) * g.words, 0)
+    let row: Vec<u64> = Vec.filled(g.words, 0)
+    let again = true
+    while again {
+        again = false
+        let k = n
+        while k > 0 {
+            k -= 1
+            let pc = g.from + k
+            let i = p.flat.code[pc]
+            for w in 0..g.words { row[w] = 0 }
+            if falls(i.op) && k + 1 < n { for w in 0..g.words { row[w] = row[w] | g.live[(k + 1) * g.words + w] } }
+            if jumps(i.op) {
+                let t = target_of(pc, i) - g.from
+                for w in 0..g.words { row[w] = row[w] | g.live[t * g.words + w] }
+            }
+            if i.op == Code.Exec { for d in 2..4u64 { if k + d < n { for w in 0..g.words { row[w] = row[w] | g.live[(k + d) * g.words + w] } } } }
+            let f = flow_of(p, i)
+            if f.def != NIL { row[f.def.to_u64() / 64] = row[f.def.to_u64() / 64] & ~(1u64 << (f.def.to_u64() % 64)) }
+            for v in f.dfrom.to_u64()..f.dto.to_u64() { row[v / 64] = row[v / 64] & ~(1u64 << (v % 64)) }
+            for v in [f.a, f.b, f.c] { if v != NIL { row[v.to_u64() / 64] = row[v.to_u64() / 64] | (1u64 << (v.to_u64() % 64)) } }
+            for v in f.from.to_u64()..f.to.to_u64() { row[v / 64] = row[v / 64] | (1u64 << (v % 64)) }
+            if f.all { for v in 0..g.slots { row[v / 64] = row[v / 64] | (1u64 << (v % 64)) } }
+            for w in 0..g.words {
+                if g.live[k * g.words + w] != row[w] {
+                    g.live[k * g.words + w] = row[w]
+                    again = true
+                }
+            }
+        }
+    }
+}
+
+// Where values are. A number, a truth value or a list has a home in the processor if it is used enough, and
+// else is in memory. Other known values are nowhere until something needs them.
+
+priv fn Gen.gpr(g: Gen, v: u32) -> u32 { g.home[v.to_u64()].to_u32() }
+priv fn Gen.xmm(g: Gen, v: u32) -> u32 { g.fhome[v.to_u64()].to_u32() }
+priv fn Gen.kind(g: Gen, v: u32) -> u8 { g.s.kind[v.to_u64()] }
+priv fn Gen.housed(g: Gen, v: u64, k: u8) -> bool { if k == FLOAT { g.fhome[v] != NO_HOME } else { concrete(k) && g.home[v] != NO_HOME } }
+
+priv fn Gen.count(mut g: Gen, v: u32, float: bool) {
+    if g.a.on { return }
+    if float { g.fweight[v.to_u64()] += g.w } else { g.weight[v.to_u64()] += g.w }
+}
+
+/// Puts a whole number, truth value or list in a register for scratch.
+priv fn Gen.take(mut g: Gen, to: u32, v: u32) {
+    g.count(v, false)
+    if g.gpr(v) != 255 {
+        g.a.mov(to, g.gpr(v))
+        return
+    }
+    match g.kind(v) {
+        BOOL => { g.a.load8(to, RBX, at(v) + 8) }
+        LIST => { g.a.load32(to, RBX, at(v) + 8) }
+        _ => { g.a.load(to, RBX, at(v) + 8) }
+    }
+}
+
+/// `op reg, v` for a whole number.
+priv fn Gen.with(mut g: Gen, op: u32, reg: u32, v: u32) {
+    g.count(v, false)
+    if g.gpr(v) != 255 { g.a.rr(true, op, reg, g.gpr(v)) } else { g.a.rm(true, op, reg, RBX, at(v) + 8) }
+}
+
+/// The register of a floating point number, which is `spare` if it has none.
+priv fn Gen.float(mut g: Gen, v: u32, spare: u32) -> u32 {
+    if g.kind(v) == INT {
+        g.take(RAX, v)
+        g.a.convert(spare, RAX)
+        return spare
+    }
+    g.count(v, true)
+    if g.xmm(v) != 255 { return g.xmm(v) }
+    g.a.fload(spare, RBX, at(v) + 8)
+    spare
+}
+
+priv fn Gen.mark(mut g: Gen, v: u32, k: u8, which: u32) {
+    g.s.kind[v.to_u64()] = k
+    g.s.which[v.to_u64()] = which
+    g.s.clean[v.to_u64()] = false
+}
+
+/// A register gets a whole number, truth value or list that is in one of the processor's.
+priv fn Gen.give(mut g: Gen, v: u32, k: u8, from: u32) {
+    g.count(v, false)
+    g.mark(v, k, 0)
+    if g.gpr(v) != 255 { g.a.mov(g.gpr(v), from) } else {
+        g.a.store(RBX, at(v) + 8, from)
+        g.a.store_tag(RBX, at(v), k.to_u32())
+    }
+}
+
+priv fn Gen.fgive(mut g: Gen, v: u32, from: u32) {
+    g.count(v, true)
+    g.mark(v, FLOAT, 0)
+    if g.xmm(v) != 255 { g.a.fmov(g.xmm(v), from) } else {
+        g.a.fstore(RBX, at(v) + 8, from)
+        g.a.store_tag(RBX, at(v), 6)
+    }
+}
+
+priv fn Gen.fetch(mut g: Gen, v: u64, k: u8) {
+    if !g.housed(v, k) { return }
+    let m = v.to_i64() * 16 + 8
+    match k {
+        FLOAT => { g.a.fload(g.fhome[v].to_u32(), RBX, m) }
+        BOOL => { g.a.load8(g.home[v].to_u32(), RBX, m) }
+        LIST => { g.a.load32(g.home[v].to_u32(), RBX, m) }
+        _ => { g.a.load(g.home[v].to_u32(), RBX, m) }
+    }
+}
+
+/// Writes a value whose type is known to memory.
+priv fn Gen.write(mut g: Gen, s: State, v: u64, base: u32, m: i64) {
+    let k = s.kind[v]
+    if k == BOT || k == ANY { return }
+    if concrete(k) {
+        if k == FLOAT {
+            if g.fhome[v] != NO_HOME { g.a.fstore(base, m + 8, g.fhome[v].to_u32()) } else {
+                g.a.load(RDX, RBX, v.to_i64() * 16 + 8)
+                g.a.store(base, m + 8, RDX)
+            }
+        } else if g.home[v] != NO_HOME { g.a.store(base, m + 8, g.home[v].to_u32()) } else {
+            g.a.load(RDX, RBX, v.to_i64() * 16 + 8)
+            g.a.store(base, m + 8, RDX)
+        }
+    } else if k == FUNC || k == BUILTIN || k == TYPE {
+        g.a.store_small(base, m + 8, s.which[v].to_i64())
+    }
+    g.a.store_tag(base, m, k.to_u32())
+}
+
+/// Whether memory lacks the value of a register.
+priv fn Gen.owed(g: Gen, s: State, v: u64) -> bool {
+    let k = s.kind[v]
+    if k == BOT || k == ANY || s.clean[v] { return false }
+    !concrete(k) || g.housed(v, k)
+}
+
+priv fn Gen.flush(mut g: Gen, v: u64) {
+    if g.owed(g.s, v) {
+        let s = g.s.twin()
+        g.write(s, v, RBX, v.to_i64() * 16)
+    }
+    if g.s.kind[v] != BOT { g.s.clean[v] = true }
+}
+
+priv fn Gen.keep(mut g: Gen, s: State) -> u64 {
+    if !g.a.on { return 0 }
+    g.saved.push(s.twin())
+    g.saved.len() - 1
+}
+
+/// The instruction at `pc` is the interpreter's if the condition holds.
+priv fn Gen.stop_if(mut g: Gen, cond: u32, pc: u64, why: u32) {
+    let j = g.a.jcc(cond)
+    if !g.a.on { return }
+    let s = g.keep(g.before)
+    g.stops.push(Stop { at: j, pc, why, state: s })
+}
+
+priv fn Gen.stop(mut g: Gen, pc: u64, why: u32) {
+    let j = g.a.jmp()
+    g.s.live = false
+    if !g.a.on { return }
+    let s = g.keep(g.before)
+    g.stops.push(Stop { at: j, pc, why, state: s })
+}
+
+/// The type of an operand: the one it has, or the one it always had when the program was watched.
+priv fn Gen.likely(g: Gen, v: u32, seen: u8) -> u8 {
+    let k = g.kind(v)
+    if k == ANY { if concrete(seen) || seen == NONE { return seen } }
+    k
+}
+
+/// Makes sure that a value is of its likely type.
+priv fn Gen.prove(mut g: Gen, pc: u64, v: u32, k: u8) {
+    if g.kind(v) != ANY { return }
+    g.a.cmp_tag(RBX, at(v), k.to_u32())
+    g.stop_if(NE, pc, TYPED)
+    g.count(v, k == FLOAT)
+    g.s.kind[v.to_u64()] = k
+    g.s.clean[v.to_u64()] = true
+    g.fetch(v.to_u64(), k)
+}
+
+priv fn Gen.join(mut g: Gen, to: u64) {
+    let at = to - g.lo
+    if !g.into[at].live {
+        g.into[at].live = true
+        g.changed = true
+        for v in 0..g.regs {
+            let there = g.is_live(to, v)
+            g.into[at].kind[v] = if there { g.s.kind[v] } else { BOT }
+            g.into[at].which[v] = g.s.which[v]
+            g.into[at].clean[v] = there && g.s.clean[v]
+        }
+        return
+    }
+    for v in 0..g.regs {
+        let old = g.into[at].kind[v]
+        let new = g.s.kind[v]
+        if old == BOT || new == BOT { continue }
+        if old != new || (!concrete(old) && old != ANY && g.into[at].which[v] != g.s.which[v]) {
+            if old != ANY {
+                g.into[at].kind[v] = ANY
+                g.into[at].clean[v] = false
+                g.changed = true
+            }
+        } else if g.into[at].clean[v] && !g.s.clean[v] {
+            g.into[at].clean[v] = false
+            g.changed = true
+        }
+    }
+}
+
+/// Whether going to `to` needs something to be written first.
+priv fn Gen.differs(g: Gen, s: State, to: u64) -> bool {
+    for v in 0..g.regs { if g.into[to - g.lo].kind[v] == ANY && g.owed(s, v) { return true } }
+    false
+}
+
+priv fn Gen.adapt(mut g: Gen, s: State, to: u64) {
+    for v in 0..g.regs { if g.into[to - g.lo].kind[v] == ANY && g.owed(s, v) { g.write(s, v, RBX, v.to_i64() * 16) } }
+}
+
+priv fn Gen.inside(g: Gen, pc: u64) -> bool { pc >= g.lo && pc < g.hi }
+
+/// Goes on somewhere else if the condition holds.
+priv fn Gen.branch(mut g: Gen, cond: u32, to: u64) {
+    if !g.a.on {
+        if g.inside(to) { g.join(to) }
+        return
+    }
+    let j = g.a.jcc(cond)
+    let s = g.keep(g.s)
+    if !g.inside(to) { g.stops.push(Stop { at: j, pc: to, why: PLAIN, state: s }) } else if g.differs(g.s, to) {
+        g.detours.push(Detour { at: j, to, state: s })
+    } else {
+        g.gotos.push(Goto { at: j, to })
+    }
+}
+
+priv fn Gen.go(mut g: Gen, to: u64) {
+    if !g.a.on {
+        if g.inside(to) { g.join(to) }
+        g.s.live = false
+        return
+    }
+    if g.inside(to) {
+        let s = g.s.twin()
+        g.adapt(s, to)
+        let j = g.a.jmp()
+        g.gotos.push(Goto { at: j, to })
+    } else {
+        let j = g.a.jmp()
+        let s = g.keep(g.s)
+        g.stops.push(Stop { at: j, pc: to, why: PLAIN, state: s })
+    }
+    g.s.live = false
+}
+
+// ------------------------------------------------------------------ instructions
+
+priv fn numeric(k: u8) -> bool { k == INT || k == FLOAT }
+
+/// Exact as a float, or the interpreter's.
+priv fn Gen.exact(mut g: Gen, pc: u64, v: u32) {
+    if g.kind(v) != INT { return }
+    g.take(RAX, v)
+    g.a.constant(RCX, 1 << 53)
+    g.a.rr(true, 0x01, RCX, RAX)
+    g.a.shift(4, RCX, 1)
+    g.a.rr(true, 0x39, RCX, RAX)
+    g.stop_if(A, pc, PLAIN)
+}
+
+/// The remainder or quotient of a register's number by a positive constant.
+priv fn Gen.by_constant(mut g: Gen, rest: bool, v: u32, d: i64) {
+    if d & (d - 1) == 0 {
+        g.take(RAX, v)
+        if rest {
+            g.a.with(AND, RAX, d - 1)
+        } else {
+            g.a.shift(7, RAX, d.cast_unsigned().trailing_zeros().to_u32())
+        }
+        return
+    }
+    let (m, s) = magic(d.cast_unsigned())
+    g.a.constant(RAX, m)
+    // The high half of the product comes in RDX.
+    g.count(v, false)
+    if g.gpr(v) != 255 { g.a.rr(true, 0xf7, 5, g.gpr(v)) } else { g.a.rm(true, 0xf7, 5, RBX, at(v) + 8) }
+    if m < 0 { g.with(0x03, RDX, v) }
+    g.a.shift(7, RDX, s)
+    g.take(RAX, v)
+    g.a.shift(7, RAX, 63)
+    g.a.rr(true, 0x29, RAX, RDX)
+    // RDX is the quotient towards zero. What is left has the sign of the number.
+    g.a.rr(true, 0x69, RCX, RDX)
+    g.a.word(d)
+    g.take(RAX, v)
+    g.a.rr(true, 0x29, RCX, RAX)
+    if rest {
+        g.a.lea(RCX, RAX, d)
+        g.a.rr(true, 0x85, RAX, RAX)
+        g.a.rr(true, 0x148, RAX, RCX)
+    } else {
+        g.a.shift(7, RAX, 63)
+        g.a.rr(true, 0x01, RDX, RAX)
+    }
+}
+
+/// The same for a divisor in a register.
+priv fn Gen.divide(mut g: Gen, pc: u64, rest: bool, x: u32, y: u32) {
+    g.take(RCX, y)
+    g.a.with(CMP, RCX, 0)
+    g.stop_if(LE, pc, PLAIN)
+    g.take(RAX, x)
+    // `cqo`: the sign fills RDX.
+    g.a.byte(0x48)
+    g.a.byte(0x99)
+    g.a.rr(true, 0xf7, 7, RCX)
+    if rest {
+        // RDX has the sign of the number.
+        g.a.lea(RAX, RDX, 0)
+        g.a.rr(true, 0x01, RDX, RCX)
+        g.a.rr(true, 0x85, RAX, RAX)
+        g.a.rr(true, 0x148, RAX, RCX)
+    } else {
+        g.a.shift(7, RDX, 63)
+        g.a.rr(true, 0x01, RDX, RAX)
+    }
+}
+
+/// `a = b op y`, where `y` is a register or the constant `n`.
+priv fn Gen.arith(mut g: Gen, pc: u64, i: Ins, op: BinOp, y: u32, n: i64, seen_b: u8, seen_c: u8) {
+    let (a, b) = (i.a.to_u32(), i.b.to_u32())
+    let kb = g.likely(b, seen_b)
+    let kc = if y == NIL { INT } else { g.likely(y, seen_c) }
+    if !numeric(kb) || !numeric(kc) {
+        g.stop(pc, if kb == ANY && seen_b == BOT { UNSEEN } else { PLAIN })
+        return
+    }
+    let whole = kb == INT && kc == INT
+    let done = match op {
+        .Add | .Sub | .Mul | .Div => true
+        .Pow => !whole || y != NIL
+        .MatMul => false
+        _ => whole
+    }
+    if y == NIL {
+        if (op == BinOp.FloorDiv || op == BinOp.Mod) && n <= 0 { done = false }
+        if op == BinOp.RShift && (n < 0 || n > 63) { done = false }
+    }
+    if !done {
+        g.stop(pc, PLAIN)
+        return
+    }
+    g.prove(pc, b, kb)
+    if y != NIL { g.prove(pc, y, kc) }
+    if whole && op != BinOp.Div {
+        match op {
+            .Add | .Sub => {
+                g.take(RAX, b)
+                if y == NIL { g.a.with(if op == BinOp.Add { ADD } else { SUB }, RAX, n) } else { g.with(if op == BinOp.Add { 0x03 } else { 0x2b }, RAX, y) }
+                g.stop_if(O, pc, PLAIN)
+            }
+            .Mul => {
+                if y == NIL {
+                    g.take(RAX, b)
+                    g.a.rr(true, 0x69, RAX, RAX)
+                    g.a.word(n)
+                } else {
+                    g.take(RAX, b)
+                    g.with(0x1af, RAX, y)
+                }
+                g.stop_if(O, pc, PLAIN)
+            }
+            .FloorDiv => { if y == NIL { g.by_constant(false, b, n) } else { g.divide(pc, false, b, y) } }
+            .Mod => { if y == NIL { g.by_constant(true, b, n) } else { g.divide(pc, true, b, y) } }
+            .BitAnd | .BitOr | .BitXor => {
+                g.take(RAX, b)
+                if y == NIL { g.a.with(AND, RAX, n) } else { g.with(match op { .BitAnd => 0x23, .BitOr => 0x0b, _ => 0x33 }, RAX, y) }
+            }
+            .RShift => {
+                g.take(RAX, b)
+                if y == NIL { g.a.shift(7, RAX, n.to_u32()) } else {
+                    g.take(RCX, y)
+                    g.a.with(CMP, RCX, 63)
+                    g.stop_if(A, pc, PLAIN)
+                    g.a.rr(true, 0xd3, 7, RAX)
+                }
+            }
+            .LShift => {
+                g.take(RCX, y)
+                g.a.with(CMP, RCX, 62)
+                g.stop_if(A, pc, PLAIN)
+                g.take(RAX, b)
+                g.a.rr(true, 0xd3, 4, RAX)
+                g.a.mov(RDX, RAX)
+                g.a.rr(true, 0xd3, 7, RDX)
+                g.with(0x3b, RDX, b)
+                g.stop_if(NE, pc, PLAIN)
+            }
+            _ => {
+                // A square is all that is done of powers of whole numbers.
+                g.take(RAX, y)
+                g.a.with(CMP, RAX, 2)
+                g.stop_if(NE, pc, PLAIN)
+                g.take(RAX, b)
+                g.a.rr(true, 0x1af, RAX, RAX)
+                g.stop_if(O, pc, PLAIN)
+            }
+        }
+        g.give(a, INT, RAX)
+        return
+    }
+    if op == BinOp.Div {
+        g.exact(pc, b)
+        if y != NIL { g.exact(pc, y) }
+        if y == NIL && n == 0 {
+            g.stop(pc, PLAIN)
+            return
+        }
+    }
+    let x = g.float(b, 0)
+    g.a.fmov(0, x)
+    let z: u32 = 1
+    if y == NIL {
+        g.a.constant(RAX, n)
+        g.a.convert(1, RAX)
+    } else {
+        z = g.float(y, 1)
+    }
+    if op == BinOp.Pow {
+        g.a.fmov(1, z)
+        g.power(pc, a)
+        return
+    }
+    if op == BinOp.Div && y != NIL {
+        // The numerator may be in the way only of the scratch register, which it is in already.
+        g.a.bits(RAX, z)
+        g.a.rr(true, 0x01, RAX, RAX)
+        g.stop_if(E, pc, PLAIN)
+    }
+    g.a.rr(false, match op { .Add => ADDSD, .Sub => SUBSD, .Mul => MULSD, _ => DIVSD }, 0, z)
+    g.fgive(a, 0)
+}
+
+/// `xmm0 ** xmm1` with the C library, as CPython does it. Only positive numbers, whose powers are numbers.
+priv fn Gen.power(mut g: Gen, pc: u64, a: u32) {
+    g.a.bits(RAX, 0)
+    g.a.rr(true, 0x85, RAX, RAX)
+    g.stop_if(LE, pc, PLAIN)
+    // C may use any register, and the interpreter may need all of them if the result is no number.
+    let kept: Vec<u64> = []
+    for v in 0..g.regs { if g.is_live(pc, v) || (v != a.to_u64() && g.is_live(pc + 1, v)) { kept.push(v) } }
+    for v in kept { g.flush(v) }
+    g.a.mov(RBP, RSP)
+    g.a.with(AND, RSP, -16)
+    g.a.constant(RAX, g.pow.cast_signed())
+    g.a.call_reg(RAX)
+    g.a.mov(RSP, RBP)
+    for v in kept { g.fetch(v, g.s.kind[v]) }
+    g.a.bits(RAX, 0)
+    g.a.shift(5, RAX, 52)
+    g.a.with(CMP, RAX, 0x7ff)
+    g.stop_if(AE, pc, PLAIN)
+    g.fgive(a, 0)
+}
+
+/// Compares two numbers, and gives the condition for "yes" and whether a NaN has to be ruled out.
+priv fn Gen.compare(mut g: Gen, pc: u64, op: CmpOp, x: u32, y: u32, n: i64, seen_x: u8, seen_y: u8) -> (u32, bool) {
+    let kx = g.likely(x, seen_x)
+    let ky = if y == NIL { INT } else { g.likely(y, seen_y) }
+    if !numeric(kx) || !numeric(ky) {
+        g.stop(pc, if (kx == ANY && seen_x == BOT) || (ky == ANY && seen_y == BOT) { UNSEEN } else { PLAIN })
+        return (E, false)
+    }
+    g.prove(pc, x, kx)
+    if y != NIL { g.prove(pc, y, ky) }
+    if kx == INT && ky == INT {
+        if y == NIL && g.gpr(x) != 255 {
+            g.count(x, false)
+            g.a.with(CMP, g.gpr(x), n)
+        } else {
+            g.take(RAX, x)
+            if y == NIL { g.a.with(CMP, RAX, n) } else { g.with(0x3b, RAX, y) }
+        }
+        return (match op { .Lt => L, .Le => LE, .Gt => G, .Ge => GE, .Eq => E, _ => NE }, false)
+    }
+    g.exact(pc, x)
+    if y != NIL { g.exact(pc, y) }
+    let l = g.float(x, 0)
+    let r: u32 = 1
+    if y == NIL {
+        g.a.constant(RAX, n)
+        g.a.convert(1, RAX)
+    } else {
+        r = g.float(y, 1)
+    }
+    match op {
+        .Lt | .Le => {
+            g.a.rr(false, UCOMISD, r, l)
+            (if op == CmpOp.Lt { A } else { AE }, false)
+        }
+        .Gt | .Ge => {
+            g.a.rr(false, UCOMISD, l, r)
+            (if op == CmpOp.Gt { A } else { AE }, false)
+        }
+        _ => {
+            g.a.rr(false, UCOMISD, l, r)
+            (if op == CmpOp.Eq { E } else { NE }, true)
+        }
+    }
+}
+
+/// Jumps when a comparison comes out as `sense`.
+priv fn Gen.compare_jump(mut g: Gen, pc: u64, i: Ins, op: CmpOp, small: bool, seen_a: u8, seen_b: u8) {
+    let y = if small { NIL } else { i.b.to_u32() }
+    let (cond, nan) = g.compare(pc, op, i.a.to_u32(), y, i.b.to_i64() - 32768, seen_a, seen_b)
+    if !g.s.live { return }
+    let to = target_of(pc, i)
+    let yes = i.n != 0
+    if !nan {
+        g.branch(if yes { cond } else { cond ^ 1 }, to)
+        return
+    }
+    // With a NaN nothing is equal, and the flags say that it was.
+    if (op == CmpOp.Eq) == yes {
+        let skip = g.a.jcc(P)
+        g.branch(E, to)
+        g.a.land(skip)
+    } else {
+        g.branch(P, to)
+        g.branch(NE, to)
+    }
+}
+
+/// Finds the items of a list whose number is in RAX: then RAX is where its `Head` is.
+priv fn Gen.head(mut g: Gen) {
+    g.a.shift(4, RAX, 4)
+    g.a.rr(true, 0x01, R14, RAX)
+}
+
+/// RAX becomes the place of an item of the list `x`, by an index in the register `y` or the constant `n`.
+priv fn Gen.item(mut g: Gen, pc: u64, x: u32, y: u32, n: i64) {
+    g.take(RAX, x)
+    g.head()
+    if y == NIL && n < 0 {
+        g.a.load(RCX, RAX, 8)
+        g.a.with(ADD, RCX, n)
+        // A list nobody looked at has no length, so it ends here too.
+        g.stop_if(S, pc, STALE)
+    } else {
+        if y == NIL { g.a.constant(RCX, n) } else { g.take(RCX, y) }
+        g.a.rm(true, 0x3b, RCX, RAX, 8)
+        let fine = g.a.jcc(B)
+        // Counted from the end, or not there: one past the end only moves further out.
+        g.a.rm(true, 0x03, RCX, RAX, 8)
+        g.a.rm(true, 0x3b, RCX, RAX, 8)
+        g.stop_if(AE, pc, STALE)
+        g.a.land(fine)
+    }
+    g.a.load(RAX, RAX, 0)
+    g.a.shift(4, RCX, 4)
+    g.a.rr(true, 0x01, RCX, RAX)
+}
+
+priv fn Gen.stop_always(mut g: Gen, pc: u64, why: u32) {
+    let j = g.a.jmp()
+    if !g.a.on { return }
+    let s = g.keep(g.before)
+    g.stops.push(Stop { at: j, pc, why, state: s })
+}
+
+/// Appends a register's value to a list, which happens once the interpreter goes on. Until then nobody knows
+/// where the list is, so looking at it stops here.
+priv fn Gen.append(mut g: Gen, pc: u64, x: u32, v: u32) {
+    if g.kind(v) == UNDEF {
+        g.stop(pc, PLAIN)
+        return
+    }
+    g.a.load(RAX, R15, LATER)
+    g.a.rm(true, 0x3b, RAX, R15, LATER_END)
+    g.stop_if(AE, pc, PLAIN)
+    g.take(RCX, x)
+    g.a.store_tag(RAX, 0, LIST.to_u32())
+    g.a.store(RAX, 8, RCX)
+    g.a.with(ADD, RAX, 16)
+    g.save(v)
+    g.a.with(ADD, RAX, 16)
+    g.a.store(R15, LATER, RAX)
+    g.take(RAX, x)
+    g.head()
+    g.a.store_small(RAX, 0, 0)
+    g.a.store_small(RAX, 8, 0)
+}
+
+/// A register gets the value at [RAX], which always had one type or else is copied whole.
+priv fn Gen.read(mut g: Gen, pc: u64, to: u32, seen: u8) {
+    if concrete(seen) {
+        g.a.cmp_tag(RAX, 0, seen.to_u32())
+        g.stop_if(NE, pc, TYPED)
+        g.obtain(to, seen, RAX, 8)
+        return
+    }
+    g.a.load(RCX, RAX, 0)
+    g.a.load(RDX, RAX, 8)
+    g.a.store(RBX, at(to), RCX)
+    g.a.store(RBX, at(to) + 8, RDX)
+    g.mark(to, ANY, 0)
+}
+
+/// Loads what follows a tag.
+priv fn Gen.obtain(mut g: Gen, to: u32, k: u8, base: u32, m: i64) {
+    match k {
+        FLOAT => {
+            let x = if g.xmm(to) != 255 { g.xmm(to) } else { 0 }
+            g.a.fload(x, base, m)
+            g.fgive(to, x)
+        }
+        BOOL => {
+            g.a.load8(RAX, base, m)
+            g.give(to, k, RAX)
+        }
+        LIST => {
+            g.a.load32(RAX, base, m)
+            g.give(to, k, RAX)
+        }
+        _ => {
+            g.a.load(RAX, base, m)
+            g.give(to, k, RAX)
+        }
+    }
+}
+
+/// Writes the value of a register to [RAX].
+priv fn Gen.save(mut g: Gen, v: u32) {
+    let k = g.kind(v)
+    if k == ANY {
+        g.a.load(RCX, RBX, at(v))
+        g.a.load(RDX, RBX, at(v) + 8)
+        g.a.store(RAX, 0, RCX)
+        g.a.store(RAX, 8, RDX)
+        return
+    }
+    if concrete(k) { g.count(v, k == FLOAT) }
+    let s = g.s.twin()
+    g.write(s, v.to_u64(), RAX, 0)
+}
+
+/// Turns the condition of the flags into a truth value.
+priv fn Gen.set(mut g: Gen, to: u32, cond: u32, nan: bool) {
+    // `setcc al`, and for equality also `setnp cl`, with which it is combined.
+    g.a.rr(false, 0x190 | cond, 0, RAX)
+    if nan {
+        if cond == E {
+            g.a.rr(false, 0x190 | NP, 0, RCX)
+            g.a.rr(false, 0x21, RCX, RAX)
+        } else {
+            g.a.rr(false, 0x190 | P, 0, RCX)
+            g.a.rr(false, 0x09, RCX, RAX)
+        }
+    }
+    g.a.rr(false, 0x1b6, RAX, RAX)
+    g.give(to, BOOL, RAX)
+}
+
+/// Sets the flags to "not equal" if a value is true. Gives 0 or 1 if that is known, 2 if the flags say it,
+/// and 3 if the interpreter has to.
+priv fn Gen.truth(mut g: Gen, pc: u64, v: u32, seen: u8) -> u8 {
+    let k = g.likely(v, seen)
+    match k {
+        NONE if g.kind(v) != ANY => 0
+        FUNC | BUILTIN | TYPE => 1
+        INT | BOOL => {
+            g.prove(pc, v, k)
+            g.take(RAX, v)
+            g.a.rr(true, 0x85, RAX, RAX)
+            2
+        }
+        LIST => {
+            g.prove(pc, v, k)
+            g.take(RAX, v)
+            g.head()
+            g.a.cmp_zero(RAX, 0)
+            g.stop_if(E, pc, STALE)
+            g.a.cmp_zero(RAX, 8)
+            2
+        }
+        _ => {
+            g.stop(pc, if k == ANY && seen == BOT { UNSEEN } else { PLAIN })
+            3
+        }
+    }
+}
+
+priv fn value_kind(v: Value) -> (u8, u32) {
+    match v {
+        .Func(x) => (FUNC, x)
+        .Builtin(x) => (BUILTIN, x)
+        .Type(x) => (TYPE, x)
+        _ => (tag_of(v), 0)
+    }
+}
+
+/// Copies a register whole or by its type.
+priv fn Gen.copy_reg(mut g: Gen, to: u32, from: u32) {
+    let k = g.kind(from)
+    if k == ANY {
+        g.a.load(RCX, RBX, at(from))
+        g.a.load(RDX, RBX, at(from) + 8)
+        g.a.store(RBX, at(to), RCX)
+        g.a.store(RBX, at(to) + 8, RDX)
+        g.mark(to, ANY, 0)
+    } else if k == FLOAT {
+        let x = g.float(from, 0)
+        g.fgive(to, x)
+    } else if concrete(k) {
+        if g.gpr(from) != 255 {
+            g.count(from, false)
+            g.give(to, k, g.gpr(from))
+        } else {
+            g.take(RAX, from)
+            g.give(to, k, RAX)
+        }
+    } else {
+        g.mark(to, k, g.s.which[from.to_u64()])
+    }
+}
+
+/// One instruction: its types, and with `g.a.on` its code.
+priv fn step(mut g: Gen, mut it: Interp, p: Prog, pc: u64, i: Ins) {
+    let (a, b, c) = (i.a.to_u32(), i.b.to_u32(), i.c.to_u32())
+    let (sa, sb, sc, sr) = (it.j.ka[pc], it.j.kb[pc], it.j.kc[pc], it.j.kr[pc])
+    let n = c.to_i64() - 32768
+    match i.op {
+        .LoadK => {
+            let v = p.flat.consts[big_of(i)]
+            match v {
+                .Int(x) => {
+                    g.a.constant(RAX, x)
+                    g.give(a, INT, RAX)
+                }
+                .Float(x) => {
+                    g.a.constant(RAX, x.to_bits().cast_signed())
+                    g.a.fbits(0, RAX)
+                    g.fgive(a, 0)
+                }
+                .Bool(x) => {
+                    g.a.constant(RAX, if x { 1 } else { 0 })
+                    g.give(a, BOOL, RAX)
+                }
+                .None => { g.mark(a, NONE, 0) }
+                _ => { g.stop(pc, PLAIN) }
+            }
+        }
+        .Move => { g.copy_reg(a, b) }
+        .Check => {
+            let k = g.kind(a)
+            if k == ANY {
+                g.a.cmp_tag(RBX, at(a), 0)
+                g.stop_if(E, pc, PLAIN)
+            } else if k == UNDEF { g.stop(pc, PLAIN) }
+        }
+        .LoadG => {
+            let (k, which) = value_kind(it.globals[big_of(i)])
+            if k == UNDEF {
+                g.stop(pc, PLAIN)
+                return
+            }
+            g.a.load(RAX, R15, GLOBALS)
+            g.a.lea(RAX, RAX, big_of(i).to_i64() * 16)
+            if sr != ANY && (k == FUNC || k == BUILTIN || k == TYPE) {
+                g.a.cmp_tag(RAX, 0, k.to_u32())
+                g.stop_if(NE, pc, TYPED)
+                g.a.cmp32(RAX, 8, which)
+                g.stop_if(NE, pc, TYPED)
+                g.mark(a, k, which)
+                // The number of a function that is gone may be given to another.
+                if k == FUNC { it.h.funcs.marks[which.to_u64()] = FOREVER }
+            } else {
+                g.a.cmp_tag(RAX, 0, 0)
+                g.stop_if(E, pc, PLAIN)
+                g.read(pc, a, if sr == ANY { ANY } else { k })
+            }
+        }
+        .StoreG => {
+            if g.kind(a) == UNDEF {
+                g.stop(pc, PLAIN)
+                return
+            }
+            g.a.load(RAX, R15, GLOBALS)
+            g.a.lea(RAX, RAX, big_of(i).to_i64() * 16)
+            g.save(a)
+        }
+        .Clear => { for v in a..a + b { g.mark(v, UNDEF, 0) } }
+        .Add => { g.arith(pc, i, .Add, c, 0, sb, sc) }
+        .Sub => { g.arith(pc, i, .Sub, c, 0, sb, sc) }
+        .Mul => { g.arith(pc, i, .Mul, c, 0, sb, sc) }
+        .Div => { g.arith(pc, i, .Div, c, 0, sb, sc) }
+        .FloorDiv => { g.arith(pc, i, .FloorDiv, c, 0, sb, sc) }
+        .Mod => { g.arith(pc, i, .Mod, c, 0, sb, sc) }
+        .BitAnd => { g.arith(pc, i, .BitAnd, c, 0, sb, sc) }
+        .BitOr => { g.arith(pc, i, .BitOr, c, 0, sb, sc) }
+        .BitXor => { g.arith(pc, i, .BitXor, c, 0, sb, sc) }
+        .AddI => { g.arith(pc, i, .Add, NIL, n, sb, INT) }
+        .SubI => { g.arith(pc, i, .Sub, NIL, n, sb, INT) }
+        .MulI => { g.arith(pc, i, .Mul, NIL, n, sb, INT) }
+        .FloorDivI => { g.arith(pc, i, .FloorDiv, NIL, n, sb, INT) }
+        .ModI => { g.arith(pc, i, .Mod, NIL, n, sb, INT) }
+        .BitAndI => { g.arith(pc, i, .BitAnd, NIL, n, sb, INT) }
+        .RShiftI => { g.arith(pc, i, .RShift, NIL, n, sb, INT) }
+        .Bin => {
+            let op = bin_op(i.n >> 1)
+            if op == BinOp.Pow || op == BinOp.LShift || op == BinOp.RShift { g.arith(pc, i, op, c, 0, sb, sc) } else { g.stop(pc, PLAIN) }
+        }
+        .Unary => {
+            let k = g.likely(b, sb)
+            if i.n == 1 || !numeric(k) || (k == FLOAT && i.n != 0) {
+                g.stop(pc, if k == ANY && sb == BOT { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, b, k)
+            if k == INT {
+                g.take(RAX, b)
+                g.a.rr(true, 0xf7, if i.n == 0 { 3 } else { 2 }, RAX)
+                if i.n == 0 { g.stop_if(O, pc, PLAIN) }
+                g.give(a, INT, RAX)
+            } else {
+                let x = g.float(b, 0)
+                g.a.bits(RAX, x)
+                // `btc rax, 63` turns the sign around.
+                g.a.rr(true, 0x1ba, 7, RAX)
+                g.a.byte(63)
+                g.a.fbits(0, RAX)
+                g.fgive(a, 0)
+            }
+        }
+        .Not => {
+            let t = g.truth(pc, b, sb)
+            if t == 2 { g.set(a, E, false) } else if t < 2 {
+                g.a.constant(RAX, 1 - t.to_i64())
+                g.give(a, BOOL, RAX)
+            }
+        }
+        .Cmp => {
+            let op = cmp_op(i.n)
+            match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                    let (cond, nan) = g.compare(pc, op, b, c, 0, sb, sc)
+                    if g.s.live { g.set(a, cond, nan) }
+                }
+                _ => { g.stop(pc, PLAIN) }
+            }
+        }
+        .JLt => { g.compare_jump(pc, i, .Lt, false, sa, sb) }
+        .JLe => { g.compare_jump(pc, i, .Le, false, sa, sb) }
+        .JGt => { g.compare_jump(pc, i, .Gt, false, sa, sb) }
+        .JGe => { g.compare_jump(pc, i, .Ge, false, sa, sb) }
+        .JEq => { g.compare_jump(pc, i, .Eq, false, sa, sb) }
+        .JNe => { g.compare_jump(pc, i, .Ne, false, sa, sb) }
+        .JLtI => { g.compare_jump(pc, i, .Lt, true, sa, INT) }
+        .JLeI => { g.compare_jump(pc, i, .Le, true, sa, INT) }
+        .JGtI => { g.compare_jump(pc, i, .Gt, true, sa, INT) }
+        .JGeI => { g.compare_jump(pc, i, .Ge, true, sa, INT) }
+        .JEqI => { g.compare_jump(pc, i, .Eq, true, sa, INT) }
+        .JNeI => { g.compare_jump(pc, i, .Ne, true, sa, INT) }
+        .JNone => {
+            let k = g.kind(a)
+            if k == ANY {
+                g.a.cmp_tag(RBX, at(a), NONE.to_u32())
+                g.branch(if i.n != 0 { E } else { NE }, target_of(pc, i))
+            } else if (k == NONE) == (i.n != 0) { g.go(target_of(pc, i)) }
+        }
+        .JTrue => {
+            let t = g.truth(pc, a, sa)
+            if t == 2 { g.branch(if i.n != 0 { NE } else { E }, target_of(pc, i)) } else if t == i.n { g.go(target_of(pc, i)) }
+        }
+        .Jmp => { g.go(target_of(pc, i)) }
+        .Loop => {
+            g.turn()
+            g.go(target_of(pc, i))
+        }
+        .ForPrep => {
+            let k = g.likely(a, sa)
+            if k != LIST {
+                g.stop(pc, if k == ANY && sa == BOT { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, a, k)
+            g.a.constant(RAX, 0)
+            g.give(a + 1, INT, RAX)
+            g.mark(a + 2, ANY, 0)
+            g.go(target_of(pc, i))
+        }
+        .ForIter => { for_iter(mut g, pc, i, sa, sr) }
+        .GetItem | .GetItemI => {
+            let small = i.op == Code.GetItemI
+            let kb = g.likely(b, sb)
+            let kc = if small { INT } else { g.likely(c, sc) }
+            if kb != LIST || kc != INT || sr == BOT {
+                g.stop(pc, if (kb == ANY && sb == BOT) || (kc == ANY && sc == BOT) || (kb == LIST && kc == INT) { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, b, LIST)
+            if !small { g.prove(pc, c, INT) }
+            g.item(pc, b, if small { NIL } else { c }, n)
+            g.read(pc, a, sr)
+        }
+        .SetItem => {
+            let ka = g.likely(a, sa)
+            let kb = g.likely(b, sb)
+            if ka != LIST || kb != INT || g.kind(c) == UNDEF {
+                g.stop(pc, if (ka == ANY && sa == BOT) || (kb == ANY && sb == BOT) { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, a, LIST)
+            g.prove(pc, b, INT)
+            g.item(pc, a, b, 0)
+            g.save(c)
+        }
+        .Call => { call_code(mut g, mut it, p, pc, i) }
+        .ListAdd => {
+            if g.likely(a, sa) != LIST {
+                g.stop(pc, if g.kind(a) == ANY && sa == BOT { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, a, LIST)
+            g.append(pc, a, b)
+        }
+        .Method => {
+            if g.likely(b, sb) != LIST || c != S_APPEND {
+                g.stop(pc, if g.kind(b) == ANY && sb == BOT { UNSEEN } else { PLAIN })
+                return
+            }
+            g.prove(pc, b, LIST)
+            g.copy_reg(a + 1, b)
+            g.mark(a, UNDEF, 0)
+        }
+        .CallM => {
+            if g.kind(a) != UNDEF || g.kind(a + 1) != LIST || b != S_APPEND || i.n != 1 {
+                g.stop(pc, PLAIN)
+                return
+            }
+            g.append(pc, a + 1, a + 2)
+            g.mark(c, NONE, 0)
+        }
+        .Return => {
+            if g.def == NIL {
+                g.stop(pc, PLAIN)
+                return
+            }
+            let k = g.kind(a)
+            if !g.a.on {
+                let new = if k == FUNC || k == BUILTIN || k == TYPE || k == UNDEF { ANY } else { k }
+                let r = merged(g.ret, new)
+                if r != g.ret {
+                    g.ret = r
+                    g.changed = true
+                }
+            }
+            if g.ret == ANY {
+                g.a.lea(RAX, RBX, -16)
+                g.save(a)
+            } else if k == FLOAT {
+                let x = g.float(a, 0)
+                g.a.fmov(0, x)
+            } else if concrete(k) { g.take(RAX, a) }
+            g.a.byte(0xf8)
+            g.a.byte(0xc3)
+            g.returns = true
+            g.s.live = false
+        }
+        _ => { g.stop(pc, PLAIN) }
+    }
+}
+
+priv fn big_of(i: Ins) -> u64 { i.b.to_u64() | (i.c.to_u64() << 16) }
+
+/// Counts a turn of a loop, by which the interpreter sees whether coming here was worth it.
+priv fn Gen.turn(mut g: Gen) {
+    g.turns = true
+    g.a.rm(true, 0x83, 0, R15, TURNS)
+    g.a.byte(1)
+}
+
+priv fn for_iter(mut g: Gen, pc: u64, i: Ins, seen: u8, given: u8) {
+    let (a, b) = (i.a.to_u32(), i.b.to_u32())
+    let to = target_of(pc, i)
+    let k = g.likely(a, seen)
+    if k == INT {
+        g.prove(pc, a, INT)
+        g.prove(pc, a + 1, INT)
+        g.prove(pc, a + 2, INT)
+        if g.kind(a + 1) != INT || g.kind(a + 2) != INT {
+            g.stop(pc, PLAIN)
+            return
+        }
+        g.take(RAX, a + 1)
+        g.a.rr(true, 0x85, RAX, RAX)
+        g.branch(E, pc + 1)
+        g.turn()
+        g.a.with(SUB, RAX, 1)
+        g.give(a + 1, INT, RAX)
+        g.take(RAX, a)
+        g.a.mov(RCX, RAX)
+        g.with(0x03, RCX, a + 2)
+        g.give(a, INT, RCX)
+        // `take` of memory is through RAX only, which still has the number.
+        g.give(b, INT, RAX)
+        g.go(to)
+        return
+    }
+    if k == LIST {
+        if given == BOT {
+            g.stop(pc, UNSEEN)
+            return
+        }
+        g.prove(pc, a, LIST)
+        g.prove(pc, a + 1, INT)
+        if g.kind(a + 1) != INT {
+            g.stop(pc, PLAIN)
+            return
+        }
+        g.take(RAX, a)
+        g.head()
+        g.a.cmp_zero(RAX, 0)
+        g.stop_if(E, pc, STALE)
+        g.take(RCX, a + 1)
+        g.a.rm(true, 0x3b, RCX, RAX, 8)
+        g.branch(AE, pc + 1)
+        g.turn()
+        g.a.load(RAX, RAX, 0)
+        g.a.shift(4, RCX, 4)
+        g.a.rr(true, 0x01, RCX, RAX)
+        g.read(pc, b, given)
+        g.take(RAX, a + 1)
+        g.a.with(ADD, RAX, 1)
+        g.give(a + 1, INT, RAX)
+        g.go(to)
+        return
+    }
+    g.stop(pc, if k == ANY && seen == BOT { UNSEEN } else { PLAIN })
+}
+
+priv fn call_code(mut g: Gen, mut it: Interp, p: Prog, pc: u64, i: Ins) {
+    let (a, c, n) = (i.a.to_u32(), i.c.to_u32(), i.n.to_u32())
+    let k = g.kind(a)
+    let which = g.s.which[a.to_u64()]
+    if k == BUILTIN && which == S_LEN && n == 1 {
+        if g.kind(a + 1) != LIST {
+            g.stop(pc, PLAIN)
+            return
+        }
+        g.take(RAX, a + 1)
+        g.head()
+        g.a.cmp_zero(RAX, 0)
+        g.stop_if(E, pc, STALE)
+        g.a.load(RAX, RAX, 8)
+        g.give(c, INT, RAX)
+        return
+    }
+    if k == TYPE && which == S_RANGE && n >= 1 && n <= 3 {
+        range_code(mut g, p, pc, i)
+        return
+    }
+    if k == FUNC {
+        direct_call(mut g, mut it, p, pc, i, which)
+        return
+    }
+    g.stop(pc, PLAIN)
+}
+
+/// `for x in range(...)`: no range is made.
+priv fn range_code(mut g: Gen, p: Prog, pc: u64, i: Ins) {
+    let (a, n) = (i.a.to_u32(), i.n.to_u32())
+    let next = p.flat.code[pc + 1]
+    let fits = pc + 1 < g.hi && next.op == Code.ForPrep && next.a == i.c && !g.is_target[pc + 1 - g.lo]
+    for k in 0..n { if g.kind(a + 1 + k) != INT { fits = false } }
+    if !fits {
+        g.stop(pc, PLAIN)
+        return
+    }
+    let f = next.a.to_u32()
+    let (start, stop) = if n == 1 { (NIL, a + 1) } else { (a + 1, a + 2) }
+    if n == 3 {
+        g.take(RCX, a + 3)
+        g.a.with(CMP, RCX, 0)
+        g.stop_if(LE, pc, PLAIN)
+    }
+    // How many there are: none if `stop` is not behind `start`.
+    g.take(RAX, stop)
+    if start != NIL {
+        g.with(0x3b, RAX, start)
+        let some = g.a.jcc(G)
+        g.a.constant(RAX, 0)
+        let none = g.a.jmp()
+        g.a.land(some)
+        g.with(0x2b, RAX, start)
+        if n == 3 {
+            g.a.with(SUB, RAX, 1)
+            g.a.constant(RDX, 0)
+            g.a.rr(true, 0xf7, 6, RCX)
+            g.a.with(ADD, RAX, 1)
+        }
+        g.a.land(none)
+    } else {
+        g.a.rr(true, 0x85, RAX, RAX)
+        let some = g.a.jcc(G)
+        g.a.constant(RAX, 0)
+        g.a.land(some)
+    }
+    g.give(f + 1, INT, RAX)
+    if start == NIL { g.a.constant(RAX, 0) } else { g.take(RAX, start) }
+    g.give(f, INT, RAX)
+    if n == 3 { g.take(RAX, a + 3) } else { g.a.constant(RAX, 1) }
+    g.give(f + 2, INT, RAX)
+    g.go(target_of(pc + 1, next))
+}
+
+/// Calls a function that is compiled too, without the interpreter.
+priv fn direct_call(mut g: Gen, mut it: Interp, p: Prog, pc: u64, i: Ins, func: u32) {
+    let (a, c, n) = (i.a.to_u32(), i.c.to_u32(), i.n.to_u32())
+    let def = it.h.funcs.items[func.to_u64()].def
+    let e = p.flat.entries[def.to_u64()]
+    if !e.plain || e.params != n {
+        g.stop(pc, PLAIN)
+        return
+    }
+    let own = def == g.def
+    if !own && it.j.units[def.to_u64()].fast == 0 {
+        let hot = it.j.call_phase[def.to_u64()] == 0 && it.j.calls[def.to_u64()] != NEVER
+        g.stop(pc, if hot { UNSEEN } else { PLAIN })
+        return
+    }
+    let ret = if own { g.ret } else { it.j.units[def.to_u64()].ret }
+    let fits = true
+    for k in 0..n {
+        let want = if own { g.params[k.to_u64()] } else { it.j.units[def.to_u64()].params[k.to_u64()] }
+        let have = g.kind(a + 1 + k)
+        if want != ANY && want != have { fits = false }
+        if have == UNDEF { fits = false }
+    }
+    if !fits {
+        g.stop(pc, PLAIN)
+        return
+    }
+    if ret == BOT {
+        // Nothing is known yet of what it returns: another round will tell.
+        g.stop(pc, PLAIN)
+        return
+    }
+    for k in 0..n { g.flush((a + 1 + k).to_u64()) }
+    for v in 0..g.regs { if v != c.to_u64() && g.is_live(pc + 1, v) { g.flush(v) } }
+    let move_by = (a.to_i64() + 1) * 16
+    g.a.lea(RAX, RBX, move_by + e.regs.to_i64() * 16)
+    g.a.rm(true, 0x3b, RAX, R15, LIMIT)
+    g.stop_if(A, pc, PLAIN)
+    g.a.with(SUB, R13, 1)
+    let deep = g.a.jcc(B)
+    g.a.with(ADD, RBX, move_by)
+    let j = g.a.call()
+    if g.a.on { if own { g.selves.push(j) } else { g.calls.push(Goto { at: j, to: it.j.units[def.to_u64()].fast }) } }
+    g.a.lea(RBX, RBX, -move_by)
+    g.a.lea(R13, R13, 1)
+    let fine = g.a.jcc(AE)
+    // It stopped somewhere inside. So does this, and says what it was doing.
+    let site = it.j.sites.len()
+    if g.a.on { it.j.sites.push(Site { pc: pc.to_u32(), func, def }) }
+    g.a.load(RAX, R15, UNWIND)
+    g.a.store_small(RAX, 0, site.to_i64())
+    g.a.rm(true, 0x83, 0, R15, UNWIND)
+    g.a.byte(8)
+    g.a.byte(0xf9)
+    g.a.byte(0xc3)
+    g.a.land(deep)
+    g.a.lea(R13, R13, 1)
+    g.stop_always(pc, PLAIN)
+    g.a.land(fine)
+    for v in 0..g.regs { if v != c.to_u64() && g.is_live(pc + 1, v) && concrete(g.s.kind[v]) { g.fetch(v, g.s.kind[v]) } }
+    match ret {
+        FLOAT => { g.fgive(c, 0) }
+        INT | BOOL | LIST => { g.give(c, ret, RAX) }
+        NONE => { g.mark(c, NONE, 0) }
+        _ => {
+            g.a.load(RCX, RBX, at(a))
+            g.a.load(RDX, RBX, at(a) + 8)
+            g.a.store(RBX, at(c), RCX)
+            g.a.store(RBX, at(c) + 8, RDX)
+            g.mark(c, ANY, 0)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ a whole loop or function
+
+priv const HOMES: [u8; 8] = [6, 7, 8, 9, 10, 11, 12, 5]
+
+/// Goes once through all instructions that can be reached.
+priv fn walk_code(mut g: Gen, mut it: Interp, p: Prog) {
+    g.s.live = false
+    for pc in g.lo..g.hi {
+        let k = pc - g.lo
+        if g.is_target[k] {
+            if g.s.live {
+                if g.a.on {
+                    let s = g.s.twin()
+                    g.adapt(s, pc)
+                } else { g.join(pc) }
+            }
+            g.s = g.into[k].twin()
+        }
+        if !g.s.live { continue }
+        g.label[k] = g.a.here()
+        g.w = 1u64 << (3 * g.depth[k].to_u32())
+        if g.a.on { g.before = g.s.twin() }
+        let i = p.flat.code[pc]
+        step(mut g, mut it, p, pc, i)
+        // What is not read again need not be kept.
+        if g.s.live && pc + 1 < g.to { for v in 0..g.regs { if !g.is_live(pc + 1, v) { g.s.kind[v] = BOT } } }
+        if g.s.live && pc + 1 == g.hi { g.go(pc + 1) }
+    }
+}
+
+/// Prepares for the instructions from `lo` to `hi` of a function, and says whether that is worth it.
+priv fn setup(p: Prog, e: Start, def: u32, lo: u64, hi: u64) -> Gen needs { Native } {
+    let n = hi - lo
+    let r = e.regs.to_u64()
+    let g = Gen {
+        a: Asm { out: [], on: false }, from: e.from.to_u64(), to: e.to.to_u64(), lo, hi, regs: r, slots: e.slots.to_u64(), def, params: [], ret: BOT
+        s: State.new(r), before: State.new(r), into: [State.new(r) for _ in 0..n], is_target: Vec.filled(n, false), used: Vec.filled(r, false)
+        changed: true, words: 0, live: [], home: Vec.filled(r, NO_HOME), fhome: Vec.filled(r, NO_HOME), weight: Vec.filled(r, 0), fweight: Vec.filled(r, 0)
+        w: 1, depth: Vec.filled(n, 0), label: Vec.filled(n, 0), saved: [], stops: [], detours: [], gotos: [], selves: [], calls: [], returns: false, turns: false, pow: std.ffi.CFn.raw(Native.pow_at())
+    }
+    g.liveness(p)
+    for pc in lo..hi {
+        let i = p.flat.code[pc]
+        let f = flow_of(p, i)
+        for v in [f.a, f.b, f.c, f.def] { if v != NIL { g.used[v.to_u64()] = true } }
+        for v in f.from.to_u64()..f.to.to_u64() { g.used[v] = true }
+        for v in f.dfrom.to_u64()..f.dto.to_u64() { g.used[v] = true }
+        if jumps(i.op) {
+            let t = target_of(pc, i)
+            if t >= lo && t < hi { g.is_target[t - lo] = true }
+            if t <= pc && t >= lo { for k in t..pc + 1 { if g.depth[k - lo] < 6 { g.depth[k - lo] += 1 } } }
+        }
+        if i.op == Code.ForIter {
+            g.is_target[pc - lo] = true
+            if pc + 1 < hi { g.is_target[pc + 1 - lo] = true }
+        }
+    }
+    g
+}
+
+priv fn settle_types(mut g: Gen, mut it: Interp, p: Prog) -> bool {
+    let rounds: u32 = 0
+    while g.changed {
+        g.changed = false
+        rounds += 1
+        if rounds > 60 { return false }
+        for v in 0..g.regs {
+            g.weight[v] = 0
+            g.fweight[v] = 0
+        }
+        walk_code(mut g, mut it, p)
+    }
+    true
+}
+
+/// The register that is used most and has no home yet, or `NIL`.
+priv fn busiest(weight: Vec<u64>, home: Vec<u8>) -> u32 {
+    let best = NIL
+    let most: u64 = 0
+    for v in 0..weight.len() {
+        if home[v] == NO_HOME && weight[v] > most {
+            most = weight[v]
+            best = v.to_u32()
+        }
+    }
+    best
+}
+
+/// Gives the registers that are used most a home in the processor.
+priv fn Gen.house(mut g: Gen) {
+    for h in HOMES {
+        let v = busiest(g.weight, g.home)
+        if v != NIL { g.home[v.to_u64()] = h }
+    }
+    for h in 2..16u32 {
+        let v = busiest(g.fweight, g.fhome)
+        if v != NIL { g.fhome[v.to_u64()] = h.to_u8() }
+    }
+}
+
+/// Checks the types that the code at `pc` counts on, loads what has a home, and goes there.
+priv fn Gen.entrance(mut g: Gen, pc: u64) -> u64 {
+    let here = g.a.here()
+    let s = g.into[pc - g.lo].twin()
+    let out: Vec<u64> = []
+    for v in 0..g.regs {
+        let k = s.kind[v]
+        if k == BOT || k == ANY { continue }
+        g.a.cmp_tag(RBX, v.to_i64() * 16, k.to_u32())
+        out.push(g.a.jcc(NE))
+        if k == FUNC || k == BUILTIN || k == TYPE {
+            g.a.cmp32(RBX, v.to_i64() * 16 + 8, s.which[v])
+            out.push(g.a.jcc(NE))
+        }
+    }
+    for v in 0..g.regs { if concrete(s.kind[v]) { g.fetch(v, s.kind[v]) } }
+    let j = g.a.jmp()
+    g.gotos.push(Goto { at: j, to: pc })
+    for o in out { g.a.land(o) }
+    g.exit_code(pc, MISS)
+    here
+}
+
+priv fn Gen.exit_code(mut g: Gen, pc: u64, why: u32) {
+    g.a.store_small(R15, EXIT_PC, pc.to_i64())
+    g.a.store_small(R15, REASON, why.to_i64())
+    g.a.byte(0xf9)
+    g.a.byte(0xc3)
+}
+
+/// What is not on the way: writing back before the interpreter goes on, or before places that want it.
+priv fn Gen.outskirts(mut g: Gen) {
+    for k in 0..g.detours.len() {
+        let (from, to, s) = (g.detours[k].at, g.detours[k].to, g.saved[g.detours[k].state].twin())
+        g.a.land(from)
+        g.adapt(s, to)
+        let j = g.a.jmp()
+        g.gotos.push(Goto { at: j, to })
+    }
+    for k in 0..g.stops.len() {
+        let (from, pc, why, s) = (g.stops[k].at, g.stops[k].pc, g.stops[k].why, g.saved[g.stops[k].state].twin())
+        g.a.land(from)
+        for v in 0..g.regs { if g.is_live(pc, v) && g.owed(s, v) { g.write(s, v, RBX, v.to_i64() * 16) } }
+        g.exit_code(pc, why)
+    }
+    for k in 0..g.gotos.len() {
+        let (from, to) = (g.gotos[k].at, g.label[g.gotos[k].to - g.lo])
+        g.a.patch(from, to)
+    }
+}
+
+/// Copies finished code to where it runs, and gives its address, or 0 if there is no room.
+priv fn install(mut it: Interp, mut g: Gen) -> u64 needs { Rt } {
+    let n = g.a.out.len()
+    if it.j.used + n + 64 > REGION { return 0 }
+    let to = it.j.page + it.j.used
+    for k in 0..g.calls.len() {
+        let (from, target) = (g.calls[k].at, g.calls[k].to)
+        // Distances are between places, wherever the code itself is.
+        let d = target.to_i64() - (to + from + 4).to_i64()
+        for b in 0..4 { g.a.out[from + b] = ((d.cast_unsigned() >> (8 * b)) & 0xff).to_u8() }
+    }
+    if Memory.mprotect(it.j.page, REGION, 3) != 0 { return 0 }
+    let _ = Memory.memcpy(to, g.a.out, n)
+    if Memory.mprotect(it.j.page, REGION, 5) != 0 {
+        it.j.on = false
+        return 0
+    }
+    it.j.used += (n + 15) & ~15u64
+    it.j.compiled += 1
+    to
+}
+
+/// Gets memory for code, and writes how to enter it.
+priv fn begin(mut it: Interp) -> bool needs { Rt } {
+    if it.j.page != 0 { return it.j.on }
+    // The numbers of `mmap` are Linux's, and the code is for x86-64.
+    if std.os.target_os() != 0 || !(std.os.host_arch_raw() is .Some(arch) && arch is .X86_64) {
+        it.j.on = false
+        return false
+    }
+    let page = Memory.mmap(0, REGION, 3, 0x22, -1, 0)
+    if page > 0xffff_ffff_ffff_0000 || page == 0 {
+        it.j.on = false
+        return false
+    }
+    it.j.page = page
+    let g = Asm { out: [], on: true }
+    // enter(ctx, base, calls, entry)
+    for r in [RBX, RBP] { g.byte(0x50 | r) }
+    for r in 4..8u32 {
+        g.byte(0x41)
+        g.byte(0x50 | r)
+    }
+    g.with(SUB, RSP, 8)
+    g.mov(R15, 7)
+    g.mov(RBX, 6)
+    g.mov(R13, RDX)
+    g.load(R14, R15, HEADS)
+    g.call_reg(RCX)
+    g.store(R15, RESULT, RAX)
+    g.fstore(R15, FRESULT, 0)
+    // `setc al`, widened.
+    g.rr(false, 0x192, 0, RAX)
+    g.rr(false, 0x1b6, RAX, RAX)
+    g.with(ADD, RSP, 8)
+    for r in [7u32, 6, 5, 4] {
+        g.byte(0x41)
+        g.byte(0x58 | r)
+    }
+    for r in [RBP, RBX] { g.byte(0x58 | r) }
+    g.byte(0xc3)
+    let ident = g.here()
+    g.mov(RAX, 7)
+    g.byte(0xc3)
+    let _ = Memory.memcpy(page, g.out, g.out.len())
+    if Memory.mprotect(page, REGION, 5) != 0 {
+        it.j.on = false
+        return false
+    }
+    it.j.used = 256
+    it.j.start = page
+    it.j.ident = page + ident
+    // A call takes 8 bytes of the processor's stack, whatever limit the program has set.
+    it.j.unwind = Vec.filled((if it.max_depth < 20000 { it.max_depth } else { 20000 }) + 8, 0)
+    it.j.later = Vec.filled(2048, .Undef)
+    true
+}
+
+/// Which function runs, by the place of its entry in `p.flat.entries`.
+priv fn running(it: Interp, p: Prog) -> u64 { if it.func == NIL { p.defs.len() } else { it.h.funcs.items[it.func.to_u64()].def.to_u64() } }
+
+priv fn compile_loop(mut it: Interp, p: Prog, head: u64) -> bool needs { Rt } {
+    if !begin(mut it) { return false }
+    let e = p.flat.entries[running(it, p)]
+    if e.at == NIL || head < e.from.to_u64() || head >= e.to.to_u64() { return false }
+    let (lo, hi) = (head, head + 1)
+    if p.flat.code[head].op == Code.ForIter { lo = target_of(head, p.flat.code[head]) } else {
+        for pc in head..e.to.to_u64() {
+            let i = p.flat.code[pc]
+            if i.op == Code.Loop && target_of(pc, i) == head { hi = pc + 1 }
+        }
+    }
+    if hi - lo > 3000 || e.regs > 400 { return false }
+    let g = setup(p, e, NIL, lo, hi)
+    g.s.live = true
+    for v in 0..g.regs {
+        let k = tag_of(it.stack[it.base + v])
+        g.s.kind[v] = if g.used[v] && concrete(k) { k } else { ANY }
+        g.s.clean[v] = true
+    }
+    // The third register of a loop over a list means nothing.
+    for pc in lo..hi {
+        let i = p.flat.code[pc]
+        if i.op == Code.ForIter && g.s.kind[i.a.to_u64()] != INT { g.s.kind[i.a.to_u64() + 2] = ANY }
+    }
+    g.join(head)
+    if !settle_types(mut g, mut it, p) || !g.turns { return false }
+    g.house()
+    g.a.on = true
+    walk_code(mut g, mut it, p)
+    let doors: Vec<(u64, u64)> = []
+    for pc in lo..hi {
+        let i = p.flat.code[pc]
+        let h = if i.op == Code.ForIter { pc } else if i.op == Code.Loop { target_of(pc, i) } else { continue }
+        if g.inside(h) && g.into[h - lo].live { doors.push((h, g.entrance(h))) }
+    }
+    g.outskirts()
+    let to = install(mut it, mut g)
+    if to == 0 { return false }
+    for (h, at) in doors {
+        if h == head || it.j.phase[h] < 3 {
+            it.j.entry[h] = to + at
+            it.j.phase[h] = 2
+            it.j.heat[h] = 0
+        }
+    }
+    true
+}
+
+priv fn compile_function(mut it: Interp, p: Prog, def: u32) -> bool needs { Rt } {
+    if !begin(mut it) { return false }
+    let e = p.flat.entries[def.to_u64()]
+    if !e.plain || e.to - e.from > 3000 || e.regs > 400 { return false }
+    let g = setup(p, e, def, e.from.to_u64(), e.to.to_u64())
+    let start = e.at.to_u64()
+    g.is_target[start - g.lo] = true
+    g.s.live = true
+    for v in 0..e.slots.to_u64() {
+        let k = if v < e.params.to_u64() { tag_of(it.stack[it.base + v]) } else { UNDEF }
+        if k != UNDEF && !concrete(k) { k = ANY }
+        g.s.kind[v] = k
+        g.s.clean[v] = k != UNDEF
+        if v < e.params.to_u64() { g.params.push(k) }
+    }
+    let first = g.s.twin()
+    g.join(start)
+    if !settle_types(mut g, mut it, p) || !g.returns { return false }
+    g.house()
+    g.a.on = true
+    walk_code(mut g, mut it, p)
+    // For the interpreter, which has not looked at the types.
+    let entry = g.a.here()
+    let out: Vec<u64> = []
+    for v in 0..e.params.to_u64() {
+        if g.params[v] != ANY {
+            g.a.cmp_tag(RBX, v.to_i64() * 16, g.params[v].to_u32())
+            out.push(g.a.jcc(NE))
+        }
+    }
+    let fast = g.a.here()
+    g.turn()
+    for v in 0..e.params.to_u64() { if g.is_live(start, v) { g.fetch(v, first.kind[v]) } }
+    g.adapt(first, start)
+    let j = g.a.jmp()
+    g.gotos.push(Goto { at: j, to: start })
+    for o in out { g.a.land(o) }
+    g.exit_code(start, MISS)
+    g.outskirts()
+    for k in 0..g.selves.len() { g.a.patch(g.selves[k], fast) }
+    let to = install(mut it, mut g)
+    if to == 0 { return false }
+    it.j.units[def.to_u64()] = Unit { fast: to + fast, entry: to + entry, params: g.params.clone(), ret: g.ret }
+    true
+}
+
+// ------------------------------------------------------------------ running it
+
+/// What the interpreter does after asking for machine code.
+pub const ON: u8 = 0
+/// It goes on at `it.j.pc` in the frame at `it.base`.
+pub const MOVED: u8 = 1
+/// It should watch the types for a while.
+pub const WATCH: u8 = 2
+
+priv fn look(mut it: Interp, v: Value) needs { Rt } {
+    let .List(id) = v else { return }
+    let k = id.to_u64()
+    let n = it.h.lists.items[k].len()
+    // An empty list has no items to be anywhere, which is not the same as nobody having looked.
+    it.h.heads[k] = if n == 0 { Head { data: 1, len: 0 } } else { Head { data: Native.place(it.j.ident, it.h.lists.items[k]), len: n } }
+}
+
+/// Finds an address that is wrong, for tests.
+priv fn verify(it: Interp) needs { Rt } {
+    for k in 0..it.h.heads.len() {
+        let h = it.h.heads[k]
+        if h.data == 0 { continue }
+        let n = it.h.lists.items[k].len()
+        if h.len != n || (n > 0 && h.data != Native.place(it.j.ident, it.h.lists.items[k])) {
+            std.sys.Stdio.eprintln("JIT: the address of list $k is wrong")
+            assert false
+        }
+    }
+}
+
+@inline(never)
+priv fn ready(mut it: Interp) -> u64 needs { Rt } {
+    while it.h.heads.len() < it.h.lists.items.len() { it.h.heads.push(Head { data: 0, len: 0 }) }
+    if it.j.check { verify(it) }
+    let place = Native.place(it.j.ident, it.stack)
+    it.j.ctx[0] = Native.table(it.j.ident, it.h.heads)
+    it.j.ctx[1] = place + it.stack.len() * 16
+    it.j.ctx[2] = Native.place(it.j.ident, it.globals)
+    it.j.ctx[5] = Native.words(it.j.ident, it.j.unwind)
+    it.j.ctx[6] = 0
+    it.j.ctx[9] = Native.place(it.j.ident, it.j.later)
+    it.j.ctx[10] = it.j.ctx[9] + it.j.later.len() * 16
+    place + it.base * 16
+}
+
+@inline(never)
+priv fn run_code(mut it: Interp, entry: u64) -> bool needs { Rt } {
+    let base = ready(mut it)
+    it.j.runs += 1
+    let left = if it.max_depth > it.depth { it.max_depth - it.depth } else { 0 }
+    if left + 8 > it.j.unwind.len() { left = it.j.unwind.len() - 8 }
+    let early = Native.enter(it.j.start, Native.words(it.j.ident, it.j.ctx), base, left, entry) != 0
+    append_all(mut it)
+    early
+}
+
+@inline(never)
+priv fn append_all(mut it: Interp) needs { Rt } {
+    let n = (it.j.ctx[9] - Native.place(it.j.ident, it.j.later)) / 32
+    for k in 0..n {
+        if it.j.later[2 * k] is .List(id) {
+            it.h.lists.items[id.to_u64()].push(it.j.later[2 * k + 1])
+            it.h.touch(id)
+            it.h.debt += 16
+        }
+    }
+}
+
+/// Puts the calls that machine code was in on `it.frames`, and finds where to go on.
+@inline(never)
+priv fn stopped(mut it: Interp, p: Prog, before: u64) needs { Rt } {
+    let top = before
+    let n = (it.j.ctx[5] - Native.words(it.j.ident, it.j.unwind)) / 8
+    let k = n
+    while k > 0 {
+        k -= 1
+        let s = it.j.sites[it.j.unwind[k]]
+        let i = p.flat.code[s.pc.to_u64()]
+        it.frames.push(Frame { pc: s.pc + 1, base: it.base.to_u32(), top: top.to_u32(), func: it.func, dst: i.c, made: false })
+        it.base += i.a.to_u64() + 1
+        it.func = s.func
+        it.depth += 1
+        top = it.base + p.flat.entries[s.def.to_u64()].regs.to_u64()
+    }
+    it.j.top = top
+    it.j.pc = it.j.ctx[3]
+    it.j.stops += 1
+    let i = p.flat.code[it.j.pc]
+    if it.j.ctx[4] == STALE.to_u64() {
+        for r in [i.a.to_u64(), i.a.to_u64() + 1, i.b.to_u64()] {
+            if it.base + r < it.stack.len() { look(mut it, it.stack[it.base + r]) }
+        }
+    }
+}
+
+/// Whether what a stop says is reason enough to compile again.
+priv fn surprised(mut it: Interp) -> bool {
+    let why = it.j.ctx[4].to_u32()
+    if why != TYPED && why != UNSEEN && why != MISS { return false }
+    let pc = it.j.pc
+    it.j.fails[pc] = it.j.fails[pc].saturating_add(1)
+    if it.j.fails[pc] < 6 { return false }
+    it.j.fails[pc] = 0
+    true
+}
+
+/// A loop whose head is at `pc` is hot.
+@inline(never)
+pub fn hot_loop(mut it: Interp, p: Prog, pc: u64, top: u64) -> u8 needs { Rt } {
+    if !it.j.on || it.j.phase[pc] > 2 {
+        it.j.heat[pc] = NEVER
+        return ON
+    }
+    if it.j.phase[pc] == 0 {
+        it.j.phase[pc] = 1
+        return WATCH
+    }
+    if it.j.phase[pc] == 1 {
+        if !compile_loop(mut it, p, pc) {
+            it.j.phase[pc] = 3
+            it.j.heat[pc] = NEVER
+            return ON
+        }
+    }
+    for again in 0..2u32 {
+        let _ = run_code(mut it, it.j.entry[pc])
+        stopped(mut it, p, top)
+        let turns = it.j.ctx[6]
+        it.j.entries[pc] += 1
+        it.j.turns[pc] += turns
+        if it.j.entries[pc] == 128 {
+            // Coming and going costs more than a few turns save.
+            if it.j.turns[pc] < 256 { it.j.phase[pc] = 3 }
+            it.j.entries[pc] = 0
+            it.j.turns[pc] = 0
+        }
+        if surprised(mut it) && it.j.tries[pc] < 8 {
+            it.j.tries[pc] += 1
+            it.j.phase[pc] = 0
+        }
+        if turns > 0 || it.j.pc != pc { return MOVED }
+        if it.j.ctx[4] != STALE.to_u64() { return ON }
+    }
+    ON
+}
+
+/// A function is hot, whose frame is made and whose caller is on `it.frames`.
+@inline(never)
+pub fn hot_call(mut it: Interp, p: Prog, pc: u64, top: u64) -> u8 needs { Rt } {
+    let def = running(it, p)
+    if !it.j.on || it.j.call_phase[def] > 2 {
+        it.j.calls[def] = NEVER
+        return ON
+    }
+    if it.j.call_phase[def] == 0 {
+        it.j.call_phase[def] = 1
+        return WATCH
+    }
+    if it.j.call_phase[def] == 1 {
+        if !compile_function(mut it, p, def.to_u32()) {
+            it.j.call_phase[def] = 3
+            it.j.calls[def] = NEVER
+            return ON
+        }
+        it.j.call_phase[def] = 2
+    }
+    it.j.call_entries[def] += 1
+    let early = run_code(mut it, it.j.units[def].entry)
+    if !early {
+        returned(mut it, def)
+        return MOVED
+    }
+    stopped(mut it, p, top)
+    it.j.call_exits[def] += 1
+    if it.j.call_entries[def] >= 256 {
+        if it.j.call_exits[def] > 128 && it.j.ctx[6] < 4 { it.j.call_phase[def] = 3 }
+        it.j.call_entries[def] = 0
+        it.j.call_exits[def] = 0
+    }
+    if surprised(mut it) && it.j.call_tries[def] < 8 {
+        it.j.call_tries[def] += 1
+        it.j.call_phase[def] = 0
+    }
+    if it.j.pc == pc && it.j.ctx[6] <= 1 { return ON }
+    MOVED
+}
+
+/// Does what `Return` does.
+@inline(never)
+priv fn returned(mut it: Interp, def: u64) {
+    let bits = it.j.ctx[7]
+    let v: Value = match it.j.units[def].ret {
+        NONE => .None
+        BOOL => .Bool(bits & 1 != 0)
+        INT => .Int(bits.cast_signed())
+        FLOAT => .Float(f64.from_bits(it.j.ctx[8]))
+        LIST => .List((bits & 0xffff_ffff).to_u32())
+        _ => it.stack[it.base - 1]
+    }
+    let f = it.frames[it.frames.len() - 1]
+    it.frames.truncate(it.frames.len() - 1)
+    it.base = f.base.to_u64()
+    it.func = f.func
+    it.depth -= 1
+    it.stack[it.base + f.dst.to_u64()] = v
+    it.j.pc = f.pc.to_u64()
+    it.j.top = f.top.to_u64()
+}

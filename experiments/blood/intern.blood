@@ -1,0 +1,31 @@
+/// Every identifier of the program by number, so that names compare as integers.
+/// Stands in for `attrs.rs`'s table of shared `Rc<str>`s, which Rust compares by pointer.
+namespace pryblood
+
+pub struct Interner {
+    pub names: Vec<str>
+    priv ids: Map<str, u32>
+}
+
+pub fn Interner.new() -> Interner {
+    let it = Interner { names: Vec.with_capacity(KNOWN + 64), ids: Map.with_capacity(KNOWN + 64) }
+    for name in NAMES { let _ = it.intern(name) }
+    it
+}
+
+pub fn Interner.intern(mut it: Interner, name: view str) -> u32 {
+    if it.ids.lookup_str(name) is .Some(id) { return id }
+    let id = it.names.len().to_u32()
+    it.names.push(name.to_owned())
+    it.ids.insert(name.to_owned(), id)
+    id
+}
+
+/// The number of a name that is known already.
+pub fn Interner.find(it: Interner, name: view str) -> Option<u32> {
+    it.ids.lookup_str(name)
+}
+
+pub fn Interner.text(it: Interner, id: u32) -> view str {
+    it.names[id.to_u64()]
+}

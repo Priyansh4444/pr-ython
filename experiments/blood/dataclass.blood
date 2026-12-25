@@ -1,0 +1,6 @@
+/// `@dataclass`. Ports the commonest part of what `classes.rs` does for it.
+namespace pryblood
+
+pub fn dataclass_init(mut it: Interp, p: Prog, id: u32, object: Value, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } { fail it.unsupported("dataclasses") }
+
+pub fn push_dataclass(mut it: Interp, p: Prog, v: Value, mut out: str) needs { Rt } fails { Ex } { fail it.unsupported("dataclasses") }

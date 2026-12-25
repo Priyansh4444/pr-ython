@@ -1,0 +1,39 @@
+namespace pryblood
+
+fn shown(source: str) -> str fails { Refuse } {
+    let names = Interner.new()
+    let out: str = ""
+    for t in tokenize(mut names, source, 1)? {
+        match t.tok {
+            .Name(n) => { out.push(names.text(n)) }
+            .Int(i) => { out.push("$i") }
+            .Float(f) => { out.push("$f") }
+            .Str(s) => { out.push("'$s'") }
+            .Format { body, .. } => { out.push("f'$body'") }
+            .Op(op) => { out.push(op.text()) }
+            .Newline => { out.push("NL") }
+            .Indent => { out.push("IN") }
+            .Dedent => { out.push("DE") }
+            .Eof => { out.push("EOF${t.line}") }
+        }
+        out.push(" ")
+    }
+    out
+}
+
+test "tokens" {
+    assert shown("x = 0x_ff + 1_0\n")? == "x = 255 operator 10 NL EOF2 "
+    assert shown("if x:\n  y\n\n  # c\nz")? == "if x : NL IN y NL DE z NL EOF5 "
+    assert shown("f(1,\n 2)")? == "f ( 1 , 2 ) NL EOF2 "
+    assert shown("'a\\x41\\n' 'b'")? == "'aA\n' 'b' NL EOF1 "
+    assert shown("f'{x!r:>{w}}'")? == "f'{x!r:>{w}}' NL EOF1 "
+    assert shown("1.5e3 .5 1.")? == "1500.0 0.5 1.0 NL EOF1 "
+}
+
+test "refusals" {
+    let bad = ["0_", "1__0", "012", "'abc", "\"\\d\"", "(1", "  x\n y", "1abc"]
+    for source in bad {
+        let ok = try { let _ = shown(source)?; true } catch { Refuse { .. } => false }
+        assert !ok
+    }
+}

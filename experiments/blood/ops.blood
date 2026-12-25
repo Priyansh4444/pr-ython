@@ -1,0 +1,1292 @@
+/// Operators, comparisons and subscripts. Ports the operator parts of `interp.rs` and `value.rs`.
+namespace pryblood
+
+extern service Libm {
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn exp(x: f64) -> f64 = "exp"
+    fn log(x: f64) -> f64 = "log"
+    fn log2(x: f64) -> f64 = "log2"
+    fn log10(x: f64) -> f64 = "log10"
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+    fn tan(x: f64) -> f64 = "tan"
+    fn asin(x: f64) -> f64 = "asin"
+    fn acos(x: f64) -> f64 = "acos"
+    fn atan(x: f64) -> f64 = "atan"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn floor(x: f64) -> f64 = "floor"
+    fn ceil(x: f64) -> f64 = "ceil"
+    fn fmod(x: f64, y: f64) -> f64 = "fmod"
+}
+
+// ------------------------------------------------------------------ truth and types
+
+pub fn truthy(mut it: Interp, p: Prog, v: Value) -> bool needs { Rt } fails { Ex } {
+    match v {
+        .Bool(b) => b
+        .None => false
+        .Int(n) => n != 0
+        .Float(x) => x != 0.0
+        .Str(id) => id != EMPTY && it.h.str_len(id) != 0
+        .List(id) => it.h.lists.items[id.to_u64()].len() != 0
+        .Tuple(id) => it.h.tuples.items[id.to_u64()].len() != 0
+        .Dict(id) => it.h.dict_len(id) != 0
+        .Set(id) => it.h.sets.items[id.to_u64()].used != 0
+        .Range(id) => it.h.ranges.items[id.to_u64()].len() != 0
+        .Inst(_) => {
+            let f = special(mut it, v, D_BOOL)
+            if !(f is .Undef) {
+                let r = call1(mut it, p, f, v)?
+                if r is .Bool(b) { return b }
+                let (who, name) = (it.type_name(v), it.type_name(r))
+                fail it.type_error("$who.__bool__() must return a bool, not $name")
+            }
+            if special(mut it, v, D_LEN) is .Undef { return true }
+            length(mut it, p, v)? != 0
+        }
+        .View(id) => length(mut it, p, v)? != 0
+        .NotImplemented => { fail it.unsupported("the truth of NotImplemented") }
+        _ => true
+    }
+}
+
+/// The name of a value's type, or `NIL` for an instance.
+pub fn type_sym(h: Heap, v: Value) -> u32 {
+    match v {
+        .None => S_NONETYPE
+        .Bool(_) => S_BOOL
+        .Int(_) => S_INT
+        .Float(_) => S_FLOAT
+        .Str(_) => S_STR
+        .List(_) => S_LIST
+        .Tuple(_) => S_TUPLE
+        .Dict(id) => match h.dicts.items[id.to_u64()].kind {
+            .Plain => S_DICT
+            .Default => S_DEFAULTDICT
+            .Counter => S_COUNTER
+            .Ordered => S_ORDEREDDICT
+        }
+        .Set(id) => if h.sets.items[id.to_u64()].frozen { S_FROZENSET } else { S_SET }
+        .Range(_) => S_RANGE
+        .Func(_) => S_FUNCTION
+        .Bound(_) => S_METHOD
+        .Method(_) | .Builtin(_) | .ModFunc(_) => S_BUILTIN_FUNCTION_OR_METHOD
+        .Type(_) | .ExcType(_) | .Class(_) => S_TYPE
+        .Exc(id) => h.excs.items[id.to_u64()].kind
+        .Module(_) => S_MODULE
+        .Property(_) => S_PROPERTY
+        .Super(_) => S_SUPER
+        .Iter(id) => match h.iters.items[id.to_u64()] {
+            .Gen { .. } | .Coro { .. } => S_GENERATOR
+            .Enumerate { .. } => S_ENUMERATE
+            .Zip { .. } => S_ZIP
+            .Map { .. } => S_MAP
+            .Filter { .. } => S_FILTER
+            _ => NIL
+        }
+        _ => NIL
+    }
+}
+
+/// Stands for the name of a type that is not known. A message with it cannot be shown.
+pub const UNSURE: str = "\u{0}?"
+
+pub fn Interp.type_name(it: Interp, v: Value) -> str {
+    if v is .Inst(id) { return it.h.names.text(it.h.classes[it.h.insts.items[id.to_u64()].class.to_u64()].name).to_owned() }
+    if v is .Exc(id) && it.h.excs.items[id.to_u64()].class != NIL {
+        return it.h.names.text(it.h.classes[it.h.excs.items[id.to_u64()].class.to_u64()].name).to_owned()
+    }
+    let sym = type_sym(it.h, v)
+    if sym != NIL { return it.h.names.text(sym).to_owned() }
+    match v {
+        .View(id) => match it.h.pairs.items[id.to_u64()].b {
+            .Int(0) => "dict_keys"
+            .Int(1) => "dict_values"
+            _ => "dict_items"
+        }
+        .Ellipsis => "ellipsis"
+        .NotImplemented => "NotImplementedType"
+        .File(_) => "TextIOWrapper"
+        .Iter(id) => match it.h.iters.items[id.to_u64()] {
+            .List { .. } => "list_iterator"
+            .Tuple { .. } => "tuple_iterator"
+            .Range { .. } => "range_iterator"
+            .Dict { kind, .. } => if kind == 0 { "dict_keyiterator" } else if kind == 1 { "dict_valueiterator" } else { "dict_itemiterator" }
+            .Chain { .. } => "itertools.chain"
+            .Count { .. } => "itertools.count"
+            .Cycle { .. } => "itertools.cycle"
+            .Slice { .. } => "itertools.islice"
+            _ => UNSURE
+        }
+        _ => UNSURE
+    }
+}
+
+/// `type(v)`.
+pub fn type_of(it: Interp, v: Value) -> Value {
+    match v {
+        .Inst(id) => .Class(it.h.insts.items[id.to_u64()].class)
+        .Exc(id) => {
+            let e = it.h.excs.items[id.to_u64()]
+            if e.class != NIL { .Class(e.class) } else { .ExcType(e.kind) }
+        }
+        _ => {
+            let sym = type_sym(it.h, v)
+            if sym == NIL { .Undef } else { .Type(sym) }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ equality and order
+
+/// `a == b`.
+pub fn equal(mut it: Interp, p: Prog, a: Value, b: Value) -> bool needs { Rt } fails { Ex } {
+    match (try it.h.eq(a, b)) {
+        .Ok(r) => r
+        .Err(_) => {
+            let r = equal_user(mut it, p, a, b)?
+            if r is .Bool(x) { return x }
+            truthy(mut it, p, r)?
+        }
+    }
+}
+
+/// `a is b or a == b`, as containers compare.
+pub fn same(mut it: Interp, p: Prog, a: Value, b: Value) -> bool needs { Rt } fails { Ex } {
+    is_same(a, b) || equal(mut it, p, a, b)?
+}
+
+/// `a == b` where that takes Python code, or needs a look at what it takes.
+@inline(never)
+priv fn equal_user(mut it: Interp, p: Prog, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    if a is .Inst(_) || b is .Inst(_) { return rich(mut it, p, .Eq, a, b)? }
+    let top = it.stack.len()
+    it.enter()?
+    it.stack.push(a)
+    it.stack.push(b)
+    let r = match a {
+        .List(_) | .Tuple(_) => {
+            let n = it.h.items(a).len()
+            let equal_so_far = it.h.items(b).len() == n
+            let i: u64 = 0
+            while equal_so_far && i < n && i < it.h.items(a).len() && i < it.h.items(b).len() {
+                let (x, y) = (it.h.items(a)[i], it.h.items(b)[i])
+                equal_so_far = same(mut it, p, x, y)?
+                i += 1
+            }
+            equal_so_far
+        }
+        .Dict(id) => {
+            let .Dict(other) = b else { fail it.unsupported("a comparison of these") }
+            let result = it.h.dict_len(id) == it.h.dict_len(other)
+            if result {
+                for e in it.h.entries(id) {
+                    let y = dict_load(mut it, other, e.key)?
+                    if y is .Undef || !same(mut it, p, e.value, y)? {
+                        result = false
+                        break
+                    }
+                }
+            }
+            result
+        }
+        _ => { fail it.unsupported("a comparison of these") }
+    }
+    it.depth -= 1
+    it.stack.truncate(top)
+    .Bool(r)
+}
+
+priv fn op_text(op: CmpOp) -> str {
+    match op { .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=", .Eq => "==", .Ne => "!=", _ => "in" }
+}
+
+priv fn cmp_method(op: CmpOp) -> u32 {
+    match op { .Lt => D_LT, .Le => D_LE, .Gt => D_GT, .Ge => D_GE, .Eq => D_EQ, _ => D_NE }
+}
+
+priv fn mirrored(op: CmpOp) -> CmpOp {
+    match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+}
+
+@inline
+pub fn compare(mut it: Interp, p: Prog, op: CmpOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    if a is .Int(x) && b is .Int(y) {
+        match op {
+            .Eq => { return .Bool(x == y) }
+            .Ne => { return .Bool(x != y) }
+            .Lt => { return .Bool(x < y) }
+            .Le => { return .Bool(x <= y) }
+            .Gt => { return .Bool(x > y) }
+            .Ge => { return .Bool(x >= y) }
+            _ => {}
+        }
+    }
+    compare_other(mut it, p, op, a, b)?
+}
+
+priv fn as_number(v: Value) -> f64 {
+    match v {
+        .Float(x) => x
+        .Int(n) => n.to_f64()
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+pub fn as_int(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Bool(b) => .Some(if b { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+priv fn is_number(v: Value) -> bool { v is .Int(_) || v is .Float(_) || v is .Bool(_) }
+
+@inline(never)
+priv fn compare_other(mut it: Interp, p: Prog, op: CmpOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    match op {
+        .Is | .IsNot => {
+            let r = is_same(a, b)
+            if !r && (a is .Str(_) || a is .Tuple(_)) && (it.h.eq(a, b) ?? true) {
+                fail it.unsupported("the identity of equal constants")
+            }
+            // CPython has one object for small integers only.
+            if r && (a is .Int(_) || a is .Float(_)) && !(a is .Int(n) && n >= -5 && n <= 256) {
+                fail it.unsupported("the identity of numbers")
+            }
+            return .Bool(r == (op == CmpOp.Is))
+        }
+        .In | .NotIn => { return .Bool(contains(mut it, p, b, a)? == (op == CmpOp.In)) }
+        .Eq | .Ne => {
+            if a is .Inst(_) || b is .Inst(_) { return rich(mut it, p, op, a, b)? }
+            return .Bool(equal(mut it, p, a, b)? == (op == CmpOp.Eq))
+        }
+        _ => {}
+    }
+    if is_number(a) && is_number(b) {
+        if a is .Float(_) || b is .Float(_) {
+            // An integer beyond 53 bits compares exactly in CPython.
+            for v in [a, b] { if v is .Int(n) && n.unsigned_abs() > 1 << 53 { fail it.unsupported("comparing a large integer to a float") } }
+            let (x, y) = (as_number(a), as_number(b))
+            return .Bool(match op { .Lt => x < y, .Le => x <= y, .Gt => x > y, _ => x >= y })
+        }
+        let (x, y) = (as_int(a) ?? 0, as_int(b) ?? 0)
+        return .Bool(match op { .Lt => x < y, .Le => x <= y, .Gt => x > y, _ => x >= y })
+    }
+    if a is .Str(x) && b is .Str(y) {
+        let (s, t) = (it.h.text(x), it.h.text(y))
+        return .Bool(match op { .Lt => s < t, .Le => s <= t, .Gt => s > t, _ => s >= t })
+    }
+    if (a is .List(_) && b is .List(_)) || (a is .Tuple(_) && b is .Tuple(_)) {
+        let top = it.stack.len()
+        it.stack.push(a)
+        it.stack.push(b)
+        let i: u64 = 0
+        while i < it.h.items(a).len() && i < it.h.items(b).len() {
+            let (x, y) = (it.h.items(a)[i], it.h.items(b)[i])
+            if !same(mut it, p, x, y)? {
+                it.enter()?
+                let r = compare(mut it, p, op, x, y)?
+                it.depth -= 1
+                it.stack.truncate(top)
+                return r
+            }
+            i += 1
+        }
+        it.stack.truncate(top)
+        let (n, m) = (it.h.items(a).len(), it.h.items(b).len())
+        return .Bool(match op { .Lt => n < m, .Le => n <= m, .Gt => n > m, _ => n >= m })
+    }
+    if a is .Set(x) && b is .Set(y) {
+        let s = it.h.sets.items[x.to_u64()]
+        let t = it.h.sets.items[y.to_u64()]
+        let r: Result<bool, NoKey> = match op {
+            .Le => try it.h.set_within(s, t)
+            .Lt => if s.used == t.used { .Ok(false) } else { try it.h.set_within(s, t) }
+            .Ge => try it.h.set_within(t, s)
+            _ => if s.used == t.used { .Ok(false) } else { try it.h.set_within(t, s) }
+        }
+        match r {
+            .Ok(yes) => { return .Bool(yes) }
+            .Err(_) => { fail it.unsupported("sets of such members") }
+        }
+    }
+    if a is .Inst(_) || b is .Inst(_) { return rich(mut it, p, op, a, b)? }
+    if a is .Dict(x) && b is .Dict(y) && it.h.dicts.items[x.to_u64()].kind == DictKind.Counter { fail it.unsupported("comparing counters") }
+    fail not_ordered(mut it, op, a, b)
+}
+
+priv fn not_ordered(mut it: Interp, op: CmpOp, a: Value, b: Value) -> Ex {
+    let (x, y) = (it.type_name(a), it.type_name(b))
+    it.type_error("'${op_text(op)}' not supported between instances of '$x' and '$y'")
+}
+
+/// A comparison that calls methods such as `__lt__`.
+priv fn rich(mut it: Interp, p: Prog, op: CmpOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(a)
+    it.stack.push(b)
+    let first = special(mut it, a, cmp_method(op))
+    let back = mirrored(op)
+    let second = special(mut it, b, cmp_method(back))
+    // The method of a subclass goes first.
+    let swap = !(second is .Undef) && a is .Inst(x) && b is .Inst(y) && {
+        let (c, d) = (it.h.insts.items[x.to_u64()].class, it.h.insts.items[y.to_u64()].class)
+        c != d && it.h.classes[d.to_u64()].mro.contains(c)
+    }
+    for turn in 0..2 {
+        let own = (turn == 0) != swap
+        let f = if own { first } else { second }
+        if f is .Undef { continue }
+        let r = if own { call2(mut it, p, f, a, b)? } else { call2(mut it, p, f, b, a)? }
+        if !(r is .NotImplemented) {
+            it.stack.truncate(top)
+            return r
+        }
+    }
+    if op == CmpOp.Ne {
+        // `__ne__` is the opposite of `__eq__` unless it is defined.
+        let r = rich(mut it, p, .Eq, a, b)?
+        it.stack.truncate(top)
+        return .Bool(!truthy(mut it, p, r)?)
+    }
+    it.stack.truncate(top)
+    if op == CmpOp.Eq { return .Bool(is_same(a, b)) }
+    fail not_ordered(mut it, op, a, b)
+}
+
+/// `a < b` for sorting.
+pub fn less(mut it: Interp, p: Prog, a: Value, b: Value) -> bool needs { Rt } fails { Ex } {
+    let r = compare(mut it, p, .Lt, a, b)?
+    if r is .Bool(x) { return x }
+    truthy(mut it, p, r)?
+}
+
+/// `item in container`.
+pub fn contains(mut it: Interp, p: Prog, container: Value, item: Value) -> bool needs { Rt } fails { Ex } {
+    match container {
+        .Dict(id) => !(dict_load(mut it, id, item)? is .Undef)
+        .Set(id) => {
+            if item is .Set(_) { fail it.unsupported("looking for a set in a set") }
+            let found = try {
+                let hash = it.h.hash(item)?
+                it.h.set_has(id, item, hash)?
+            } catch { e => { fail it.no_key(e, item, "set element") } }
+            found
+        }
+        .Str(id) => {
+            let .Str(part) = item else {
+                let name = it.type_name(item)
+                fail it.type_error("'in <string>' requires string as left operand, not $name")
+            }
+            it.h.text(id).contains(it.h.text(part))
+        }
+        .List(_) | .Tuple(_) => {
+            let i: u64 = 0
+            while i < it.h.items(container).len() {
+                let v = it.h.items(container)[i]
+                match (try it.h.same_or_eq(v, item)) {
+                    .Ok(r) => { if r { return true } }
+                    .Err(_) => {
+                        let top = it.stack.len()
+                        it.stack.push(container)
+                        it.stack.push(item)
+                        let r = same(mut it, p, v, item)?
+                        it.stack.truncate(top)
+                        if r { return true }
+                    }
+                }
+                i += 1
+            }
+            false
+        }
+        .Range(id) => {
+            let .Some(n) = as_int(item) else {
+                if item is .Float(_) || item is .Inst(_) { fail it.unsupported("looking for that in a range") }
+                return false
+            }
+            let r = it.h.ranges.items[id.to_u64()]
+            if r.step > 0 {
+                n >= r.start && n < r.stop && n.wrapping_sub(r.start).to_u64() % r.step.to_u64() == 0
+            } else {
+                n <= r.start && n > r.stop && r.start.wrapping_sub(n).to_u64() % r.step.unsigned_abs() == 0
+            }
+        }
+        .View(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            if pair.b is .Int(0) { return contains(mut it, p, pair.a, item)? }
+            search(mut it, p, container, item)?
+        }
+        .Inst(_) => {
+            let f = special(mut it, container, D_CONTAINS)
+            if !(f is .Undef) {
+                let r = call2(mut it, p, f, container, item)?
+                return truthy(mut it, p, r)?
+            }
+            if !can_iterate(it, container) { fail not_container(mut it, container) }
+            search(mut it, p, container, item)?
+        }
+        .Iter(_) => search(mut it, p, container, item)?
+        _ => { fail not_container(mut it, container) }
+    }
+}
+
+priv fn not_container(mut it: Interp, v: Value) -> Ex {
+    let name = it.type_name(v)
+    it.type_error("argument of type '$name' is not a container or iterable")
+}
+
+priv fn search(mut it: Interp, p: Prog, container: Value, item: Value) -> bool needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    it.stack.push(container)
+    it.stack.push(item)
+    let iter = iter_of(mut it, p, container)?
+    it.stack.push(iter)
+    while true {
+        let v = next(mut it, p, iter)?
+        if v is .Undef { break }
+        if same(mut it, p, v, item)? {
+            it.stack.truncate(top)
+            return true
+        }
+    }
+    it.stack.truncate(top)
+    false
+}
+
+// ------------------------------------------------------------------ operators
+
+priv fn bin_text(op: BinOp) -> str {
+    match op {
+        .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .FloorDiv => "//", .Mod => "%", .Pow => "** or pow()"
+        .LShift => "<<", .RShift => ">>", .BitAnd => "&", .BitOr => "|", .BitXor => "^", .MatMul => "@"
+    }
+}
+
+priv fn bin_methods(op: BinOp) -> (u32, u32, u32) {
+    match op {
+        .Add => (D_ADD, D_RADD, D_IADD)
+        .Sub => (D_SUB, D_RSUB, D_ISUB)
+        .Mul => (D_MUL, D_RMUL, D_IMUL)
+        .Div => (D_TRUEDIV, D_RTRUEDIV, D_ITRUEDIV)
+        .FloorDiv => (D_FLOORDIV, D_RFLOORDIV, D_IFLOORDIV)
+        .Mod => (D_MOD, D_RMOD, D_IMOD)
+        .Pow => (D_POW, D_RPOW, D_IPOW)
+        .LShift => (D_LSHIFT, D_RLSHIFT, D_ILSHIFT)
+        .RShift => (D_RSHIFT, D_RRSHIFT, D_IRSHIFT)
+        .BitAnd => (D_AND, D_RAND, D_IAND)
+        .BitOr => (D_OR, D_ROR, D_IOR)
+        .BitXor => (D_XOR, D_RXOR, D_IXOR)
+        .MatMul => (D_MATMUL, D_RMATMUL, D_IMATMUL)
+    }
+}
+
+priv fn overflow(mut it: Interp) -> Ex { it.unsupported("an integer beyond 64 bits") }
+
+priv fn by_zero(mut it: Interp) -> Ex { it.raise(S_ZERODIVISIONERROR, "division by zero") }
+
+priv fn int_op(mut it: Interp, op: BinOp, a: i64, b: i64) -> Value needs { Rt } fails { Ex } {
+    match op {
+        .Add => .Int(a.checked_add(b) ?? { fail overflow(mut it) })
+        .Sub => .Int(a.checked_sub(b) ?? { fail overflow(mut it) })
+        .Mul => .Int(a.checked_mul(b) ?? { fail overflow(mut it) })
+        .FloorDiv | .Mod => {
+            if b == 0 { fail by_zero(mut it) }
+            if b == -1 {
+                if op == BinOp.Mod { return .Int(0) }
+                return .Int(0i64.checked_sub(a) ?? { fail overflow(mut it) })
+            }
+            .Int(if op == BinOp.Mod { a.rem_floor(b) } else { a.div_floor(b) })
+        }
+        .Div => {
+            if b == 0 { fail by_zero(mut it) }
+            // Beyond 53 bits the quotient of the rounded operands need not be the rounded quotient.
+            if a.unsigned_abs() > 1 << 53 || b.unsigned_abs() > 1 << 53 { fail it.unsupported("dividing large integers") }
+            .Float(a.to_f64() / b.to_f64())
+        }
+        .Pow => {
+            if b < 0 {
+                if a == 0 { fail it.raise(S_ZERODIVISIONERROR, "zero to a negative power") }
+                if a.unsigned_abs() > 1 << 53 || b < -1000 { fail it.unsupported("a power of a large integer") }
+                return .Float(Libm.pow(a.to_f64(), b.to_f64()))
+            }
+            let (result, base, left) = (1i64, a, b)
+            while left > 0 {
+                if left & 1 == 1 { result = result.checked_mul(base) ?? { fail overflow(mut it) } }
+                left = left >> 1
+                if left > 0 { base = base.checked_mul(base) ?? { fail overflow(mut it) } }
+            }
+            .Int(result)
+        }
+        .LShift => {
+            if b < 0 { fail it.value_error("negative shift count") }
+            if a == 0 { return .Int(0) }
+            if b > 62 { fail overflow(mut it) }
+            let r = a.wrapping_mul(1i64 << b)
+            if r >> b != a { fail overflow(mut it) }
+            .Int(r)
+        }
+        .RShift => {
+            if b < 0 { fail it.value_error("negative shift count") }
+            .Int(a >> (if b > 63 { 63 } else { b }))
+        }
+        .BitAnd => .Int(a & b)
+        .BitOr => .Int(a | b)
+        .BitXor => .Int(a ^ b)
+        .MatMul => { fail no_operator(mut it, op, .Int(a), .Int(b), false) }
+    }
+}
+
+priv fn float_divmod(a: f64, b: f64) -> (f64, f64) needs { Rt } {
+    let rem = Libm.fmod(a, b)
+    let div = (a - rem) / b
+    if rem != 0.0 {
+        if (b < 0.0) != (rem < 0.0) {
+            rem += b
+            div -= 1.0
+        }
+    } else {
+        rem = if b < 0.0 { -0.0 } else { 0.0 }
+    }
+    if div != 0.0 {
+        let whole = Libm.floor(div)
+        if div - whole > 0.5 { whole += 1.0 }
+        return (whole, rem)
+    }
+    (std.f64.copysign(0.0, a / b), rem)
+}
+
+priv fn float_op(mut it: Interp, op: BinOp, a: f64, b: f64) -> Value needs { Rt } fails { Ex } {
+    match op {
+        .Add => .Float(a + b)
+        .Sub => .Float(a - b)
+        .Mul => .Float(a * b)
+        .Div => {
+            if b == 0.0 { fail by_zero(mut it) }
+            .Float(a / b)
+        }
+        .FloorDiv => {
+            if b == 0.0 { fail by_zero(mut it) }
+            .Float(float_divmod(a, b).0)
+        }
+        .Mod => {
+            if b == 0.0 { fail by_zero(mut it) }
+            .Float(float_divmod(a, b).1)
+        }
+        .Pow => {
+            if a == 0.0 && b < 0.0 { fail it.raise(S_ZERODIVISIONERROR, "zero to a negative power") }
+            let r = Libm.pow(a, b)
+            if is_nan(r) && !is_nan(a) && !is_nan(b) { fail it.unsupported("a complex number") }
+            if is_infinite(r) && !is_infinite(a) && !is_infinite(b) { fail it.unsupported("a power beyond floats") }
+            .Float(r)
+        }
+        _ => { fail no_operator(mut it, op, .Float(a), .Float(b), false) }
+    }
+}
+
+pub fn no_operator(mut it: Interp, op: BinOp, a: Value, b: Value, assign: bool) -> Ex {
+    let (x, y) = (it.type_name(a), it.type_name(b))
+    let text = bin_text(op)
+    if assign { text = if op == BinOp.Pow { "**=" } else { "$text=" } }
+    it.type_error("unsupported operand type(s) for $text: '$x' and '$y'")
+}
+
+pub fn binary_op(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    if a is .Int(x) && b is .Int(y) { return int_op(mut it, op, x, y)? }
+    if a is .Float(x) && b is .Float(y) {
+        match op {
+            .Add => { return .Float(x + y) }
+            .Sub => { return .Float(x - y) }
+            .Mul => { return .Float(x * y) }
+            _ => { return float_op(mut it, op, x, y)? }
+        }
+    }
+    let r = binary_other(mut it, p, op, a, b, false)?
+    r
+}
+
+/// Repeats a sequence. The count may be negative.
+priv fn times(mut it: Interp, v: Value, n: i64) -> Value fails { Ex } {
+    let count: u64 = if n < 0 { 0 } else { n.to_u64() }
+    match v {
+        .Str(id) => {
+            if count == 1 { return v }
+            let size = it.h.text(id).len()
+            if size * (if count > 1 << 32 { 1 << 32 } else { count }) > 1 << 30 { fail it.unsupported("a very long string") }
+            let out: str = std.text.with_capacity(size * count)
+            for _ in 0..count { out.push(it.h.text(id)) }
+            it.h.string(move out)
+        }
+        _ => {
+            let size = it.h.items(v).len()
+            if size * (if count > 1 << 32 { 1 << 32 } else { count }) > 1 << 27 { fail it.unsupported("a very long sequence") }
+            let out: Vec<Value> = Vec.with_capacity(size * count)
+            for _ in 0..count { for x in it.h.items(v) { out.push(x) } }
+            if v is .List(_) { it.h.list(move out) } else { it.h.tuple(move out) }
+        }
+    }
+}
+
+priv fn is_sequence(v: Value) -> bool { v is .Str(_) || v is .List(_) || v is .Tuple(_) }
+
+@inline(never)
+priv fn binary_other(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value, assign: bool) -> Value needs { Rt } fails { Ex } {
+    if is_number(a) && is_number(b) {
+        if a is .Float(_) || b is .Float(_) {
+            match op {
+                .LShift | .RShift | .BitAnd | .BitOr | .BitXor | .MatMul => { fail no_operator(mut it, op, a, b, assign) }
+                _ => {}
+            }
+            return float_op(mut it, op, as_number(a), as_number(b))?
+        }
+        if a is .Bool(x) && b is .Bool(y) {
+            match op {
+                .BitAnd => { return .Bool(x && y) }
+                .BitOr => { return .Bool(x || y) }
+                .BitXor => { return .Bool(x != y) }
+                _ => {}
+            }
+        }
+        return int_op(mut it, op, as_int(a) ?? 0, as_int(b) ?? 0)?
+    }
+    if a is .Inst(_) || b is .Inst(_) { return overloaded(mut it, p, op, a, b, assign)? }
+    match op {
+        .Add => {
+            if a is .Str(x) {
+                if b is .Str(y) { return it.h.concat(x, y) }
+                let name = it.type_name(b)
+                fail it.type_error("can only concatenate str (not \"$name\") to str")
+            }
+            if (a is .List(_) && b is .List(_)) || (a is .Tuple(_) && b is .Tuple(_)) {
+                let out: Vec<Value> = Vec.with_capacity(it.h.items(a).len() + it.h.items(b).len())
+                for x in it.h.items(a) { out.push(x) }
+                for x in it.h.items(b) { out.push(x) }
+                return if a is .List(_) { it.h.list(move out) } else { it.h.tuple(move out) }
+            }
+            if a is .List(_) || a is .Tuple(_) {
+                let (x, y) = (it.type_name(a), it.type_name(b))
+                fail it.type_error("can only concatenate $x (not \"$y\") to $x")
+            }
+            if a is .Dict(x) && b is .Dict(y) && it.h.dicts.items[x.to_u64()].kind == DictKind.Counter { return counter_op(mut it, p, op, x, y)? }
+        }
+        .Mul => {
+            if is_sequence(a) {
+                if as_int(b) is .Some(n) { return times(mut it, a, n)? }
+                let name = it.type_name(b)
+                fail it.type_error("can't multiply sequence by non-int of type '$name'")
+            }
+            if is_sequence(b) {
+                if as_int(a) is .Some(n) { return times(mut it, b, n)? }
+                let name = it.type_name(a)
+                fail it.type_error("can't multiply sequence by non-int of type '$name'")
+            }
+        }
+        .Mod => { if a is .Str(id) { return percent(mut it, p, id, b)? } }
+        .BitOr => {
+            if a is .Dict(x) && b is .Dict(y) {
+                if it.h.dicts.items[x.to_u64()].kind == DictKind.Counter { return counter_op(mut it, p, op, x, y)? }
+                if it.h.dicts.items[x.to_u64()].kind != DictKind.Plain { fail it.unsupported("| of such dicts") }
+                let out = it.h.new_dict(.Plain)
+                dict_copy_into(mut it, out, x)?
+                dict_copy_into(mut it, out, y)?
+                return .Dict(out)
+            }
+        }
+        _ => {}
+    }
+    if a is .Set(x) && b is .Set(y) {
+        if op == BinOp.BitOr || op == BinOp.BitAnd || op == BinOp.Sub || op == BinOp.BitXor { return set_op(mut it, op, x, y)? }
+    }
+    if a is .View(_) || b is .View(_) { fail it.unsupported("set operations on dict views") }
+    if a is .Dict(x) && b is .Dict(y) && it.h.dicts.items[x.to_u64()].kind == DictKind.Counter { return counter_op(mut it, p, op, x, y)? }
+    if a is .Type(_) || b is .Type(_) || a is .Class(_) || b is .Class(_) { fail it.unsupported("an operator on types") }
+    fail no_operator(mut it, op, a, b, assign)
+}
+
+priv fn overloaded(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value, assign: bool) -> Value needs { Rt } fails { Ex } {
+    let (name, reflected, _) = bin_methods(op)
+    let top = it.stack.len()
+    it.stack.push(a)
+    it.stack.push(b)
+    let first = special(mut it, a, name)
+    let second = special(mut it, b, reflected)
+    let same_type = a is .Inst(x) && b is .Inst(y) && it.h.insts.items[x.to_u64()].class == it.h.insts.items[y.to_u64()].class
+    let swap = !same_type && !(second is .Undef) && a is .Inst(x) && b is .Inst(y) && {
+        let (c, d) = (it.h.insts.items[x.to_u64()].class, it.h.insts.items[y.to_u64()].class)
+        it.h.classes[d.to_u64()].mro.contains(c) && !is_same(second, class_get(mut it, c, reflected))
+    }
+    for turn in 0..2 {
+        let own = (turn == 0) != swap
+        let f = if own { first } else { second }
+        if f is .Undef || (!own && same_type) { continue }
+        let r = if own { call2(mut it, p, f, a, b)? } else { call2(mut it, p, f, b, a)? }
+        if !(r is .NotImplemented) {
+            it.stack.truncate(top)
+            return r
+        }
+    }
+    it.stack.truncate(top)
+    if op == BinOp.Mod && second is .Undef && a is .Str(id) { return percent(mut it, p, id, b)? }
+    // Sequences have a message of their own.
+    if is_sequence(a) || is_sequence(b) { fail it.unsupported("an operator between a sequence and an instance") }
+    fail no_operator(mut it, op, a, b, assign)
+}
+
+pub fn in_place(mut it: Interp, p: Prog, op: BinOp, a: Value, b: Value) -> Value needs { Rt } fails { Ex } {
+    // The message names the operator that the program has.
+    if op == BinOp.MatMul && is_number(a) && is_number(b) { fail no_operator(mut it, op, a, b, true) }
+    if a is .Float(_) && b is .Float(_) {
+        match op {
+            .LShift | .RShift | .BitAnd | .BitOr | .BitXor => { fail no_operator(mut it, op, a, b, true) }
+            _ => {}
+        }
+    }
+    match a {
+        .Int(x) => { if b is .Int(y) { return int_op(mut it, op, x, y)? } }
+        .List(id) => {
+            if op == BinOp.Add {
+                let more = gather(mut it, p, b, false)?
+                it.h.debt += more.len() * 16
+                it.h.lists.items[id.to_u64()].append_copy(more)
+                it.h.touch(id)
+                return a
+            }
+        }
+        .Set(id) => {
+            if b is .Set(y) && !it.h.sets.items[id.to_u64()].frozen {
+                if op == BinOp.BitOr || op == BinOp.BitAnd || op == BinOp.Sub || op == BinOp.BitXor {
+                    set_op_in_place(mut it, op, id, y)?
+                    return a
+                }
+            }
+        }
+        .Dict(id) => {
+            if op == BinOp.BitOr && it.h.dicts.items[id.to_u64()].kind == DictKind.Plain {
+                dict_update(mut it, p, id, b)?
+                return a
+            }
+            if it.h.dicts.items[id.to_u64()].kind == DictKind.Counter { fail it.unsupported("changing a counter in place") }
+        }
+        .Inst(_) => {
+            let f = special(mut it, a, bin_methods(op).2)
+            if !(f is .Undef) {
+                it.stack.push(b)
+                let r = call2(mut it, p, f, a, b)?
+                it.pop()
+                if !(r is .NotImplemented) { return r }
+            }
+        }
+        _ => {}
+    }
+    if a is .Float(_) && b is .Float(_) { return binary_op(mut it, p, op, a, b)? }
+    binary_other(mut it, p, op, a, b, true)?
+}
+
+pub fn unary(mut it: Interp, p: Prog, op: UnaryOp, v: Value) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .Int(n) => match op {
+            .Neg => .Int(0i64.checked_sub(n) ?? { fail overflow(mut it) })
+            .Invert => .Int(~n)
+            _ => v
+        }
+        .Bool(b) => {
+            if op == UnaryOp.Invert { fail it.unsupported("~ of a bool, which warns") }
+            let n: i64 = if b { 1 } else { 0 }
+            .Int(if op == UnaryOp.Neg { -n } else { n })
+        }
+        .Float(x) if op != UnaryOp.Invert => .Float(if op == UnaryOp.Neg { -x } else { x })
+        _ => {
+            let (name, text) = match op { .Neg => (D_NEG, "-"), .Pos => (D_POS, "+"), _ => (D_INVERT, "~") }
+            let f = special(mut it, v, name)
+            if !(f is .Undef) { return call1(mut it, p, f, v)? }
+            let kind = it.type_name(v)
+            fail it.type_error("bad operand type for unary $text: '$kind'")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ dicts and sets
+
+pub fn dict_store(mut it: Interp, id: u32, key: Value, value: Value) fails { Ex } {
+    try { it.h.dict_set(id, key, value)? } catch { e => { fail it.no_key(e, key, "dict key") } }
+}
+
+/// The value of a key, or `Undef`.
+pub fn dict_load(mut it: Interp, id: u32, key: Value) -> Value fails { Ex } {
+    try { it.h.dict_get(id, key)? } catch { e => { fail it.no_key(e, key, "dict key") } }
+}
+
+pub fn dict_copy_into(mut it: Interp, out: u32, from: u32) fails { Ex } {
+    for e in it.h.entries(from) {
+        try { it.h.dict_put(out, e.key, e.hash, e.value)? } catch { e2 => { fail it.no_key(e2, e.key, "dict key") } }
+    }
+}
+
+/// Adds the items of a mapping, or of an iterable of pairs.
+pub fn dict_update(mut it: Interp, p: Prog, id: u32, from: Value) needs { Rt } fails { Ex } {
+    if from is .Dict(other) { return dict_copy_into(mut it, id, other)? }
+    if from is .Inst(_) { fail it.unsupported("a mapping of the program's") }
+    let top = it.stack.len()
+    it.stack.push(from)
+    let pairs = gather(mut it, p, from, false)?
+    it.stack.append_copy(pairs)
+    for i in 0..pairs.len() {
+        if !can_iterate(it, pairs[i]) { fail it.type_error("object is not iterable") }
+        let pair = gather(mut it, p, pairs[i], false)?
+        if pair.len() != 2 {
+            let n = pair.len()
+            fail it.value_error("dictionary update sequence element #$i has length $n; 2 is required")
+        }
+        it.stack.append_copy(pair)
+        dict_store(mut it, id, pair[0], pair[1])?
+    }
+    it.stack.truncate(top)
+}
+
+pub fn set_store(mut it: Interp, id: u32, v: Value) fails { Ex } {
+    let _ = try { it.h.set_add(id, v)? } catch { e => { fail it.no_key(e, v, "set element") } }
+}
+
+pub fn add_to_set(mut it: Interp, mut set: SetObj, v: Value) fails { Ex } {
+    let _ = try {
+        let hash = it.h.hash(v)?
+        it.h.set_insert(mut set, v, hash)?
+    } catch { e => { fail it.no_key(e, v, "set element") } }
+}
+
+pub fn set_op(mut it: Interp, op: BinOp, x: u32, y: u32) -> Value fails { Ex } {
+    let made: Result<SetObj, NoKey> = try {
+        let a = it.h.sets.items[x.to_u64()]
+        let b = it.h.sets.items[y.to_u64()]
+        match op {
+            .BitOr => {
+                let out = it.h.set_copy(a)?
+                it.h.set_merge(mut out, b)?
+                out
+            }
+            .BitAnd => it.h.set_and(a, b)?
+            .Sub => it.h.set_minus(a, b)?
+            _ => {
+                let out = it.h.set_copy(b)?
+                it.h.set_toggle(mut out, a)?
+                out
+            }
+        }
+    }
+    match move made {
+        .Ok(set) => {
+            let out = move set
+            out.frozen = it.h.sets.items[x.to_u64()].frozen
+            it.h.set(move out)
+        }
+        .Err(_) => { fail it.unsupported("sets of such members") }
+    }
+}
+
+pub fn set_op_in_place(mut it: Interp, op: BinOp, x: u32, y: u32) fails { Ex } {
+    if x == y { fail it.unsupported("changing a set by itself") }
+    let set = std.mem.replace(mut it.h.sets.items[x.to_u64()], SetObj.new())
+    let done: Result<(), NoKey> = try {
+        let other = it.h.sets.items[y.to_u64()]
+        match op {
+            .BitOr => { it.h.set_merge(mut set, other)? }
+            .BitAnd => { set = it.h.set_and(set, other)? }
+            .Sub => { it.h.set_subtract(mut set, other)? }
+            _ => { it.h.set_toggle(mut set, other)? }
+        }
+    }
+    it.h.debt += set.table.len() * 24
+    it.h.sets.items[x.to_u64()] = move set
+    if done is .Err(_) { fail it.unsupported("sets of such members") }
+}
+
+/// Operators between two `Counter`s.
+priv fn counter_op(mut it: Interp, p: Prog, op: BinOp, x: u32, y: u32) -> Value needs { Rt } fails { Ex } {
+    if op != BinOp.Add && op != BinOp.Sub && op != BinOp.BitOr && op != BinOp.BitAnd { fail no_operator(mut it, op, .Dict(x), .Dict(y), false) }
+    let out = it.h.new_dict(.Counter)
+    for e in it.h.entries(x) {
+        let .Some(a) = as_int(e.value) else { fail it.unsupported("a counter of something else than integers") }
+        let other = dict_load(mut it, y, e.key)?
+        let b: i64 = if other is .Undef { 0 } else { as_int(other) ?? { fail it.unsupported("a counter of something else than integers") } }
+        let n = match op {
+            .Add => a.checked_add(b) ?? { fail overflow(mut it) }
+            .Sub => a.checked_sub(b) ?? { fail overflow(mut it) }
+            .BitOr => if a > b { a } else { b }
+            _ => if a < b { a } else { b }
+        }
+        if n > 0 { dict_store(mut it, out, e.key, .Int(n))? }
+    }
+    if op == BinOp.BitAnd { return .Dict(out) }
+    for e in it.h.entries(y) {
+        if !(dict_load(mut it, x, e.key)? is .Undef) { continue }
+        let .Some(b) = as_int(e.value) else { fail it.unsupported("a counter of something else than integers") }
+        let n = if op == BinOp.Sub { 0i64.checked_sub(b) ?? { fail overflow(mut it) } } else { b }
+        if n > 0 { dict_store(mut it, out, e.key, .Int(n))? }
+    }
+    .Dict(out)
+}
+
+// ------------------------------------------------------------------ subscripts
+
+@derive(Copy)
+pub struct Slice { start: i64, has_start: bool, stop: i64, has_stop: bool, step: i64 }
+
+/// The value of a part, which stays on the stack.
+priv fn slice_part(mut it: Interp, p: Prog, e: Expr) needs { Rt } fails { Ex } {
+    let v = if e is .Missing { Value.None } else { eval(mut it, p, e)? }
+    it.stack.push(v)
+}
+
+priv fn slice_bound(mut it: Interp, v: Value) -> (i64, bool) fails { Ex } {
+    if v is .None { return (0, false) }
+    let .Some(n) = as_int(v) else {
+        if v is .Inst(_) { fail it.unsupported("a slice index of the program's") }
+        fail it.type_error("slice indices must be integers or have an __index__ method")
+    }
+    (n, true)
+}
+
+/// Evaluates the parts of a slice of `v`, all of them before it looks at any.
+pub fn slice_parts(mut it: Interp, p: Prog, v: Value, a: Expr, b: Expr, c: Expr) -> Slice needs { Rt } fails { Ex } {
+    let top = it.stack.len()
+    slice_part(mut it, p, a)?
+    slice_part(mut it, p, b)?
+    slice_part(mut it, p, c)?
+    let first = it.stack[top]
+    let second = it.stack[top + 1]
+    let third = it.stack[top + 2]
+    it.stack.truncate(top)
+    if !(v is .List(_) || v is .Tuple(_) || v is .Str(_) || v is .Range(_)) { fail it.unsupported("a slice of that") }
+    // In the order in which CPython converts them.
+    let (step, has_step) = slice_bound(mut it, third)?
+    if !has_step { step = 1 }
+    if step == 0 { fail it.value_error("slice step cannot be zero") }
+    let (start, has_start) = slice_bound(mut it, first)?
+    let (stop, has_stop) = slice_bound(mut it, second)?
+    Slice { start, has_start, stop, has_stop, step }
+}
+
+/// The first position, how many there are, and the step.
+pub fn Slice.of(s: Slice, len: u64) -> (i64, u64, i64) {
+    let n = len.to_i64()
+    let (low, high) = if s.step < 0 { (-1i64, n - 1) } else { (0i64, n) }
+    let start = if s.has_start { clip(s.start, n, low, high) } else if s.step < 0 { high } else { low }
+    let stop = if s.has_stop { clip(s.stop, n, low, high) } else if s.step < 0 { low } else { high }
+    (start, RangeObj { start, stop, step: s.step }.len(), s.step)
+}
+
+priv fn clip(at: i64, n: i64, low: i64, high: i64) -> i64 {
+    let i = if at < 0 { at.wrapping_add(n) } else { at }
+    if i < low { return low }
+    if i > high { return high }
+    i
+}
+
+priv fn eval_slice(mut it: Interp, p: Prog, v: Value, index: Expr) -> Value needs { Rt } fails { Ex } {
+    let .Slice(a, b, c) = index else { fail it.unsupported("no slice") }
+    it.stack.push(v)
+    // A dict takes a slice for a key.
+    if v is .Dict(_) { fail it.unsupported("a slice as a key") }
+    if !(v is .List(_) || v is .Tuple(_) || v is .Str(_) || v is .Range(_) || v is .Inst(_)) {
+        if !(a is .Missing) { let _ = eval(mut it, p, a)? }
+        if !(b is .Missing) { let _ = eval(mut it, p, b)? }
+        if !(c is .Missing) { let _ = eval(mut it, p, c)? }
+        fail not_subscriptable(mut it, v)
+    }
+    let made = try slice_parts(mut it, p, v, a, b, c)
+    // Its message for a wrong index is another one.
+    if made is .Err(_) && v is .Range(_) { fail it.unsupported("a wrong slice of a range") }
+    let s = made?
+    it.pop()
+    match v {
+        .List(_) | .Tuple(_) => {
+            let items = it.h.items(v)
+            let (start, count, step) = s.of(items.len())
+            let out: Vec<Value> = Vec.with_capacity(count)
+            let at = start
+            for _ in 0..count {
+                out.push(items[at.to_u64()])
+                at = at.wrapping_add(step)
+            }
+            if v is .List(_) { it.h.list(move out) } else { it.h.tuple(move out) }
+        }
+        .Str(id) => {
+            let n = it.h.str_len(id)
+            let (start, count, step) = s.of(n)
+            if count == n && step == 1 { return v }
+            let text = it.h.text(id)
+            if it.h.is_ascii(id) {
+                if step == 1 {
+                    let part = text[start.to_u64()..start.to_u64() + count].clone()
+                    return it.h.string(move part)
+                }
+                let out: str = std.text.with_capacity(count)
+                let at = start
+                for _ in 0..count {
+                    out.push_scalar(text.byte(at.to_u64()).to_u32())
+                    at = at.wrapping_add(step)
+                }
+                return it.h.string(move out)
+            }
+            let chars: Vec<u32> = Vec.with_capacity(n)
+            for ch in text.chars() { chars.push(code(ch)) }
+            let out: str = ""
+            let at = start
+            for _ in 0..count {
+                out.push_scalar(chars[at.to_u64()])
+                at = at.wrapping_add(step)
+            }
+            it.h.string(move out)
+        }
+        .Range(id) => {
+            let r = it.h.ranges.items[id.to_u64()]
+            let (start, count, step) = s.of(r.len())
+            let far = r.len() > 1 << 31 || r.start.unsigned_abs() > 1 << 61 || r.step.unsigned_abs() > 1 << 30
+            if far { fail it.unsupported("a slice of a huge range") }
+            let first = r.start + start * r.step
+            let by = r.step.checked_mul(step) ?? { fail overflow(mut it) }
+            // CPython shows the bounds that the slice gives, not normalized ones.
+            let stop_at = if s.step < 0 { (-1i64, r.len().to_i64() - 1) } else { (0i64, r.len().to_i64()) }
+            let end = if s.has_stop { clip(s.stop, r.len().to_i64(), stop_at.0, stop_at.1) } else if s.step < 0 { stop_at.0 } else { stop_at.1 }
+            let _ = count
+            it.h.range(first, r.start + end * r.step, by)
+        }
+        .Inst(_) => { fail it.unsupported("a slice of an instance") }
+        _ => { fail not_subscriptable(mut it, v) }
+    }
+}
+
+priv fn not_subscriptable(mut it: Interp, v: Value) -> Ex {
+    if v is .Type(_) || v is .Class(_) || v is .ModFunc(_) { return it.unsupported("subscripting a type") }
+    let name = it.type_name(v)
+    it.type_error("'$name' object is not subscriptable")
+}
+
+/// The position that an index stands for.
+priv fn position(mut it: Interp, i: i64, len: u64, msg: view str) -> u64 fails { Ex } {
+    let at = if i < 0 { i.wrapping_add(len.to_i64()) } else { i }
+    if at < 0 || at.to_u64() >= len {
+        let text = msg.to_owned()
+        fail it.raise(S_INDEXERROR, "$text index out of range")
+    }
+    at.to_u64()
+}
+
+pub fn char_at(mut h: Heap, id: u32, at: u64) -> Value {
+    if h.is_ascii(id) { return .Str(h.text(id).byte(at).to_u32()) }
+    let i: u64 = 0
+    for ch in h.text(id).chars() {
+        if i == at {
+            if ch < 128 { return .Str(ch) }
+            return h.string(std.text.from_scalar(ch))
+        }
+        i += 1
+    }
+    .Str(EMPTY)
+}
+
+pub fn get_item(mut it: Interp, p: Prog, v: Value, index: Value) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .Dict(id) => {
+            let found = dict_load(mut it, id, index)?
+            if !(found is .Undef) { return found }
+            match it.h.dicts.items[id.to_u64()].kind {
+                .Counter => .Int(0)
+                .Default => {
+                    let factory = it.h.dicts.items[id.to_u64()].factory
+                    if factory is .None { fail it.raise_with(S_KEYERROR, index) }
+                    let top = it.stack.len()
+                    it.stack.push(v)
+                    it.stack.push(index)
+                    let made = call0(mut it, p, factory)?
+                    it.stack.truncate(top)
+                    dict_store(mut it, id, index, made)?
+                    made
+                }
+                _ => { fail it.raise_with(S_KEYERROR, index) }
+            }
+        }
+        .List(id) => {
+            let .Some(i) = as_int(index) else { fail bad_index(mut it, "list indices must be integers or slices, not ", index) }
+            let at = position(mut it, i, it.h.lists.items[id.to_u64()].len(), "list")?
+            it.h.lists.items[id.to_u64()][at]
+        }
+        .Tuple(id) => {
+            let .Some(i) = as_int(index) else { fail bad_index(mut it, "tuple indices must be integers or slices, not ", index) }
+            let at = position(mut it, i, it.h.tuples.items[id.to_u64()].len(), "tuple")?
+            it.h.tuples.items[id.to_u64()][at]
+        }
+        .Str(id) => {
+            let .Some(i) = as_int(index) else {
+                if index is .Inst(_) { fail it.unsupported("an index of the program's") }
+                let name = it.type_name(index)
+                fail it.type_error("string indices must be integers, not '$name'")
+            }
+            let at = position(mut it, i, it.h.str_len(id), "string")?
+            char_at(mut it.h, id, at)
+        }
+        .Range(id) => {
+            let .Some(i) = as_int(index) else { fail bad_index(mut it, "range indices must be integers or slices, not ", index) }
+            let r = it.h.ranges.items[id.to_u64()]
+            let at = position(mut it, i, r.len(), "range object")?
+            .Int(r.start + at.to_i64() * r.step)
+        }
+        .Inst(_) => {
+            let f = special(mut it, v, D_GETITEM)
+            if f is .Undef { fail not_subscriptable(mut it, v) }
+            call2(mut it, p, f, v, index)?
+        }
+        _ => { fail not_subscriptable(mut it, v) }
+    }
+}
+
+priv fn bad_index(mut it: Interp, what: view str, index: Value) -> Ex {
+    if index is .Inst(_) { return it.unsupported("an index of the program's") }
+    let text = what.to_owned()
+    text.push(it.type_name(index))
+    it.type_error(move text)
+}
+
+@inline
+pub fn set_item(mut it: Interp, p: Prog, v: Value, index: Value, value: Value) needs { Rt } fails { Ex } {
+    if v is .List(id) && index is .Int(i) {
+        if i >= 0 && i.to_u64() < it.h.lists.items[id.to_u64()].len() {
+            it.h.lists.items[id.to_u64()][i.to_u64()] = value
+            return
+        }
+    }
+    set_item_other(mut it, p, v, index, value)?
+}
+
+@inline(never)
+priv fn set_item_other(mut it: Interp, p: Prog, v: Value, index: Value, value: Value) needs { Rt } fails { Ex } {
+    match v {
+        .List(id) => {
+            let .Some(i) = as_int(index) else { fail bad_index(mut it, "list indices must be integers or slices, not ", index) }
+            let at = position(mut it, i, it.h.lists.items[id.to_u64()].len(), "list assignment")?
+            it.h.lists.items[id.to_u64()][at] = value
+        }
+        .Dict(id) => { dict_store(mut it, id, index, value)? }
+        .Inst(_) => {
+            let f = special(mut it, v, D_SETITEM)
+            if f is .Undef {
+                let name = it.type_name(v)
+                fail it.type_error("'$name' object does not support item assignment")
+            }
+            let _ = call3(mut it, p, f, v, index, value)?
+        }
+        _ => {
+            let name = it.type_name(v)
+            if v is .Class(_) || v is .Type(_) { fail it.unsupported("assigning to an item of a type") }
+            fail it.type_error("'$name' object does not support item assignment")
+        }
+    }
+}
+
+pub fn delete_item(mut it: Interp, p: Prog, v: Value, index: Value) needs { Rt } fails { Ex } {
+    match v {
+        .List(id) => {
+            let .Some(i) = as_int(index) else { fail bad_index(mut it, "list indices must be integers or slices, not ", index) }
+            let at = position(mut it, i, it.h.lists.items[id.to_u64()].len(), "list assignment")?
+            let _ = it.h.lists.items[id.to_u64()].remove_copy(at) ?? .None
+            it.h.touch(id)
+        }
+        .Dict(id) => {
+            let gone = dict_pop(mut it, id, index)?
+            if gone is .Undef { fail it.raise_with(S_KEYERROR, index) }
+        }
+        .Inst(_) => {
+            let f = special(mut it, v, D_DELITEM)
+            if f is .Undef {
+                let name = it.type_name(v)
+                fail it.type_error("'$name' object doesn't support item deletion")
+            }
+            let _ = call2(mut it, p, f, v, index)?
+        }
+        _ => {
+            let name = it.type_name(v)
+            // CPython words it by whether the type has a table for containers at all.
+            let how = if v is .Str(_) || v is .Tuple(_) || v is .Set(_) || v is .Range(_) || v is .View(_) { "doesn't" } else { "does not" }
+            fail it.type_error("'$name' object $how support item deletion")
+        }
+    }
+}
+
+/// Removes a key and returns its value, or `Undef`.
+pub fn dict_pop(mut it: Interp, id: u32, key: Value) -> Value fails { Ex } {
+    try {
+        let hash = it.h.hash(key)?
+        let at = it.h.dict_find(id, key, hash)?
+        if at == MISSING { .Undef } else { it.h.dict_remove_at(id, at).value }
+    } catch { e => { fail it.no_key(e, key, "dict key") } }
+}
+
+pub fn set_slice(mut it: Interp, p: Prog, v: Value, s: Slice, value: Value) needs { Rt } fails { Ex } {
+    let .List(id) = v else { fail it.unsupported("assigning to a slice of that") }
+    if !can_iterate(it, value) {
+        fail it.type_error("must assign iterable to extended slice")
+    }
+    let new = gather(mut it, p, value, false)?
+    let (start, count, step) = s.of(it.h.lists.items[id.to_u64()].len())
+    it.h.debt += new.len() * 16
+    if step == 1 {
+        let from = start.to_u64()
+        let list = std.mem.replace(mut it.h.lists.items[id.to_u64()], [])
+        let out: Vec<Value> = Vec.with_capacity(list.len() + new.len())
+        for i in 0..from { out.push(list[i]) }
+        out.append_copy(new)
+        for i in from + count..list.len() { out.push(list[i]) }
+        it.h.lists.items[id.to_u64()] = move out
+        it.h.touch(id)
+        return
+    }
+    if new.len() != count {
+        let n = new.len()
+        fail it.value_error("attempt to assign sequence of size $n to extended slice of size $count")
+    }
+    let at = start
+    for x in new {
+        it.h.lists.items[id.to_u64()][at.to_u64()] = x
+        at = at.wrapping_add(step)
+    }
+}
+
+pub fn delete_slice(mut it: Interp, v: Value, s: Slice) fails { Ex } {
+    let .List(id) = v else { fail it.unsupported("deleting a slice of that") }
+    let list = std.mem.replace(mut it.h.lists.items[id.to_u64()], [])
+    let (start, count, step) = s.of(list.len())
+    let gone: Vec<bool> = Vec.filled(list.len(), false)
+    let at = start
+    for _ in 0..count {
+        gone[at.to_u64()] = true
+        at = at.wrapping_add(step)
+    }
+    let out: Vec<Value> = Vec.with_capacity(list.len() - count)
+    for i in 0..list.len() { if !gone[i] { out.push(list[i]) } }
+    it.h.lists.items[id.to_u64()] = move out
+    it.h.touch(id)
+}
+
+/// `len(v)`.
+pub fn length(mut it: Interp, p: Prog, v: Value) -> u64 needs { Rt } fails { Ex } {
+    match v {
+        .Str(id) => it.h.str_len(id)
+        .List(id) => it.h.lists.items[id.to_u64()].len()
+        .Tuple(id) => it.h.tuples.items[id.to_u64()].len()
+        .Dict(id) => it.h.dict_len(id)
+        .Set(id) => it.h.sets.items[id.to_u64()].used
+        .Range(id) => it.h.ranges.items[id.to_u64()].len()
+        .View(id) => length(mut it, p, it.h.pairs.items[id.to_u64()].a)?
+        _ => {
+            let f = special(mut it, v, D_LEN)
+            let name = it.type_name(v)
+            if f is .Undef { fail it.type_error("object of type '$name' has no len()") }
+            let r = call1(mut it, p, f, v)?
+            let .Some(n) = as_int(r) else { fail it.unsupported("a __len__ that returns no integer") }
+            if n < 0 { fail it.value_error("__len__() should return >= 0") }
+            n.to_u64()
+        }
+    }
+}

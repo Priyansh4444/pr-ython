@@ -1,0 +1,7 @@
+/// `pryblood`: a port of the core of pr-ython (a native runtime for a Python subset) to Blood.
+Package {
+    name: "pryblood"
+    version: "0.1.0"
+    entry: "pryblood.main"
+    ffi: Ffi { symbols: ["pow", "exp", "log", "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "floor", "ceil", "fmod", "lseek", "isatty", "dup2", "memfd_create", "write", "_exit", "getrlimit", "setrlimit", "mmap", "mprotect", "memcpy", "@indirect"] }
+}

@@ -1,0 +1,212 @@
+/// Mark and sweep. This module has no counterpart in Rust, where the last `Rc` frees an object.
+namespace pryblood
+
+priv struct Marker { work: Vec<Value> }
+
+@inline
+priv fn shade(mut marks: Vec<u8>, mut m: Marker, id: u32, v: Value) {
+    if marks[id.to_u64()] == WHITE {
+        marks[id.to_u64()] = BLACK
+        m.work.push(v)
+    }
+}
+
+priv fn mark_value(mut h: Heap, mut m: Marker, v: Value) {
+    match v {
+        .Str(id) => {
+            if h.strs.marks[id.to_u64()] == WHITE {
+                h.strs.marks[id.to_u64()] = BLACK
+                let base = h.strs.items[id.to_u64()].base
+                if base != NIL && h.strs.marks[base.to_u64()] == WHITE { h.strs.marks[base.to_u64()] = BLACK }
+            }
+        }
+        .List(id) => { shade(mut h.lists.marks, mut m, id, v) }
+        .Tuple(id) => { shade(mut h.tuples.marks, mut m, id, v) }
+        .Dict(id) => { shade(mut h.dicts.marks, mut m, id, v) }
+        .Set(id) => { shade(mut h.sets.marks, mut m, id, v) }
+        .Range(id) => { if h.ranges.marks[id.to_u64()] == WHITE { h.ranges.marks[id.to_u64()] = BLACK } }
+        .Func(id) => { shade(mut h.funcs.marks, mut m, id, v) }
+        .Bound(id) | .Method(id) | .View(id) | .Super(id) | .Property(id) | .Wrapped(id) => { shade(mut h.pairs.marks, mut m, id, .Bound(id)) }
+        .Inst(id) => { shade(mut h.insts.marks, mut m, id, v) }
+        .Exc(id) => { shade(mut h.excs.marks, mut m, id, v) }
+        .Iter(id) => { shade(mut h.iters.marks, mut m, id, v) }
+        .Cell(id) => { shade(mut h.cells.marks, mut m, id, v) }
+        _ => {}
+    }
+}
+
+priv fn mark_attrs(mut h: Heap, mut m: Marker, attrs: Vec<Attr>) { for a in attrs { mark_value(mut h, mut m, a.value) } }
+
+priv fn mark_all(mut h: Heap, mut m: Marker, items: Vec<Value>) { for v in items { mark_value(mut h, mut m, v) } }
+
+/// Marks what an object refers to. Its own vectors are taken out meanwhile, as Blood cannot know that
+/// marking leaves them alone.
+priv fn trace(mut h: Heap, mut m: Marker, v: Value) {
+    match v {
+        .List(id) => {
+            let items = std.mem.replace(mut h.lists.items[id.to_u64()], [])
+            mark_all(mut h, mut m, items)
+            h.lists.items[id.to_u64()] = move items
+        }
+        .Tuple(id) => {
+            let items = std.mem.replace(mut h.tuples.items[id.to_u64()], [])
+            mark_all(mut h, mut m, items)
+            h.tuples.items[id.to_u64()] = move items
+        }
+        .Dict(id) => {
+            let entries = std.mem.replace(mut h.dicts.items[id.to_u64()].entries, [])
+            for e in entries {
+                mark_value(mut h, mut m, e.key)
+                mark_value(mut h, mut m, e.value)
+            }
+            h.dicts.items[id.to_u64()].entries = move entries
+            let factory = h.dicts.items[id.to_u64()].factory
+            mark_value(mut h, mut m, factory)
+        }
+        .Set(id) => {
+            let table = std.mem.replace(mut h.sets.items[id.to_u64()].table, [])
+            for s in table { mark_value(mut h, mut m, s.key) }
+            h.sets.items[id.to_u64()].table = move table
+        }
+        .Func(id) => {
+            let f = h.funcs.items[id.to_u64()]
+            let defaults = f.defaults.clone()
+            let closure = f.closure.clone()
+            let attrs = f.attrs.clone()
+            mark_all(mut h, mut m, defaults)
+            for c in closure { mark_value(mut h, mut m, .Cell(c)) }
+            mark_attrs(mut h, mut m, attrs)
+        }
+        .Bound(id) => {
+            let pair = h.pairs.items[id.to_u64()]
+            mark_value(mut h, mut m, pair.a)
+            mark_value(mut h, mut m, pair.b)
+        }
+        .Inst(id) => {
+            let attrs = std.mem.replace(mut h.insts.items[id.to_u64()].attrs, [])
+            mark_attrs(mut h, mut m, attrs)
+            h.insts.items[id.to_u64()].attrs = move attrs
+        }
+        .Exc(id) => {
+            let args = h.excs.items[id.to_u64()].args.clone()
+            let attrs = h.excs.items[id.to_u64()].attrs.clone()
+            mark_all(mut h, mut m, args)
+            mark_attrs(mut h, mut m, attrs)
+            let (context, cause) = (h.excs.items[id.to_u64()].context, h.excs.items[id.to_u64()].cause)
+            if context != NIL { mark_value(mut h, mut m, .Exc(context)) }
+            if cause != NIL { mark_value(mut h, mut m, .Exc(cause)) }
+        }
+        .Cell(id) => {
+            let inner = h.cells.items[id.to_u64()]
+            mark_value(mut h, mut m, inner)
+        }
+        .Iter(id) => {
+            let iter = std.mem.replace(mut h.iters.items[id.to_u64()], .Done)
+            match iter {
+                .Done | .Range { .. } | .Count { .. } | .Lines { .. } => {}
+                .List { list, .. } => { mark_value(mut h, mut m, .List(list)) }
+                .Tuple { tuple, .. } => { mark_value(mut h, mut m, .Tuple(tuple)) }
+                .Str { string, .. } => { mark_value(mut h, mut m, .Str(string)) }
+                .Dict { dict, .. } => { mark_value(mut h, mut m, .Dict(dict)) }
+                .Values { values, set, .. } => {
+                    mark_all(mut h, mut m, values)
+                    if set != NIL { mark_value(mut h, mut m, .Set(set)) }
+                }
+                .Reversed { items, .. } => { mark_value(mut h, mut m, items) }
+                .Enumerate { inner, .. } => { mark_value(mut h, mut m, inner) }
+                .Zip { inner, .. } => { mark_all(mut h, mut m, inner) }
+                .Map { func, inner } => {
+                    mark_value(mut h, mut m, func)
+                    mark_all(mut h, mut m, inner)
+                }
+                .Filter { func, inner } => {
+                    mark_value(mut h, mut m, func)
+                    mark_value(mut h, mut m, inner)
+                }
+                .User(o) => { mark_value(mut h, mut m, o) }
+                .Call { func, until } => {
+                    mark_value(mut h, mut m, func)
+                    mark_value(mut h, mut m, until)
+                }
+                .Gen { func, slots, inner, .. } => {
+                    if func != NIL { mark_value(mut h, mut m, .Func(func)) }
+                    mark_all(mut h, mut m, slots)
+                    mark_all(mut h, mut m, inner)
+                }
+                .Coro { func, slots, path, .. } => {
+                    mark_value(mut h, mut m, .Func(func))
+                    mark_all(mut h, mut m, slots)
+                    for s in path { mark_value(mut h, mut m, s.value) }
+                }
+                .Chain { inner, .. } => { mark_all(mut h, mut m, inner) }
+                .Slice { inner, .. } => { mark_value(mut h, mut m, inner) }
+                .Cycle { inner, saved, .. } => {
+                    mark_value(mut h, mut m, inner)
+                    mark_all(mut h, mut m, saved)
+                }
+            }
+            h.iters.items[id.to_u64()] = move iter
+        }
+        _ => {}
+    }
+}
+
+/// Empties the places that nobody reached. Returns how many live.
+priv fn sweep<T>(mut s: Slab<T>, empty: () -> T) -> u64 {
+    let live: u64 = 0
+    for i in 0..s.items.len() {
+        let mark = s.marks[i]
+        if mark == WHITE {
+            s.items[i] = empty()
+            s.marks[i] = FREE
+            s.free.push(i.to_u32())
+        } else if mark == BLACK {
+            s.marks[i] = WHITE
+            live += 1
+        }
+    }
+    live
+}
+
+@inline(never)
+pub fn collect(mut it: Interp) {
+    it.collections += 1
+    let m = Marker { work: [] }
+    mark_all(mut it.h, mut m, it.stack)
+    mark_all(mut it.h, mut m, it.globals)
+    mark_all(mut it.h, mut m, it.handling)
+    mark_all(mut it.h, mut m, it.shown)
+    mark_value(mut it.h, mut m, it.exc)
+    mark_value(mut it.h, mut m, it.ret)
+    mark_all(mut it.h, mut m, it.modules.roots)
+    for s in it.path { mark_value(mut it.h, mut m, s.value) }
+    if it.func != NIL { mark_value(mut it.h, mut m, .Func(it.func)) }
+    for i in 0..it.h.classes.len() {
+        let attrs = it.h.classes[i].attrs.clone()
+        mark_attrs(mut it.h, mut m, attrs)
+        for k in 0..it.h.classes[i].fields.len() {
+            let (default, factory) = (it.h.classes[i].fields[k].default, it.h.classes[i].fields[k].factory)
+            mark_value(mut it.h, mut m, default)
+            mark_value(mut it.h, mut m, factory)
+        }
+    }
+    while m.work.try_pop() is .Some(v) { trace(mut it.h, mut m, v) }
+    // The method cache may hold functions of classes only, which stay.
+    let live = sweep(mut it.h.strs, { => StrObj { text: "", base: NIL, len: 0, chars: 0, hashed: false, hash: 0 } }) * 100
+    live += sweep(mut it.h.lists, { => [] }) * 200
+    live += sweep(mut it.h.tuples, { => [] }) * 100
+    live += sweep(mut it.h.dicts, { => Dict.new(.Plain) }) * 400
+    live += sweep(mut it.h.sets, { => SetObj.new() }) * 400
+    live += sweep(mut it.h.pairs, { => Pair { a: .Undef, b: .Undef } }) * 48
+    live += sweep(mut it.h.cells, { => Value.Undef }) * 32
+    live += sweep(mut it.h.ranges, { => RangeObj { start: 0, stop: 0, step: 1 } }) * 32
+    live += sweep(mut it.h.funcs, { => Func { def: NIL, name: 0, defaults: [], closure: [], owner: NIL, qualname: 0, attrs: [] } }) * 160
+    live += sweep(mut it.h.insts, { => Inst { class: 0, attrs: [] } }) * 160
+    live += sweep(mut it.h.excs, { => ExcObj { kind: 0, class: NIL, args: [], attrs: [], trace: [], context: NIL, cause: NIL, suppress: false, vague: false } }) * 160
+    live += sweep(mut it.h.iters, { => Iter.Done }) * 96
+    // The next collection waits for as much again, so that collecting stays a share of allocating.
+    it.h.limit = if it.h.floor == 0 { 0 } else if live > it.h.floor { live } else { it.h.floor }
+    it.h.debt = 0
+    // A list that is gone may have given its number to another.
+    it.h.heads.clear()
+}

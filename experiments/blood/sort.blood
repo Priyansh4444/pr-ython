@@ -1,0 +1,113 @@
+/// Sorting by `<`, as `sorted` and `list.sort` do.
+namespace pryblood
+
+@derive(Copy)
+priv struct Keyed { key: Value, item: Value }
+
+/// The order of two builtin values whose comparison cannot fail or run Python code.
+priv fn Heap.order(h: Heap, a: Value, b: Value, level: u32) -> std.Ordering fails { NoKey } {
+    if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
+    match a {
+        .Str(x) => { if b is .Str(y) { return h.text(x).cmp(h.text(y)) } }
+        .Float(x) => { if b is .Float(y) && x == x && y == y { return if x < y { .Less } else if x > y { .Greater } else { .Equal } } }
+        .Tuple(_) | .List(_) => {
+            if (a is .Tuple(_)) == (b is .Tuple(_)) && (b is .Tuple(_) || b is .List(_)) {
+                let (s, t) = (h.items(a), h.items(b))
+                let n = if s.len() < t.len() { s.len() } else { t.len() }
+                for i in 0..n {
+                    if h.same_or_eq(s[i], t[i])? { continue }
+                    if level > NESTED { fail NoKey.User }
+                    return h.order(s[i], t[i], level + 1)?
+                }
+                return s.len().cmp(t.len())
+            }
+        }
+        _ => {}
+    }
+    fail NoKey.User
+}
+
+/// Sorts values, all of which are on the stack. `key` is a function or `None`.
+pub fn sort_values(mut it: Interp, p: Prog, move items: Vec<Value>, key: Value, reverse: bool) -> Vec<Value> needs { Rt } fails { Ex } {
+    let n = items.len()
+    if n < 2 && key is .None { return items }
+    let plain = key is .None
+    let top = it.stack.len()
+    if plain {
+        let ints = true
+        for x in items { if !(x is .Int(_)) { ints = false } }
+        if ints {
+            let numbers: Vec<i64> = Vec.with_capacity(n)
+            for x in items { if x is .Int(v) { numbers.push(v) } }
+            numbers.sort()
+            let out: Vec<Value> = Vec.with_capacity(n)
+            for i in 0..n { out.push(.Int(numbers[if reverse { n - 1 - i } else { i }])) }
+            return out
+        }
+    }
+    let rows: Vec<Keyed> = Vec.with_capacity(n)
+    for x in items {
+        let k = x
+        if !plain {
+            k = call1(mut it, p, key, x)?
+            if is_object(k) { it.stack.push(k) }
+        }
+        rows.push(Keyed { key: k, item: x })
+    }
+    // Equal items keep their order, also when it is reversed.
+    if reverse { rows.reverse() }
+    let copy = rows.clone()
+    let easy: Result<(), NoKey> = try { copy.sort_by { a, b => it.h.order(a.key, b.key, 0)? }? }
+    if easy is .Ok(_) { rows = move copy } else { rows = merge_sort(mut it, p, rows)? }
+    if reverse { rows.reverse() }
+    it.stack.truncate(top)
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for r in rows { out.push(r.item) }
+    out
+}
+
+/// A stable sort that calls Python's `<`.
+priv fn merge_sort(mut it: Interp, p: Prog, rows: Vec<Keyed>) -> Vec<Keyed> needs { Rt } fails { Ex } {
+    let n = rows.len()
+    if n > 2 {
+        // Which two values an error names, and where NaNs end up, depends on the algorithm.
+        let first = type_of(it, rows[0].key)
+        for r in rows {
+            if r.key is .Float(x) && x != x { fail it.unsupported("sorting NaN") }
+            if !is_same(type_of(it, r.key), first) && !(r.key is .Int(_) || r.key is .Float(_) || r.key is .Bool(_)) { fail it.unsupported("sorting values of different types") }
+        }
+        if !(first is .Class(_)) && !(rows[0].key is .Int(_) || rows[0].key is .Float(_) || rows[0].key is .Bool(_) || rows[0].key is .Tuple(_) || rows[0].key is .List(_)) { fail it.unsupported("sorting such values") }
+    }
+    let from = rows.clone()
+    let width: u64 = 1
+    while width < n {
+        let to: Vec<Keyed> = Vec.with_capacity(n)
+        let start: u64 = 0
+        while start < n {
+            let middle = if start + width < n { start + width } else { n }
+            let end = if start + 2 * width < n { start + 2 * width } else { n }
+            let (i, j) = (start, middle)
+            while i < middle && j < end {
+                if less(mut it, p, from[j].key, from[i].key)? {
+                    to.push(from[j])
+                    j += 1
+                } else {
+                    to.push(from[i])
+                    i += 1
+                }
+            }
+            while i < middle {
+                to.push(from[i])
+                i += 1
+            }
+            while j < end {
+                to.push(from[j])
+                j += 1
+            }
+            start = end
+        }
+        from = move to
+        width *= 2
+    }
+    from
+}

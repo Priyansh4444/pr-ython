@@ -1,0 +1,1 @@
+Package { name: "jit", version: "0.1.0", entry: "jit.main", ffi: Ffi { symbols: ["mmap", "mprotect", "memcpy", "@indirect"] } }

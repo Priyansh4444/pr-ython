@@ -1,0 +1,11 @@
+x = 5; x += 1; x -= 2; x *= 3; x //= 2; x **= 2; x %= 7; x <<= 3; x |= 1; x &= 0xff; x ^= 2; x >>= 1; print(x)
+f = 7.0; f /= 2; f += 1; print(f)
+s = "a"; s += "b"; s *= 2; print(s)
+l = [1, 2]; l[0] += 5; l[-1] *= 3; l += [1]; print(l)
+d = {"k": 1}; d["k"] += 1; d["z"] = d.get("z", 0) + 1; print(d)
+m = [[1, 2], [3, 4]]; m[1][0] -= 3; m[0] += [9]; print(m)
+class A: v = 1
+a = A(); a.v += 1; print(a.v, A.v); A.v += 5; print(A.v, a.v)
+i = 0; b = [0, 0]; i, b[i] = 1, 9; print(i, b)
+a = b = c = []; a.append(1); print(b, c); q = w = 3; q += 1; print(q, w)
+t = (1, 2); t += (3,); print(t)

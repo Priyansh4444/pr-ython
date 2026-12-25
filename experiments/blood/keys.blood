@@ -1,0 +1,298 @@
+/// Hashing and equality without calling Python code. Ports `value/hash.rs` and `py_eq` of `value.rs`:
+/// numbers, `None` and tuples of them hash as in CPython, because the order of a set shows it.
+namespace pryblood
+
+/// Containers in containers beyond this depth go to CPython, which has an exception for it.
+pub const NESTED: u32 = 500
+
+priv const MODULUS: u64 = 0x1fff_ffff_ffff_ffff
+
+/// A number's remainder with its sign. -1 stands for an error in CPython.
+@inline
+priv fn signed_hash(magnitude: u64, negative: bool) -> i64 {
+    let hash = if negative { 0i64.wrapping_sub(magnitude.to_i64()) } else { magnitude.to_i64() }
+    if hash == -1 { -2 } else { hash }
+}
+
+@inline
+pub fn hash_int(n: i64) -> i64 {
+    let magnitude = n.unsigned_abs()
+    signed_hash(if magnitude < MODULUS { magnitude } else { magnitude % MODULUS }, n < 0)
+}
+
+pub fn hash_float(x: f64) -> i64 {
+    let bits = x.to_bits()
+    let negative = bits >> 63 != 0
+    let exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    if exponent == 0x7ff {
+        if fraction != 0 { return bits.to_i64() }
+        return signed_hash(314_159, negative)
+    }
+    let significand = if exponent == 0 { fraction } else { fraction | (1 << 52) }
+    // Multiplying by a power of two rotates the bits within the modulus, which has 61.
+    let power: i64 = (if exponent == 0 { 1 } else { exponent }).to_i64() - 1075
+    let shift = power.rem_floor(61).to_u64()
+    let rotated = ((significand << shift) & MODULUS) | (significand >> (61 - shift))
+    signed_hash(if rotated == MODULUS { 0 } else { rotated }, negative)
+}
+
+priv fn hash_text(text: str) -> i64 {
+    if text.len() == 0 { return 0 }
+    // All hashes of strings fit in 32 bits, which is what an index keeps of them.
+    (std.hash.wyhash(text, 0x9e37) & 0xffff_ffff).to_i64()
+}
+
+@inline
+pub fn Heap.hash_str(mut h: Heap, id: u32) -> i64 {
+    let s = h.strs.items[id.to_u64()]
+    if s.hashed { return s.hash }
+    let hash = hash_text(h.text(id))
+    h.strs.items[id.to_u64()].hash = hash
+    h.strs.items[id.to_u64()].hashed = true
+    hash
+}
+
+@inline
+pub fn Heap.hash(mut h: Heap, value: Value) -> i64 fails { NoKey } {
+    match value {
+        .Str(id) => h.hash_str(id)
+        .Int(n) => hash_int(n)
+        _ => h.hash_other(value, 0)?
+    }
+}
+
+@overflow(wrap)
+priv fn tuple_step(sum: u64, item: i64) -> u64 {
+    let lane = sum + item.to_u64() * 14_029_467_366_897_019_727
+    lane.rotate_left(31) * 11_400_714_785_074_694_791
+}
+
+@inline(never)
+priv fn Heap.hash_other(mut h: Heap, value: Value, level: u32) -> i64 fails { NoKey } {
+    match value {
+        .Bool(b) => if b { 1 } else { 0 }
+        .Float(x) => hash_float(x)
+        .None => 0xfca8_6420
+        .Tuple(id) => {
+            if level > NESTED { fail NoKey.User }
+            let five: u64 = 2_870_177_450_012_600_261
+            let sum = five
+            let count = h.tuples.items[id.to_u64()].len()
+            for i in 0..count {
+                let item = h.tuples.items[id.to_u64()][i]
+                sum = tuple_step(sum, if item is .Tuple(_) { h.hash_other(item, level + 1)? } else { h.hash(item)? })
+            }
+            let hash = sum.wrapping_add(count ^ five ^ 0x35_d373).to_i64()
+            if hash == -1 { 1_546_275_796 } else { hash }
+        }
+        .List(_) | .Dict(_) => { fail NoKey.Unhashable(value) }
+        .Set(id) => {
+            if !h.sets.items[id.to_u64()].frozen { fail NoKey.Unhashable(value) }
+            h.sets.items[id.to_u64()].used.to_i64() + 7
+        }
+        .Inst(id) => {
+            let class = h.classes[h.insts.items[id.to_u64()].class.to_u64()]
+            if class.user_eq || class.user_hash { fail NoKey.User }
+            mix_id(id, 1)
+        }
+        .Range(id) => mix_id(h.ranges.items[id.to_u64()].len().to_u32(), 2)
+        .Func(id) => mix_id(id, 3)
+        .Class(id) => mix_id(id, 4)
+        .Exc(id) => mix_id(id, 5)
+        .Type(id) => mix_id(id, 6)
+        .ExcType(id) => mix_id(id, 7)
+        .Builtin(id) => mix_id(id, 8)
+        .ModFunc(id) => mix_id(id, 9)
+        .Module(id) => mix_id(id, 10)
+        .Iter(id) => mix_id(id, 11)
+        .Ellipsis => 12
+        .NotImplemented => 13
+        .Bound(_) | .Method(_) => 14
+        _ => { fail NoKey.User }
+    }
+}
+
+priv fn mix_id(id: u32, kind: u64) -> i64 {
+    (std.hash.wymix(id.to_u64() ^ 0x2d35_8dcc_aa6c_78a5, kind ^ 0x8bb8_4b93_962e_acc9) & 0xffff_ffff).to_i64()
+}
+
+pub fn int_float_eq(n: i64, x: f64) -> bool {
+    // Only a float in the range of an i64 converts exactly.
+    x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0 && x.to_i64() == n && x.to_i64().to_f64() == x
+}
+
+/// `a is b`.
+pub fn is_same(a: Value, b: Value) -> bool {
+    match a {
+        .None => b is .None
+        .Ellipsis => b is .Ellipsis
+        .NotImplemented => b is .NotImplemented
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Float(x) => if b is .Float(y) { x.to_bits() == y.to_bits() } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .List(x) => if b is .List(y) { x == y } else { false }
+        .Tuple(x) => if b is .Tuple(y) { x == y } else { false }
+        .Dict(x) => if b is .Dict(y) { x == y } else { false }
+        .Set(x) => if b is .Set(y) { x == y } else { false }
+        .Range(x) => if b is .Range(y) { x == y } else { false }
+        .Func(x) => if b is .Func(y) { x == y } else { false }
+        .Bound(x) => if b is .Bound(y) { x == y } else { false }
+        .Method(x) => if b is .Method(y) { x == y } else { false }
+        .Builtin(x) => if b is .Builtin(y) { x == y } else { false }
+        .Type(x) => if b is .Type(y) { x == y } else { false }
+        .ExcType(x) => if b is .ExcType(y) { x == y } else { false }
+        .Class(x) => if b is .Class(y) { x == y } else { false }
+        .Inst(x) => if b is .Inst(y) { x == y } else { false }
+        .Exc(x) => if b is .Exc(y) { x == y } else { false }
+        .Iter(x) => if b is .Iter(y) { x == y } else { false }
+        .Module(x) => if b is .Module(y) { x == y } else { false }
+        .ModFunc(x) => if b is .ModFunc(y) { x == y } else { false }
+        .View(x) => if b is .View(y) { x == y } else { false }
+        .Super(x) => if b is .Super(y) { x == y } else { false }
+        .Property(x) => if b is .Property(y) { x == y } else { false }
+        .Wrapped(x) => if b is .Wrapped(y) { x == y } else { false }
+        .File(x) => if b is .File(y) { x == y } else { false }
+        .Cell(_) | .Undef => false
+    }
+}
+
+@inline
+pub fn Heap.str_eq(h: Heap, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = h.strs.items[a.to_u64()]
+    let y = h.strs.items[b.to_u64()]
+    if x.len != y.len { return false }
+    if x.hashed && y.hashed && x.hash != y.hash { return false }
+    h.text(a) == h.text(b)
+}
+
+/// `a is b or a == b` as containers compare keys and items, unless that takes Python code.
+@inline
+pub fn Heap.same_or_eq(h: Heap, a: Value, b: Value) -> bool fails { NoKey } {
+    if a is .Str(x) && b is .Str(y) { return h.str_eq(x, y) }
+    if a is .Int(x) && b is .Int(y) { return x == y }
+    h.eq_other(a, b, 0)?
+}
+
+@inline(never)
+priv fn Heap.eq_other(h: Heap, a: Value, b: Value, level: u32) -> bool fails { NoKey } {
+    if is_same(a, b) { return true }
+    if level > NESTED { fail NoKey.User }
+    h.eq_at(a, b, level)?
+}
+
+pub fn Heap.has_user_eq(h: Heap, value: Value) -> bool {
+    if value is .Inst(id) { h.classes[h.insts.items[id.to_u64()].class.to_u64()].user_eq } else { false }
+}
+
+/// `a == b` for builtin values.
+pub fn Heap.eq(h: Heap, a: Value, b: Value) -> bool fails { NoKey } { h.eq_at(a, b, 0)? }
+
+priv fn Heap.eq_at(h: Heap, a: Value, b: Value, level: u32) -> bool fails { NoKey } {
+    match a {
+        .Str(x) => { if b is .Str(y) { return h.str_eq(x, y) } }
+        .Int(x) => {
+            if b is .Int(y) { return x == y }
+            if b is .Float(y) { return int_float_eq(x, y) }
+            if b is .Bool(y) { return x == (if y { 1 } else { 0 }) }
+        }
+        .Bool(x) => {
+            if b is .Bool(y) { return x == y }
+            let n: i64 = if x { 1 } else { 0 }
+            if b is .Int(y) { return n == y }
+            if b is .Float(y) { return int_float_eq(n, y) }
+        }
+        .Float(x) => {
+            if b is .Float(y) { return x == y }
+            if b is .Int(y) { return int_float_eq(y, x) }
+            if b is .Bool(y) { return x == (if y { 1.0 } else { 0.0 }) }
+        }
+        .List(x) => {
+            if b is .List(y) {
+                return x == y || h.items_eq(h.lists.items[x.to_u64()], h.lists.items[y.to_u64()], level)?
+            }
+        }
+        .Tuple(x) => {
+            if b is .Tuple(y) {
+                return x == y || h.items_eq(h.tuples.items[x.to_u64()], h.tuples.items[y.to_u64()], level)?
+            }
+        }
+        .Dict(x) => { if b is .Dict(y) { return x == y || h.dict_eq(x, y, level)? } }
+        .Set(x) => {
+            if b is .Set(y) {
+                if x == y { return true }
+                if h.sets.items[x.to_u64()].used != h.sets.items[y.to_u64()].used { return false }
+                for slot in h.sets.items[x.to_u64()].table {
+                    if !(slot.key is .Undef) && !h.set_has(y, slot.key, slot.hash)? { return false }
+                }
+                return true
+            }
+        }
+        .Range(x) => {
+            if b is .Range(y) {
+                let r = h.ranges.items[x.to_u64()]
+                let s = h.ranges.items[y.to_u64()]
+                let n = r.len()
+                return n == s.len() && (n == 0 || (r.start == s.start && (n == 1 || r.step == s.step)))
+            }
+        }
+        .Bound(x) => {
+            if b is .Bound(y) {
+                let p = h.pairs.items[x.to_u64()]
+                let q = h.pairs.items[y.to_u64()]
+                return is_same(p.a, q.a) && is_same(p.b, q.b)
+            }
+        }
+        .Method(x) => {
+            if b is .Method(y) {
+                let p = h.pairs.items[x.to_u64()]
+                let q = h.pairs.items[y.to_u64()]
+                return is_same(p.a, q.a) && is_same(p.b, q.b)
+            }
+        }
+        .View(_) => { if b is .View(_) || b is .Set(_) { fail NoKey.User } }
+        _ => {}
+    }
+    if h.has_user_eq(a) || h.has_user_eq(b) { fail NoKey.User }
+    if b is .View(_) && a is .Set(_) { fail NoKey.User }
+    is_same(a, b)
+}
+
+priv fn Heap.items_eq(h: Heap, x: Vec<Value>, y: Vec<Value>, level: u32) -> bool fails { NoKey } {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] is .Int(a) && y[i] is .Int(b) {
+            if a != b { return false }
+        } else if !h.eq_other(x[i], y[i], level + 1)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Heap.dict_eq(h: Heap, x: u32, y: u32, level: u32) -> bool fails { NoKey } {
+    let a = h.dicts.items[x.to_u64()]
+    let b = h.dicts.items[y.to_u64()]
+    if a.kind == DictKind.Counter && b.kind == DictKind.Counter {
+        // A missing key counts as zero.
+        return h.counter_within(a, b, y)? && h.counter_within(b, a, x)?
+    }
+    if h.dict_len(x) != h.dict_len(y) { return false }
+    for e in a.entries {
+        if e.key is .Undef { continue }
+        let at = h.dict_find(y, e.key, e.hash)?
+        if at == MISSING || !h.eq_other(e.value, b.entries[at].value, level + 1)? { return false }
+    }
+    true
+}
+
+priv fn Heap.counter_within(h: Heap, a: Dict, b: Dict, y: u32) -> bool fails { NoKey } {
+    for e in a.entries {
+        if e.key is .Undef { continue }
+        let at = h.dict_find(y, e.key, e.hash)?
+        if !h.same_or_eq(e.value, if at == MISSING { .Int(0) } else { b.entries[at].value })? { return false }
+    }
+    true
+}

@@ -1,0 +1,22 @@
+namespace pryblood
+
+fn shown_float(x: f64) -> str {
+    let s: str = ""
+    push_float(mut s, x)
+    s
+}
+
+test "float repr" {
+    assert shown_float(1.0) == "1.0"
+    assert shown_float(1e16) == "1e+16"
+    assert shown_float(9007199254740993.0) == "9007199254740992.0"
+    assert shown_float(1.2345678901234568e15) == "1234567890123456.8"
+    assert shown_float(1e22) == "1e+22"
+    assert shown_float(1e-5) == "1e-05"
+    assert shown_float(0.0001) == "0.0001"
+    assert shown_float(0.00012345) == "0.00012345"
+    assert shown_float(-1.5e300) == "-1.5e+300"
+    assert shown_float(5e-324) == "5e-324"
+    assert shown_float(-0.0) == "-0.0"
+    assert shown_float(123456.789) == "123456.789"
+}

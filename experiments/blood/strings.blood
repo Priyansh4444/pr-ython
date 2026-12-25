@@ -1,0 +1,624 @@
+/// Methods of `str`. Ports the common part of `strings.rs`.
+namespace pryblood
+
+/// Whitespace as `str.split` and `str.strip` know it.
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f
+        || c == 0x205f || c == 0x3000
+}
+
+/// Characters whose case mapping is one to one and the same in every version of Unicode.
+/// The number of a character. `std.text.Char` is a refined `u32` that converts only as an argument.
+pub fn code(c: u32) -> u32 { c }
+
+/// The bytes of a character.
+pub fn utf8_width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+priv fn has_simple_case(c: u32) -> bool {
+    if c < 128 { return true }
+    if c < 0x250 { return c != 0xdf && c != 0x130 && c != 0x149 && c != 0x1f0 && c < 0x1c4 || c == 0x1dd }
+    if c >= 0x391 && c <= 0x3c9 { return c != 0x3a3 && c != 0x3b0 && c != 0x3c2 }
+    (c >= 0x400 && c < 0x460) || (c >= 0x2010 && c < 0x2070) || (c >= 0x2190 && c < 0x2400) || (c >= 0x2500 && c < 0x2700)
+        || (c >= 0x3000 && c < 0xa000) || (c >= 0x1f000 && c < 0x20000)
+}
+
+pub fn arg_name(mut it: Interp, v: Value) -> str { it.type_name(v) }
+
+/// Checks the number of positional arguments of a method written in C.
+pub fn arity(mut it: Interp, name: view str, count: u64, least: u64, most: u64) fails { Ex } {
+    if count >= least && count <= most { return }
+    let who = name.to_owned()
+    if least == most && least == 0 { fail it.type_error("$who() takes no arguments ($count given)") }
+    if least == most && least == 1 { fail it.type_error("$who() takes exactly one argument ($count given)") }
+    let bare = who.clone()
+    let dot = std.bytes.find_byte(who, 0, who.len(), '.')
+    if dot < who.len() { bare = copy_text(who, dot + 1, who.len()) }
+    if least == most { fail it.type_error("$bare expected $least arguments, got $count") }
+    if count < least { fail it.type_error("$bare expected at least $least argument${if least == 1 { "" } else { "s" }}, got $count") }
+    fail it.type_error("$bare expected at most $most argument${if most == 1 { "" } else { "s" }}, got $count")
+}
+
+/// An integer argument.
+pub fn index_arg(mut it: Interp, v: Value) -> i64 fails { Ex } {
+    if as_int(v) is .Some(n) { return n }
+    if v is .Inst(_) { fail it.unsupported("an integer argument of the program's") }
+    let name = it.type_name(v)
+    fail it.type_error("'$name' object cannot be interpreted as an integer")
+}
+
+priv fn case_of(mut it: Interp, id: u32, name: u32) -> Value fails { Ex } {
+    let text = it.h.text(id)
+    let out: str = std.text.with_capacity(text.len())
+    let start = true
+    let first = true
+    for c in text.chars() {
+        if !has_simple_case(c) { fail it.unsupported("the case of such a character") }
+        let lower = if c < 128 { std.text.ascii_lower(c.to_u8()).to_u32() } else { code(std.text.lower_char(c)) }
+        let upper = if c < 128 { std.text.ascii_upper(c.to_u8()).to_u32() } else { code(std.text.upper_char(c)) }
+        out.push_scalar(match name {
+            S_LOWER | S_CASEFOLD => { if name == S_CASEFOLD && c >= 128 { fail it.unsupported("casefold outside ASCII") }; lower }
+            S_UPPER => upper
+            S_CAPITALIZE => if first { upper } else { lower }
+            S_TITLE => if start { upper } else { lower }
+            _ => if lower != c { lower } else { upper }
+        })
+        start = lower == upper
+        first = false
+    }
+    it.h.string(move out)
+}
+
+priv fn predicate(mut it: Interp, id: u32, name: u32) -> bool fails { Ex } {
+    let text = it.h.text(id)
+    if name == S_ISASCII { return it.h.is_ascii(id) }
+    if name == S_ISPRINTABLE {
+        for c in text.chars() { if !is_printable(c) { return false } }
+        return true
+    }
+    if text.len() == 0 { return false }
+    if name == S_ISSPACE {
+        for c in text.chars() { if !is_space(c) { return false } }
+        return true
+    }
+    let (upper, lower) = (false, false)
+    let titled = true
+    let cased_before = false
+    let at: u64 = 0
+    for c in text.chars() {
+        if c >= 128 && (!has_simple_case(c) || c >= 0x2000 || name == S_ISIDENTIFIER) { fail it.unsupported("the class of such a character") }
+        if c >= 128 && (c == 0xb2 || c == 0xb3 || c == 0xb9 || c == 0xaa || c == 0xba || (c >= 0xbc && c <= 0xbe) || c == 0xb5) { fail it.unsupported("the class of such a character") }
+        let alpha = if c < 128 { std.text.is_ascii_alpha(c.to_u8()) } else { std.text.is_alphabetic(c) }
+        let digit = c >= 48 && c <= 57
+        let is_upper = alpha && (if c < 128 { std.text.ascii_lower(c.to_u8()).to_u32() } else { code(std.text.lower_char(c)) }) != c
+        let is_lower = alpha && !is_upper
+        let ok = match name {
+            S_ISDIGIT | S_ISDECIMAL | S_ISNUMERIC => digit
+            S_ISALPHA => alpha
+            S_ISALNUM => alpha || digit
+            S_ISIDENTIFIER => alpha || c == 95 || (digit && at > 0)
+            S_ISUPPER => !is_lower
+            S_ISLOWER => !is_upper
+            _ => {
+                if is_upper && cased_before { titled = false }
+                if is_lower && !cased_before { titled = false }
+                true
+            }
+        }
+        if !ok { return false }
+        cased_before = is_upper || is_lower
+        if is_upper { upper = true }
+        if is_lower { lower = true }
+        at += 1
+    }
+    match name {
+        S_ISUPPER => upper
+        S_ISLOWER => lower
+        S_ISTITLE => titled && (upper || lower)
+        _ => true
+    }
+}
+
+/// The byte that a character starts at.
+priv fn byte_of(h: Heap, id: u32, chars: u64) -> u64 {
+    if h.is_ascii(id) { return chars }
+    let text = h.text(id)
+    let left = chars
+    let at: u64 = 0
+    while left > 0 && at < text.len() {
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+/// The part of a string that `start` and `end` arguments leave, in bytes, or nothing.
+priv fn bounds(mut it: Interp, id: u32, at: u64, count: u64) -> Option<(u64, u64)> fails { Ex } {
+    let n = it.h.str_len(id).to_i64()
+    let (start, end) = (0i64, n)
+    if count > 0 && !(it.stack[at] is .None) { start = index_arg(mut it, it.stack[at])? }
+    if count > 1 && !(it.stack[at + 1] is .None) { end = index_arg(mut it, it.stack[at + 1])? }
+    if start < 0 { start = if start + n < 0 { 0 } else { start + n } }
+    if end < 0 { end = if end + n < 0 { 0 } else { end + n } }
+    if end > n { end = n }
+    if start > end { return .None }
+    .Some((byte_of(it.h, id, start.to_u64()), byte_of(it.h, id, end.to_u64())))
+}
+
+priv fn find_text(hay: view str, needle: view str, from: u64, to: u64, last: bool) -> u64 {
+    let n = needle.len()
+    if from + n > to { return MISSING }
+    if n == 0 { return if last { to } else { from } }
+    if last {
+        let at = to - n + 1
+        while at > from {
+            at -= 1
+            if hay.is_char_boundary(at) && hay.is_char_boundary(at + n) && hay[at..at + n] == needle { return at }
+        }
+        return MISSING
+    }
+    let bytes: [u8] = hay
+    let first = needle.byte(0)
+    let at = from
+    while true {
+        at = std.bytes.find_byte(bytes, at, to - n + 1, first)
+        if at > to - n { return MISSING }
+        if hay.is_char_boundary(at + n) && hay[at..at + n] == needle { return at }
+        at += 1
+    }
+    MISSING
+}
+
+priv fn text_arg(mut it: Interp, v: Value, message: view str) -> u32 fails { Ex } {
+    if v is .Str(id) { return id }
+    let text = message.to_owned()
+    text.push(it.type_name(v))
+    fail it.type_error(move text)
+}
+
+priv fn split_text(mut it: Interp, id: u32, sep: Value, max: i64, reverse: bool) -> Value fails { Ex } {
+    let parts: Vec<Value> = []
+    let limit: u64 = if max < 0 { MISSING } else { max.to_u64() }
+    let text = it.h.text(id).to_owned()
+    if sep is .None {
+        let ascii = it.h.is_ascii(id)
+        // Where the words are, by bytes.
+        let words: Vec<(u64, u64)> = []
+        let start = MISSING
+        let at: u64 = 0
+        for c in text.chars() {
+            if is_space(c) {
+                if start != MISSING { words.push((start, at)) }
+                start = MISSING
+            } else if start == MISSING {
+                start = at
+            }
+            at += if ascii { 1 } else { utf8_width(c) }
+        }
+        if start != MISSING { words.push((start, at)) }
+        let n = words.len()
+        if n <= limit {
+            for w in words { parts.push(it.h.copy_str(text[w.0..w.1])) }
+            return it.h.list(move parts)
+        }
+        if reverse {
+            // What is left of the last ones, without the space behind it.
+            parts.push(it.h.copy_str(text[0..words[n - limit - 1].1]))
+            if words[0].0 > 0 && limit == 0 { fail it.unsupported("rsplit without splits") }
+            for w in words[n - limit..n] { parts.push(it.h.copy_str(text[w.0..w.1])) }
+            return it.h.list(move parts)
+        }
+        for w in words[0..limit] { parts.push(it.h.copy_str(text[w.0..w.1])) }
+        parts.push(it.h.copy_str(text[words[limit].0..text.len()]))
+        return it.h.list(move parts)
+    }
+    let .Str(s) = sep else {
+        let name = it.type_name(sep)
+        fail it.type_error("must be str or None, not $name")
+    }
+    let by = it.h.text(s).to_owned()
+    if by.len() == 0 { fail it.value_error("empty separator") }
+    let left = limit
+    if reverse {
+        let end = text.len()
+        while left > 0 {
+            let at = find_text(text, by, 0, end, true)
+            if at == MISSING { break }
+            parts.push(it.h.copy_str(text[at + by.len()..end]))
+            end = at
+            left -= 1
+        }
+        parts.push(it.h.copy_str(text[0..end]))
+        parts.reverse()
+        return it.h.list(move parts)
+    }
+    let start: u64 = 0
+    while left > 0 {
+        let at = find_text(text, by, start, text.len(), false)
+        if at == MISSING { break }
+        parts.push(it.h.copy_str(text[start..at]))
+        start = at + by.len()
+        left -= 1
+    }
+    parts.push(it.h.copy_str(text[start..text.len()]))
+    it.h.list(move parts)
+}
+
+priv fn is_line_end(c: u32) -> bool {
+    c == 10 || c == 11 || c == 12 || c == 13 || (c >= 0x1c && c <= 0x1e) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+priv fn split_lines(mut it: Interp, id: u32, keep: bool) -> Value {
+    let parts: Vec<Value> = []
+    let text = it.h.text(id).to_owned()
+    let start: u64 = 0
+    let at: u64 = 0
+    let skip = false
+    for c in text.chars() {
+        let width = utf8_width(c)
+        if skip {
+            // The second half of `\r\n`.
+            skip = false
+            at += width
+            start = at
+            continue
+        }
+        if is_line_end(c) {
+            let end = at + width
+            if c == 13 && end < text.len() && text.byte(end) == '\n' {
+                end += 1
+                skip = true
+            }
+            parts.push(it.h.copy_str(text[start..if keep { end } else { at }]))
+            start = end
+        }
+        at += width
+    }
+    if start < text.len() { parts.push(it.h.copy_str(text[start..text.len()])) }
+    it.h.list(move parts)
+}
+
+priv fn strip_text(mut it: Interp, id: u32, chars: Value, left: bool, right: bool) -> Value fails { Ex } {
+    let set: Vec<u32> = []
+    if chars is .Str(s) { for c in it.h.text(s).chars() { set.push(code(c)) } } else if !(chars is .None) { fail it.type_error("strip arg must be None or str") }
+    let blank = chars is .None
+    let text = it.h.text(id)
+    let (start, end) = (0u64, text.len())
+    if left {
+        for c in text.chars() {
+            if !(if blank { is_space(c) } else { set.contains(c) }) { break }
+            start += utf8_width(c)
+        }
+    }
+    if right {
+        while end > start {
+            let at = end - 1
+            while !text.is_char_boundary(at) { at -= 1 }
+            let c = std.text.decode_char(text, at).c
+            if !(if blank { is_space(c) } else { set.contains(c) }) { break }
+            end = at
+        }
+    }
+    if start == 0 && end == text.len() { return .Str(id) }
+    let part = text[start..end].clone()
+    it.h.string(move part)
+}
+
+priv fn join_text(mut it: Interp, p: Prog, id: u32, items: Value) -> Value needs { Rt } fails { Ex } {
+    if !can_iterate(it, items) { fail it.type_error("can only join an iterable") }
+    let parts = gather(mut it, p, items, false)?
+    if parts.len() == 1 && parts[0] is .Str(_) { return parts[0] }
+    let size: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i] is .Str(s) {
+            size += it.h.strs.items[s.to_u64()].len.to_u64()
+        } else {
+            let name = it.type_name(parts[i])
+            fail it.type_error("sequence item $i: expected str instance, $name found")
+        }
+    }
+    let by = it.h.text(id)
+    if parts.len() > 0 { size += by.len() * (parts.len() - 1) }
+    let out: str = std.text.with_capacity(size)
+    for i in 0..parts.len() {
+        if i > 0 { out.push(by) }
+        if parts[i] is .Str(s) { out.push(it.h.text(s)) }
+    }
+    it.h.string(move out)
+}
+
+priv fn justified(mut it: Interp, id: u32, name: u32, at: u64, count: u64) -> Value fails { Ex } {
+    let who = it.h.names.text(name).to_owned()
+    arity(mut it, who, count, 1, 2)?
+    let width = index_arg(mut it, it.stack[at])?
+    let fill: u32 = 32
+    if count > 1 {
+        let .Str(f) = it.stack[at + 1] else {
+            let kind = it.type_name(it.stack[at + 1])
+            fail it.type_error("The fill character must be a unicode character, not $kind")
+        }
+        if it.h.str_len(f) != 1 { fail it.type_error("The fill character must be exactly one character long") }
+        fill = code(std.text.decode_char(it.h.text(f), 0).c)
+    }
+    let n = it.h.str_len(id)
+    if width <= n.to_i64() { return .Str(id) }
+    if width > 1 << 28 { fail it.unsupported("a very long string") }
+    let total = width.to_u64() - n
+    let before: u64 = match name {
+        S_LJUST => 0
+        S_RJUST => total
+        _ => total / 2 + (total & width.to_u64() & 1)
+    }
+    let out: str = ""
+    for _ in 0..before { out.push_scalar(fill) }
+    out.push(it.h.text(id))
+    for _ in before..total { out.push_scalar(fill) }
+    it.h.string(move out)
+}
+
+priv fn affix(mut it: Interp, id: u32, v: Value, from: u64, to: u64, end: bool, who: view str) -> bool fails { Ex } {
+    match v {
+        .Str(s) => {
+            let part = it.h.text(s)
+            let text = it.h.text(id)
+            if from + part.len() > to { return false }
+            if end {
+                text.is_char_boundary(to - part.len()) && text[to - part.len()..to] == part
+            } else {
+                text.is_char_boundary(from + part.len()) && text[from..from + part.len()] == part
+            }
+        }
+        .Tuple(t) => {
+            for i in 0..it.h.tuples.items[t.to_u64()].len() {
+                let one = it.h.tuples.items[t.to_u64()][i]
+                if !(one is .Str(_)) { fail it.unsupported("a prefix that is no string") }
+                if affix(mut it, id, one, from, to, end, who)? { return true }
+            }
+            false
+        }
+        _ => {
+            let (name, kind) = (who.to_owned(), it.type_name(v))
+            fail it.type_error("$name first arg must be str or a tuple of str, not $kind")
+        }
+    }
+}
+
+pub fn str_method(mut it: Interp, p: Prog, id: u32, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    if name == S_FORMAT { return format_method(mut it, p, id, at, count, kws)? }
+    let named = kws
+    let a: Value = if count > 0 { it.stack[at] } else { .Undef }
+    let b: Value = if count > 1 { it.stack[at + 1] } else { .Undef }
+    if name == S_SPLIT || name == S_RSPLIT {
+        known(mut it, "split", kws, [S_SEP, S_MAXSPLIT])?
+        arity(mut it, "split", count, 0, 2)?
+        let sep = if count > 0 { a } else { keyword(it, S_SEP, at, count, kws) }
+        let max = if count > 1 { b } else { keyword(it, S_MAXSPLIT, at, count, kws) }
+        let limit = if max is .Undef { -1 } else { index_arg(mut it, max)? }
+        return split_text(mut it, id, if sep is .Undef { .None } else { sep }, limit, name == S_RSPLIT)?
+    }
+    if name == S_SPLITLINES {
+        known(mut it, "splitlines", kws, [S_KEEPENDS])?
+        let keep = if count > 0 { a } else { keyword(it, S_KEEPENDS, at, count, kws) }
+        return split_lines(mut it, id, !(keep is .Undef) && truthy(mut it, p, keep)?)
+    }
+    if named > 0 { fail it.unsupported("keyword arguments of a string method") }
+    match name {
+        S_JOIN => {
+            arity(mut it, "str.join", count, 1, 1)?
+            join_text(mut it, p, id, a)?
+        }
+        S_LOWER | S_UPPER | S_TITLE | S_CAPITALIZE | S_SWAPCASE | S_CASEFOLD => {
+            arity(mut it, "str.$name", count, 0, 0) ?? { fail it.unsupported("arguments of a case method") }
+            case_of(mut it, id, name)?
+        }
+        S_ISDIGIT | S_ISALPHA | S_ISALNUM | S_ISSPACE | S_ISUPPER | S_ISLOWER | S_ISIDENTIFIER | S_ISDECIMAL | S_ISNUMERIC
+            | S_ISTITLE | S_ISASCII | S_ISPRINTABLE => {
+            if count > 0 { fail it.unsupported("arguments of a predicate") }
+            .Bool(predicate(mut it, id, name)?)
+        }
+        S_STRIP | S_LSTRIP | S_RSTRIP => {
+            let who = it.h.names.text(name).to_owned()
+            arity(mut it, who, count, 0, 1)?
+            let chars: Value = if count > 0 { a } else { .None }
+            if !(chars is .Str(_)) && !(chars is .None) { fail it.type_error("$who arg must be None or str") }
+            strip_text(mut it, id, chars, name != S_RSTRIP, name != S_LSTRIP)?
+        }
+        S_REPLACE => {
+            if count < 2 { fail it.type_error("replace() takes at least 2 positional arguments ($count given)") }
+            if count > 3 { fail it.unsupported("arguments of replace") }
+            let old = text_arg(mut it, a, "replace() argument 1 must be str, not ")?
+            let new = text_arg(mut it, b, "replace() argument 2 must be str, not ")?
+            let left = if count > 2 { index_arg(mut it, it.stack[at + 2])? } else { -1 }
+            replace_text(mut it, id, old, new, left)
+        }
+        S_STARTSWITH | S_ENDSWITH => {
+            let who = it.h.names.text(name).to_owned()
+            arity(mut it, who, count, 1, 3)?
+            let .Some((from, to)) = bounds(mut it, id, at + 1, count - 1)? else {
+                if !(a is .Str(_)) { fail it.unsupported("a prefix that is no string") }
+                return .Bool(false)
+            }
+            .Bool(affix(mut it, id, a, from, to, name == S_ENDSWITH, who)?)
+        }
+        S_FIND | S_RFIND | S_INDEX | S_RINDEX | S_COUNT => {
+            let who = it.h.names.text(name).to_owned()
+            arity(mut it, who, count, 1, 3)?
+            let part = text_arg(mut it, a, "$who() argument 1 must be str, not ")?
+            let range = bounds(mut it, id, at + 1, count - 1)?
+            if name == S_COUNT {
+                let .Some((from, to)) = range else { return .Int(0) }
+                let n: i64 = 0
+                let (text, needle) = (it.h.text(id), it.h.text(part))
+                if needle.len() == 0 { return .Int(std.text.char_count(text[from..to]).to_i64() + 1) }
+                let place = from
+                while true {
+                    place = find_text(text, needle, place, to, false)
+                    if place == MISSING { break }
+                    n += 1
+                    place += needle.len()
+                }
+                return .Int(n)
+            }
+            let place = MISSING
+            if range is .Some((from, to)) { place = find_text(it.h.text(id), it.h.text(part), from, to, name == S_RFIND || name == S_RINDEX) }
+            if place == MISSING {
+                if name == S_INDEX || name == S_RINDEX { fail it.value_error("substring not found") }
+                return .Int(-1)
+            }
+            .Int((if it.h.is_ascii(id) { place } else { std.text.char_count(it.h.text(id)[0..place]) }).to_i64())
+        }
+        S_CENTER | S_LJUST | S_RJUST => justified(mut it, id, name, at, count)?
+        S_ZFILL => {
+            arity(mut it, "str.zfill", count, 1, 1)?
+            let width = index_arg(mut it, a)?
+            let n = it.h.str_len(id).to_i64()
+            if width <= n { return .Str(id) }
+            if width > 1 << 28 { fail it.unsupported("a very long string") }
+            let text = it.h.text(id)
+            let out: str = ""
+            let signed = text.len() > 0 && (text.byte(0) == '+' || text.byte(0) == '-')
+            if signed { out.push(text[0..1]) }
+            for _ in 0..(width - n).to_u64() { out.push("0") }
+            out.push(text[(if signed { 1u64 } else { 0u64 })..text.len()])
+            it.h.string(move out)
+        }
+        S_PARTITION | S_RPARTITION => {
+            let who = it.h.names.text(name).to_owned()
+            arity(mut it, "str.$who", count, 1, 1)?
+            let .Str(s) = a else { fail it.unsupported("a separator that is no string") }
+            if s == EMPTY { fail it.value_error("empty separator") }
+            let place = find_text(it.h.text(id), it.h.text(s), 0, it.h.text(id).len(), name == S_RPARTITION)
+            let parts: Vec<Value> = []
+            if place == MISSING {
+                let none: Value = .Str(EMPTY)
+                if name == S_PARTITION {
+                    parts.push(.Str(id))
+                    parts.push(none)
+                    parts.push(none)
+                } else {
+                    parts.push(none)
+                    parts.push(none)
+                    parts.push(.Str(id))
+                }
+                return it.h.tuple(move parts)
+            }
+            let text = it.h.text(id).to_owned()
+            let width = it.h.text(s).len()
+            parts.push(it.h.copy_str(text[0..place]))
+            parts.push(.Str(s))
+            parts.push(it.h.copy_str(text[place + width..text.len()]))
+            it.h.tuple(move parts)
+        }
+        S_REMOVEPREFIX | S_REMOVESUFFIX => {
+            let who = it.h.names.text(name).to_owned()
+            arity(mut it, "str.$who", count, 1, 1)?
+            let part = text_arg(mut it, a, "$who() argument must be str, not ")?
+            let n = it.h.text(id).len()
+            if part == EMPTY || !affix(mut it, id, a, 0, n, name == S_REMOVESUFFIX, who)? { return .Str(id) }
+            let width = it.h.text(part).len()
+            let rest = if name == S_REMOVEPREFIX { it.h.text(id)[width..n].clone() } else { it.h.text(id)[0..n - width].clone() }
+            it.h.string(move rest)
+        }
+        S_EXPANDTABS => {
+            if count > 1 { fail it.unsupported("arguments of expandtabs") }
+            let size = if count > 0 { index_arg(mut it, a)? } else { 8 }
+            let out: str = ""
+            let column: i64 = 0
+            for c in it.h.text(id).chars() {
+                if c == 9 {
+                    if size > 0 {
+                        for _ in 0..(size - column % size).to_u64() { out.push(" ") }
+                        column = 0
+                    }
+                } else {
+                    out.push_scalar(c)
+                    column = if c == 10 || c == 13 { 0 } else { column + 1 }
+                }
+            }
+            it.h.string(move out)
+        }
+        S_TRANSLATE => {
+            arity(mut it, "str.translate", count, 1, 1)?
+            let .Dict(table) = a else { fail it.unsupported("a translation table that is no dict") }
+            let text = it.h.text(id).to_owned()
+            let out: str = ""
+            for c in text.chars() {
+                match dict_load(mut it, table, .Int(c.to_i64()))? {
+                    .Undef => { out.push_scalar(c) }
+                    .None => {}
+                    .Str(s) => { out.push(it.h.text(s)) }
+                    .Int(n) if n >= 0 && n < 0xd800 => { out.push_scalar(n.to_u32()) }
+                    _ => { fail it.unsupported("a translation") }
+                }
+            }
+            it.h.string(move out)
+        }
+        S_ENCODE => { fail it.unsupported("bytes") }
+        _ => { fail it.unsupported("a method of str") }
+    }
+}
+
+priv fn replace_text(mut it: Interp, id: u32, old: u32, new: u32, limit: i64) -> Value {
+    let text = it.h.text(id)
+    let (from, to) = (it.h.text(old), it.h.text(new))
+    let left: u64 = if limit < 0 { MISSING } else { limit.to_u64() }
+    let out: str = ""
+    if from.len() == 0 {
+        // Between all characters, and at both ends.
+        for c in text.chars() {
+            if left > 0 {
+                out.push(to)
+                left -= 1
+            }
+            out.push_scalar(c)
+        }
+        if left > 0 { out.push(to) }
+        return it.h.string(move out)
+    }
+    let start: u64 = 0
+    while left > 0 {
+        let at = find_text(text, from, start, text.len(), false)
+        if at == MISSING { break }
+        out.push(text[start..at])
+        out.push(to)
+        start = at + from.len()
+        left -= 1
+    }
+    if start == 0 { return .Str(id) }
+    out.push(text[start..text.len()])
+    it.h.string(move out)
+}
+
+/// `str.maketrans`.
+pub fn make_table(mut it: Interp, at: u64, count: u64) -> Value fails { Ex } {
+    let out = it.h.new_dict(.Plain)
+    if count == 1 {
+        let .Dict(d) = it.stack[at] else { fail it.unsupported("arguments of maketrans") }
+        for e in it.h.entries(d) {
+            let key: Value = match e.key {
+                .Str(s) if it.h.str_len(s) == 1 => .Int(std.text.decode_char(it.h.text(s), 0).c.to_i64())
+                .Int(_) => e.key
+                _ => { fail it.unsupported("a key of maketrans") }
+            }
+            dict_store(mut it, out, key, e.value)?
+        }
+        return .Dict(out)
+    }
+    if count < 2 || count > 3 { fail it.unsupported("arguments of maketrans") }
+    let .Str(a) = it.stack[at] else { fail it.unsupported("arguments of maketrans") }
+    let .Str(b) = it.stack[at + 1] else { fail it.unsupported("arguments of maketrans") }
+    if it.h.str_len(a) != it.h.str_len(b) { fail it.value_error("the first two maketrans arguments must have equal length") }
+    let to: Vec<u32> = []
+    for c in it.h.text(b).chars() { to.push(code(c)) }
+    let keys: Vec<u32> = []
+    for c in it.h.text(a).chars() { keys.push(code(c)) }
+    for i in 0..keys.len() { dict_store(mut it, out, .Int(keys[i].to_i64()), .Int(to[i].to_i64()))? }
+    if count == 3 {
+        let .Str(c) = it.stack[at + 2] else { fail it.unsupported("arguments of maketrans") }
+        let gone: Vec<u32> = []
+        for x in it.h.text(c).chars() { gone.push(code(x)) }
+        for x in gone { dict_store(mut it, out, .Int(x.to_i64()), .None)? }
+    }
+    .Dict(out)
+}

@@ -1,0 +1,852 @@
+/// Builtin functions and the constructors of builtin types. Ports the common part of `builtins.rs`.
+namespace pryblood
+
+/// What a builtin name stands for, or `Undef`.
+pub fn builtin(sym: u32) -> Value {
+    match sym {
+        S_INT | S_FLOAT | S_STR | S_BOOL | S_LIST | S_TUPLE | S_DICT | S_SET | S_FROZENSET | S_OBJECT | S_TYPE | S_RANGE => .Type(sym)
+        S_PRINT | S_LEN | S_ABS | S_ALL | S_ANY | S_ASCII | S_BIN | S_CALLABLE | S_CHR | S_DELATTR | S_DIR | S_DIVMOD
+            | S_ENUMERATE | S_EVAL | S_EXEC | S_FILTER | S_FORMAT | S_GETATTR | S_GLOBALS | S_HASATTR | S_HASH | S_HEX
+            | S_ID | S_INPUT | S_ISINSTANCE | S_ISSUBCLASS | S_ITER | S_LOCALS | S_MAP | S_MAX | S_MIN | S_NEXT | S_OCT
+            | S_OPEN | S_ORD | S_POW | S_REPR | S_REVERSED | S_ROUND | S_SETATTR | S_SLICE | S_SORTED | S_SUM | S_SUPER
+            | S_VARS | S_ZIP | S_STATICMETHOD | S_CLASSMETHOD | S_PROPERTY | S_BYTES | S_BYTEARRAY | S_MEMORYVIEW
+            | S_COMPLEX | S_COMPILE | S_BREAKPOINT | S_HELP | S_COPYRIGHT | S_CREDITS | S_LICENSE | S_AITER | S_ANEXT
+            | S_EXIT | D_IMPORT | D_SPEC | D_FILE | D_BUILTINS | D_ANNOTATIONS => .Builtin(sym)
+        S_NOTIMPLEMENTED => .NotImplemented
+        S_ELLIPSIS => .Ellipsis
+        _ => if (sym >= S_BASEEXCEPTION && sym <= S_ENCODINGWARNING) { .ExcType(sym) } else { .Undef }
+    }
+}
+
+priv fn no_keywords(mut it: Interp, sym: u32, kws: u64) fails { Ex } {
+    if kws == 0 { return }
+    let who = it.h.names.text(sym).to_owned()
+    fail it.type_error("$who() takes no keyword arguments")
+}
+
+/// Checks the number of arguments of a builtin function.
+priv fn counted(mut it: Interp, sym: u32, count: u64, least: u64, most: u64) fails { Ex } {
+    if count >= least && count <= most { return }
+    let who = it.h.names.text(sym).to_owned()
+    arity(mut it, who, count, least, most)?
+}
+
+pub fn call_builtin(mut it: Interp, p: Prog, sym: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    match sym {
+        S_PRINT => { return print_values(mut it, p, at, count, kws)? }
+        S_SORTED => {
+            known(mut it, "sort", kws, [S_KEY, S_REVERSE])?
+            if count != 1 { fail it.type_error("sorted expected 1 argument, got $count") }
+            let key = keyword(it, S_KEY, at, count, kws)
+            let reverse = keyword(it, S_REVERSE, at, count, kws)
+            let plain = key is .Undef || key is .None
+            let backwards = !(reverse is .Undef) && truthy(mut it, p, reverse)?
+            let items = gather(mut it, p, it.stack[at], plain)?
+            it.stack.append_copy(items)
+            let out = sort_values(mut it, p, move items, if plain { .None } else { key }, backwards)?
+            return it.h.list(move out)
+        }
+        S_MIN | S_MAX => { return extreme(mut it, p, sym, at, count, kws)? }
+        S_SUM => {
+            known(mut it, "sum", kws, [S_START])?
+            counted(mut it, sym, count, 1, 2)?
+            let start = if count > 1 { it.stack[at + 1] } else { keyword(it, S_START, at, count, kws) }
+            return sum(mut it, p, it.stack[at], if start is .Undef { .Int(0) } else { start })?
+        }
+        S_ENUMERATE => {
+            known(mut it, "enumerate", kws, [S_START])?
+            counted(mut it, sym, count, 1, 2)?
+            let start = if count > 1 { it.stack[at + 1] } else { keyword(it, S_START, at, count, kws) }
+            let from = if start is .Undef { 0 } else { index_arg(mut it, start)? }
+            let inner = iter_of(mut it, p, it.stack[at])?
+            return it.h.iter(.Enumerate { inner, count: from })
+        }
+        S_ZIP => {
+            known(mut it, "zip", kws, [S_STRICT])?
+            let flag = keyword(it, S_STRICT, at, count, kws)
+            let strict = !(flag is .Undef) && truthy(mut it, p, flag)?
+            let inner = iterators(mut it, p, at, count)?
+            return it.h.iter(.Zip { inner: move inner, strict })
+        }
+        S_ROUND => {
+            known(mut it, "round", kws, [S_NDIGITS])?
+            counted(mut it, sym, count, 1, 2)?
+            let digits = if count > 1 { it.stack[at + 1] } else { keyword(it, S_NDIGITS, at, count, kws) }
+            return rounded(mut it, it.stack[at], if digits is .None { .Undef } else { digits })?
+        }
+        S_OPEN => { return open_file(mut it, at, count, kws)? }
+        S_POW if kws > 0 => { fail it.unsupported("keyword arguments of pow") }
+        S_PROPERTY if kws > 0 => { fail it.unsupported("keyword arguments of property") }
+        _ => { no_keywords(mut it, sym, kws)? }
+    }
+    let a: Value = if count > 0 { it.stack[at] } else { .Undef }
+    let b: Value = if count > 1 { it.stack[at + 1] } else { .Undef }
+    match sym {
+        S_LEN => {
+            counted(mut it, sym, count, 1, 1)?
+            .Int(length(mut it, p, a)?.to_i64())
+        }
+        S_ABS => {
+            counted(mut it, sym, count, 1, 1)?
+            match a {
+                .Int(n) => .Int(if n < 0 { 0i64.checked_sub(n) ?? { fail it.unsupported("an integer beyond 64 bits") } } else { n })
+                .Bool(x) => .Int(if x { 1 } else { 0 })
+                .Float(x) => .Float(x.abs())
+                _ => {
+                    let f = special(mut it, a, D_ABS)
+                    if !(f is .Undef) { return call1(mut it, p, f, a)? }
+                    let name = it.type_name(a)
+                    fail it.type_error("bad operand type for abs(): '$name'")
+                }
+            }
+        }
+        S_ISINSTANCE => {
+            counted(mut it, sym, count, 2, 2)?
+            .Bool(instance_check(mut it, a, b)?)
+        }
+        S_ISSUBCLASS => {
+            counted(mut it, sym, count, 2, 2)?
+            .Bool(subclass_check(mut it, a, b)?)
+        }
+        S_REPR | S_ASCII => {
+            counted(mut it, sym, count, 1, 1)?
+            let text = repr_text(mut it, p, a)?
+            it.h.string(if sym == S_ASCII { repr_of_ascii(text) } else { move text })
+        }
+        S_CHR => {
+            counted(mut it, sym, count, 1, 1)?
+            let n = index_arg(mut it, a)?
+            if n < 0 || n > 0x10ffff { fail it.value_error("chr() arg not in range(0x110000)") }
+            if n >= 0xd800 && n < 0xe000 { fail it.unsupported("a surrogate") }
+            it.h.string(std.text.from_scalar(n.to_u32()))
+        }
+        S_ORD => {
+            counted(mut it, sym, count, 1, 1)?
+            let .Str(id) = a else {
+                let name = it.type_name(a)
+                fail it.type_error("ord() expected string of length 1, but $name found")
+            }
+            let n = it.h.str_len(id)
+            if n != 1 { fail it.type_error("ord() expected a character, but string of length $n found") }
+            .Int(std.text.decode_char(it.h.text(id), 0).c.to_i64())
+        }
+        S_BIN | S_OCT | S_HEX => {
+            counted(mut it, sym, count, 1, 1)?
+            let n = index_arg(mut it, a)?
+            let (prefix, bits): (str, u64) = match sym { S_BIN => ("0b", 1), S_OCT => ("0o", 3), _ => ("0x", 4) }
+            let out: str = if n < 0 { "-" } else { "" }
+            out.push(prefix)
+            out.push(radix_digits(n.unsigned_abs(), bits, false))
+            it.h.string(move out)
+        }
+        S_ANY | S_ALL => {
+            counted(mut it, sym, count, 1, 1)?
+            // The order of a set decides which members are looked at, but not what comes out.
+            let source = a
+            if a is .Set(_) { source = it.h.tuple(gather(mut it, p, a, true)?) }
+            it.stack.push(source)
+            let iter = iter_of(mut it, p, source)?
+            it.stack.push(iter)
+            while true {
+                let v = next(mut it, p, iter)?
+                if v is .Undef { break }
+                if truthy(mut it, p, v)? == (sym == S_ANY) { return .Bool(sym == S_ANY) }
+            }
+            .Bool(sym == S_ALL)
+        }
+        S_MAP => {
+            if count < 2 { fail it.type_error("map() must have at least two arguments.") }
+            let inner = iterators(mut it, p, at + 1, count - 1)?
+            it.h.iter(.Map { func: a, inner: move inner })
+        }
+        S_FILTER => {
+            counted(mut it, sym, count, 2, 2)?
+            let inner = iter_of(mut it, p, b)?
+            it.h.iter(.Filter { func: a, inner })
+        }
+        S_REVERSED => {
+            counted(mut it, sym, count, 1, 1)?
+            match a {
+                .List(_) | .Tuple(_) => it.h.iter(.Reversed { items: a, left: it.h.items(a).len() })
+                .Str(id) => it.h.iter(.Reversed { items: a, left: it.h.str_len(id) })
+                .Range(id) => {
+                    let r = it.h.ranges.items[id.to_u64()]
+                    let n = r.len()
+                    it.h.iter(.Range { at: if n == 0 { 0 } else { r.start + (n - 1).to_i64() * r.step }, left: n, step: 0i64.wrapping_sub(r.step) })
+                }
+                .Dict(_) | .View(_) => {
+                    let items = gather(mut it, p, a, false)?
+                    items.reverse()
+                    it.h.iter(.Values { values: move items, at: 0, set: NIL, used: 0 })
+                }
+                .Inst(_) => {
+                    let f = special(mut it, a, D_REVERSED)
+                    if f is .Undef { fail it.unsupported("reversing an instance") }
+                    call1(mut it, p, f, a)?
+                }
+                _ => {
+                    let name = it.type_name(a)
+                    fail it.type_error("'$name' object is not reversible")
+                }
+            }
+        }
+        S_ITER => {
+            counted(mut it, sym, count, 1, 2)?
+            if count == 2 {
+                if !callable(mut it, a) { fail it.type_error("iter(v, w): v must be callable") }
+                return it.h.iter(.Call { func: a, until: b })
+            }
+            iter_of(mut it, p, a)?
+        }
+        S_NEXT => {
+            counted(mut it, sym, count, 1, 2)?
+            if a is .Inst(_) {
+                let f = special(mut it, a, D_NEXT)
+                if !(f is .Undef) {
+                    if count == 1 { return call1(mut it, p, f, a)? }
+                    let m = it.mark()
+                    return match (try call1(mut it, p, f, a)) {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            if e is .Unsupported || !is_instance_of(it, it.exc, .ExcType(S_STOPITERATION)) { fail e }
+                            it.restore(m)
+                            b
+                        }
+                    }
+                }
+            }
+            if !(a is .Iter(_)) {
+                let name = it.type_name(a)
+                if a is .File(_) { fail it.unsupported("next of a file") }
+                fail it.type_error("'$name' object is not an iterator")
+            }
+            let v = next(mut it, p, a)?
+            if !(v is .Undef) { return v }
+            if count == 2 { return b }
+            fail stop_iteration(mut it, a)
+        }
+        S_HASH => {
+            counted(mut it, sym, count, 1, 1)?
+            match a {
+                .Int(_) | .Float(_) | .Bool(_) | .None | .Tuple(_) | .List(_) | .Dict(_) => {}
+                .Set(id) if !it.h.sets.items[id.to_u64()].frozen => {}
+                .Inst(_) => {
+                    let f = special(mut it, a, D_HASH)
+                    if f is .Undef || f is .None { fail it.unsupported("a hash that is an address") }
+                    return call1(mut it, p, f, a)?
+                }
+                _ => { fail it.unsupported("a hash that differs between runs") }
+            }
+            if !(a is .Set(_)) && !is_fixed_hash(it.h, a) { fail it.unsupported("a hash that differs between runs") }
+            .Int(try { it.h.hash(a)? } catch { e => { fail it.no_key(e, a, "") } })
+        }
+        S_CALLABLE => {
+            counted(mut it, sym, count, 1, 1)?
+            .Bool(callable(mut it, a))
+        }
+        S_DIVMOD => {
+            counted(mut it, sym, count, 2, 2)?
+            if a is .Inst(_) || b is .Inst(_) { fail it.unsupported("divmod of instances") }
+            if as_int(a) is .None && !(a is .Float(_)) || as_int(b) is .None && !(b is .Float(_)) {
+                let (x, y) = (it.type_name(a), it.type_name(b))
+                fail it.type_error("unsupported operand type(s) for divmod(): '$x' and '$y'")
+            }
+            let q = binary_op(mut it, p, .FloorDiv, a, b)?
+            let r = binary_op(mut it, p, .Mod, a, b)?
+            it.h.pair(q, r)
+        }
+        S_POW => {
+            counted(mut it, sym, count, 2, 3)?
+            if count == 3 && !(it.stack[at + 2] is .None) { return .Int(power_mod(mut it, a, b, it.stack[at + 2])?) }
+            binary_op(mut it, p, .Pow, a, b)?
+        }
+        S_FORMAT => {
+            counted(mut it, sym, count, 1, 2)?
+            let out: str = ""
+            let spec: str = ""
+            if count > 1 {
+                let .Str(id) = b else { fail it.unsupported("a format specification that is no string") }
+                spec = it.h.text(id).to_owned()
+            }
+            push_formatted(mut it, p, a, spec, mut out)?
+            it.h.string(move out)
+        }
+        S_GETATTR => {
+            counted(mut it, sym, count, 2, 3)?
+            let .Str(id) = b else {
+                let name = it.type_name(b)
+                fail it.type_error("attribute name must be string, not '$name'")
+            }
+            let name = it.h.intern(id)
+            if count == 2 { return get_attr(mut it, p, a, name)? }
+            optional_attr(mut it, p, a, name, it.stack[at + 2])?
+        }
+        S_HASATTR => {
+            counted(mut it, sym, count, 2, 2)?
+            let .Str(id) = b else { fail it.unsupported("an attribute name that is no string") }
+            let name = it.h.intern(id)
+            .Bool(!(optional_attr(mut it, p, a, name, .Undef)? is .Undef))
+        }
+        S_SETATTR => {
+            counted(mut it, sym, count, 3, 3)?
+            let .Str(id) = b else { fail it.unsupported("an attribute name that is no string") }
+            let name = it.h.intern(id)
+            set_attr(mut it, p, a, name, it.stack[at + 2])?
+            .None
+        }
+        S_DELATTR => {
+            counted(mut it, sym, count, 2, 2)?
+            let .Str(id) = b else { fail it.unsupported("an attribute name that is no string") }
+            let name = it.h.intern(id)
+            delete_attr(mut it, p, a, name)?
+            .None
+        }
+        S_STATICMETHOD | S_CLASSMETHOD => {
+            counted(mut it, sym, count, 1, 1)?
+            .Wrapped(it.h.link(.Bool(sym == S_CLASSMETHOD), a))
+        }
+        S_PROPERTY => {
+            if count == 0 || count > 2 { fail it.unsupported("arguments of property") }
+            .Property(it.h.link(a, if count > 1 { b } else { .None }))
+        }
+        S_SUPER => {
+            if count == 2 {
+                if !(a is .Class(_)) { fail it.unsupported("arguments of super") }
+                return .Super(it.h.link(a, b))
+            }
+            if count != 0 || it.func == NIL { fail it.unsupported("super() here") }
+            let owner = it.h.funcs.items[it.func.to_u64()].owner
+            if owner == NIL || it.base >= it.stack.len() { fail it.unsupported("super() here") }
+            let object = it.stack[it.base]
+            if object is .Cell(id) { object = it.h.cells.items[id.to_u64()] }
+            if class_of(it, object) == NIL && !(object is .Class(_)) { fail it.unsupported("super() here") }
+            .Super(it.h.link(.Class(owner), object))
+        }
+        S_INPUT => {
+            counted(mut it, sym, count, 0, 1)?
+            if count == 1 {
+                let text = text_of(mut it, p, a)?
+                it.write(text)?
+            }
+            let line = read_line(mut it, 0)?
+            if line is .Undef { fail it.raise(S_EOFERROR, "EOF when reading a line") }
+            let .Str(id) = line else { return line }
+            let text = it.h.text(id)
+            if !text.ends_with("\n") { return line }
+            let bare = text[0..text.len() - 1].clone()
+            it.h.string(move bare)
+        }
+        S_EXIT => { fail it.raise_with(S_SYSTEMEXIT, if count > 0 { a } else { .None }) }
+        _ => { fail it.unsupported("the builtin ${it.h.names.text(sym)}") }
+    }
+}
+
+/// `StopIteration` at the end of an iterator, with what a generator returned.
+pub fn stop_iteration(mut it: Interp, iter: Value) -> Ex {
+    let value = it.ret
+    it.ret = .None
+    if !(value is .None) && iter is .Iter(id) && it.h.iters.items[id.to_u64()] is .Done && it.modules.returned {
+        it.modules.returned = false
+        return it.raise_with(S_STOPITERATION, value)
+    }
+    it.exc = it.new_exc(S_STOPITERATION, [])
+    it.set_context()
+    .Py
+}
+
+priv fn is_fixed_hash(h: Heap, v: Value) -> bool {
+    match v {
+        .Tuple(id) => {
+            for x in h.tuples.items[id.to_u64()] { if !is_fixed_hash(h, x) { return false } }
+            true
+        }
+        .Float(x) => x == x
+        .Int(_) | .Bool(_) | .None | .List(_) | .Dict(_) => true
+        _ => false
+    }
+}
+
+/// An attribute, or `other` if there is none.
+priv fn optional_attr(mut it: Interp, p: Prog, v: Value, name: u32, other: Value) -> Value needs { Rt } fails { Ex } {
+    let m = it.mark()
+    match (try get_attr(mut it, p, v, name)) {
+        .Ok(x) => x
+        .Err(e) => {
+            if e is .Unsupported || !is_instance_of(it, it.exc, .ExcType(S_ATTRIBUTEERROR)) { fail e }
+            it.restore(m)
+            other
+        }
+    }
+}
+
+pub fn callable(mut it: Interp, v: Value) -> bool {
+    match v {
+        .Func(_) | .Bound(_) | .Method(_) | .Builtin(_) | .Type(_) | .ExcType(_) | .Class(_) | .ModFunc(_) => true
+        .Inst(_) => !(special(mut it, v, D_CALL) is .Undef)
+        .Wrapped(id) => it.h.pairs.items[id.to_u64()].a is .Bool(false)
+        _ => false
+    }
+}
+
+/// The iterators of arguments, which replace them on the stack.
+pub fn iterators(mut it: Interp, p: Prog, at: u64, count: u64) -> Vec<Value> needs { Rt } fails { Ex } {
+    for i in 0..count {
+        let v = iter_of(mut it, p, it.stack[at + i])?
+        it.stack[at + i] = v
+    }
+    it.stack.slice(at, at + count)
+}
+
+priv fn instance_check(mut it: Interp, v: Value, kind: Value) -> bool fails { Ex } {
+    match kind {
+        .Tuple(id) => {
+            for i in 0..it.h.tuples.items[id.to_u64()].len() {
+                let one = it.h.tuples.items[id.to_u64()][i]
+                if instance_check(mut it, v, one)? { return true }
+            }
+            false
+        }
+        .Class(_) | .Type(_) | .ExcType(_) => is_instance_of(it, v, kind)
+        .ModFunc(_) | .Builtin(_) => { fail it.unsupported("isinstance with that") }
+        _ => { fail it.type_error("isinstance() arg 2 must be a type, a tuple of types, or a union") }
+    }
+}
+
+priv fn subclass_check(mut it: Interp, a: Value, b: Value) -> bool fails { Ex } {
+    if b is .Tuple(id) {
+        for i in 0..it.h.tuples.items[id.to_u64()].len() {
+            let one = it.h.tuples.items[id.to_u64()][i]
+            if subclass_check(mut it, a, one)? { return true }
+        }
+        return false
+    }
+    if !(b is .Class(_) || b is .Type(_) || b is .ExcType(_)) { fail it.unsupported("issubclass with that") }
+    match a {
+        .Class(id) => match b {
+            .Class(k) => it.h.classes[id.to_u64()].mro.contains(k)
+            .ExcType(sym) => it.h.classes[id.to_u64()].exc_base != NIL && is_kind(it.h.classes[id.to_u64()].exc_base, sym)
+            _ => b is .Type(S_OBJECT)
+        }
+        .ExcType(sym) => if b is .ExcType(k) { is_kind(sym, k) } else { b is .Type(S_OBJECT) }
+        .Type(sym) => {
+            if b is .Type(k) { return sym == k || k == S_OBJECT || (sym == S_BOOL && k == S_INT) || (k == S_DICT && (sym == S_COUNTER || sym == S_DEFAULTDICT || sym == S_ORDEREDDICT)) }
+            false
+        }
+        .ModFunc(_) | .Builtin(_) => { fail it.unsupported("issubclass with that") }
+        _ => { fail it.type_error("issubclass() arg 1 must be a class") }
+    }
+}
+
+priv fn power_mod(mut it: Interp, a: Value, b: Value, m: Value) -> i64 fails { Ex } {
+    let (base, power, by) = (as_int(a), as_int(b), as_int(m))
+    let .Some(x) = base else { fail it.unsupported("arguments of pow") }
+    let .Some(n) = power else { fail it.unsupported("arguments of pow") }
+    let .Some(modulus) = by else { fail it.unsupported("arguments of pow") }
+    if modulus == 0 { fail it.value_error("pow() 3rd argument cannot be 0") }
+    if n < 0 || modulus < 0 { fail it.unsupported("arguments of pow") }
+    let big = modulus.to_u64()
+    let r: u64 = 1 % big
+    let s = x.rem_floor(modulus).to_u64()
+    let left = n
+    while left > 0 {
+        if left & 1 == 1 { r = mul_mod(r, s, big) }
+        s = mul_mod(s, s, big)
+        left = left >> 1
+    }
+    r.to_i64()
+}
+
+/// `a * b % m` for operands below `m`, which is below 2^63.
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    if (a | b) >> 32 == 0 { return a * b % m }
+    let r: u64 = 0
+    let x = a
+    let y = b
+    while y > 0 {
+        if y & 1 == 1 { r = (r + x) % m }
+        x = (x + x) % m
+        y = y >> 1
+    }
+    r
+}
+
+/// The integer that a whole float stands for.
+pub fn whole(mut it: Interp, x: f64) -> Value fails { Ex } {
+    if is_nan(x) { fail it.value_error("cannot convert float NaN to integer") }
+    if is_infinite(x) { fail it.raise(S_OVERFLOWERROR, "cannot convert float infinity to integer") }
+    if x.abs() >= 9.2e18 { fail it.unsupported("an integer beyond 64 bits") }
+    .Int(x.to_i64())
+}
+
+priv fn rounded(mut it: Interp, v: Value, digits: Value) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .Int(_) | .Bool(_) => {
+            let n = as_int(v) ?? 0
+            let places = if digits is .Undef { 0 } else { index_arg(mut it, digits)? }
+            if places >= 0 { return .Int(n) }
+            if places < -18 { return .Int(0) }
+            let scale: i64 = 1
+            for _ in 0..places.unsigned_abs() { scale *= 10 }
+            let (q, r) = (n.div_floor(scale), n.rem_floor(scale))
+            let up = r > scale / 2 || (r == scale / 2 && q & 1 != 0)
+            .Int((if up { q + 1 } else { q }).checked_mul(scale) ?? { fail it.unsupported("an integer beyond 64 bits") })
+        }
+        .Float(x) => {
+            if digits is .Undef {
+                let down = Libm.floor(x)
+                let rest = x - down
+                let even = down / 2.0 == Libm.floor(down / 2.0)
+                return whole(mut it, if rest < 0.5 || (rest == 0.5 && even) { down } else if rest >= 0.5 { down + 1.0 } else { x })?
+            }
+            let places = index_arg(mut it, digits)?
+            if x - x != 0.0 { return v }
+            if places < 0 || places > 18 { fail it.unsupported("round() with extreme ndigits") }
+            let text: str = ""
+            push_fixed(mut text, x, places.to_u64())
+            .Float(parse_float(text) ?? x)
+        }
+        .Inst(_) => { fail it.unsupported("rounding an instance") }
+        _ => {
+            let name = it.type_name(v)
+            fail it.type_error("type $name doesn't define __round__ method")
+        }
+    }
+}
+
+priv fn print_values(mut it: Interp, p: Prog, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let sep: Value = .Undef
+    let end: Value = .Undef
+    let to_file = NIL
+    if kws > 0 {
+        known(mut it, "print", kws, [S_SEP, S_END, S_FILE, S_FLUSH])?
+        sep = keyword(it, S_SEP, at, count, kws)
+        end = keyword(it, S_END, at, count, kws)
+        let file = keyword(it, S_FILE, at, count, kws)
+        if file is .File(id) { to_file = id } else if !(file is .Undef || file is .None) { fail it.unsupported("printing to that") }
+        for v in [sep, end] {
+            if !(v is .Undef || v is .None || v is .Str(_)) { fail it.unsupported("a separator that is no string") }
+        }
+    }
+    let text: str = ""
+    for i in 0..count {
+        if i > 0 { if sep is .Str(id) { text.push(it.h.text(id)) } else { text.push(" ") } }
+        push_str_of(mut it, p, it.stack[at + i], mut text)?
+    }
+    if end is .Str(id) { text.push(it.h.text(id)) } else { text.push("\n") }
+    if to_file != NIL { write_file(mut it, to_file, text)? } else { it.write(text)? }
+    .None
+}
+
+/// `min` and `max`.
+priv fn extreme(mut it: Interp, p: Prog, sym: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let who = it.h.names.text(sym).to_owned()
+    known(mut it, who, kws, [S_KEY, S_DEFAULT])?
+    let key = keyword(it, S_KEY, at, count, kws)
+    if key is .None { key = .Undef }
+    let default = keyword(it, S_DEFAULT, at, count, kws)
+    if count == 0 { fail it.type_error("$who expected at least 1 argument, got 0") }
+    if count > 1 && !(default is .Undef) { fail it.type_error("Cannot specify a default for $who() with multiple positional arguments") }
+    let items = if count > 1 { it.stack.slice(at, at + count) } else { gather(mut it, p, it.stack[at], key is .Undef)? }
+    if items.len() == 0 {
+        if !(default is .Undef) { return default }
+        fail it.value_error("$who() iterable argument is empty")
+    }
+    // All of them stay reachable while keys and comparisons run.
+    it.stack.append_copy(items)
+    let best = items[0]
+    let best_key = if key is .Undef { best } else { call1(mut it, p, key, best)? }
+    let place = it.stack.len()
+    it.stack.push(best_key)
+    let op: CmpOp = if sym == S_MIN { .Lt } else { .Gt }
+    for i in 1..items.len() {
+        let k = if key is .Undef { items[i] } else { call1(mut it, p, key, items[i])? }
+        it.stack.push(k)
+        let r = compare(mut it, p, op, k, best_key)?
+        if truthy(mut it, p, r)? {
+            best = items[i]
+            best_key = k
+            it.stack[place] = k
+        }
+        it.stack.truncate(place + 1)
+    }
+    best
+}
+
+/// `sum`, which adds floats as exactly as CPython does.
+priv fn sum(mut it: Interp, p: Prog, items: Value, start: Value) -> Value needs { Rt } fails { Ex } {
+    if start is .Str(_) { fail it.type_error("sum() can't sum strings [use ''.join(seq) instead]") }
+    let any_order = items is .Set(_)
+    let source = items
+    if any_order {
+        source = it.h.tuple(gather(mut it, p, items, true)?)
+        for x in it.h.items(source) { if !(x is .Int(_)) { fail it.unsupported("the order of a set") } }
+        if it.h.sets.items[(if items is .Set(id) { id } else { 0 }).to_u64()].ordered() { source = items }
+    }
+    it.stack.push(source)
+    let iter = iter_of(mut it, p, source)?
+    it.stack.push(iter)
+    let total = start
+    let place = it.stack.len()
+    it.stack.push(total)
+    let error: f64 = 0.0
+    let exact = total is .Float(_)
+    while true {
+        let v = next(mut it, p, iter)?
+        if v is .Undef { break }
+        if total is .Int(a) && v is .Int(b) {
+            total = .Int(a.checked_add(b) ?? { fail it.unsupported("an integer beyond 64 bits") })
+            continue
+        }
+        if total is .Float(t) && exact {
+            let x: f64 = 0.0
+            let fits = true
+            match v {
+                .Float(f) => { x = f }
+                .Int(n) => { x = n.to_f64() }
+                _ => { fits = false }
+            }
+            if fits {
+                let r = t + x
+                error += if t.abs() >= x.abs() { (t - r) + x } else { (x - r) + t }
+                total = .Float(r)
+                continue
+            }
+            if error != 0.0 && error - error == 0.0 { total = .Float(t + error) }
+            error = 0.0
+            exact = false
+        }
+        let was_int = total is .Int(_)
+        total = binary_op(mut it, p, .Add, total, v)?
+        // A sum that becomes a float goes on as one.
+        if was_int && v is .Float(_) { exact = true }
+        it.stack[place] = total
+    }
+    if total is .Float(t) && error != 0.0 && error - error == 0.0 { return .Float(t + error) }
+    total
+}
+
+// ------------------------------------------------------------------ types
+
+/// Text without the space around it that numbers may have, or nothing if it is not ASCII.
+priv fn number_text(h: Heap, id: u32) -> Option<str> {
+    if !h.is_ascii(id) { return .None }
+    let text = h.text(id)
+    let (from, to) = (0u64, text.len())
+    while from < to && is_space(text.byte(from).to_u32()) { from += 1 }
+    while to > from && is_space(text.byte(to - 1).to_u32()) { to -= 1 }
+    .Some(text[from..to].clone())
+}
+
+priv fn parse_int(mut it: Interp, id: u32, base: i64) -> Value fails { Ex } {
+    if base != 0 && (base < 2 || base > 36) { fail it.value_error("int() base must be >= 2 and <= 36, or 0") }
+    let text = number_text(it.h, id) ?? { fail it.unsupported("digits outside ASCII") }
+    let negative = text.starts_with("-")
+    let at: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let radix = base
+    let mark = if text.len() > at + 1 && text.byte(at) == '0' { std.text.ascii_lower(text.byte(at + 1)) } else { 0 }
+    let named: i64 = match mark { 'x' => 16, 'o' => 8, 'b' => 2, _ => 0 }
+    if named != 0 && (base == named || base == 0) {
+        radix = named
+        at += 2
+        if at < text.len() && text.byte(at) == '_' { at += 1 }
+    } else if base == 0 {
+        radix = 10
+    }
+    let digits = copy_text(text, at, text.len())
+    let ok = digits.len() > 0 && !digits.starts_with("_") && !digits.ends_with("_") && !digits.contains("__")
+    if ok { for b in std.bytes.of_str(digits) { if b != '_' && std.num.digit_value(b).to_i64() >= radix { ok = false } } }
+    if ok && base == 0 && radix == 10 && digits.len() > 1 && digits.starts_with("0") && digits.replace("0", "").replace("_", "").len() > 0 { ok = false }
+    if !ok {
+        let shown: str = ""
+        push_quoted(mut shown, it.h.text(id), false)
+        fail it.value_error("invalid literal for int() with base $base: $shown")
+    }
+    let bare = digits.replace("_", "")
+    if negative { bare = "-$bare" }
+    .Int(std.num.parse_i64_radix(bare, radix.to_u8()) ?? { fail it.unsupported("an integer beyond 64 bits") })
+}
+
+pub fn to_float(mut it: Interp, id: u32) -> f64 fails { Ex } {
+    let text = number_text(it.h, id) ?? { fail it.unsupported("digits outside ASCII") }
+    let low: str = ""
+    for b in std.bytes.of_str(text) { low.push_scalar(std.text.ascii_lower(b).to_u32()) }
+    let bare = if low.starts_with("-") || low.starts_with("+") { copy_text(low, 1, low.len()) } else { low.clone() }
+    let negative = low.starts_with("-")
+    if bare == "inf" || bare == "infinity" { return if negative { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    if bare == "nan" { return 0.0 / 0.0 }
+    let ok = bare.len() > 0
+    let digit_before = false
+    for i in 0..bare.len() {
+        let b = bare.byte(i)
+        if b == '_' {
+            if !digit_before || i + 1 >= bare.len() || !std.text.is_ascii_digit(bare.byte(i + 1)) { ok = false }
+        } else if !(std.text.is_ascii_digit(b) || b == '.' || b == 'e' || b == '+' || b == '-') {
+            ok = false
+        }
+        digit_before = std.text.is_ascii_digit(b)
+    }
+    if ok && !std.text.is_ascii_digit(bare.byte(0)) && bare.byte(0) != '.' { ok = false }
+    if ok {
+        let plain = bare.replace("_", "")
+        // Python takes `1.` and `.5`, whatever the parser thinks of them.
+        if parse_loose(plain) is .Some(x) { return if negative { -x } else { x } }
+    }
+    let shown: str = ""
+    push_quoted(mut shown, it.h.text(id), false)
+    fail it.value_error("could not convert string to float: $shown")
+}
+
+priv fn parse_loose(text: str) -> Option<f64> {
+    let mark = std.bytes.find_byte(text, 0, text.len(), 'e')
+    let head = copy_text(text, 0, mark)
+    if head == "." || head.len() == 0 { return .None }
+    if head.starts_with(".") { head = "0$head" }
+    if head.ends_with(".") { head = "${head}0" }
+    let full = "$head${text[mark..text.len()]}"
+    match (try parse_float(full)) {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+pub fn call_type(mut it: Interp, p: Prog, sym: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let a: Value = if count > 0 { it.stack[at] } else { .Undef }
+    match sym {
+        S_DICT | S_ORDEREDDICT | S_COUNTER | S_DEFAULTDICT => {
+            let kind: DictKind = match sym { S_DICT => .Plain, S_ORDEREDDICT => .Ordered, S_COUNTER => .Counter, _ => .Default }
+            let id = it.h.new_dict(kind)
+            it.stack.push(.Dict(id))
+            let from: Value = a
+            if kind == DictKind.Default {
+                if count > 2 { fail it.unsupported("arguments of defaultdict") }
+                if count > 0 {
+                    if !callable(mut it, a) && !(a is .None) { fail it.type_error("first argument must be callable or None") }
+                    it.h.dicts.items[id.to_u64()].factory = a
+                }
+                from = if count > 1 { it.stack[at + 1] } else { .Undef }
+            } else {
+                let who = it.h.names.text(sym).to_owned()
+                arity(mut it, who, count, 0, 1)?
+            }
+            if !(from is .Undef) && !(from is .None && kind == DictKind.Counter) {
+                if kind == DictKind.Counter { counter_count(mut it, p, id, from, 1)? } else { dict_update(mut it, p, id, from)? }
+            }
+            dict_keywords(mut it, id, at, count, kws)?
+            return .Dict(id)
+        }
+        S_INT => {
+            known(mut it, "int", kws, [S_BASE])?
+            let base = if count > 1 { it.stack[at + 1] } else { keyword(it, S_BASE, at, count, kws) }
+            if count > 2 { fail it.unsupported("arguments of int") }
+            if count == 0 && base is .Undef { return .Int(0) }
+            if !(base is .Undef) {
+                let .Str(id) = a else { fail it.type_error("int() can't convert non-string with explicit base") }
+                return parse_int(mut it, id, index_arg(mut it, base)?)?
+            }
+            return match a {
+                .Int(_) => a
+                .Bool(b) => .Int(if b { 1 } else { 0 })
+                .Float(x) => whole(mut it, x)?
+                .Str(id) => parse_int(mut it, id, 10)?
+                .Inst(_) => {
+                    let f = special(mut it, a, D_INT)
+                    if f is .Undef { fail it.unsupported("int() of an instance") }
+                    let r = call1(mut it, p, f, a)?
+                    if !(r is .Int(_)) { fail it.unsupported("an __int__ that returns no integer") }
+                    r
+                }
+                _ => {
+                    let name = it.type_name(a)
+                    fail it.type_error("int() argument must be a string, a bytes-like object or a real number, not '$name'")
+                }
+            }
+        }
+        _ => {}
+    }
+    if kws > 0 { fail it.unsupported("keyword arguments of a type") }
+    let who = it.h.names.text(sym).to_owned()
+    match sym {
+        S_STR => {
+            if count > 1 { fail it.unsupported("decoding bytes") }
+            if count == 0 { return .Str(EMPTY) }
+            if a is .Str(_) { return a }
+            let text = text_of(mut it, p, a)?
+            it.h.string(move text)
+        }
+        S_FLOAT => {
+            arity(mut it, who, count, 0, 1)?
+            match a {
+                .Undef => .Float(0.0)
+                .Float(_) => a
+                .Int(n) => .Float(n.to_f64())
+                .Bool(b) => .Float(if b { 1.0 } else { 0.0 })
+                .Str(id) => .Float(to_float(mut it, id)?)
+                .Inst(_) => {
+                    let f = special(mut it, a, D_FLOAT)
+                    if f is .Undef { fail it.unsupported("float() of an instance") }
+                    let r = call1(mut it, p, f, a)?
+                    if !(r is .Float(_)) { fail it.unsupported("a __float__ that returns no float") }
+                    r
+                }
+                _ => {
+                    let name = it.type_name(a)
+                    fail it.type_error("float() argument must be a string or a real number, not '$name'")
+                }
+            }
+        }
+        S_BOOL => {
+            arity(mut it, who, count, 0, 1)?
+            if count == 0 { return .Bool(false) }
+            .Bool(truthy(mut it, p, a)?)
+        }
+        S_LIST => {
+            arity(mut it, who, count, 0, 1)?
+            let items: Vec<Value> = if count == 0 { [] } else { gather(mut it, p, a, false)? }
+            it.h.list(move items)
+        }
+        S_TUPLE => {
+            arity(mut it, who, count, 0, 1)?
+            if a is .Tuple(_) { return a }
+            let items: Vec<Value> = if count == 0 { [] } else { gather(mut it, p, a, false)? }
+            it.h.tuple(move items)
+        }
+        S_SET | S_FROZENSET => {
+            arity(mut it, who, count, 0, 1)?
+            let set = SetObj.new()
+            if a is .Set(id) {
+                if sym == S_FROZENSET && it.h.sets.items[id.to_u64()].frozen { return a }
+                set = it.h.set_copy(it.h.sets.items[id.to_u64()]) ?? { fail it.unsupported("a set of such members") }
+            } else if count > 0 {
+                if a is .Dict(id) && it.h.dict_len(id) > 0 {
+                    // CPython fills a set from a dict in a way of its own.
+                    let sized = true
+                    for x in gather(mut it, p, a, false)? { add_to_set(mut it, mut set, x)? }
+                    if sized && set.used > 4 { set.unknown = true }
+                } else {
+                    for x in gather(mut it, p, a, false)? { add_to_set(mut it, mut set, x)? }
+                }
+            }
+            set.frozen = sym == S_FROZENSET
+            it.h.set(move set)
+        }
+        S_RANGE => {
+            if count == 0 { fail it.type_error("range expected at least 1 argument, got 0") }
+            if count > 3 { fail it.type_error("range expected at most 3 arguments, got $count") }
+            let first = index_arg(mut it, a)?
+            if count == 1 { return it.h.range(0, first, 1) }
+            let stop = index_arg(mut it, it.stack[at + 1])?
+            let step = if count > 2 { index_arg(mut it, it.stack[at + 2])? } else { 1 }
+            if step == 0 { fail it.value_error("range() arg 3 must not be zero") }
+            it.h.range(first, stop, step)
+        }
+        S_TYPE => {
+            if count != 1 { fail it.unsupported("making a class with type()") }
+            let kind = type_of(it, a)
+            if kind is .Undef { fail it.unsupported("the type of that") }
+            kind
+        }
+        S_OBJECT => { fail it.unsupported("a plain object") }
+        S_NONETYPE => .None
+        _ => { fail it.unsupported("making a value of that type") }
+    }
+}

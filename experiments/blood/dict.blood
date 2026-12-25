@@ -1,0 +1,218 @@
+/// The hash table of a dict. Ports `value/map.rs`: entries in insertion order and, once there are more
+/// than a few, an index that keeps half of each hash, so a miss reads no entry.
+namespace pryblood
+
+pub const MISSING: u64 = 0xffff_ffff_ffff_ffff
+/// The most entries, with holes, that a dict without an index has.
+priv const SMALL: u64 = 8
+
+pub fn Dict.new(kind: DictKind) -> Dict {
+    Dict { entries: [], index: [], holes: 0, filled: 0, removals: 0, kind, factory: .None }
+}
+
+pub fn Heap.dict(mut h: Heap) -> Value { .Dict(h.new_dict(.Plain)) }
+
+pub fn Heap.new_dict(mut h: Heap, kind: DictKind) -> u32 {
+    h.debt += 160
+    h.dicts.add(Dict.new(kind))
+}
+
+@inline
+pub fn Heap.dict_len(h: Heap, d: u32) -> u64 {
+    let dict = h.dicts.items[d.to_u64()]
+    dict.entries.len() - dict.holes
+}
+
+/// Where in an index a hash leads. Eight numbers in a row are neighbours, and other than in CPython
+/// longer runs are spread, as linear probing would crawl along them.
+@inline
+@overflow(wrap)
+priv fn spot(hash: i64) -> u64 {
+    let x = hash.to_u64()
+    (((x >> 3) * 0x9e37_79b9_7f4a_7c15) >> 29) & 0xffff_ffff_ffff_fff8 | (x & 7)
+}
+
+@inline
+priv fn half(hash: i64) -> u64 { hash.to_u64() << 32 }
+
+/// The position of a key's entry, or `MISSING`.
+@inline
+pub fn Heap.dict_find(h: Heap, d: u32, key: Value, hash: i64) -> u64 fails { NoKey } {
+    let dict = h.dicts.items[d.to_u64()]
+    if dict.index.len() == 0 {
+        for i in 0..dict.entries.len() {
+            let e = dict.entries[i]
+            if e.hash == hash && !(e.key is .Undef) && h.same_or_eq(e.key, key)? { return i }
+        }
+        return MISSING
+    }
+    let mask = dict.index.len() - 1
+    let at = spot(hash) & mask
+    let want = half(hash)
+    while true {
+        let slot = dict.index[at]
+        if slot == 0 { return MISSING }
+        if slot & 0xffff_ffff_0000_0000 == want && slot & 0xffff_ffff > 1 {
+            let position = (slot & 0xffff_ffff) - 2
+            let e = dict.entries[position]
+            if e.hash == hash && h.same_or_eq(e.key, key)? { return position }
+        }
+        at = (at + 1) & mask
+    }
+    MISSING
+}
+
+/// Rebuilds the index with room for `count` entries, closing holes.
+@inline(never)
+priv fn Dict.reindex(mut d: Dict, count: u64) {
+    if d.holes > 0 {
+        d.entries.retain { e => !(e.key is .Undef) }
+        d.holes = 0
+    }
+    d.filled = 0
+    if count <= SMALL {
+        d.index = []
+        return
+    }
+    let size: u64 = 16
+    while size * 2 / 3 < count { size *= 2 }
+    d.index = Vec.filled(size, 0)
+    let mask = size - 1
+    for i in 0..d.entries.len() {
+        let hash = d.entries[i].hash
+        let at = spot(hash) & mask
+        while d.index[at] != 0 { at = (at + 1) & mask }
+        d.index[at] = half(hash) | (i + 2)
+    }
+    d.filled = d.entries.len()
+}
+
+/// Adds an entry for a key that is not there.
+@inline
+priv fn Dict.append(mut d: Dict, key: Value, hash: i64, value: Value) {
+    let position = d.entries.len()
+    if d.index.len() == 0 {
+        if position >= SMALL {
+            d.reindex((position - d.holes) * 2 + 2)
+            if d.index.len() != 0 {
+                d.append_indexed(key, hash, value)
+                return
+            }
+        }
+        d.entries.push(Entry { hash, key, value })
+        return
+    }
+    if (d.filled + 1) * 3 > d.index.len() * 2 { d.reindex((position - d.holes) * 2 + 2) }
+    if d.index.len() == 0 {
+        d.entries.push(Entry { hash, key, value })
+        return
+    }
+    d.append_indexed(key, hash, value)
+}
+
+@inline
+priv fn Dict.append_indexed(mut d: Dict, key: Value, hash: i64, value: Value) {
+    let mask = d.index.len() - 1
+    let at = spot(hash) & mask
+    while d.index[at] > 0 { at = (at + 1) & mask }
+    d.index[at] = half(hash) | (d.entries.len() + 2)
+    d.filled += 1
+    d.entries.push(Entry { hash, key, value })
+}
+
+/// `d[key] = value` with the hash of the key at hand.
+@inline
+pub fn Heap.dict_put(mut h: Heap, d: u32, key: Value, hash: i64, value: Value) fails { NoKey } {
+    let at = h.dict_find(d, key, hash)?
+    if at != MISSING {
+        h.dicts.items[d.to_u64()].entries[at].value = value
+        return
+    }
+    h.debt += 64
+    h.dicts.items[d.to_u64()].append(key, hash, value)
+}
+
+pub fn Heap.dict_set(mut h: Heap, d: u32, key: Value, value: Value) fails { NoKey } {
+    let hash = h.hash(key)?
+    h.dict_put(d, key, hash, value)?
+}
+
+/// The value of a key, or `Undef`.
+pub fn Heap.dict_get(mut h: Heap, d: u32, key: Value) -> Value fails { NoKey } {
+    let hash = h.hash(key)?
+    let at = h.dict_find(d, key, hash)?
+    if at == MISSING { .Undef } else { h.dicts.items[d.to_u64()].entries[at].value }
+}
+
+/// Removes the entry at a position and returns it.
+pub fn Heap.dict_remove_at(mut h: Heap, d: u32, position: u64) -> Entry {
+    let gone = h.dicts.items[d.to_u64()].entries[position]
+    h.dicts.items[d.to_u64()].cut(position, gone.hash)
+    gone
+}
+
+priv fn Dict.cut(mut d: Dict, position: u64, hash: i64) {
+    d.removals += 1
+    if d.index.len() != 0 {
+        let mask = d.index.len() - 1
+        let at = spot(hash) & mask
+        while d.index[at] != half(hash) | (position + 2) { at = (at + 1) & mask }
+        if d.index[(at + 1) & mask] == 0 {
+            // Nothing continues behind it, so the slot is free again, as are removed ones before it.
+            d.index[at] = 0
+            d.filled -= 1
+            at = at.wrapping_sub(1) & mask
+            while d.index[at] == 1 {
+                d.index[at] = 0
+                d.filled -= 1
+                at = at.wrapping_sub(1) & mask
+            }
+        } else {
+            d.index[at] = 1
+        }
+    }
+    if position + 1 == d.entries.len() {
+        d.entries.truncate(position)
+        // The last entry is never a hole.
+        while d.holes > 0 && d.entries[d.entries.len() - 1].key is .Undef {
+            d.entries.truncate(d.entries.len() - 1)
+            d.holes -= 1
+        }
+        return
+    }
+    d.entries[position].key = .Undef
+    d.entries[position].value = .Undef
+    d.holes += 1
+    if d.holes > 32 && d.holes * 2 > d.entries.len() {
+        let live = d.entries.len() - d.holes
+        d.reindex(live + live / 2)
+    }
+}
+
+pub fn Heap.dict_clear(mut h: Heap, d: u32) {
+    let dict = Dict.new(h.dicts.items[d.to_u64()].kind)
+    dict.factory = h.dicts.items[d.to_u64()].factory
+    dict.removals = h.dicts.items[d.to_u64()].removals + 1
+    h.dicts.items[d.to_u64()] = move dict
+}
+
+/// The live entries in order.
+pub fn Heap.entries(h: Heap, d: u32) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity(h.dict_len(d))
+    for e in h.dicts.items[d.to_u64()].entries {
+        if !(e.key is .Undef) { out.push(e) }
+    }
+    out
+}
+
+/// The position of the first live entry from `at` on, or `MISSING`.
+@inline
+pub fn Heap.dict_next(h: Heap, d: u32, at: u64) -> u64 {
+    let dict = h.dicts.items[d.to_u64()]
+    let i = at
+    while i < dict.entries.len() {
+        if !(dict.entries[i].key is .Undef) { return i }
+        i += 1
+    }
+    MISSING
+}

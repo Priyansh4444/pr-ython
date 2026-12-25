@@ -1,0 +1,430 @@
+/// The modules a program may import. Ports the common part of `modules.rs`: `sys`, `math`, `time`, `string`,
+/// and what `collections`, `itertools`, `functools`, `abc` and `typing` are mostly used for.
+namespace pryblood
+
+pub struct ModuleState {
+    /// Values that belong to modules and live as long as the program.
+    pub roots: Vec<Value>
+    /// The value a generator returned is in `it.ret`.
+    pub returned: bool
+    pub argv: Value
+}
+
+pub fn ModuleState.new() -> ModuleState { ModuleState { roots: [], returned: false, argv: .Undef } }
+
+/// A function of a module, by the numbers of both names.
+priv fn member(module: u32, name: u32) -> Value { .ModFunc(module * 65536 + name) }
+
+priv fn is_module(name: u32) -> bool {
+    match name {
+        S_SYS | S_MATH | S_TIME | S_STRING | S_COLLECTIONS | S_ITERTOOLS | S_FUNCTOOLS | S_ABC | S_TYPING | D_FUTURE => true
+        _ => false
+    }
+}
+
+priv fn module_number(mut it: Interp, module: str) -> u32 fails { Ex } {
+    let sym = it.h.names.intern(module)
+    if !is_module(sym) { fail it.unsupported("the module $module") }
+    sym
+}
+
+pub fn import_module(mut it: Interp, module: str, whole: bool) -> Value fails { Ex } { .Module(module_number(mut it, module)?) }
+
+pub fn import_name(mut it: Interp, module: str, name: u32) -> Value fails { Ex } {
+    let m = module_number(mut it, module)?
+    if m == D_FUTURE { return .None }
+    module_attr(mut it, m, name)?
+}
+
+pub fn module_attr(mut it: Interp, m: u32, name: u32) -> Value fails { Ex } {
+    let found: Value = match m {
+        S_SYS => match name {
+            S_ARGV => {
+                if it.modules.argv is .Undef {
+                    let items: Vec<Value> = []
+                    for i in 0..it.argv.len() { items.push(it.h.string(it.argv[i].clone())) }
+                    let list = it.h.list(move items)
+                    it.modules.argv = list
+                    it.modules.roots.push(list)
+                }
+                it.modules.argv
+            }
+            S_STDIN => .File(0)
+            S_STDOUT => .File(1)
+            S_STDERR => .File(2)
+            S_MAXSIZE => .Int(std.i64.MAX)
+            S_PLATFORM => it.h.literal("linux")
+            S_EXIT => member(m, name)
+            S_SETRECURSIONLIMIT => member(m, name)
+            _ => .Undef
+        }
+        S_MATH => match name {
+            S_PI => .Float(3.141592653589793)
+            S_E => .Float(2.718281828459045)
+            S_TAU => .Float(6.283185307179586)
+            S_INF => .Float(1.0 / 0.0)
+            S_NAN => .Float(0.0 / 0.0)
+            S_SQRT | S_FLOOR | S_CEIL | S_EXP | S_LOG | S_LOG2 | S_LOG10 | S_SIN | S_COS | S_TAN | S_ASIN | S_ACOS | S_ATAN
+                | S_ATAN2 | S_FABS | S_FMOD | S_GCD | S_LCM | S_ISNAN | S_ISINF | S_ISFINITE | S_FACTORIAL | S_ISQRT | S_COMB
+                | S_TRUNC | S_DEGREES | S_RADIANS | S_COPYSIGN | S_POW | S_PROD => member(m, name)
+            _ => .Undef
+        }
+        S_TIME => match name {
+            S_TIME | S_PERF_COUNTER | S_MONOTONIC | S_PERF_COUNTER_NS | S_TIME_NS => member(m, name)
+            _ => .Undef
+        }
+        S_STRING => match name {
+            S_ASCII_LOWERCASE => it.h.literal("abcdefghijklmnopqrstuvwxyz")
+            S_ASCII_UPPERCASE => it.h.literal("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            S_ASCII_LETTERS => it.h.literal("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            S_DIGITS => it.h.literal("0123456789")
+            S_HEXDIGITS => it.h.literal("0123456789abcdefABCDEF")
+            S_OCTDIGITS => it.h.literal("01234567")
+            S_PUNCTUATION => it.h.literal("!\"#$$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+            _ => .Undef
+        }
+        S_COLLECTIONS => match name {
+            S_COUNTER | S_DEFAULTDICT | S_ORDEREDDICT => .Type(name)
+            _ => .Undef
+        }
+        S_ITERTOOLS => match name {
+            S_CHAIN | S_COUNT | S_ISLICE | S_CYCLE | S_REPEAT | S_PRODUCT | S_PERMUTATIONS | S_COMBINATIONS => member(m, name)
+            _ => .Undef
+        }
+        S_FUNCTOOLS => match name {
+            S_REDUCE => member(m, name)
+            _ => .Undef
+        }
+        S_ABC => match name {
+            S_ABC2 | S_ABSTRACTMETHOD => member(m, name)
+            _ => .Undef
+        }
+        // Annotations are never evaluated, and nothing else is done with these.
+        S_TYPING => member(m, name)
+        _ => .Undef
+    }
+    if found is .Undef { fail it.unsupported("${it.h.names.text(m)}.${it.h.names.text(name)}") }
+    found
+}
+
+pub fn call_module(mut it: Interp, p: Prog, id: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let (m, name) = (id / 65536, id % 65536)
+    if kws > 0 { fail it.unsupported("keyword arguments of ${it.h.names.text(m)}.${it.h.names.text(name)}") }
+    let a: Value = if count > 0 { it.stack[at] } else { .Undef }
+    let b: Value = if count > 1 { it.stack[at + 1] } else { .Undef }
+    match m {
+        S_SYS => {
+            if name == S_EXIT && count <= 1 { fail it.raise_with(S_SYSTEMEXIT, if count > 0 { a } else { .None }) }
+            if name == S_SETRECURSIONLIMIT && count == 1 && a is .Int(n) && n >= 100 {
+                // Deeper than this is unsupported, whatever the program allows itself.
+                it.max_depth = if n - 10 < MAX_DEPTH.to_i64() { (n - 10).to_u64() } else { MAX_DEPTH }
+                return .None
+            }
+        }
+        S_MATH => { return math_call(mut it, name, a, b, at, count)? }
+        S_TIME => {
+            if count > 0 { fail it.unsupported("arguments of a clock") }
+            return match name {
+                S_PERF_COUNTER_NS => .Int(std.sys.Clock.now().to_i64())
+                S_PERF_COUNTER | S_MONOTONIC => .Float(std.sys.Clock.now().to_f64() / 1e9)
+                _ => { fail it.unsupported("the time of day") }
+            }
+        }
+        S_ITERTOOLS => { return itertools_call(mut it, p, name, a, b, at, count)? }
+        S_FUNCTOOLS => {
+            if count == 2 || count == 3 {
+                it.stack.push(b)
+                let place = it.stack.len() - 1
+                let iter = iter_of(mut it, p, b)?
+                it.stack[place] = iter
+                let total = if count == 3 { it.stack[at + 2] } else { next(mut it, p, iter)? }
+                if total is .Undef { fail it.type_error("reduce() of empty iterable with no initial value") }
+                it.stack.push(total)
+                while true {
+                    let v = next(mut it, p, iter)?
+                    if v is .Undef { break }
+                    total = call2(mut it, p, a, total, v)?
+                    it.stack[place + 1] = total
+                }
+                return total
+            }
+        }
+        S_ABC => {
+            if name == S_ABSTRACTMETHOD && count == 1 && a is .Func(f) {
+                put_attr(mut it.h.funcs.items[f.to_u64()].attrs, S_ABSTRACTMETHOD, .Bool(true))
+                return a
+            }
+        }
+        _ => {}
+    }
+    fail it.unsupported("a call of ${it.h.names.text(m)}.${it.h.names.text(name)}")
+}
+
+// ------------------------------------------------------------------ math
+
+priv fn real(mut it: Interp, v: Value) -> f64 fails { Ex } {
+    match v {
+        .Float(x) => x
+        .Int(n) => n.to_f64()
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Inst(_) => { fail it.unsupported("a number of a class") }
+        _ => {
+            let name = it.type_name(v)
+            fail it.type_error("must be real number, not $name")
+        }
+    }
+}
+
+priv fn math_call(mut it: Interp, name: u32, a: Value, b: Value, at: u64, count: u64) -> Value needs { Rt } fails { Ex } {
+    match name {
+        S_GCD | S_LCM => {
+            let r: u64 = if name == S_GCD { 0 } else { 1 }
+            for i in 0..count {
+                let n = index_arg(mut it, it.stack[at + i])?.unsigned_abs()
+                if name == S_GCD {
+                    r = gcd(r, n)
+                } else if n == 0 || r == 0 {
+                    r = 0
+                } else {
+                    r = (r / gcd(r, n)).checked_mul(n) ?? { fail it.unsupported("an integer beyond 64 bits") }
+                }
+            }
+            if r > std.i64.MAX.to_u64() { fail it.unsupported("an integer beyond 64 bits") }
+            return .Int(r.to_i64())
+        }
+        S_PROD => {
+            if count != 1 || !(a is .List(_) || a is .Tuple(_)) { fail it.unsupported("such a product") }
+            let r: i64 = 1
+            for v in it.h.items(a).to_vec() {
+                let .Int(n) = v else { fail it.unsupported("a product of something else than integers") }
+                r = r.checked_mul(n) ?? { fail it.unsupported("an integer beyond 64 bits") }
+            }
+            return .Int(r)
+        }
+        S_LOG if count == 2 => {
+            let (x, y) = (real(mut it, a)?, real(mut it, b)?)
+            if !(x > 0.0 && y > 0.0 && y != 1.0 && x - x == 0.0 && y - y == 0.0) { fail it.unsupported("such a logarithm") }
+            return .Float(Libm.log(x) / Libm.log(y))
+        }
+        S_ATAN2 | S_FMOD | S_COPYSIGN | S_POW => {
+            if count != 2 { fail it.unsupported("a wrong number of arguments") }
+            let (x, y) = (real(mut it, a)?, real(mut it, b)?)
+            if x - x != 0.0 || y - y != 0.0 { fail it.unsupported("a function of NaN or infinity") }
+            let r = match name {
+                S_ATAN2 => Libm.atan2(x, y)
+                S_COPYSIGN => std.f64.copysign(x, y)
+                S_FMOD => {
+                    if y == 0.0 { fail it.value_error("math domain error") }
+                    Libm.fmod(x, y)
+                }
+                _ => Libm.pow(x, y)
+            }
+            if r - r != 0.0 { fail it.unsupported("a result that is no number") }
+            return .Float(r)
+        }
+        S_COMB => {
+            if count != 2 { fail it.unsupported("a wrong number of arguments") }
+            let (n, k) = (index_arg(mut it, a)?, index_arg(mut it, b)?)
+            if n < 0 { fail it.value_error("n must be a non-negative integer") }
+            if k < 0 { fail it.value_error("k must be a non-negative integer") }
+            if k > n { return .Int(0) }
+            let left = if n - k < k { n - k } else { k }
+            let r: i64 = 1
+            for i in 0..left {
+                r = r.checked_mul(n - i) ?? { fail it.unsupported("an integer beyond 64 bits") }
+                r = r / (i + 1)
+            }
+            return .Int(r)
+        }
+        _ => {}
+    }
+    if count != 1 {
+        if name == S_LOG { fail it.unsupported("a wrong number of arguments") }
+        let who = it.h.names.text(name).to_owned()
+        fail it.type_error("math.$who() takes exactly one argument ($count given)")
+    }
+    match name {
+        S_FACTORIAL => {
+            let n = index_arg(mut it, a)?
+            if n < 0 { fail it.value_error("factorial() not defined for negative values") }
+            if n > 20 { fail it.unsupported("an integer beyond 64 bits") }
+            let r: i64 = 1
+            for i in 2..n + 1 { r *= i }
+            return .Int(r)
+        }
+        S_ISQRT => {
+            let n = index_arg(mut it, a)?
+            if n < 0 { fail it.value_error("isqrt() argument must be nonnegative") }
+            let r = n.to_f64().sqrt().to_i64()
+            while r > 3037000499 || r * r > n { r -= 1 }
+            while r < 3037000499 && (r + 1) * (r + 1) <= n { r += 1 }
+            return .Int(r)
+        }
+        S_FLOOR | S_CEIL | S_TRUNC => {
+            if a is .Int(_) { return a }
+            if a is .Bool(x) { return .Int(if x { 1 } else { 0 }) }
+            if name == S_TRUNC && !(a is .Float(_)) { fail it.unsupported("truncating that") }
+            let x = real(mut it, a)?
+            return whole(mut it, if name == S_FLOOR { std.f64.floor(x) } else if name == S_CEIL { std.f64.ceil(x) } else { x })?
+        }
+        _ => {}
+    }
+    let x = real(mut it, a)?
+    match name {
+        S_ISNAN => { return .Bool(is_nan(x)) }
+        S_ISINF => { return .Bool(is_infinite(x)) }
+        S_ISFINITE => { return .Bool(x - x == 0.0) }
+        S_FABS => { return .Float(x.abs()) }
+        S_DEGREES => { return .Float(x * (180.0 / 3.141592653589793)) }
+        S_RADIANS => { return .Float(x * (3.141592653589793 / 180.0)) }
+        S_SQRT => {
+            if x < 0.0 {
+                let shown: str = ""
+                push_float(mut shown, x)
+                fail it.value_error("expected a nonnegative input, got $shown")
+            }
+            return .Float(x.sqrt())
+        }
+        _ => {}
+    }
+    if x - x != 0.0 { fail it.unsupported("a function of NaN or infinity") }
+    if (name == S_LOG || name == S_LOG2 || name == S_LOG10) && x <= 0.0 {
+        if a is .Float(_) {
+            let shown: str = ""
+            push_float(mut shown, x)
+            fail it.value_error("expected a positive input, got $shown")
+        }
+        fail it.value_error("expected a positive input")
+    }
+    let r = match name {
+        S_EXP => Libm.exp(x)
+        S_LOG => Libm.log(x)
+        S_LOG2 => Libm.log2(x)
+        S_LOG10 => Libm.log10(x)
+        S_SIN => Libm.sin(x)
+        S_COS => Libm.cos(x)
+        S_TAN => Libm.tan(x)
+        S_ASIN => Libm.asin(x)
+        S_ACOS => Libm.acos(x)
+        S_ATAN => Libm.atan(x)
+        _ => { fail it.unsupported("a function of math") }
+    }
+    if r - r != 0.0 {
+        if name == S_EXP { fail it.raise(S_OVERFLOWERROR, "math range error") }
+        fail it.unsupported("a result that is no number")
+    }
+    .Float(r)
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+// ------------------------------------------------------------------ itertools
+
+/// More combinations than this are not made in advance.
+priv const EAGER_LIMIT: u64 = 1 << 22
+
+priv fn itertools_call(mut it: Interp, p: Prog, name: u32, a: Value, b: Value, at: u64, count: u64) -> Value needs { Rt } fails { Ex } {
+    match name {
+        S_CHAIN => {
+            let inner = it.stack.slice(at, at + count)
+            return it.h.iter(.Chain { inner: move inner, at: 0 })
+        }
+        S_COUNT if count <= 2 => {
+            let from: Value = if count > 0 { a } else { .Int(0) }
+            let by: Value = if count > 1 { b } else { .Int(1) }
+            if from is .Int(x) && by is .Int(y) { return it.h.iter(.Count { at: x, step: y }) }
+        }
+        S_CYCLE if count == 1 => {
+            let inner = iter_of(mut it, p, a)?
+            return it.h.iter(.Cycle { inner, saved: [], at: 0, looping: false })
+        }
+        S_REPEAT if count == 2 => {
+            let n = if b is .Int(k) { k } else { std.i64.MAX }
+            if n > 1000000 { fail it.unsupported("such a repetition") }
+            let values: Vec<Value> = Vec.filled(if n < 0 { 0 } else { n.to_u64() }, a)
+            return it.h.iter(.Values { values: move values, at: 0, set: NIL, used: 0 })
+        }
+        S_ISLICE if count >= 2 && count <= 4 => {
+            let (start, stop, step): (i64, i64, i64) = (0, std.i64.MAX, 1)
+            let parts = it.stack.slice(at + 1, at + count)
+            for v in parts { if !(v is .Int(n) && n >= 0) && !(v is .None) { fail it.unsupported("arguments of islice") } }
+            if count == 2 {
+                if b is .Int(n) { stop = n }
+            } else {
+                if b is .Int(n) { start = n }
+                if parts[1] is .Int(n) { stop = n }
+                if count == 4 && parts[2] is .Int(n) { step = n }
+            }
+            if step < 1 { fail it.unsupported("arguments of islice") }
+            let inner = iter_of(mut it, p, a)?
+            return it.h.iter(.Slice { inner, next: start.to_u64(), stop: stop.to_u64(), step: step.to_u64(), at: 0 })
+        }
+        S_PRODUCT => {
+            let pools: Vec<Vec<Value>> = []
+            let total: u64 = 1
+            for i in 0..count {
+                let items = gather(mut it, p, it.stack[at + i], false)?
+                // The items stay on the stack until the tuples hold them.
+                it.stack.append_copy(items)
+                total *= items.len()
+                if total > EAGER_LIMIT { fail it.unsupported("a large product") }
+                pools.push(move items)
+            }
+            let values: Vec<Value> = Vec.with_capacity(total)
+            for k in 0..total {
+                let row: Vec<Value> = Vec.filled(count, .None)
+                let left = k
+                let i = count
+                while i > 0 {
+                    i -= 1
+                    row[i] = pools[i][left % pools[i].len()]
+                    left = left / pools[i].len()
+                }
+                values.push(it.h.tuple(move row))
+            }
+            return it.h.iter(.Values { values: move values, at: 0, set: NIL, used: 0 })
+        }
+        S_PERMUTATIONS | S_COMBINATIONS if (count == 2 && b is .Int(_)) || (count == 1 && name == S_PERMUTATIONS) => {
+            let items = gather(mut it, p, a, false)?
+            it.stack.append_copy(items)
+            let n = items.len()
+            let r = n
+            if b is .Int(k) {
+                if k < 0 { fail it.value_error("r must be non-negative") }
+                r = k.to_u64()
+            }
+            let values: Vec<Value> = []
+            let picked: Vec<u64> = []
+            if r <= n { pick(mut it, items, r, name == S_COMBINATIONS, mut picked, mut values)? }
+            return it.h.iter(.Values { values: move values, at: 0, set: NIL, used: 0 })
+        }
+        _ => {}
+    }
+    fail it.unsupported("such a call of itertools.${it.h.names.text(name)}")
+}
+
+/// All ways to go on from the items picked, in the order of their positions.
+priv fn pick(mut it: Interp, items: Vec<Value>, r: u64, rising: bool, mut picked: Vec<u64>, mut out: Vec<Value>) fails { Ex } {
+    if picked.len() == r {
+        if out.len() >= EAGER_LIMIT { fail it.unsupported("many combinations") }
+        let row: Vec<Value> = Vec.with_capacity(r)
+        for i in picked { row.push(items[i]) }
+        out.push(it.h.tuple(move row))
+        return
+    }
+    let from = if rising && picked.len() > 0 { picked[picked.len() - 1] + 1 } else { 0 }
+    for i in from..items.len() {
+        if !rising && picked.contains(i) { continue }
+        picked.push(i)
+        pick(mut it, items, r, rising, mut picked, mut out)?
+        picked.truncate(picked.len() - 1)
+    }
+}

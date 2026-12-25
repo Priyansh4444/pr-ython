@@ -1,0 +1,764 @@
+/// Classes, instances, attributes and exceptions. Ports the core of `classes.rs` and `attrs.rs`.
+namespace pryblood
+
+// ------------------------------------------------------------------ exceptions
+
+/// The builtin exception a builtin exception derives from, or `NIL`.
+pub fn exc_parent(kind: u32) -> u32 {
+    match kind {
+        S_BASEEXCEPTION => NIL
+        S_EXCEPTION | S_KEYBOARDINTERRUPT | S_SYSTEMEXIT | S_GENERATOREXIT => S_BASEEXCEPTION
+        S_ZERODIVISIONERROR | S_OVERFLOWERROR | S_FLOATINGPOINTERROR => S_ARITHMETICERROR
+        S_INDEXERROR | S_KEYERROR => S_LOOKUPERROR
+        S_MODULENOTFOUNDERROR => S_IMPORTERROR
+        S_UNBOUNDLOCALERROR => S_NAMEERROR
+        S_FILENOTFOUNDERROR | S_FILEEXISTSERROR | S_ISADIRECTORYERROR | S_NOTADIRECTORYERROR | S_PERMISSIONERROR
+            | S_CONNECTIONERROR | S_TIMEOUTERROR | S_BLOCKINGIOERROR | S_CHILDPROCESSERROR | S_INTERRUPTEDERROR
+            | S_PROCESSLOOKUPERROR => S_OSERROR
+        S_BROKENPIPEERROR => S_CONNECTIONERROR
+        S_NOTIMPLEMENTEDERROR | S_RECURSIONERROR => S_RUNTIMEERROR
+        S_INDENTATIONERROR => S_SYNTAXERROR
+        S_TABERROR => S_INDENTATIONERROR
+        S_UNICODEERROR | S_JSONDECODEERROR => S_VALUEERROR
+        S_UNICODEDECODEERROR | S_UNICODEENCODEERROR => S_UNICODEERROR
+        S_USERWARNING | S_DEPRECATIONWARNING | S_RUNTIMEWARNING | S_SYNTAXWARNING | S_FUTUREWARNING
+            | S_IMPORTWARNING | S_UNICODEWARNING | S_BYTESWARNING | S_RESOURCEWARNING | S_PENDINGDEPRECATIONWARNING
+            | S_ENCODINGWARNING => S_WARNING
+        _ => S_EXCEPTION
+    }
+}
+
+pub fn is_kind(kind: u32, ancestor: u32) -> bool {
+    let k = kind
+    while k != NIL {
+        if k == ancestor { return true }
+        k = exc_parent(k)
+    }
+    false
+}
+
+/// Makes a builtin exception, or one of a class that derives from one.
+pub fn make_exception(mut it: Interp, kind: u32, class: u32, at: u64, count: u64) -> Value fails { Ex } {
+    let args = it.stack.slice(at, at + count)
+    let real = kind
+    let attrs: Vec<Attr> = []
+    if is_kind(kind, S_OSERROR) && count >= 2 {
+        if kind == S_OSERROR && class == NIL {
+            real = match args[0] {
+                .Int(1) | .Int(13) => S_PERMISSIONERROR
+                .Int(2) => S_FILENOTFOUNDERROR
+                .Int(17) => S_FILEEXISTSERROR
+                .Int(20) => S_NOTADIRECTORYERROR
+                .Int(21) => S_ISADIRECTORYERROR
+                .Int(4) | .Int(10) | .Int(3) | .Int(11) | .Int(32) | .Int(104) | .Int(103) | .Int(110) | .Int(111) => { fail it.unsupported("an OSError by its number") }
+                _ => kind
+            }
+        }
+        attrs.push(Attr { name: S_FILENAME, value: if count > 2 { args[2] } else { .None } })
+        attrs.push(Attr { name: S_ERRNO, value: args[0] })
+        attrs.push(Attr { name: S_STRERROR, value: args[1] })
+        if count > 3 { fail it.unsupported("an OSError about two files") }
+        if count > 2 { args.truncate(2) }
+    }
+    if is_kind(kind, S_UNICODEERROR) || is_kind(kind, S_SYNTAXERROR) || kind == S_BASEEXCEPTIONGROUP || kind == S_EXCEPTIONGROUP || kind == S_JSONDECODEERROR {
+        fail it.unsupported("making such an exception")
+    }
+    let v = it.new_exc(real, move args)
+    if v is .Exc(id) {
+        it.h.excs.items[id.to_u64()].attrs = move attrs
+        it.h.excs.items[id.to_u64()].class = class
+    }
+    v
+}
+
+// ------------------------------------------------------------------ lookup
+
+/// An attribute of a class or those behind it, or `Undef`.
+@inline
+pub fn class_get(mut it: Interp, class: u32, name: u32) -> Value {
+    let spot = ((class * 31) ^ name).to_u64() & 1023
+    let known = it.cache[spot]
+    if known.class == class && known.name == name { return known.value }
+    class_search(mut it, class, name, spot)
+}
+
+@inline(never)
+priv fn class_search(mut it: Interp, class: u32, name: u32, spot: u64) -> Value {
+    let found: Value = .Undef
+    for k in it.h.classes[class.to_u64()].mro {
+        found = attr_of(it.h.classes[k.to_u64()].attrs, name)
+        if !(found is .Undef) { break }
+    }
+    it.cache[spot] = Lookup { class, name, value: found }
+    found
+}
+
+/// Forgets the method cache after a class changed.
+priv fn forget(mut it: Interp) {
+    for i in 0..it.cache.len() { it.cache[i].class = NIL }
+    for i in 0..it.adds.len() { it.adds[i] = NIL }
+}
+
+/// The class of the program that a value is an instance of, or `NIL`.
+@inline
+pub fn class_of(it: Interp, v: Value) -> u32 {
+    match v {
+        .Inst(id) => it.h.insts.items[id.to_u64()].class
+        .Exc(id) => it.h.excs.items[id.to_u64()].class
+        _ => NIL
+    }
+}
+
+/// A special method, which only the class can have. It takes the receiver as its first argument.
+pub fn special(mut it: Interp, v: Value, name: u32) -> Value {
+    let class = class_of(it, v)
+    if class == NIL { .Undef } else { class_get(mut it, class, name) }
+}
+
+/// The function that `o.name(...)` calls with `o` first, or `Undef` if it is not that simple.
+@inline
+pub fn method_of(mut it: Interp, o: Value, name: u32) -> Value {
+    let .Inst(id) = o else { return .Undef }
+    let class = it.h.insts.items[id.to_u64()].class
+    if it.h.classes[class.to_u64()].shadowed { return .Undef }
+    let f = class_get(mut it, class, name)
+    if f is .Func(_) { f } else { .Undef }
+}
+
+pub fn has_methods(v: Value) -> bool {
+    match v {
+        .Str(_) | .List(_) | .Dict(_) | .Set(_) | .Tuple(_) | .File(_) | .Int(_) | .Float(_) => true
+        _ => false
+    }
+}
+
+/// What `object.name` gives for something found in the class of `object`.
+priv fn bind_attr(mut it: Interp, p: Prog, found: Value, object: Value, class: u32) -> Value needs { Rt } fails { Ex } {
+    match found {
+        .Func(_) => .Bound(it.h.link(found, object))
+        .Wrapped(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            if pair.a is .Bool(true) { .Bound(it.h.link(pair.b, .Class(class))) } else { pair.b }
+        }
+        .Property(id) => {
+            let getter = it.h.pairs.items[id.to_u64()].a
+            call1(mut it, p, getter, object)?
+        }
+        _ => found
+    }
+}
+
+pub fn no_attribute(mut it: Interp, v: Value, name: u32) -> Ex {
+    let text = it.h.names.text(name).to_owned()
+    match v {
+        .Class(id) => {
+            let who = it.h.names.text(it.h.classes[id.to_u64()].name).to_owned()
+            it.raise(S_ATTRIBUTEERROR, "type object '$who' has no attribute '$text'")
+        }
+        _ => {
+            let who = it.type_name(v)
+            it.raise(S_ATTRIBUTEERROR, "'$who' object has no attribute '$text'")
+        }
+    }
+}
+
+pub fn get_attr(mut it: Interp, p: Prog, v: Value, name: u32) -> Value needs { Rt } fails { Ex } {
+    if v is .Inst(id) {
+        let i = it.h.insts.items[id.to_u64()]
+        let class = i.class
+        if !it.h.classes[class.to_u64()].descriptors {
+            for a in i.attrs { if a.name == name { return a.value } }
+        }
+        return instance_attr(mut it, p, v, id, class, name)?
+    }
+    attr_other(mut it, p, v, name)?
+}
+
+@inline(never)
+priv fn instance_attr(mut it: Interp, p: Prog, v: Value, id: u32, class: u32, name: u32) -> Value needs { Rt } fails { Ex } {
+    let found = class_get(mut it, class, name)
+    if !(found is .Property(_)) {
+        let own = attr_of(it.h.insts.items[id.to_u64()].attrs, name)
+        if !(own is .Undef) { return own }
+    }
+    if !(found is .Undef) { return bind_attr(mut it, p, found, v, class)? }
+    match name {
+        D_CLASS => { return .Class(class) }
+        D_DICT => {
+            if it.h.classes[class.to_u64()].sealed { fail it.unsupported("__dict__ of an object with slots") }
+            fail it.unsupported("__dict__")
+        }
+        D_DOC | D_MODULE | D_INIT | D_EQ | D_NE | D_HASH | D_REPR | D_STR | D_SETATTR | D_GETATTRIBUTE | D_NEW | D_FORMAT | D_REDUCE | D_SIZEOF | D_LT | D_LE | D_GT | D_GE | D_DELATTR | D_INIT_SUBCLASS => {
+            fail it.unsupported("a special attribute of an instance")
+        }
+        _ => {}
+    }
+    let fallback = class_get(mut it, class, D_GETATTR)
+    if fallback is .Undef { fail no_attribute(mut it, v, name) }
+    let text = it.h.name_str(name)
+    call2(mut it, p, fallback, v, text)?
+}
+
+@inline(never)
+priv fn attr_other(mut it: Interp, p: Prog, v: Value, name: u32) -> Value needs { Rt } fails { Ex } {
+    match v {
+        .Module(m) => module_attr(mut it, m, name)?
+        .Class(id) => {
+            let found = class_get(mut it, id, name)
+            match found {
+                .Undef => {}
+                .Wrapped(_) => { return bind_attr(mut it, p, found, v, id)? }
+                _ => { return found }
+            }
+            match name {
+                D_NAME => it.h.name_str(it.h.classes[id.to_u64()].name)
+                D_QUALNAME => it.h.name_str(it.h.classes[id.to_u64()].qualname)
+                D_MODULE => it.h.literal("__main__")
+                D_MRO => {
+                    let order: Vec<Value> = []
+                    for k in it.h.classes[id.to_u64()].mro { order.push(.Class(k)) }
+                    let kind = it.h.classes[id.to_u64()].exc_base
+                    while kind != NIL {
+                        order.push(.ExcType(kind))
+                        kind = exc_parent(kind)
+                    }
+                    if it.h.classes[id.to_u64()].abc { fail it.unsupported("the order of an abstract class") }
+                    order.push(.Type(S_OBJECT))
+                    it.h.tuple(move order)
+                }
+                _ => {
+                    let text = it.h.names.text(name)
+                    if text.starts_with("__") { fail it.unsupported("a special attribute of a class") }
+                    if it.h.classes[id.to_u64()].exc_base != NIL { fail it.unsupported("an attribute of an exception class") }
+                    fail no_attribute(mut it, v, name)
+                }
+            }
+        }
+        .Type(sym) => {
+            if name == D_NAME || name == D_QUALNAME { return it.h.name_str(sym) }
+            if type_has(sym, name) || name == S_FROMKEYS || name == S_FROMHEX || name == S_MAKETRANS {
+                // A method without its receiver, or a class method.
+                return .Method(it.h.link(v, .Int(name.to_i64())))
+            }
+            fail it.unsupported("an attribute of a builtin type")
+        }
+        .ExcType(sym) => {
+            if name == D_NAME || name == D_QUALNAME { return it.h.name_str(sym) }
+            if name == D_MODULE { return it.h.literal("builtins") }
+            if name == D_INIT { return .Method(it.h.link(v, .Int(name.to_i64()))) }
+            fail it.unsupported("an attribute of a builtin exception")
+        }
+        .Exc(id) => exception_attr(mut it, p, v, id, name)?
+        .Super(id) => super_attr(mut it, p, v, it.h.pairs.items[id.to_u64()], name)?
+        .Func(id) => {
+            let own = attr_of(it.h.funcs.items[id.to_u64()].attrs, name)
+            if !(own is .Undef) { return own }
+            match name {
+                D_NAME => it.h.name_str(it.h.funcs.items[id.to_u64()].name)
+                D_QUALNAME => it.h.name_str(it.h.funcs.items[id.to_u64()].qualname)
+                D_MODULE => it.h.literal("__main__")
+                _ => {
+                    if it.h.names.text(name).starts_with("__") { fail it.unsupported("a special attribute of a function") }
+                    fail no_attribute(mut it, v, name)
+                }
+            }
+        }
+        .Bound(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            match name {
+                D_SELF => pair.b
+                D_FUNC => pair.a
+                _ => get_attr(mut it, p, pair.a, name)?
+            }
+        }
+        .Property(_) => {
+            if name == S_SETTER || name == S_GETTER { return .Method(it.h.link(v, .Int(name.to_i64()))) }
+            fail it.unsupported("an attribute of a property")
+        }
+        .Builtin(sym) => {
+            if name == D_NAME { return it.h.name_str(sym) }
+            fail it.unsupported("an attribute of a builtin function")
+        }
+        .Range(id) => {
+            let r = it.h.ranges.items[id.to_u64()]
+            match name {
+                S_START => .Int(r.start)
+                S_STOP => .Int(r.stop)
+                S_STEP => .Int(r.step)
+                _ => builtin_attr(mut it, v, name)?
+            }
+        }
+        .Dict(id) => {
+            if name == S_DEFAULT_FACTORY && it.h.dicts.items[id.to_u64()].kind == DictKind.Default { return it.h.dicts.items[id.to_u64()].factory }
+            builtin_attr(mut it, v, name)?
+        }
+        .File(id) => {
+            match name {
+                S_NAME => it.h.files[id.to_u64()].name
+                S_MODE => it.h.copy_str(it.h.files[id.to_u64()].mode.clone())
+                S_CLOSED => .Bool(!it.h.files[id.to_u64()].open)
+                _ => builtin_attr(mut it, v, name)?
+            }
+        }
+        _ => builtin_attr(mut it, v, name)?
+    }
+}
+
+/// An attribute of a value of a builtin type: a bound method, if there is one by that name.
+priv fn builtin_attr(mut it: Interp, v: Value, name: u32) -> Value fails { Ex } {
+    if name == D_CLASS {
+        let kind = type_of(it, v)
+        if kind is .Undef { fail it.unsupported("the class of that") }
+        return kind
+    }
+    let sym = type_sym(it.h, v)
+    if type_has(sym, name) || v is .File(_) { return .Method(it.h.link(v, .Int(name.to_i64()))) }
+    match v {
+        .Int(n) => { if name == S_REAL || name == S_NUMERATOR { return v } }
+        .Float(_) => { if name == S_REAL { return v } }
+        _ => {}
+    }
+    if it.h.names.text(name).starts_with("__") || sym == NIL || v is .ModFunc(_) || v is .Iter(_) || v is .Int(_) || v is .Float(_) || v is .Bool(_) || v is .Str(_) && name == S_ENCODE {
+        fail it.unsupported("a special attribute")
+    }
+    fail no_attribute(mut it, v, name)
+}
+
+priv fn exception_attr(mut it: Interp, p: Prog, v: Value, id: u32, name: u32) -> Value needs { Rt } fails { Ex } {
+    let class = it.h.excs.items[id.to_u64()].class
+    let found: Value = if class == NIL { .Undef } else { class_get(mut it, class, name) }
+    if !(found is .Property(_)) {
+        let own = attr_of(it.h.excs.items[id.to_u64()].attrs, name)
+        if !(own is .Undef) { return own }
+    }
+    if !(found is .Undef) { return bind_attr(mut it, p, found, v, class)? }
+    let kind = it.h.excs.items[id.to_u64()].kind
+    match name {
+        S_ARGS if it.h.excs.items[id.to_u64()].vague => { fail it.unsupported("showing an exception whose message is not known exactly") }
+        S_ARGS => it.h.tuple(it.h.excs.items[id.to_u64()].args.clone())
+        D_CLASS => type_of(it, v)
+        D_CAUSE => {
+            let k = it.h.excs.items[id.to_u64()].cause
+            if k == NIL { .None } else { .Exc(k) }
+        }
+        D_CONTEXT => {
+            let k = it.h.excs.items[id.to_u64()].context
+            if k == NIL { .None } else { .Exc(k) }
+        }
+        D_SUPPRESS_CONTEXT => .Bool(it.h.excs.items[id.to_u64()].suppress)
+        S_CODE if is_kind(kind, S_SYSTEMEXIT) => exit_code(it, id)
+        S_VALUE if is_kind(kind, S_STOPITERATION) => {
+            let args = it.h.excs.items[id.to_u64()].args
+            if args.len() == 0 { .None } else { args[0] }
+        }
+        S_ERRNO | S_STRERROR | S_FILENAME if is_kind(kind, S_OSERROR) => .None
+        _ => {
+            if it.h.names.text(name).starts_with("__") || is_kind(kind, S_IMPORTERROR) || is_kind(kind, S_NAMEERROR) || is_kind(kind, S_ATTRIBUTEERROR) || name == S_ADD_NOTE || name == S_WITH_TRACEBACK {
+                fail it.unsupported("an attribute of an exception")
+            }
+            fail no_attribute(mut it, v, name)
+        }
+    }
+}
+
+/// `SystemExit.code`.
+pub fn exit_code(it: Interp, id: u32) -> Value {
+    let args = it.h.excs.items[id.to_u64()].args
+    if args.len() == 0 { .None } else { args[0] }
+}
+
+/// An attribute of the classes behind the one in `pair.a`, in the order of the class of `pair.b`.
+priv fn super_attr(mut it: Interp, p: Prog, v: Value, pair: Pair, name: u32) -> Value needs { Rt } fails { Ex } {
+    let .Class(owner) = pair.a else { fail it.unsupported("super of that") }
+    let class = if pair.b is .Class(k) { k } else { class_of(it, pair.b) }
+    let found: Value = .Undef
+    let behind = false
+    for k in it.h.classes[class.to_u64()].mro {
+        if behind {
+            found = attr_of(it.h.classes[k.to_u64()].attrs, name)
+            if !(found is .Undef) { break }
+        }
+        if k == owner { behind = true }
+    }
+    if found is .Undef {
+        if name == D_INIT || (name == D_SETATTR && pair.b is .Inst(_)) || (pair.b is .Exc(_) && (name == D_STR || name == D_REPR)) {
+            return .Method(it.h.link(v, .Int(name.to_i64())))
+        }
+        if it.h.names.text(name).starts_with("__") { fail it.unsupported("a method of object") }
+        let text = it.h.names.text(name).to_owned()
+        fail it.raise(S_ATTRIBUTEERROR, "'super' object has no attribute '$text'")
+    }
+    if pair.b is .Class(_) && found is .Func(_) { return found }
+    bind_attr(mut it, p, found, pair.b, class)?
+}
+
+/// What `super().__init__` and the like do when only `object` or a builtin exception is left.
+pub fn call_super(mut it: Interp, p: Prog, v: Value, name: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let .Super(id) = v else { fail it.unsupported("no super") }
+    let object = it.h.pairs.items[id.to_u64()].b
+    if kws > 0 { fail it.unsupported("keyword arguments for a method of object") }
+    if name == D_INIT {
+        if object is .Exc(e) {
+            it.h.excs.items[e.to_u64()].args = it.stack.slice(at, at + count)
+            if is_kind(it.h.excs.items[e.to_u64()].kind, S_OSERROR) && count > 1 { fail it.unsupported("an OSError class of the program's") }
+            return .None
+        }
+        if count > 0 { fail it.unsupported("arguments for object.__init__") }
+        return .None
+    }
+    if name == D_SETATTR && count == 2 && it.stack[at] is .Str(s) {
+        let attr = it.h.intern(s)
+        store_attr(mut it, object, attr, it.stack[at + 1])?
+        return .None
+    }
+    if object is .Exc(e) && count == 0 {
+        let class = it.h.excs.items[e.to_u64()].class
+        let out: str = ""
+        // Shown as if it were a plain exception.
+        if name == D_STR {
+            it.h.excs.items[e.to_u64()].class = NIL
+            push_str_of(mut it, p, object, mut out)?
+            it.h.excs.items[e.to_u64()].class = class
+            return it.h.string(move out)
+        }
+    }
+    fail it.unsupported("a method of object")
+}
+
+// ------------------------------------------------------------------ setting
+
+/// Sets an attribute without looking for `__setattr__`.
+priv fn store_attr(mut it: Interp, v: Value, name: u32, value: Value) fails { Ex } {
+    match v {
+        .Inst(id) => {
+            let i = id.to_u64()
+            for k in 0..it.h.insts.items[i].attrs.len() {
+                if it.h.insts.items[i].attrs[k].name == name {
+                    it.h.insts.items[i].attrs[k].value = value
+                    return
+                }
+            }
+            let class = it.h.insts.items[i].class
+            let c = class.to_u64()
+            if it.h.classes[c].sealed && !it.h.classes[c].allowed.contains(name) {
+                let (who, text) = (it.type_name(v), it.h.names.text(name).to_owned())
+                fail it.raise(S_ATTRIBUTEERROR, "'$who' object has no attribute '$text' and no __dict__ for setting new attributes")
+            }
+            if name == D_CLASS || name == D_DICT { fail it.unsupported("changing the class of an object") }
+            if !(class_get(mut it, class, name) is .Undef) { it.h.classes[c].shadowed = true }
+            it.h.insts.items[i].attrs.push(Attr { name, value })
+            it.h.debt += 24
+            let n = it.h.insts.items[i].attrs.len()
+            if n > it.h.classes[c].size { it.h.classes[c].size = n }
+        }
+        .Exc(id) => {
+            if name == S_ARGS || it.h.names.text(name).starts_with("__") { fail it.unsupported("setting that of an exception") }
+            put_attr(mut it.h.excs.items[id.to_u64()].attrs, name, value)
+        }
+        .Class(id) => {
+            if it.h.names.text(name).starts_with("__") { fail it.unsupported("setting a special attribute of a class") }
+            if value is .Property(_) { fail it.unsupported("adding a property to a class") }
+            put_attr(mut it.h.classes[id.to_u64()].attrs, name, value)
+            forget(mut it)
+            for c in 0..it.h.classes.len() { if it.h.classes[c].mro.contains(id) { it.h.classes[c].shadowed = true } }
+        }
+        .Func(id) => {
+            if it.h.names.text(name).starts_with("__") && name != D_NAME && name != D_DOC && name != D_QUALNAME { fail it.unsupported("setting a special attribute of a function") }
+            put_attr(mut it.h.funcs.items[id.to_u64()].attrs, name, value)
+        }
+        _ => { fail it.unsupported("setting an attribute of that") }
+    }
+}
+
+pub fn set_attr(mut it: Interp, p: Prog, v: Value, name: u32, value: Value) needs { Rt } fails { Ex } {
+    let class = class_of(it, v)
+    if class != NIL {
+        let hook = class_get(mut it, class, D_SETATTR)
+        if !(hook is .Undef) {
+            let text = it.h.name_str(name)
+            let _ = call3(mut it, p, hook, v, text, value)?
+            return
+        }
+        if it.h.classes[class.to_u64()].descriptors {
+            let found = class_get(mut it, class, name)
+            if found is .Property(id) {
+                let setter = it.h.pairs.items[id.to_u64()].b
+                if setter is .None {
+                    let (who, text) = (it.type_name(v), it.h.names.text(name).to_owned())
+                    fail it.raise(S_ATTRIBUTEERROR, "property '$text' of '$who' object has no setter")
+                }
+                let _ = call2(mut it, p, setter, v, value)?
+                return
+            }
+        }
+        if it.h.classes[class.to_u64()].frozen { fail it.unsupported("setting a field of a frozen dataclass") }
+    }
+    store_attr(mut it, v, name, value)?
+}
+
+pub fn delete_attr(mut it: Interp, p: Prog, v: Value, name: u32) needs { Rt } fails { Ex } {
+    let .Inst(id) = v else { fail it.unsupported("deleting an attribute of that") }
+    let class = class_of(it, v)
+    if !(class_get(mut it, class, D_DELATTR) is .Undef) || class_get(mut it, class, name) is .Property(_) { fail it.unsupported("such a deletion") }
+    if !drop_attr(mut it.h.insts.items[id.to_u64()].attrs, name) {
+        if !(class_get(mut it, class, name) is .Undef) { fail it.unsupported("deleting an attribute of the class through an instance") }
+        fail no_attribute(mut it, v, name)
+    }
+}
+
+// ------------------------------------------------------------------ types
+
+/// `isinstance(v, kind)` for one class or type.
+pub fn is_instance_of(it: Interp, v: Value, kind: Value) -> bool {
+    match kind {
+        .Class(want) => {
+            let class = class_of(it, v)
+            class != NIL && it.h.classes[class.to_u64()].mro.contains(want)
+        }
+        .ExcType(want) => v is .Exc(id) && is_kind(it.h.excs.items[id.to_u64()].kind, want)
+        .Type(sym) => {
+            if sym == S_OBJECT { return true }
+            let own = type_sym(it.h, v)
+            if own == sym { return true }
+            if sym == S_INT { return v is .Bool(_) }
+            if sym == S_DICT { return v is .Dict(_) }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The linear order of a class with these bases, itself aside, or nothing if there is none.
+priv fn linearize(it: Interp, bases: Vec<u32>) -> Option<Vec<u32>> {
+    let lists: Vec<Vec<u32>> = []
+    for b in bases { lists.push(it.h.classes[b.to_u64()].mro.clone()) }
+    lists.push(bases.clone())
+    let out: Vec<u32> = []
+    while true {
+        let head = NIL
+        let left = false
+        for l in lists {
+            if l.len() == 0 { continue }
+            left = true
+            let c = l[0]
+            let free = true
+            for other in lists { for i in 1..other.len() { if other[i] == c { free = false } } }
+            if free {
+                head = c
+                break
+            }
+        }
+        if !left { return .Some(move out) }
+        if head == NIL { return .None }
+        out.push(head)
+        for i in 0..lists.len() {
+            if lists[i].len() > 0 && lists[i][0] == head { let _ = lists[i].remove_copy(0) ?? 0 }
+        }
+    }
+    .None
+}
+
+/// Special methods that need more than this runtime does with them.
+priv fn is_beyond(name: u32) -> bool {
+    match name {
+        D_NEW | D_GETATTRIBUTE | D_INIT_SUBCLASS | D_SET_NAME | D_GET | D_SET | D_CLASS_GETITEM | D_DEL | D_INSTANCECHECK
+            | D_SUBCLASSHOOK | D_INDEX | D_LENGTH_HINT | D_DIVMOD | D_RDIVMOD | D_COMPLEX | D_PREPARE | D_BYTES | D_DICT
+            | D_CLASS | D_TRUNC | D_FLOOR | D_CEIL | D_ROUND | D_MATCH_ARGS => true
+        _ => false
+    }
+}
+
+pub fn make_class(mut it: Interp, p: Prog, def: u32) -> Value needs { Rt } fails { Ex } {
+    let d = p.classes[def.to_u64()]
+    let top = it.stack.len()
+    for e in d.decorators {
+        let f = eval(mut it, p, e)?
+        it.stack.push(f)
+    }
+    if d.keywords.len() > 0 { fail it.unsupported("keywords of a class") }
+    let bases: Vec<u32> = []
+    let exc_base = NIL
+    let abc = false
+    for e in d.bases {
+        let b = eval(mut it, p, e)?
+        match b {
+            .Class(id) => {
+                bases.push(id)
+                let c = it.h.classes[id.to_u64()]
+                if c.abc { abc = true }
+                if c.exc_base != NIL { exc_base = c.exc_base }
+            }
+            .ExcType(sym) => {
+                if d.bases.len() > 1 { fail it.unsupported("a builtin exception among several bases") }
+                if is_kind(sym, S_UNICODEERROR) || is_kind(sym, S_SYNTAXERROR) || sym == S_EXCEPTIONGROUP || sym == S_BASEEXCEPTIONGROUP { fail it.unsupported("deriving from that exception") }
+                exc_base = sym
+            }
+            .Type(S_OBJECT) => {}
+            .ModFunc(id) if id == S_ABC * 65536 + S_ABC2 => { abc = true }
+            _ => { fail it.unsupported("deriving from that type") }
+        }
+    }
+    let order = linearize(it, bases) ?? { fail it.unsupported("no order for the bases") }
+
+    // The body runs as a function whose variables become the attributes.
+    let closure: Vec<u32> = []
+    capture(mut it, d.captures, mut closure)
+    let qualname = qualify(mut it, d.name)
+    let body = it.h.funcs.add(Func { def: NIL, name: d.name, defaults: [], closure: move closure, owner: NIL, qualname, attrs: [] })
+    it.stack.push(.Func(body))
+    let at = it.stack.len()
+    for _ in 0..d.slots { it.stack.push(.Undef) }
+    for c in d.cells { it.stack[at + c.to_u64()] = .Cell(it.h.cells.add(.Undef)) }
+    let (base, func) = (it.base, it.func)
+    it.base = at
+    it.func = body
+    it.depth += 1
+    let _ = run_block(mut it, p, d.body)?
+    it.depth -= 1
+    it.base = base
+    it.func = func
+
+    let id = it.h.classes.len().to_u32()
+    let mro: Vec<u32> = []
+    mro.push(id)
+    mro.append_copy(order)
+    let c = ClassObj {
+        name: d.name, qualname, mro: move mro, bases: move bases, attrs: [], exc_base, size: 0, descriptors: false
+        user_eq: false, user_hash: false, dataclass: false, fields: [], frozen: false, ordered: false, abstracts: []
+        abc, sealed: false, allowed: [], open: true, shadowed: false
+    }
+    let has_slots = false
+    for i in 0..d.slot_names.len() {
+        let v = it.stack[at + i]
+        if v is .Cell(k) { v = it.h.cells.items[k.to_u64()] }
+        if v is .Undef { continue }
+        let name = d.slot_names[i]
+        if is_beyond(name) { fail it.unsupported("a class with that special method") }
+        if name == D_SLOTS {
+            has_slots = true
+            for s in gather(mut it, p, if v is .Str(_) { it.h.pair(v, v) } else { v }, false)? {
+                let .Str(k) = s else { fail it.unsupported("a slot that is no string") }
+                c.allowed.push(it.h.intern(k))
+            }
+        }
+        if v is .Inst(k) {
+            let inner = it.h.insts.items[k.to_u64()].class
+            if !(class_get(mut it, inner, D_SET_NAME) is .Undef) || !(class_get(mut it, inner, D_GET) is .Undef) { fail it.unsupported("a descriptor") }
+        }
+        if name == D_HASH && v is .None { c.user_hash = true }
+        c.attrs.push(Attr { name, value: v })
+    }
+    if !(attr_of(c.attrs, D_EQ) is .Undef) { c.user_eq = true }
+    if !(attr_of(c.attrs, D_HASH) is .Undef) { c.user_hash = true }
+    let sealed = has_slots && exc_base == NIL && !abc
+    for a in c.attrs {
+        own(mut it, a.value, id)
+        if a.value is .Property(_) { c.descriptors = true }
+        if abc && is_abstract(it, a.value) { c.abstracts.push(a.name) }
+    }
+    for k in order {
+        let parent = it.h.classes[k.to_u64()]
+        if parent.descriptors { c.descriptors = true }
+        if !parent.open { c.open = false }
+        if parent.user_eq { c.user_eq = true }
+        if parent.user_hash { c.user_hash = true }
+        if parent.sealed { c.allowed.append_copy(parent.allowed) } else { sealed = false }
+        if parent.dataclass && !d.nested && d.fields.len() == 0 { c.dataclass = true }
+        for name in parent.abstracts {
+            if attr_of(c.attrs, name) is .Undef && !c.abstracts.contains(name) {
+                // A class in between may have it.
+                let done = false
+                for j in order {
+                    if j == k { break }
+                    if !(attr_of(it.h.classes[j.to_u64()].attrs, name) is .Undef) { done = true }
+                }
+                if !done { c.abstracts.push(name) }
+            }
+        }
+    }
+    c.sealed = sealed
+    if c.descriptors || !(attr_of(c.attrs, D_SETATTR) is .Undef) { c.open = false }
+    for f in d.fields {
+        c.fields.push(Field {
+            name: f.name, default: attr_of(c.attrs, f.name), factory: .Undef, init: !f.classvar, repr: true, compare: true, kw_only: false
+        })
+    }
+    it.h.classes.push(move c)
+    let class: Value = .Class(id)
+    let i = d.decorators.len()
+    while i > 0 {
+        i -= 1
+        let wrapper = it.stack[top + i]
+        class = call1(mut it, p, wrapper, class)?
+    }
+    it.stack.truncate(top)
+    class
+}
+
+/// Notes the class of a method, which `super()` needs.
+priv fn own(mut it: Interp, v: Value, class: u32) {
+    match v {
+        .Func(id) => { if it.h.funcs.items[id.to_u64()].owner == NIL { it.h.funcs.items[id.to_u64()].owner = class } }
+        .Wrapped(id) => {
+            let inner = it.h.pairs.items[id.to_u64()].b
+            own(mut it, inner, class)
+        }
+        .Property(id) => {
+            let pair = it.h.pairs.items[id.to_u64()]
+            own(mut it, pair.a, class)
+            own(mut it, pair.b, class)
+        }
+        _ => {}
+    }
+}
+
+priv fn is_abstract(it: Interp, v: Value) -> bool {
+    match v {
+        .Func(id) => attr_of(it.h.funcs.items[id.to_u64()].attrs, S_ABSTRACTMETHOD) is .Bool(true)
+        .Wrapped(id) => is_abstract(it, it.h.pairs.items[id.to_u64()].b)
+        .Property(id) => is_abstract(it, it.h.pairs.items[id.to_u64()].a)
+        _ => false
+    }
+}
+
+pub fn instantiate(mut it: Interp, p: Prog, id: u32, at: u64, count: u64, kws: u64) -> Value needs { Rt } fails { Ex } {
+    let i = id.to_u64()
+    let class = it.h.classes[i]
+    let name = class.name
+    let exc_base = class.exc_base
+    if class.abstracts.len() > 0 {
+        let names: Vec<str> = []
+        for n in class.abstracts { names.push(it.h.names.text(n).to_owned()) }
+        names.sort()
+        let list = "'${std.text.join(names, "', '")}'"
+        let who = it.h.names.text(name).to_owned()
+        fail it.type_error("Can't instantiate abstract class $who without an implementation for abstract method${if names.len() == 1 { "" } else { "s" }} $list")
+    }
+    let init = class_get(mut it, id, D_INIT)
+    let object: Value = .None
+    if exc_base != NIL {
+        if kws > 0 && init is .Undef { fail it.unsupported("keyword arguments for an exception") }
+        object = make_exception(mut it, exc_base, id, at, count)?
+        if init is .Undef { return object }
+    } else {
+        it.h.debt += 96
+        object = .Inst(it.h.insts.add(Inst { class: id, attrs: Vec.with_capacity(it.h.classes[i].size) }))
+        if init is .Undef {
+            if it.h.classes[i].dataclass { return dataclass_init(mut it, p, id, object, at, count, kws)? }
+            if count + kws > 0 {
+                let who = it.h.names.text(name).to_owned()
+                fail it.type_error("$who() takes no arguments")
+            }
+            return object
+        }
+    }
+    // The object takes the place of its class below the arguments, which keeps it alive.
+    it.stack[at - 1] = object
+    insert_at(mut it, at, object)
+    let r = call(mut it, p, init, at, count + 1, kws)?
+    if !(r is .None) {
+        let kind = it.type_name(r)
+        fail it.type_error("__init__() should return None, not '$kind'")
+    }
+    object
+}

@@ -1,0 +1,132 @@
+/// Text of floats as CPython shows them, and back.
+namespace pryblood
+
+/// Python's `float(text)` for text without underscores or surrounding space.
+pub fn parse_float(text: str) -> f64 fails { std.Malformed } {
+    std.num.parse_f64(text)?
+}
+
+pub fn is_nan(x: f64) -> bool { x != x }
+
+pub fn is_infinite(x: f64) -> bool { x - x != 0.0 && x == x }
+
+fn push_special(mut out: str, x: f64) -> bool {
+    if is_nan(x) {
+        out.push("nan")
+        return true
+    }
+    if is_infinite(x) {
+        out.push(if x < 0.0 { "-inf" } else { "inf" })
+        return true
+    }
+    false
+}
+
+/// `repr(x)`: the shortest digits that read back, with an exponent below -4 or from 16 on.
+pub fn push_float(mut out: str, x: f64) {
+    if push_special(mut out, x) { return }
+    let size = x.abs()
+    if size >= 1e-4 && size < 1e16 {
+        // Blood goes over to exponents within this range too.
+        let text: str = ""
+        std.text.push_f64_shortest(mut text, x)
+        let mark = std.bytes.find_byte(text, 0, text.len(), 'e')
+        if mark == text.len() { out.push(text) } else { push_plain(mut out, text, mark) }
+        return
+    }
+    if size == 0.0 {
+        out.push(if x.to_bits() >> 63 != 0 { "-0.0" } else { "0.0" })
+        return
+    }
+    let text: str = ""
+    std.text.push_f64_shortest(mut text, x)
+    let mark = std.bytes.find_byte(text, 0, text.len(), 'e')
+    let digits = copy_text(text, 0, mark)
+    let exponent = if mark == text.len() { 0i64 } else { std.num.parse_i64_radix(copy_text(text, mark + 1, text.len()).replace("+", ""), 10) ?? 0 }
+    // `digits` is like `1.25`, or a plain number if there was no exponent.
+    let negative = digits.starts_with("-")
+    let body = digits.replace("-", "")
+    let point = std.bytes.find_byte(body, 0, body.len(), '.')
+    let all = body.replace(".", "")
+    let first: u64 = 0
+    while first + 1 < all.len() && all.byte(first) == '0' { first += 1 }
+    let last = all.len()
+    while last > first + 1 && all.byte(last - 1) == '0' { last -= 1 }
+    let power = exponent + point.to_i64() - 1 - first.to_i64()
+    if negative { out.push("-") }
+    out.push(all[first..first + 1])
+    if last > first + 1 {
+        out.push(".")
+        out.push(all[first + 1..last])
+    }
+    out.push(if power < 0 { "e-" } else { "e+" })
+    let n = power.unsigned_abs()
+    if n < 10 { out.push("0") }
+    out.push("$n")
+}
+
+/// Writes `1.5e-4` or `1.2e15` without an exponent.
+priv fn push_plain(mut out: str, text: str, mark: u64) {
+    let exponent = std.num.parse_i64_radix(copy_text(text, mark + 1, text.len()).replace("+", ""), 10) ?? 0
+    let digits = copy_text(text, 0, mark)
+    if digits.starts_with("-") { out.push("-") }
+    let body = digits.replace("-", "")
+    let point = std.bytes.find_byte(body, 0, body.len(), '.')
+    let all = body.replace(".", "")
+    while all.len() > 1 && all.ends_with("0") { all = copy_text(all, 0, all.len() - 1) }
+    let place = point.to_i64() + exponent
+    if place <= 0 {
+        out.push("0.")
+        for _ in 0..place.unsigned_abs() { out.push("0") }
+        out.push(all)
+        return
+    }
+    let whole = place.to_u64()
+    while all.len() < whole { all.push("0") }
+    out.push(all[0..whole])
+    out.push(".")
+    out.push(if all.len() == whole { "0" } else { all[whole..all.len()] })
+}
+
+/// `x` with `decimals` digits behind the point, for a finite `x` and at most 18.
+pub fn push_fixed(mut out: str, x: f64, decimals: u64) {
+    std.text.push_f64_ties_even(mut out, x, decimals.to_u8())
+}
+
+/// `format(x, '.{decimals}e')` for a finite `x`, or false where it is not sure how to round.
+pub fn push_scientific(mut out: str, x: f64, decimals: u64) -> bool {
+    if decimals > 17 { return false }
+    let text = std.text.fmt_f64_sci(x, decimals)
+    let size = x.abs()
+    if size != 0.0 {
+        // Blood rounds a tie away from zero, CPython to even.
+        let full = std.text.fmt_f64_sci(size, 18)
+        let mark = std.bytes.find_byte(full, 0, full.len(), 'e')
+        let digits = copy_text(full, 0, mark).replace(".", "")
+        let tie = digits.byte(decimals + 1) == '5'
+        for i in decimals + 2..digits.len() { if digits.byte(i) != '0' { tie = false } }
+        if tie {
+            let power = std.num.parse_i64_radix(copy_text(full, mark + 1, full.len()).replace("+", ""), 10) ?? 0
+            let bits = size.to_bits()
+            let mantissa = (bits & 0xf_ffff_ffff_ffff) | (1 << 52)
+            let zeros = mantissa.trailing_zeros().to_i64()
+            // The binary places behind the point, which are as many as the decimal ones.
+            let places = 1075 - (bits >> 52).to_i64() - zeros
+            let exact = if places > 0 { places == decimals.to_i64() + 1 - power } else { size < 1e18 }
+            if exact && (digits.byte(decimals) - '0') & 1 == 0 {
+                // The digits up to here are the answer.
+                if x < 0.0 { out.push("-") }
+                out.push(digits[0..1])
+                if decimals > 0 {
+                    out.push(".")
+                    out.push(digits[1..decimals + 1])
+                }
+                out.push(full[mark..full.len()])
+                return true
+            }
+            if !exact { return false }
+        }
+    }
+    out.push(text)
+    true
+}

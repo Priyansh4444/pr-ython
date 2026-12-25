@@ -1,0 +1,275 @@
+/// All objects of the running program. Rust frees an `Rc` when its last holder goes; here every kind of
+/// object lives in a slab, values hold positions in it, and `gc.blood` empties those nobody reaches.
+namespace pryblood
+
+/// The states of a place in a slab.
+pub const WHITE: u8 = 0
+pub const BLACK: u8 = 1
+pub const FREE: u8 = 2
+pub const FOREVER: u8 = 3
+
+/// The first strings of the heap: the 128 characters of ASCII, then the empty one.
+pub const EMPTY: u32 = 128
+
+pub struct Slab<T> {
+    pub items: Vec<T>
+    pub marks: Vec<u8>
+    pub free: Vec<u32>
+}
+
+pub fn Slab.new<T>() -> Slab<T> { Slab { items: [], marks: [], free: [] } }
+
+@inline
+pub fn Slab.add<T>(mut s: Slab<T>, move item: T) -> u32 {
+    let spare = s.free.len()
+    if spare > 0 {
+        let at = s.free[spare - 1]
+        s.free.truncate(spare - 1)
+        s.items[at.to_u64()] = move item
+        s.marks[at.to_u64()] = WHITE
+        return at
+    }
+    let at = s.items.len().to_u32()
+    s.items.push(move item)
+    s.marks.push(WHITE)
+    at
+}
+
+/// Where the items of a list are, for machine code. No `data` means that nobody looked since the list changed.
+@derive(Copy)
+@repr(C)
+pub struct Head { pub data: u64, pub len: u64 }
+
+pub struct Heap {
+    pub names: Interner
+    /// The string object of each name that needed one.
+    pub name_strs: Vec<u32>
+    pub strs: Slab<StrObj>
+    pub lists: Slab<Vec<Value>>
+    /// By list, as far as machine code asked. Whatever moves or resizes a list calls `touch`.
+    pub heads: Vec<Head>
+    pub tuples: Slab<Vec<Value>>
+    pub dicts: Slab<Dict>
+    pub sets: Slab<SetObj>
+    pub pairs: Slab<Pair>
+    pub cells: Slab<Value>
+    pub ranges: Slab<RangeObj>
+    pub funcs: Slab<Func>
+    pub insts: Slab<Inst>
+    pub excs: Slab<ExcObj>
+    pub iters: Slab<Iter>
+    pub classes: Vec<ClassObj>
+    pub files: Vec<FileObj>
+    pub literals: Map<str, u32>
+    /// Bytes allocated since the last collection, roughly, and how many are worth one.
+    pub debt: u64
+    pub limit: u64
+    /// The least that `limit` goes down to. Zero to collect all the time, which tests do.
+    pub floor: u64
+    pub no_items: u32
+}
+
+pub fn Heap.new() -> Heap {
+    let h = Heap {
+        names: Interner.new(), name_strs: [], strs: Slab.new(), lists: Slab.new(), heads: [], tuples: Slab.new()
+        dicts: Slab.new(), sets: Slab.new(), pairs: Slab.new(), cells: Slab.new(), ranges: Slab.new()
+        funcs: Slab.new(), insts: Slab.new(), excs: Slab.new(), iters: Slab.new(), classes: [], files: []
+        literals: Map.new(), debt: 0, limit: 16 << 20, floor: 16 << 20, no_items: 0
+    }
+    for i in 0..128 {
+        let c: u32 = i.to_u32()
+        let _ = h.new_str(std.text.from_scalar(c))
+    }
+    let _ = h.new_str("")
+    for i in 0..129 { h.strs.marks[i] = FOREVER }
+    h.no_items = h.tuples.add([])
+    h.tuples.marks[h.no_items.to_u64()] = FOREVER
+    h
+}
+
+// ------------------------------------------------------------------ strings
+
+@inline
+fn Heap.new_str(mut h: Heap, move text: str) -> u32 {
+    let len = text.len()
+    let chars = std.text.char_count(text)
+    h.debt += 80 + len
+    h.strs.add(StrObj { text: move text, base: NIL, len: len.to_u32(), chars: chars.to_u32(), hashed: false, hash: 0 })
+}
+
+/// The value of an owned string.
+pub fn Heap.string(mut h: Heap, move text: str) -> Value {
+    if text.len() <= 1 {
+        return .Str(if text.len() == 0 { EMPTY } else { text.byte(0).to_u32() })
+    }
+    .Str(h.new_str(move text))
+}
+
+/// The value of a copy of some text.
+pub fn Heap.copy_str(mut h: Heap, text: view str) -> Value {
+    if text.len() <= 1 {
+        return .Str(if text.len() == 0 { EMPTY } else { text.byte(0).to_u32() })
+    }
+    .Str(h.new_str(text.to_owned()))
+}
+
+/// The one string that never goes away with this text.
+pub fn Heap.literal(mut h: Heap, text: view str) -> Value {
+    if text.len() <= 1 { return h.copy_str(text) }
+    if h.literals.lookup_str(text) is .Some(id) { return .Str(id) }
+    let id = h.new_str(text.to_owned())
+    h.strs.marks[id.to_u64()] = FOREVER
+    h.literals.insert(text.to_owned(), id)
+    .Str(id)
+}
+
+/// The string of a name.
+pub fn Heap.name_str(mut h: Heap, name: u32) -> Value {
+    let at = name.to_u64()
+    while h.name_strs.len() <= at { h.name_strs.push(NIL) }
+    if h.name_strs[at] != NIL { return .Str(h.name_strs[at]) }
+    let text = h.names.text(name).to_owned()
+    let value = h.literal(text)
+    if value is .Str(id) { h.name_strs[at] = id }
+    value
+}
+
+@inline
+pub fn Heap.text(h: Heap, id: u32) -> view str {
+    let s = h.strs.items[id.to_u64()]
+    if s.base == NIL { return s.text }
+    h.strs.items[s.base.to_u64()].text[0..s.len.to_u64()]
+}
+
+@inline
+pub fn Heap.str_len(h: Heap, id: u32) -> u64 { h.strs.items[id.to_u64()].chars.to_u64() }
+
+@inline
+pub fn Heap.is_ascii(h: Heap, id: u32) -> bool {
+    let s = h.strs.items[id.to_u64()]
+    s.chars == s.len
+}
+
+/// `a + b`. A long `a` is not copied each time: its bytes move once to a string that grows in place.
+pub fn Heap.concat(mut h: Heap, a: u32, b: u32) -> Value {
+    let (alen, achars, base) = {
+        let s = h.strs.items[a.to_u64()]
+        (s.len, s.chars, s.base)
+    }
+    let (blen, bchars) = {
+        let s = h.strs.items[b.to_u64()]
+        (s.len, s.chars)
+    }
+    if blen == 0 { return .Str(a) }
+    if alen == 0 { return .Str(b) }
+    if alen < 256 {
+        let out: str = std.text.with_capacity((alen + blen).to_u64())
+        out.push(h.text(a))
+        out.push(h.text(b))
+        h.debt += 80 + (alen + blen).to_u64()
+        return .Str(h.strs.add(StrObj { text: move out, base: NIL, len: alen + blen, chars: achars + bchars, hashed: false, hash: 0 }))
+    }
+    let more = h.text(b).to_owned()
+    let owner = base
+    if base == NIL || h.strs.items[base.to_u64()].text.len() != alen.to_u64() {
+        let grown: str = std.text.with_capacity((alen + blen).to_u64() * 2)
+        grown.push(h.text(a))
+        h.debt += 80 + (alen + blen).to_u64() * 2
+        owner = h.strs.add(StrObj { text: move grown, base: NIL, len: 0, chars: 0, hashed: false, hash: 0 })
+    }
+    h.strs.items[owner.to_u64()].text.push(more)
+    h.debt += 80 + blen.to_u64()
+    .Str(h.strs.add(StrObj { text: "", base: owner, len: alen + blen, chars: achars + bchars, hashed: false, hash: 0 }))
+}
+
+// ------------------------------------------------------------------ containers
+
+pub fn Heap.list(mut h: Heap, move items: Vec<Value>) -> Value {
+    h.debt += 64 + items.len() * 16
+    .List(h.lists.add(move items))
+}
+
+/// Must follow everything that changes where the items of a list are or how many.
+@inline(always)
+pub fn Heap.touch(mut h: Heap, id: u32) { if id.to_u64() < h.heads.len() { h.heads[id.to_u64()] = Head { data: 0, len: 0 } } }
+
+pub fn Heap.tuple(mut h: Heap, move items: Vec<Value>) -> Value {
+    if items.len() == 0 { return .Tuple(h.no_items) }
+    h.debt += 64 + items.len() * 16
+    .Tuple(h.tuples.add(move items))
+}
+
+pub fn Heap.pair(mut h: Heap, a: Value, b: Value) -> Value {
+    let items: Vec<Value> = Vec.with_capacity(2)
+    items.push(a)
+    items.push(b)
+    h.debt += 96
+    .Tuple(h.tuples.add(move items))
+}
+
+pub fn Heap.link(mut h: Heap, a: Value, b: Value) -> u32 {
+    h.debt += 48
+    h.pairs.add(Pair { a, b })
+}
+
+pub fn Heap.range(mut h: Heap, start: i64, stop: i64, step: i64) -> Value {
+    h.debt += 32
+    .Range(h.ranges.add(RangeObj { start, stop, step }))
+}
+
+pub fn Heap.iter(mut h: Heap, move iter: Iter) -> Value {
+    h.debt += 96
+    .Iter(h.iters.add(move iter))
+}
+
+pub fn RangeObj.len(r: RangeObj) -> u64 {
+    if r.step > 0 && r.start < r.stop {
+        (r.stop.wrapping_sub(r.start).to_u64() - 1) / r.step.to_u64() + 1
+    } else if r.step < 0 && r.start > r.stop {
+        (r.start.wrapping_sub(r.stop).to_u64() - 1) / r.step.unsigned_abs() + 1
+    } else {
+        0
+    }
+}
+
+/// The items of a list or tuple.
+@inline
+pub fn Heap.items(h: Heap, value: Value) -> [Value] {
+    match value {
+        .List(id) => h.lists.items[id.to_u64()]
+        .Tuple(id) => h.tuples.items[id.to_u64()]
+        _ => h.tuples.items[h.no_items.to_u64()]
+    }
+}
+
+pub fn attr_of(attrs: Vec<Attr>, name: u32) -> Value {
+    for a in attrs { if a.name == name { return a.value } }
+    .Undef
+}
+
+pub fn put_attr(mut attrs: Vec<Attr>, name: u32, value: Value) {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            attrs[i].value = value
+            return
+        }
+    }
+    attrs.push(Attr { name, value })
+}
+
+/// Removes an attribute and says whether it was there.
+pub fn drop_attr(mut attrs: Vec<Attr>, name: u32) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            let _ = attrs.remove_copy(i) ?? Attr { name, value: .Undef }
+            return true
+        }
+    }
+    false
+}
+
+/// The number of the name that a string spells.
+pub fn Heap.intern(mut h: Heap, id: u32) -> u32 {
+    let text = h.text(id).to_owned()
+    h.names.intern(text)
+}

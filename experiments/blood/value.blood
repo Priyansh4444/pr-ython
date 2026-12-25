@@ -1,0 +1,245 @@
+/// Runtime values. Ports the data half of `value.rs`.
+///
+/// Rust's `Value` holds `Rc`s. Blood has no shared owner without atomics and no destructor to hook, so
+/// a value is a tag and the number of an object in one of the `Heap`'s slabs: 16 bytes, `Copy`, and
+/// nobody counts. `gc.blood` finds what is still reachable.
+namespace pryblood
+
+/// No object.
+pub const NIL: u32 = 0xffff_ffff
+
+/// Machine code reads and writes values, so their layout is C's: 4 bytes of tag, 4 unused, 8 of payload.
+@derive(Copy)
+@repr(C, u32)
+pub enum Value {
+    /// An unbound slot, the end of an iterator, a hole in a table. Never visible to Python code.
+    Undef
+    None
+    Ellipsis
+    NotImplemented
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(u32)
+    List(u32)
+    Tuple(u32)
+    Dict(u32)
+    Set(u32)
+    Range(u32)
+    Func(u32)
+    /// A user function and its receiver.
+    Bound(u32)
+    /// A method of a builtin type: receiver, and the name as `Int`.
+    Method(u32)
+    Builtin(u32)
+    /// A builtin type by its name's number.
+    Type(u32)
+    ExcType(u32)
+    Class(u32)
+    Inst(u32)
+    Exc(u32)
+    Iter(u32)
+    Module(u32)
+    /// A function of a module: the number of the module's name times 65536, and the function's.
+    ModFunc(u32)
+    /// `dict.keys()` and the like: the dict, and which as `Int`.
+    View(u32)
+    /// `super()`: the class to look behind, and the object.
+    Super(u32)
+    Property(u32)
+    /// `staticmethod` or `classmethod`: which, and the function.
+    Wrapped(u32)
+    File(u32)
+    /// Storage for a captured variable. Never visible to Python code.
+    Cell(u32)
+}
+
+impl std.Default for Value {
+    fn default() -> Value { .Undef }
+}
+
+/// A string. `text` is empty when the bytes are the first `len` of the string `base`, which grows in
+/// place while it is appended to: without reference counts nothing says that a string is unshared.
+pub struct StrObj {
+    pub text: str
+    pub base: u32
+    pub len: u32
+    /// Characters, which equals the bytes of an ASCII string.
+    pub chars: u32
+    pub hashed: bool
+    pub hash: i64
+}
+
+@derive(Copy)
+pub struct Pair { pub a: Value, pub b: Value }
+
+@derive(Copy)
+pub struct RangeObj { pub start: i64, pub stop: i64, pub step: i64 }
+
+@derive(Copy)
+pub struct Entry { pub hash: i64, pub key: Value, pub value: Value }
+
+@derive(Copy, Eq)
+pub enum DictKind { Plain, Default, Counter, Ordered }
+
+/// A dict: entries in insertion order, with `Undef` keys where one was removed, and an index over them
+/// once there are more than a few.
+pub struct Dict {
+    pub entries: Vec<Entry>
+    /// 0 for a free slot, 1 for a removed one, else the low hash half above the position plus 2.
+    pub index: Vec<u64>
+    pub holes: u64
+    /// Slots of the index that are not free.
+    pub filled: u64
+    /// Every removal, so that iterators notice.
+    pub removals: u64
+    pub kind: DictKind
+    pub factory: Value
+}
+
+@derive(Copy)
+pub struct SetSlot { pub hash: i64, pub key: Value }
+
+/// A set laid out as CPython's: its order is that of its table.
+pub struct SetObj {
+    /// A free slot has hash 0 and no key, a removed one hash -1 and no key.
+    pub table: Vec<SetSlot>
+    pub fill: u64
+    pub used: u64
+    pub finger: u64
+    pub frozen: bool
+    /// Members whose hash is always the same; whose hash differs between runs of CPython.
+    pub fixed: bool
+    pub random: bool
+    /// The order cannot be known.
+    pub unknown: bool
+}
+
+pub struct Func {
+    pub def: u32
+    pub name: u32
+    pub defaults: Vec<Value>
+    pub closure: Vec<u32>
+    /// The class whose body defined it, for `super()`.
+    pub owner: u32
+    pub qualname: u32
+    /// Attributes set on it, `__wrapped__`, `__doc__`.
+    pub attrs: Vec<Attr>
+}
+
+@derive(Copy)
+pub struct Attr { pub name: u32, pub value: Value }
+
+pub struct Inst {
+    pub class: u32
+    pub attrs: Vec<Attr>
+}
+
+pub struct ClassObj {
+    pub name: u32
+    pub qualname: u32
+    /// The class itself, then the classes behind it.
+    pub mro: Vec<u32>
+    pub bases: Vec<u32>
+    pub attrs: Vec<Attr>
+    /// The nearest builtin exception for an exception class, else `NIL`.
+    pub exc_base: u32
+    /// Attributes the last instance ended up with.
+    pub size: u64
+    /// Some class of the order has a property.
+    pub descriptors: bool
+    pub user_eq: bool
+    pub user_hash: bool
+    pub dataclass: bool
+    pub fields: Vec<Field>
+    pub frozen: bool
+    pub ordered: bool
+    pub abstracts: Vec<u32>
+    pub abc: bool
+    /// Every class of the order has `__slots__`: only these names can be set.
+    pub sealed: bool
+    pub allowed: Vec<u32>
+    /// Setting an attribute that is there already does no more than that.
+    pub open: bool
+    /// An instance has an attribute of its own by a name that the class has too.
+    pub shadowed: bool
+}
+
+pub struct Field {
+    pub name: u32
+    pub default: Value
+    pub factory: Value
+    pub init: bool
+    pub repr: bool
+    pub compare: bool
+    pub kw_only: bool
+}
+
+@derive(Copy)
+pub struct TraceEntry { pub func: u32, pub line: u32 }
+
+pub struct ExcObj {
+    /// The builtin kind by its name's number, and the user's class if it is one.
+    pub kind: u32
+    pub class: u32
+    pub args: Vec<Value>
+    pub attrs: Vec<Attr>
+    pub trace: Vec<TraceEntry>
+    pub context: u32
+    pub cause: u32
+    pub suppress: bool
+    /// The message may not be CPython's word for word: showing it is unsupported.
+    pub vague: bool
+}
+
+pub enum Iter {
+    Done
+    List { list: u32, at: u64 }
+    Tuple { tuple: u32, at: u64 }
+    Str { string: u32, at: u64 }
+    Range { at: i64, left: u64, step: i64 }
+    /// `kind` is 0 for keys, 1 for values, 2 for items.
+    Dict { dict: u32, at: u64, kind: u8, len: u64, removals: u64 }
+    /// The members in order, taken when it was made.
+    Values { values: Vec<Value>, at: u64, set: u32, used: u64 }
+    Reversed { items: Value, left: u64 }
+    Enumerate { inner: Value, count: i64 }
+    Zip { inner: Vec<Value>, strict: bool }
+    Map { func: Value, inner: Vec<Value> }
+    Filter { func: Value, inner: Value }
+    /// An instance with `__next__`.
+    User(Value)
+    /// `iter(callable, sentinel)`.
+    Call { func: Value, until: Value }
+    /// A generator expression: its variables, and the iterators of its clauses.
+    Gen { comp: u32, func: u32, slots: Vec<Value>, inner: Vec<Value>, state: u8 }
+    /// A generator function.
+    Coro { func: u32, slots: Vec<Value>, path: Vec<Step>, state: u8 }
+    Chain { inner: Vec<Value>, at: u64 }
+    Slice { inner: Value, next: u64, stop: u64, step: u64, at: u64 }
+    Count { at: i64, step: i64 }
+    Lines { file: u32 }
+    Cycle { inner: Value, saved: Vec<Value>, at: u64, looping: bool }
+}
+
+/// Where a paused generator is inside one block or statement.
+@derive(Copy)
+pub struct Step { pub at: u32, pub kind: u32, pub value: Value }
+
+pub struct FileObj {
+    pub path: str
+    pub name: Value
+    pub mode: str
+    pub data: std.bytes.Bytes
+    pub at: u64
+    pub reading: bool
+    pub writing: bool
+    pub append: bool
+    pub open: bool
+    /// 0 for a real file, 1 for stdin, 2 for stdout, 3 for stderr.
+    pub std: u8
+}
+
+/// What cannot be a key: the value whose type has no hash, or one only Python code could compare.
+@derive(Copy)
+pub enum NoKey { Unhashable(Value), User }
