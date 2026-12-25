@@ -9,7 +9,7 @@ use super::super::{KEPT, expose, field};
 use super::stores::Thing;
 use super::{Emitter, Loaded, V, addr, clif};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as Cv, types};
+use cranelift_codegen::ir::{InstBuilder, Value as Cv};
 use std::rc::Rc;
 
 impl Emitter<'_, '_, '_> {
@@ -110,8 +110,8 @@ impl Emitter<'_, '_, '_> {
         let Expr::Call(callee, args, _) = call else { return Err(Reject) };
         let method = matches!(&**callee, Expr::Attr(..)) || self.scope.created.contains_key(&addr(call));
         let depth = i64::try_from(self.levels.len()).map_err(|_| Reject)?;
-        let limit = self.builder.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, field::LIMIT);
-        let deep = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, limit, depth.saturating_add(1));
+        let left = self.levels_left();
+        let deep = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, left, depth.saturating_add(1));
         self.fail_if(deep, 1)?;
         for (slot, arg) in (u32::from(method)..).zip(args) {
             let Arg::Pos(arg) = arg else { return Err(Reject) };

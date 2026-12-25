@@ -636,6 +636,6 @@ pub extern "C" fn h_same(ctx: *mut Ctx, op: i64, one: i64, a: i64, other: i64, b
 
 /// Nothing is left of an error that the interpreter deals with after all.
 pub fn forget(ctx: &mut Ctx) {
-    (ctx.err, ctx.depth, ctx.error, ctx.unclear) = (0, 0, None::<Ex>, false);
+    (ctx.err, ctx.error, ctx.unclear) = (0, None::<Ex>, false);
     ctx.frames.clear();
 }
