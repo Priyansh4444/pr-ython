@@ -100,6 +100,7 @@ mod tree;
 mod unicode;
 mod urls;
 mod value;
+mod version;
 mod warnings;
 mod zones;
 

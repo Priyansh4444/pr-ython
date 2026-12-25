@@ -83,6 +83,7 @@ stdlib! { interp, name;
         "byteorder" => Value::str("little"),
         "executable" => interp.executable()?,
         "maxsize" => Value::Int(i64::MAX),
+        "version" => interp.version_text()?,
         "version_info" => interp.version()?.0,
         "hexversion" => interp.version()?.1,
     },

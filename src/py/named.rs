@@ -488,7 +488,7 @@ pub fn set_attr(interp: &mut Interp, receiver: &Value, class: &Rc<ClassObj>, nam
 
 /// The class `name` of the system's results with these fields, of which the first `visible` are
 /// its items. A field that comes again later is read from there.
-fn system_class(name: &'static str, fields: &[&str], visible: usize) -> Rc<ClassObj> {
+pub fn system_class(name: &'static str, fields: &[&str], visible: usize) -> Rc<ClassObj> {
     thread_local!(static KNOWN: std::cell::RefCell<Vec<Rc<ClassObj>>> = const { std::cell::RefCell::new(Vec::new()) });
     KNOWN.with_borrow_mut(|known| {
         if let Some(class) = known.iter().find(|class| class.type_name == name) {
@@ -509,7 +509,7 @@ fn system_class(name: &'static str, fields: &[&str], visible: usize) -> Rc<Class
     })
 }
 
-fn system_value<const N: usize>(class: &Rc<ClassObj>, items: [Value; N], hidden: Vec<Value>) -> Value {
+pub fn system_value<const N: usize>(class: &Rc<ClassObj>, items: [Value; N], hidden: Vec<Value>) -> Value {
     let mut hidden = hidden;
     hidden.push(Value::Class(class.clone()));
     Value::Tuple(Shared::with_hidden(items.into(), hidden))
@@ -578,31 +578,4 @@ pub fn disk_usage(sizes: [Value; 3]) -> R<Value> {
         Ok(known.get_or_init(|| class).clone())
     })?;
     Ok(make(&class, sizes.into()))
-}
-
-/// The version of the interpreter whose library is in `library`, from the headers installed
-/// beside it: what `sys.version_info` and `sys.hexversion` are.
-pub fn version(library: &std::path::Path) -> Option<(Value, Value)> {
-    let directory = library.parent()?.parent()?.join("include").join(library.file_name()?);
-    let header = std::fs::read_to_string(directory.join("patchlevel.h")).ok()?;
-    let defined = |name: &str| {
-        header.lines().find_map(|line| {
-            let rest = line.strip_prefix("#define")?.trim_start().strip_prefix(name)?;
-            rest.starts_with([' ', '\t']).then(|| rest.split_whitespace().next()).flatten()
-        })
-    };
-    let number = |name: &str| defined(name)?.parse::<i64>().ok().filter(|number| (0..256).contains(number));
-    let (major, minor) = (number("PY_MAJOR_VERSION")?, number("PY_MINOR_VERSION")?);
-    let (micro, serial) = (number("PY_MICRO_VERSION")?, number("PY_RELEASE_SERIAL")?);
-    let (level, bits) = match defined("PY_RELEASE_LEVEL")? {
-        "PY_RELEASE_LEVEL_FINAL" => ("final", 0xF),
-        "PY_RELEASE_LEVEL_GAMMA" => ("candidate", 0xC),
-        "PY_RELEASE_LEVEL_BETA" => ("beta", 0xB),
-        "PY_RELEASE_LEVEL_ALPHA" => ("alpha", 0xA),
-        _ => return None,
-    };
-    let hex = (major << 24) | (minor << 16) | (micro << 8) | (bits << 4) | serial;
-    let class = system_class("sys.version_info", &["major", "minor", "micro", "releaselevel", "serial"], 5);
-    let items = [Value::Int(major), Value::Int(minor), Value::Int(micro), Value::str(level), Value::Int(serial)];
-    (major == 3 && minor == 15).then(|| (system_value(&class, items, Vec::new()), Value::Int(hex)))
 }
