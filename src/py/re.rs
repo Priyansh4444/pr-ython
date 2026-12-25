@@ -1991,6 +1991,17 @@ fn missing_argument() -> Ex {
 }
 
 /// Module-level function: re.<name>(pattern, ...).
+/// Whether this function of the module takes flags.
+pub fn takes_flags(name: &str) -> bool {
+    matches!(name, "compile" | "match" | "search" | "fullmatch" | "findall" | "finditer" | "sub" | "subn" | "split")
+}
+
+/// Whether this attribute of the module is one of the flags.
+pub fn is_flag(name: &str) -> bool {
+    matches!(name, "NOFLAG" | "I" | "M" | "S" | "U" | "X" | "A")
+        || matches!(name, "IGNORECASE" | "MULTILINE" | "DOTALL" | "UNICODE" | "VERBOSE" | "ASCII")
+}
+
 pub fn module_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "compile" => {

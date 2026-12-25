@@ -22,7 +22,7 @@ const UNMODELED: &[&str] = &[
     "__aenter__", "__aexit__", "__aiter__", "__anext__", "__await__", "__del__", "__delattr__", "__delete__", "__dir__", 
     "__get__", "__getattribute__", "__init_subclass__", "__instancecheck__", "__length_hint__",
     "__missing__",
-    "__set__", "__set_name__", "__setattr__", "__subclasscheck__",
+    "__set__", "__set_name__", "__subclasscheck__",
 ];
 
 /// Those it models for objects alone, not for exceptions, enumerations and the like.
@@ -45,6 +45,7 @@ const OF_OBJECTS: &[&str] = &[
     "__reduce__",
     "__reduce_ex__",
     "__round__",
+    "__setattr__",
     "__setstate__",
     "__slots__",
     "__trunc__",
@@ -182,15 +183,20 @@ fn define_object(
                     exc_base = c.exc_base;
                 }
                 if matches!(c.layout, Layout::Tuple(_)) {
-                    if def.bases.len() > 1 || c.type_name.contains('.') {
+                    let library = interp.imports.in_library(interp.line());
+                    if def.bases.len() > 1 && !library || c.type_name.contains('.') {
                         return unsupported("these bases with a named tuple");
                     }
                     layout = c.layout.clone();
                 }
+                if matches!(c.layout, Layout::Node(_)) {
+                    return unsupported("a class of nodes with a base of ast");
+                }
                 bases.push(c);
             }
             Value::Builtin(&"typing.NamedTuple") if def.bases.len() == 1 => layout = super::named::empty(),
-            Value::Type(TypeKind::Object) => {}
+            Value::Type(TypeKind::Object)
+            | Value::Builtin(&("typing.Generic" | "typing.Protocol" | "typing.TypedDict")) => {}
             Value::ExcType(kind) => {
                 if kind.is_subclass(ExcKind::OSError)
                     || matches!(
@@ -201,6 +207,8 @@ fn define_object(
                             | ExcKind::TomlDecodeError
                             | ExcKind::UnicodeDecodeError
                             | ExcKind::SyntaxError
+                            | ExcKind::IndentationError
+                            | ExcKind::TabError
                             | ExcKind::SystemExit
                     )
                 {
@@ -250,6 +258,9 @@ fn define_object(
         super::slots::define(&class)?;
     }
     let class = Rc::new(class);
+    if class.lookup("__setattr__").is_some() {
+        class.frozen.set(true);
+    }
     own_methods(&class);
     if !interp.imports.in_library(interp.line()) {
         check_index(&class)?;
@@ -330,6 +341,9 @@ pub fn instantiate(interp: &mut Interp, class: &Rc<ClassObj>, args: Vec<Value>, 
     }
     if let Layout::Enum(info) = &class.layout {
         return super::enums::instantiate(interp, class, info, args, kw);
+    }
+    if let Layout::Node(own) = &class.layout {
+        return super::tree::instantiate(class, *own, args, kw);
     }
     let init = class.lookup_cached("__init__", &class.init);
     if let Some(kind) = class.exc_base {
@@ -516,7 +530,9 @@ pub fn super_method(owner: &Rc<ClassObj>, receiver: &Value, name: &AttrName) -> 
 pub fn snapshot(object: &Value) -> R<Value> {
     let mut copy = super::value::Map::default();
     match object {
-        Value::Instance(inst) if matches!(inst.class.layout, Layout::Object) && inst.class.slots.get().is_none() => {
+        Value::Instance(inst)
+            if !matches!(inst.class.layout, Layout::Tuple(_) | Layout::Enum(_)) && inst.class.slots.get().is_none() =>
+        {
             let attributes = inst.dict.borrow();
             for (name, value) in attributes.keys().zip(attributes.values()) {
                 copy.insert(super::value::Key(Value::Str(name.clone())), value.clone());
@@ -540,8 +556,7 @@ pub fn delete_attr(object: &Value, name: &str) -> R<()> {
     }
     let mut attributes = inst.dict.borrow_mut();
     if attributes.get(name).is_none() {
-        let message = format!("'{}' object has no attribute '{name}'", inst.class.name);
-        return Err(Interp::exc(ExcKind::AttributeError, message));
+        return Err(Interp::no_attribute(object, name));
     }
     attributes.remove(name);
     Ok(())
@@ -594,7 +609,7 @@ fn inherited_attr(
     if name.starts_with("__") && name.ends_with("__") {
         return unsupported(format!("attribute {name}"));
     }
-    Err(Interp::exc(ExcKind::AttributeError, format!("'{}' object has no attribute '{name}'", inst.class.name)))
+    Err(Interp::no_attribute(receiver, name))
 }
 
 pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
@@ -631,7 +646,8 @@ pub fn class_attr(class: &Rc<ClassObj>, name: &str) -> R<Value> {
     if name == "mro" || name.starts_with('_') && matches!(class.layout, Layout::Enum(_)) {
         return unsupported(format!("class attribute {name}"));
     }
-    Err(Interp::exc(ExcKind::AttributeError, format!("type object '{}' has no attribute '{name}'", class.name)))
+    let message = format!("type object '{}' has no attribute '{name}'", class.name);
+    Err(Interp::lacking(&Value::Class(class.clone()), name, message))
 }
 
 /// Attributes of instances of user exception classes.
@@ -668,13 +684,18 @@ pub fn set_instance_attr(
     name: &Text,
     value: Value,
 ) -> R<()> {
+    if inst.class.frozen.get()
+        && let Some(setter) = inst.class.lookup("__setattr__")
+    {
+        return interp.call(setter, vec![receiver.clone(), Value::Str(name.clone()), value], Vec::new()).map(|_| ());
+    }
     let class_attr = inst.class.lookup(name);
     if is_property(class_attr.as_ref()) || is_special(name) || is_member_attr(class_attr.as_ref()) {
         return set_unusual_attr(interp, inst, receiver, name, value, class_attr.as_ref());
     }
     let name = intern(name);
     if !inst.class.takes(&name) {
-        return super::slots::refuse(&inst.class, &name);
+        return super::slots::refuse(inst, &name);
     }
     if matches!(class_attr, Some(Value::Func(_))) {
         inst.class.hidden_methods.set(true);
@@ -686,12 +707,15 @@ pub fn set_instance_attr(
 /// `set_instance_attr` for a name spelled out in the program.
 pub fn write_attr(interp: &mut Interp, inst: &Rc<Instance>, receiver: &Value, name: &AttrName, value: Value) -> R<()> {
     if name.special || inst.class.has_name(name) || !inst.class.takes(&name.id) {
+        if inst.class.frozen.get() && inst.class.lookup("__setattr__").is_some() {
+            return set_instance_attr(interp, inst, receiver, &name.id, value);
+        }
         let class_attr = inst.class.lookup_name(name);
         if name.special || is_property(class_attr.as_ref()) || is_member_attr(class_attr.as_ref()) {
             return set_unusual_attr(interp, inst, receiver, &name.id, value, class_attr.as_ref());
         }
         if !inst.class.takes(&name.id) {
-            return super::slots::refuse(&inst.class, &name.id);
+            return super::slots::refuse(inst, &name.id);
         }
         if matches!(class_attr, Some(Value::Func(_))) {
             inst.class.hidden_methods.set(true);
@@ -789,6 +813,7 @@ pub fn super_attr(interp: &mut Interp, owner: &Rc<ClassObj>, receiver: &Value, n
     match (name, receiver) {
         ("__init__", Value::Exc(_)) => Ok(Value::Builtin(&"BaseException.__init__").bound_to(receiver)),
         ("__init__", _) => Ok(Value::Builtin(&"object.__init__").bound_to(receiver)),
+        ("__setattr__", Value::Instance(_)) => Ok(Value::Builtin(&"object.__setattr__").bound_to(receiver)),
         ("__str__" | "__repr__", Value::Exc(_)) => {
             Ok(Value::Builtin(if name == "__str__" { &"BaseException.__str__" } else { &"BaseException.__repr__" })
                 .bound_to(receiver))
@@ -834,6 +859,11 @@ pub fn call_base_method(interp: &mut Interp, name: &str, args: Vec<Value>, kw: K
                 ));
             }
             Ok(Value::None)
+        }
+        ("object.__setattr__", Value::Instance(object))
+            if let (Some(Value::Str(name)), Some(value)) = (args.next(), args.next()) =>
+        {
+            set_directly(object, &name, value).map(|()| Value::None)
         }
         ("object.__new__", Value::Class(class)) if args.next().is_none() => {
             super::abc::check_instantiable(class)?;
@@ -937,13 +967,11 @@ pub fn repr(interp: &mut Interp, v: &Value) -> R<String> {
     }
     match v {
         Value::Instance(_) if super::enums::is_member(v) => super::enums::repr(interp, v),
+        Value::Instance(inst) if matches!(inst.class.layout, Layout::Node(_)) => super::tree::repr(interp, inst),
         Value::Class(class) if let Some(info) = super::enums::of(class) => Ok(super::enums::class_repr(class, info)),
         Value::Instance(_) | Value::Bound(_) if interp.imports.in_library(interp.line()) => Ok(v.repr_string()),
         Value::Instance(_) => unsupported("default repr includes an address"),
-        Value::Class(c) => c
-            .qualname
-            .as_ref()
-            .map_or_else(|| unsupported("repr of a nested class"), |name| Ok(format!("<class '{}.{name}'>", c.module))),
+        Value::Class(class) if class.qualname.is_none() => unsupported("repr of a nested class"),
         Value::Bound(_) => unsupported("repr of a bound method"),
         _ => Ok(v.repr_string()),
     }
@@ -1107,6 +1135,7 @@ pub fn exception_repr(interp: &mut Interp, v: &Value, e: &Rc<ExcObj>) -> R<Strin
         repr_separator(index, &mut out);
         out.push_str(&interp.repr(arg)?);
     }
+    e.push_keywords(&mut out);
     out.push(')');
     Ok(out)
 }
@@ -1497,7 +1526,7 @@ pub fn apply_dataclass(class: Rc<ClassObj>, wanted: Generated, slots: bool) -> R
         return unsupported("a frozen dataclass with an equality of its own");
     }
     generated = generated.with(DataclassMethod::Hash, frozen && !own("__hash__"));
-    class.frozen.set(frozen);
+    class.frozen.set(frozen || class.frozen.get());
     if !own("__match_args__") {
         let names = fields.iter().filter(|field| field.init).map(|field| Value::Str(field.name.clone())).collect();
         class.set(&intern("__match_args__"), Value::tuple(names));

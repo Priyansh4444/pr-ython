@@ -149,7 +149,7 @@ fn urlencode(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
     Ok(Value::string(out.join("&")))
 }
 
-fn unquote_to_bytes(data: &[u8]) -> Vec<u8> {
+pub fn unquote_to_bytes(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut rest = data;
     while let Some((byte, after)) = rest.split_first() {

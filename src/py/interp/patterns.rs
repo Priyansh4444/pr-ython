@@ -5,7 +5,7 @@ use super::{Ex, Frame, Interp, R, unsupported};
 use crate::py::ast::{Case, CmpOp, Expr, Name, Pattern};
 use crate::py::builtins::{isinstance, length};
 use crate::py::datetime::Time;
-use crate::py::identity::unhashable;
+use crate::py::keys::unfit;
 use crate::py::objects::Obj;
 use crate::py::value::{ExcKind, Key, KeySet, TypeKind, Value, py_eq, str_repr};
 use smallvec::SmallVec;
@@ -56,7 +56,7 @@ impl Interp {
                 (Some(false), _) => false,
                 _ => {
                     self.set_line(case.line);
-                    self.case_applies(case, &subject, f).map_err(|error| self.leave_line(case.spans, error))?
+                    self.case_applies(case, &subject, f)?
                 }
             };
             if matched {
@@ -227,15 +227,12 @@ impl Interp {
         for key in &keys {
             self.identify(key)?;
             if let Some(seen) = &mut seen
-                && !seen.insert(Key::new(key.clone()).map_err(|_| {
-                    let (owner, kind) = (key.type_name(), unhashable(key).type_name());
-                    Self::type_error(format!("cannot use '{owner}' as a set element (unhashable type: '{kind}')"))
-                })?)
+                && !seen.insert(Key::new(key.clone()).map_err(|_| unfit(key, "set element"))?)
             {
                 let message = format!("mapping pattern checks duplicate key ({})", self.repr(key)?);
                 return Err(Self::exc(ExcKind::ValueError, message));
             }
-            let key = self.key_ref(key)?;
+            let key = self.key_ref(key, "dict key")?;
             let found = dict.borrow().map.get(&key).cloned();
             if super::take_user_eq() {
                 return unsupported("a mapping pattern with keys that have an __eq__");
@@ -333,10 +330,7 @@ impl Interp {
                 unsupported(format!("attribute {name} of {} in a pattern", value.type_name()))
             }
             Ok(part) => Ok(Some(part)),
-            Err(Ex::Py(error)) if error.kind == ExcKind::AttributeError => {
-                self.raised = super::Raised::Within;
-                Ok(None)
-            }
+            Err(Ex::Py(error)) if error.kind == ExcKind::AttributeError => Ok(None),
             Err(error) => Err(error),
         }
     }

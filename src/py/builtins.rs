@@ -29,6 +29,11 @@ fn exception_kind(name: &str) -> Option<ExcKind> {
     (!kind.name().contains('.')).then_some(kind)
 }
 
+/// Whether only `CPython`'s own library can do with as much of this builtin as there is.
+pub fn is_for_library(name: &str) -> bool {
+    matches!(name, "complex" | "frozendict" | "sentinel")
+}
+
 pub fn builtin_value(name: &str) -> Option<Value> {
     if let Some(kind) = exception_kind(name) {
         return Some(Value::ExcType(kind));
@@ -199,7 +204,8 @@ builtin_functions! {
     interp, name, args, kw;
     "NotImplemented" => Err(Interp::type_error("'NotImplementedType' object is not callable")),
     "super" | "staticmethod" | "classmethod" | "property" => descriptor(name, args, kw),
-    "compile" => super::syntax::check(interp, name, &args, kw),
+    "sentinel" => Ok(super::extension::wrap(super::extension::Bare)),
+    "compile" | "eval" | "exec" | "globals" => super::execute::function(interp, name, args, kw),
     "getattr" | "hasattr" | "setattr" | "delattr" => attribute_builtin(interp, name, &args, &kw),
     "print" => print(interp, &args, kw),
     "__import__" => {
@@ -351,8 +357,7 @@ fn name_of(interp: &mut Interp, target: &Value) -> R<Value> {
         _ => false,
     };
     if nameless {
-        let message = format!("'{}' object has no attribute '__name__'", target.short_type_name());
-        return Err(Interp::exc(ExcKind::AttributeError, message));
+        return Err(nameless_error(target));
     }
     match target {
         Value::Func(_) | Value::Class(_) | Value::Type(_) | Value::ExcType(_) | Value::Builtin(_) => {
@@ -369,10 +374,7 @@ fn name_of(interp: &mut Interp, target: &Value) -> R<Value> {
         | Value::Tuple(_)
         | Value::Dict(_)
         | Value::Set(_)
-        | Value::FrozenSet(_) => Err(Interp::exc(
-            ExcKind::AttributeError,
-            format!("'{}' object has no attribute '__name__'", target.short_type_name()),
-        )),
+        | Value::FrozenSet(_) => Err(nameless_error(target)),
         _ => unsupported(format!("__name__ of {}", target.type_name())),
     }
 }
@@ -1276,6 +1278,10 @@ fn instance_of(v: &Value, t: &Value) -> R<bool> {
         Value::Builtin(name) if **name == "type" && !matches!(v, Value::Builtin(_)) => {
             Ok(matches!(v, Value::Class(_) | Value::Type(_) | Value::ExcType(_)))
         }
+        Value::Builtin(name) if **name == "PIL.Image.Image" => Ok(super::pillow::is_image(v)),
+        Value::Builtin(name) if **name == "os.PathLike" => {
+            Ok(builtin_type(v) == Some(TypeKind::PosixPath) || super::classes::has_special(v, "__fspath__"))
+        }
         _ => unsupported("isinstance with a non-builtin class"),
     }
 }
@@ -1358,6 +1364,8 @@ pub(super) fn builtin_type(v: &Value) -> Option<TypeKind> {
         Value::FrozenSet(_) => TypeKind::FrozenSet,
         Value::Bytes(_) => TypeKind::Bytes,
         Value::None => TypeKind::NoneType,
+        // Enumerations of Pillow's are modules here.
+        Value::Module(name) if !name.starts_with("PIL.Image.") => TypeKind::Module,
         Value::Range(_) => TypeKind::Range,
         Value::Obj(o) if matches!(&**o, Obj::Path(_)) => TypeKind::PosixPath,
         Value::Obj(o) if matches!(&**o, Obj::Deque(_)) => TypeKind::Deque,
@@ -1433,7 +1441,8 @@ pub fn construct(interp: &mut Interp, kind: TypeKind, mut args: Vec<Value>, mut 
         TypeKind::DateTime | TypeKind::Date | TypeKind::TimeDelta | TypeKind::TimeZone => {
             super::datetime::construct(kind, args, kw)
         }
-        TypeKind::Object | TypeKind::NoneType => unsupported("object()"),
+        TypeKind::Object if args.is_empty() && kw.is_empty() => Ok(super::extension::wrap(super::extension::Bare)),
+        TypeKind::Object | TypeKind::NoneType | TypeKind::Module => unsupported("making an object of this type"),
     }
 }
 
@@ -1626,6 +1635,11 @@ fn construct_bytes(interp: &mut Interp, source: Option<&Value>, encoding: Option
             let bytes = interp.collect_values(value)?;
             let bytes = bytes.iter().map(|item| super::bytearray::byte_value(item, "bytes"));
             Shared::from(bytes.collect::<R<Vec<_>>>()?)
+        }
+        // The library only asks which bytes are there.
+        (Some(value @ Value::FrozenSet(_)), None) if interp.imports.in_library(interp.line()) => {
+            let list = Value::list(interp.collect_values(value)?);
+            return construct_bytes(interp, Some(&list), None);
         }
         _ => return unsupported("bytes() constructor form"),
     };
@@ -1828,7 +1842,7 @@ pub fn counter_update(interp: &mut Interp, counter: &Value, source: &Value, sign
                 return unsupported("a Counter of this mapping");
             }
             interp.each_value(other, |interp, item| {
-                let key = interp.key(item)?;
+                let key = if sign < 0 { interp.key(item) } else { interp.hashed(item) }?;
                 d.borrow_mut().map.update(key, Value::Int(0), |count| {
                     *count = match count {
                         Value::Int(_) | Value::Bool(_) => {
@@ -1903,7 +1917,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
             if name.starts_with("__") {
                 return if name == "__class__" { type_of(obj) } else { unsupported(format!("attribute {name}")) };
             }
-            return Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")));
+            return Err(Interp::no_attribute(obj, name));
         }
         Value::Exc(error) => return exception_attr(interp, obj, error, name),
         Value::Type(kind) if name == "__name__" => {
@@ -1991,8 +2005,7 @@ pub fn get_attr(interp: &mut Interp, obj: &Value, name: &str) -> R<Value> {
         _ => super::methods::has(obj, name) == Some(false) && !super::enums::mixed(),
     };
     if lacks {
-        let message = format!("'{}' object has no attribute '{name}'", obj.type_name());
-        return Err(Interp::exc(ExcKind::AttributeError, message));
+        return Err(Interp::no_attribute(obj, name));
     }
     let function = matches!(obj, Value::Builtin(function) if !function.contains('.'));
     if function || name.starts_with("__") || DATA_ATTRS.binary_search(&name).is_ok() || !super::attr_supported(name) {
@@ -2108,13 +2121,12 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
         "value" if error.kind == ExcKind::StopIteration => {
             Ok(error.args.borrow().first().cloned().unwrap_or(Value::None))
         }
-        _ if (error.class.is_some() || name.starts_with("sqlite_") && error.attr(name).is_none())
-            && !name.starts_with("__") =>
+        _ if let Some((_, value)) = error.dict.borrow().iter().find(|(known, _)| **known == *name) => Ok(value.clone()),
+        _ if name == "__notes__"
+            || (error.class.is_some() || name.starts_with("sqlite_") && error.attr(name).is_none())
+                && !name.starts_with("__") =>
         {
-            Err(Interp::exc(
-                ExcKind::AttributeError,
-                format!("'{}' object has no attribute '{name}'", error.short_name()),
-            ))
+            Err(Interp::lacking(obj, name, format!("'{}' object has no attribute '{name}'", error.short_name())))
         }
         "errno" | "strerror" | "filename" | "filename2"
             if error.kind.is_subclass(ExcKind::OSError)
@@ -2129,7 +2141,7 @@ fn exception_attr(interp: &mut Interp, obj: &Value, error: &Rc<ExcObj>, name: &s
     }
 }
 
-fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &str) -> R<Value> {
+fn function_attr(interp: &mut Interp, function: &Rc<super::value::Function>, name: &str) -> R<Value> {
     if !name.starts_with("__") {
         if let Some(value) = function.attrs.borrow().get(name) {
             return Ok(value.clone());
@@ -2137,8 +2149,7 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
         if !matches!(&*function.wrapped.borrow(), None | Some(Value::Func(_))) {
             return unsupported("an attribute that functools.wraps may have copied");
         }
-        let message = format!("'function' object has no attribute '{name}'");
-        return Err(Interp::exc(ExcKind::AttributeError, message));
+        return Err(Interp::no_attribute(&Value::Func(function.clone()), name));
     }
     if !matches!(name, "__name__" | "__qualname__" | "__doc__" | "__wrapped__" | "__module__") {
         return unsupported(format!("function attribute {name}"));
@@ -2167,7 +2178,7 @@ fn function_attr(interp: &mut Interp, function: &super::value::Function, name: &
             interp.parse_body(&function.def)?;
             Ok(super::ast::docstring(&function.def.body).unwrap_or(Value::None))
         }
-        _ => Err(Interp::exc(ExcKind::AttributeError, format!("'function' object has no attribute '{name}'"))),
+        _ => Err(Interp::no_attribute(&Value::Func(function.clone()), name)),
     }
 }
 
@@ -2178,6 +2189,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
             super::classes::set_instance_attr(interp, &inst, obj, name, value)
         }
         Value::Class(c) => super::classes::set_class_attr(c, name, value),
+        Value::Module(module) => interp.set_module_attr(module, name, value),
         Value::Tuple(items) if let Some(class) = items.class() => {
             super::named::set_attr(interp, obj, class, name, value)
         }
@@ -2206,13 +2218,7 @@ pub fn set_attr(interp: &mut Interp, obj: &Value, name: &Text, value: Value) -> 
         | Value::Bool(_)
         | Value::List(_)
         | Value::Dict(_)
-        | Value::Tuple(_) => Err(Interp::exc_inexact(
-            ExcKind::AttributeError,
-            format!(
-                "'{}' object has no attribute '{name}' and no __dict__ for setting new attributes",
-                obj.type_name()
-            ),
-        )),
+        | Value::Tuple(_) => Err(Interp::no_new_attribute(obj, name)),
         _ => unsupported("attribute assignment"),
     }
 }
@@ -2360,6 +2366,17 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
                 _ => Err(Interp::exc_inexact(ExcKind::TypeError, "with_traceback() takes exactly one argument")),
             }
         }
+        Value::Exc(error) if name == "add_note" => {
+            no_kw(&kw, name)?;
+            match <[Value; 1]>::try_from(args) {
+                Ok([note @ Value::Str(_)]) if error.add_note(note.clone()) => Ok(Value::None),
+                Ok([Value::Str(_)]) => unsupported("notes that are not a list"),
+                Ok([note]) => {
+                    Err(Interp::type_error(format!("add_note() argument must be str, not {}", note.type_name())))
+                }
+                Err(_) => unsupported("add_note() without one argument"),
+            }
+        }
         Value::Exc(error) if error.kind == ExcKind::HttpError && error.class.is_none() => {
             super::http::error_method(interp, error, name, args, kw)
         }
@@ -2377,9 +2394,7 @@ fn call_plain(interp: &mut Interp, receiver: Value, name: &str, args: Vec<Value>
         {
             result
         }
-        Value::None if !name.starts_with("__") => {
-            Err(Interp::exc(ExcKind::AttributeError, format!("'NoneType' object has no attribute '{name}'")))
-        }
+        Value::None if !name.starts_with("__") => Err(Interp::no_attribute(&receiver, name)),
         Value::Builtin(function) if **function == "itertools.chain" && name == "from_iterable" => {
             super::itertools::function(interp, name, &args, kw)
         }
@@ -2484,7 +2499,18 @@ fn call_type_method(
     }
 }
 
-pub fn no_method(_interp: &Interp, receiver: &Value, name: &str) -> R<Value> {
+fn nameless_error(target: &Value) -> Ex {
+    Interp::lacking(target, "__name__", format!("'{}' object has no attribute '__name__'", target.short_type_name()))
+}
+
+pub fn no_method(interp: &Interp, receiver: &Value, name: &str) -> R<Value> {
+    if interp.has_attribute(receiver, name) == Some(false) && !super::enums::mixed() {
+        let kind = receiver.short_type_name();
+        return Err(match receiver {
+            Value::Exc(_) => Interp::lacking(receiver, name, format!("'{kind}' object has no attribute '{name}'")),
+            _ => Interp::no_attribute(receiver, name),
+        });
+    }
     unsupported(format!("method {}.{name}", receiver.type_name()))
 }
 
@@ -2637,7 +2663,7 @@ fn missing_ordered_key(key: &Value) -> Ex {
 }
 
 pub(super) fn dict_get(interp: &mut Interp, dict: &RefCell<Dict>, key: &Value, default: Option<&Value>) -> R<Value> {
-    let key = interp.key_ref(key)?;
+    let key = interp.key_ref(key, "dict key")?;
     Ok(dict.borrow().map.get(&key).or(default).cloned().unwrap_or(Value::None))
 }
 
@@ -2700,8 +2726,12 @@ fn dict_method(
         }
         "setdefault" | "pop" => {
             let ([value], tail) = positional(args, 2, name)?;
-            let key = interp.key(value.clone())?;
             let default = tail.first();
+            if name == "pop" && dict.borrow().map.is_empty() {
+                let missing = if dict.borrow().kind.is_ordered() { missing_ordered_key } else { missing_key };
+                return default.cloned().ok_or_else(|| missing(value));
+            }
+            let key = interp.key(value.clone())?;
             if name == "setdefault" {
                 let default = default.cloned().unwrap_or(Value::None);
                 return Ok(dict.borrow_mut().map.update(key, default, |value| value.clone()));

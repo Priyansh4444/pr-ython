@@ -839,6 +839,7 @@ pub fn not_iterable_as(error: Ex, value: &Value, message: &str) -> Ex {
 pub fn str_method(interp: &mut Interp, s: &Text, name: &str, args: &[Value], mut kw: Kw) -> R<Value> {
     match name {
         "replace" => replace(s, args, kw),
+        "maketrans" => maketrans(args.to_vec()),
         "split" | "rsplit" => split(s, name, args, kw),
         "splitlines" => {
             let keep_kw = take_kw(&mut kw, "keepends");

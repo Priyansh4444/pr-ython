@@ -23,6 +23,8 @@ pub struct Frame {
 /// How a traceback shows the statement.
 #[derive(Debug)]
 enum Shown {
+    /// Only where it is: the module is part of the interpreter, which does not know its source.
+    Frozen,
     Statement,
     /// With marks under the call that starts with this text.
     Call(&'static str),
@@ -89,6 +91,8 @@ pub fn inside(error: Ex, frames: Frames) -> Ex {
 const PATHLIB: &str = "pathlib/__init__.py";
 const SUBPROCESS: &str = "subprocess.py";
 const JSON: &str = "json/__init__.py";
+/// Pillow's module, which is among the installed packages.
+pub const IMAGE: &str = "PIL/Image.py";
 const DECODER: &str = "json/decoder.py";
 
 const fn path(function: &'static str, statement: &'static str, shown: Shown) -> Frame {
@@ -97,6 +101,24 @@ const fn path(function: &'static str, statement: &'static str, shown: Shown) -> 
 
 const IO_OPEN: Frame =
     path("open", "return io.open(self, mode, buffering, encoding, errors, newline)", Shown::Call("io.open("));
+
+/// `os.makedirs` failing for a directory that this many others are in.
+pub fn makedirs(others: usize) -> Frames {
+    const DEEPEST: usize = 64;
+    const fn frame(statement: &'static str) -> Frame {
+        Frame { file: "os.py", function: "makedirs", before: "", statement, shown: Shown::Frozen }
+    }
+    const FRAMES: &[Frame] = &{
+        let mut frames = [const { frame("makedirs(head, exist_ok=exist_ok)") }; DEEPEST];
+        if let Some(last) = frames.last_mut() {
+            *last = frame("mkdir(name, mode)");
+        }
+        frames
+    };
+    // None are known for more.
+    let first = DEEPEST.checked_sub(others.saturating_add(1));
+    first.and_then(|first| FRAMES.get(first..)).unwrap_or_default()
+}
 
 /// `Path.NAME` failing in the one system call it makes.
 pub fn path_call(name: &str) -> Frames {
@@ -408,8 +430,17 @@ const DECODE: Frame = Frame {
     shown: Shown::Call("self.raw_decode("),
 };
 
-/// `json.loads` failing with `message`, or `json.load` when the document came `from_file`.
-pub fn json_decode(message: &str, from_file: bool) -> Trace {
+/// The function of `json` that a program called, each of which calls the next.
+#[derive(Clone, Copy)]
+pub enum JsonEntry {
+    Load,
+    Loads,
+    Decode,
+    RawDecode,
+}
+
+/// `json` failing with `message` in a call of `entry`.
+pub fn json_decode(message: &str, entry: JsonEntry) -> Trace {
     const LOAD: Frame = Frame {
         file: JSON,
         function: "load",
@@ -454,10 +485,13 @@ array_hook=array_hook, **kw)",
         _ if message.starts_with("Unexpected UTF-8 BOM") => return Trace::Unknown,
         _ => &[LOAD, LOADS, DECODE, SCAN],
     };
-    match frames {
-        [_, loads @ ..] if !from_file => Trace::Inside(loads),
-        _ => Trace::Inside(frames),
-    }
+    let inside = match (entry, frames) {
+        (JsonEntry::Loads, [_, inside @ ..])
+        | (JsonEntry::Decode, [_, _, inside @ ..])
+        | (JsonEntry::RawDecode, [_, _, _, inside @ ..]) => inside,
+        _ => frames,
+    };
+    Trace::Inside(inside)
 }
 
 /// Where the parenthesis that closes a call is in the text after the one that opens it.
@@ -493,6 +527,11 @@ impl Frame {
         Self { before, ..self }
     }
 
+    /// A frame in a module that is part of the interpreter.
+    pub const fn frozen(file: &'static str, function: &'static str, statement: &'static str) -> Self {
+        Self { file, function, before: "", statement, shown: Shown::Frozen }
+    }
+
     /// A frame that is shown as `lines`.
     pub const fn lines(
         file: &'static str,
@@ -503,12 +542,18 @@ impl Frame {
         Self { file, function, before: "", statement, shown: Shown::Lines(lines) }
     }
 
+    /// Whether the first argument of the function of this frame names the file it opens.
+    pub fn opens(&self) -> bool {
+        self.file == IMAGE && self.function == "open"
+    }
+
     /// The name by which the function of this frame is called.
     pub fn called(&self) -> &'static str {
         match (self.function, self.file) {
             ("__init__", "zipfile/__init__.py") => "ZipFile",
             ("__init__", "gzip.py") => "GzipFile",
             ("__init__", SUBPROCESS) => "Popen",
+            ("XML", "xml/etree/ElementTree.py") => "fromstring",
             _ => self.function,
         }
     }
@@ -520,12 +565,18 @@ impl Frame {
         let mut found = None;
         for start in memmem::find_iter(source.as_bytes(), &definition) {
             let (above, function) = source.split_at_checked(start)?;
-            if !above.rsplit('\n').next()?.trim().is_empty() {
+            let indent = above.rsplit('\n').next()?;
+            if !indent.trim().is_empty() {
                 continue;
             }
+            // Functions inside this one are indented further.
+            let is_next = |line: &str| {
+                line.trim_start().starts_with("def ")
+                    && line.len().saturating_sub(line.trim_start().len()) <= indent.len()
+            };
             let line = memchr::memchr_iter(b'\n', above.as_bytes()).count().saturating_add(1);
-            let mut lines = function.lines().map(str::trim);
-            let body = lines.next().into_iter().chain(lines.take_while(|line| !line.starts_with("def ")));
+            let mut lines = function.lines();
+            let body = lines.next().into_iter().chain(lines.take_while(|line| !is_next(line))).map(str::trim);
             let mut before = "";
             for (index, window) in Vec::from_iter(body).windows(statement.len()).enumerate() {
                 let preceded = self.before.is_empty() || self.before == before;
@@ -538,12 +589,21 @@ impl Frame {
         found
     }
 
-    fn write(&self, library: &Path, out: &mut String) -> Option<()> {
-        let file = library.join(self.file);
+    fn show(&self, library: &Path) -> Option<String> {
+        let mut out = String::new();
+        let file = match self.file {
+            IMAGE => packages(library).iter().map(|packages| packages.join(IMAGE)).find(|file| file.is_file())?,
+            file => library.join(file),
+        };
         let line = self.locate(&std::fs::read_to_string(&file).ok()?)?;
         let statement = self.statement;
+        if matches!(self.shown, Shown::Frozen) {
+            let module = self.file.strip_suffix(".py")?.replace('/', ".");
+            return Some(format!("  File \"<frozen {module}>\", line {line}, in {}\n", self.function));
+        }
         writeln!(out, "  File \"{}\", line {line}, in {}", file.to_str()?, self.function).ok()?;
         match self.shown {
+            Shown::Frozen => {}
             Shown::Statement => writeln!(out, "    {statement}").ok()?,
             Shown::Call(call) => {
                 let (before, rest) = statement.split_once(call)?;
@@ -558,7 +618,7 @@ impl Frame {
                 }
             }
         }
-        Some(())
+        Some(out)
     }
 }
 
@@ -581,8 +641,12 @@ pub fn packages(library: &Path) -> Vec<PathBuf> {
 /// `frames` as a traceback shows them, or `None` when the library has other code.
 pub fn format(frames: Frames, library: Option<&Path>) -> Option<String> {
     let mut out = String::new();
-    for frame in frames {
-        frame.write(library?, &mut out)?;
+    let shown = frames.iter().map(|frame| frame.show(library?)).collect::<Option<Vec<_>>>()?;
+    for same in shown.chunk_by(PartialEq::eq) {
+        out.extend(same.iter().take(3).map(String::as_str));
+        if let Some(more) = same.len().checked_sub(3).filter(|more| *more > 0) {
+            writeln!(out, "  [Previous line repeated {more} more time{}]", if more == 1 { "" } else { "s" }).ok()?;
+        }
     }
     Some(out)
 }

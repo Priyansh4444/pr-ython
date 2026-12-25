@@ -7,7 +7,7 @@ pub use posix::{Entry, SCAN, Scan};
 use super::builtins::{Kw, arity, expect_int, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::library::{path_call, raised_in};
-use super::objects::{FileKind, FileObj, LineEnd, Obj};
+use super::objects::{FileKind, FileObj, LineEnd, Obj, Origin};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, StrKey, Value};
 use num_traits::AsPrimitive;
@@ -649,31 +649,9 @@ pub fn open_path(
     errors: Option<Value>,
     newline: Option<&Value>,
 ) -> R<Value> {
-    let binary = mode.contains('b');
-    let mut modes = mode.bytes().filter(|b| !matches!(b, b'b' | b't'));
-    let (Some(kind @ (b'r' | b'w' | b'a' | b'x')), None) = (modes.next(), modes.next()) else {
-        return unsupported(format!("open mode {mode}"));
-    };
-    if binary && (encoding.is_some() || errors.is_some() || newline.is_some()) {
-        return Err(Interp::exc(ExcKind::ValueError, "binary mode doesn't take an encoding argument"));
-    }
-    check_encoding(encoding)?;
-    let errors = errors_arg(errors)?;
-    let (translate, line_end) = newline_mode(newline)?;
-    let mut obj = FileObj {
-        kind: FileKind::Disk,
-        path: Text::from(path),
-        mode: Text::from(mode),
-        binary,
-        line_end,
-        reading: kind == b'r',
-        data: Vec::new(),
-        pos: 0,
-        rest: None,
-        writer: None,
-        closed: false,
-        fault: None,
-    };
+    let options = [encoding, errors.clone(), newline.cloned()];
+    let (mut obj, kind) = new_file(path, mode, options)?;
+    let (binary, errors, translate) = (obj.binary, errors_arg(errors)?, newline_mode(newline)?.0);
     if kind == b'r' {
         // Before any side effect, a large file is read as far as the program asks: a
         // `read(200)` of a 50 MB file then costs what it does in CPython.
@@ -701,13 +679,48 @@ pub fn open_path(
             // `tell()` counts from the start of the file. A pipe has no position.
             let _ = handle.seek(SeekFrom::End(0));
         }
-        obj.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
+        return Ok(written_to(interp, obj, handle));
     }
-    let file = Rc::new(Obj::File(Box::new(RefCell::new(obj))));
-    if kind != b'r' {
-        interp.track_writer(&file);
+    Ok(Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(obj))))))
+}
+
+/// A file object that `open()` gives for this mode, without contents, and the letter of the mode.
+pub fn new_file(path: &str, mode: &str, [encoding, errors, newline]: [Option<Value>; 3]) -> R<(FileObj, u8)> {
+    let binary = mode.contains('b');
+    let mut modes = mode.bytes().filter(|b| !matches!(b, b'b' | b't'));
+    let (Some(kind @ (b'r' | b'w' | b'a' | b'x')), None) = (modes.next(), modes.next()) else {
+        return unsupported(format!("open mode {mode}"));
+    };
+    if binary && (encoding.is_some() || errors.is_some() || newline.is_some()) {
+        return Err(Interp::exc(ExcKind::ValueError, "binary mode doesn't take an encoding argument"));
     }
-    Ok(Value::Obj(file))
+    check_encoding(encoding)?;
+    errors_arg(errors)?;
+    let (_, line_end) = newline_mode(newline.as_ref())?;
+    let file = FileObj {
+        kind: FileKind::Disk,
+        path: Text::from(path),
+        mode: Text::from(mode),
+        binary,
+        line_end,
+        reading: kind == b'r',
+        data: Vec::new(),
+        pos: 0,
+        rest: None,
+        writer: None,
+        closed: false,
+        fault: None,
+        origin: Origin::Path,
+    };
+    Ok((file, kind))
+}
+
+/// The value for `file`, whose contents go to `handle`.
+pub fn written_to(interp: &mut Interp, mut file: FileObj, handle: fs::File) -> Value {
+    file.writer = Some(std::io::BufWriter::with_capacity(8192, handle));
+    let file = Rc::new(Obj::File(Box::new(RefCell::new(file))));
+    interp.track_writer(&file);
+    Value::Obj(file)
 }
 
 /// Bytes read from a large file before anything else is read.
@@ -793,10 +806,11 @@ pub fn load_rest(file: &mut FileObj) -> R<()> {
 pub fn close_file(file: &mut FileObj) -> std::io::Result<()> {
     file.closed = true;
     file.rest = None;
-    if let Some(mut writer) = file.writer.take() {
-        writer.flush()?;
+    let flushed = file.writer.take().map_or(Ok(()), |mut writer| writer.flush());
+    if let Origin::Temporary(removal) = &mut file.origin {
+        *removal = None;
     }
-    Ok(())
+    flushed
 }
 
 /// The error of `operation` on a closed file. Each type of file words it in its own way.
@@ -870,7 +884,9 @@ fn readable_file<'a>(file: &'a RefCell<FileObj>, operation: &str) -> R<RefMut<'a
         return Err(super::library::inside(Interp::exc(ExcKind::BadGzipFile, fault.to_string()), &[]));
     }
     match (file.closed, file.reading) {
-        (true, _) if matches!(file.kind, FileKind::Member | FileKind::Gzip) => unsupported("reading a closed file"),
+        (true, _) if matches!(file.kind, FileKind::Member | FileKind::Tar | FileKind::Gzip) => {
+            unsupported("reading a closed file")
+        }
         (true, _) => Err(closed_error(&file, operation)),
         (_, true) => Ok(file),
         _ => unsupported("reading a write-mode file"),
@@ -1289,32 +1305,30 @@ fn fs_change_at(interp: &mut Interp, operation: impl FnOnce() -> FsResult) -> R<
     operation().map(|()| Value::None).map_err(|(e, path)| Interp::os_error(&e, &path))
 }
 
-/// `os.makedirs`: missing parents are created first, so an error names the first directory
-/// whose creation failed.
-/// `os.makedirs`: intermediate directories get the default mode, as in Python.
-fn make_dirs(path: &str, exist_ok: bool, mode: u32) -> FsResult {
+/// `os.makedirs`: missing parents are created first, with the default mode. An error names the
+/// first directory that could not be made, and counts those that need it.
+fn make_dirs(path: &str, exist_ok: bool, mode: u32) -> Result<(), (std::io::Error, String, usize)> {
     let (mut head, mut tail) = split(path);
     if tail.is_empty() {
         (head, tail) = split(head);
     }
     if !head.is_empty() && !tail.is_empty() && fs::metadata(head).is_err() {
         match make_dirs(head, exist_ok, 0o777) {
-            Err((e, _)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            result => result?,
+            Err((e, ..)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => result.map_err(|(error, path, inside)| (error, path, inside.saturating_add(1)))?,
         }
         if tail == "." {
             return Ok(());
         }
     }
     match create_dir(path, mode) {
-        Err(e) if !(exist_ok && is_dir(path)) => Err((e, path.to_owned())),
+        Err(e) if !(exist_ok && is_dir(path)) => Err((e, path.to_owned(), 0)),
         _ => Ok(()),
     }
 }
 
-/// `Path.mkdir`: the directory itself is tried first and parents are created only when it
-/// reports a missing parent.
-/// `Path.mkdir`: missing parents get the default mode, as in Python.
+/// `Path.mkdir`: the directory itself is tried first. Parents are created only when it reports that
+/// they are missing, with the default mode.
 fn path_mkdir(path: &str, (mode, parents): (u32, bool), exist_ok: bool) -> FsResult {
     match create_dir(path, mode) {
         Ok(()) => Ok(()),
@@ -2703,6 +2717,24 @@ fn link_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R
     })
 }
 
+/// `os.kill(pid, signal)`.
+fn kill(interp: &mut Interp, args: &[Value], kw: Kw) -> R<Value> {
+    reject_kw(kw, "kill")?;
+    let [Value::Int(pid), Value::Int(signal)] = args else {
+        return unsupported("os.kill arguments");
+    };
+    let (Ok(pid), Ok(signal)) = (libc::pid_t::try_from(*pid), i32::try_from(*signal)) else {
+        return unsupported("os.kill arguments out of range");
+    };
+    interp.commit()?;
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        Ok(Value::None)
+    } else {
+        Err(Interp::os_error_bare(&std::io::Error::last_os_error()))
+    }
+}
+
 pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
     match name {
         "getcwd" => {
@@ -2734,7 +2766,10 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             if name == "mkdir" {
                 fs_change(interp, &path, || create_dir(&path, mode))
             } else {
-                fs_change_at(interp, || make_dirs(&path, exist_ok, mode))
+                interp.commit()?;
+                make_dirs(&path, exist_ok, mode).map(|()| Value::None).map_err(|(error, path, inside)| {
+                    super::library::inside(Interp::os_error(&error, &path), super::library::makedirs(inside))
+                })
             }
         }
         "remove" | "unlink" | "rmdir" => {
@@ -2761,23 +2796,9 @@ pub fn os_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw
             let key = interp.key(key)?;
             Ok(d.borrow().map.get(&key).cloned().or_else(|| args.next()).unwrap_or(Value::None))
         }
+        "close" | "fdopen" => super::tempfile::descriptor_function(interp, name, args, kw),
         "getpid" => Ok(Value::Int(i64::from(std::process::id()))),
-        "kill" => {
-            reject_kw(kw, name)?;
-            let [Value::Int(pid), Value::Int(signal)] = args.as_slice() else {
-                return unsupported("os.kill arguments");
-            };
-            let (Ok(pid), Ok(signal)) = (libc::pid_t::try_from(*pid), i32::try_from(*signal)) else {
-                return unsupported("os.kill arguments out of range");
-            };
-            interp.commit()?;
-            // SAFETY: kill(2) takes plain integers and touches no memory of ours.
-            if unsafe { libc::kill(pid, signal) } == 0 {
-                Ok(Value::None)
-            } else {
-                Err(Interp::os_error_bare(&std::io::Error::last_os_error()))
-            }
-        }
+        "kill" => kill(interp, &args, kw),
         "cpu_count" => {
             let n: i64 = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.as_();
             Ok(if n > 0 { Value::Int(n) } else { Value::None })
@@ -3222,7 +3243,7 @@ fn copy_tree(
     let entries = fs::read_dir(src)
         .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
         .map_err(|e| Interp::os_error(&e, src))?;
-    make_dirs(dst, dirs_exist_ok, 0o777).map_err(|(e, at)| Interp::os_error(&e, &at))?;
+    make_dirs(dst, dirs_exist_ok, 0o777).map_err(|(e, at, _)| Interp::os_error(&e, &at))?;
     for entry in entries {
         let name = entry.file_name().into_string().map_err(|_| Ex::Unsupported("non-UTF-8 name".into()))?;
         let (from, to) = (os_join(src, &name), os_join(dst, &name));

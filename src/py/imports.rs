@@ -6,7 +6,8 @@
 //! of all modules share one table of globals, each module with its own range, and line numbers
 //! carry the module they are in.
 
-use super::ast::{FuncDef, Module};
+use super::ast::{Expr, FuncDef, Module, Name, Stmt, StmtKind};
+use super::installed::{Installed, Unsure};
 use super::interp::{Ex, Frame, Interp, R, unsupported};
 use super::resolve::{Import, Resolved, Slots};
 use super::shared::Text;
@@ -30,18 +31,39 @@ const LIBRARY: &[&str] = &[
     "html.parser",
     "ipaddress",
     "numbers",
+    "PIL.ExifTags",
+    "PIL.ImageColor",
+    "PIL.ImageDraw",
+    "PIL.ImageEnhance",
+    "PIL.ImageFilter",
+    "PIL.ImageFont",
+    "PIL.ImageOps",
+    "PIL.ImagePalette",
+    "PIL.ImageStat",
+    "PIL.ImageText",
+    "PIL._util",
+    "shlex",
     "textwrap",
+    "urllib.parse",
+    "uuid",
+    "wave",
 ];
 
 /// The module that `CPython` has in `_collections_abc.py`, of which some classes come from there.
 const MIXINS: &str = "collections.abc";
 
 /// Modules of other systems, which the library tries to import.
-const ABSENT: &[&str] = &["_winapi", "_wmi", "msvcrt", "nt", "winreg"];
+const ABSENT: &[&str] = &["_uuid", "_winapi", "_wmi", "msvcrt", "nt", "winreg"];
 
 /// Whether `name` runs from the source in `CPython`'s library.
 pub fn is_library_file(name: &str) -> bool {
     LIBRARY.contains(&name)
+}
+
+/// The module `name` in the package `package` that runs from its source, if that is one built in here.
+pub fn library_file_in(package: &str, name: &str) -> Option<&'static str> {
+    let inside = |module: &&&str| module.split_once('.') == Some((package, name));
+    LIBRARY.iter().find(inside).copied().filter(|_| package == "PIL")
 }
 
 /// The bits of a line number that are the line. Those above are the module, 0 for the program.
@@ -52,6 +74,13 @@ const MODULE_LIMIT: usize = 1 << (32 - LINE_BITS);
 pub fn place(line: u32) -> (Option<usize>, u32) {
     let module = usize::try_from(line >> LINE_BITS).ok().and_then(|module| module.checked_sub(1));
     (module, line & ((1 << LINE_BITS) - 1))
+}
+
+/// The bits that all line numbers of a module have.
+fn first_line(index: usize) -> R<u32> {
+    let module = index.checked_add(1).filter(|module| *module < MODULE_LIMIT);
+    let line = module.and_then(|module| u32::try_from(module << LINE_BITS).ok());
+    line.ok_or_else(|| Ex::Unsupported("too many modules".into()))
 }
 
 fn index_of(slot: u32) -> usize {
@@ -79,6 +108,8 @@ pub struct Imported {
     stamp: (u64, Option<SystemTime>),
     /// Whether it is part of `CPython`.
     library: bool,
+    /// Whether the program chose the file itself, without a search for the name.
+    chosen: bool,
 }
 
 #[derive(Default)]
@@ -88,10 +119,17 @@ pub struct Imports {
     modules: Vec<Imported>,
     /// Modules that are not in the directories searched at the start of a program that adds more.
     pending: Vec<Import>,
-    /// Variables of packages that hold their submodules once those are imported.
+    /// Variables that change from outside of their modules: those of packages that hold submodules
+    /// once those are imported, and those that another module assigns.
     submodules: Vec<usize>,
-    /// What may be modules of which the program assigns an attribute.
-    assigned: Vec<String>,
+    /// How often the program still runs a file as a module or code that it makes, at most.
+    awaited: usize,
+    /// Where the variables of the program are, if code that it makes can use them.
+    program: Option<Slots>,
+    /// What the modules so far use and define.
+    features: Features,
+    /// Attributes that are assigned, of what may be modules.
+    assigned: Vec<(String, Text)>,
     /// The interpreter whose library is used, and its library directory once that is needed.
     cpython: Option<PathBuf>,
     library: std::cell::OnceCell<Option<PathBuf>>,
@@ -111,6 +149,12 @@ pub struct Imports {
     pub jit_sites: bool,
 }
 
+impl Imported {
+    pub fn body(&self) -> &Module {
+        &self.body
+    }
+}
+
 impl Imports {
     pub fn get(&self, index: usize) -> Option<&Imported> {
         self.modules.get(index)
@@ -118,7 +162,28 @@ impl Imports {
 
     /// Whether `line` is in `CPython`'s library.
     pub fn in_library(&self, line: u32) -> bool {
-        place(line).0.and_then(|index| self.get(index)).is_some_and(|module| module.library)
+        self.module_of(line).is_some_and(|module| module.library)
+    }
+
+    /// The module that a line is in, unless it is the program.
+    pub fn module_of(&self, line: u32) -> Option<&Imported> {
+        place(line).0.and_then(|index| self.get(index))
+    }
+
+    /// Whether code that the program makes can use its variables.
+    pub const fn shares_variables(&self) -> bool {
+        self.program.is_some()
+    }
+
+    /// The variables of the program, if code that it makes can use them.
+    pub const fn program(&self) -> Option<&Slots> {
+        self.program.as_ref()
+    }
+
+    /// The variables of a module.
+    pub fn variables(&self, index: usize) -> Vec<(Text, u32)> {
+        let names = self.get(index).map(|module| module.names.iter());
+        names.into_iter().flatten().map(|(name, slot)| (name.clone(), *slot)).collect()
     }
 
     /// The modules' code, and where their variables start.
@@ -144,26 +209,95 @@ impl Imports {
         self.library.get_or_init(|| super::library::directory(self.cpython.as_deref()?)).as_deref()
     }
 
-    /// The directories searched before the library's, and whether others follow those.
-    fn directories(&self) -> (Vec<String>, bool) {
-        let Some(Value::List(path)) = &self.path else { return (Vec::new(), false) };
+    /// What the interpreter finds, if that can be told from its directories.
+    fn installed(&self) -> Option<Installed> {
+        let Some(Value::List(path)) = &self.path else { return None };
         let path = path.borrow();
-        let mut entries = path.iter();
-        let mut before = Vec::new();
-        for entry in entries.by_ref() {
-            match entry {
-                Value::Str(directory) => before.push(directory.to_string()),
-                Value::None => break,
-                // `CPython` skips entries of other types.
-                _ => {}
-            }
+        let entries = path.iter().filter_map(|entry| if let Value::Str(entry) = entry { Some(entry) } else { None });
+        let program = entries.map(|entry| directory(entry).ok().map(PathBuf::from)).collect::<Option<Vec<_>>>()?;
+        Installed::new(program.into_iter(), self.library()?)
+    }
+
+    /// Whether the interpreter finds no module or package with the first part of this name.
+    fn lacks(&self, name: &str) -> bool {
+        self.installed().is_some_and(|installed| installed.lacks(name.split('.').next().unwrap_or(name)))
+    }
+
+    /// The module that a traceback proposes instead of one that is missing, if that is certain.
+    pub fn closest(&self, missing: &str) -> Result<Option<String>, Unsure> {
+        self.installed().ok_or(Unsure)?.closest(missing)
+    }
+
+    /// The directories searched before the library's, and those searched after them.
+    fn directories(&self) -> (Vec<String>, Vec<String>) {
+        let Some(Value::List(path)) = &self.path else { return (Vec::new(), Vec::new()) };
+        let path = path.borrow();
+        let library = path.iter().position(|entry| matches!(entry, Value::None)).unwrap_or(path.len());
+        // `CPython` skips entries of other types.
+        let texts = |entries: &[Value]| {
+            let text = |entry: &Value| if let Value::Str(entry) = entry { Some(entry.to_string()) } else { None };
+            entries.iter().filter_map(text).collect()
+        };
+        path.split_at_checked(library).map(|(before, after)| (texts(before), texts(after))).unwrap_or_default()
+    }
+
+    /// Whether the interpreter has no such module installed.
+    fn is_not_installed(&self, name: &str) -> bool {
+        let installed = self.library().and_then(|library| Installed::new(std::iter::empty(), library));
+        installed.is_some_and(|installed| installed.lacks(name))
+    }
+}
+
+pub fn missing(name: &str) -> Ex {
+    let message = Value::string(format!("No module named '{name}'"));
+    let mut error = super::value::ExcObj::new(ExcKind::ModuleNotFoundError, vec![message.clone()], true);
+    error.attrs = vec![("name", Value::str(name)), ("path", Value::None), ("msg", message)];
+    Ex::Py(Rc::new(error))
+}
+
+/// Whether the interpreter would not find `module` from a program run this way.
+pub fn is_missing(module: &str, mode: &super::Mode, cpython: Option<&Path>) -> bool {
+    let Some(directory) = script_directory(mode).and_then(|directory| directory.into_os_string().into_string().ok())
+    else {
+        return false;
+    };
+    let path = Some(Value::list(vec![Value::string(directory), Value::None]));
+    Imports { path, cpython: cpython.map(Path::to_path_buf), ..Imports::default() }.lacks(module)
+}
+
+/// The position of the first statement of a program that must fail, since it imports a module that
+/// is not there. What follows never runs.
+pub fn last_statement(program: &mut Module, mode: &super::Mode, cpython: Option<&Path>) -> Option<usize> {
+    let missing = |module: &Text| {
+        super::modules::module_static(module).is_none() && !is_library_file(module) && is_missing(module, mode, cpython)
+    };
+    for (position, statement) in program.body.iter_mut().enumerate() {
+        let fails = match &statement.kind {
+            StmtKind::Import(names, false) => names.iter().any(|(module, ..)| missing(module)),
+            StmtKind::ImportFrom(module, _) => missing(module),
+            StmtKind::Expr(Expr::Const(_)) | StmtKind::Def(..) => false,
+            // Anything else might make the module.
+            _ => return None,
+        };
+        if fails {
+            name_star(statement);
+            return Some(position);
         }
-        (before, entries.next().is_some())
+    }
+    None
+}
+
+/// Makes `from module import *` a plain import, which fails the same way when there is no such module.
+pub fn name_star(statement: &mut Stmt) {
+    if let StmtKind::ImportFrom(module, names) = &statement.kind
+        && names.is_empty()
+    {
+        statement.kind = StmtKind::Import(vec![(module.clone(), Name::new(module.clone()), false)], false);
     }
 }
 
 /// The directory `sys.path` names, as the module's `__file__` shows it.
-fn directory(entry: &str) -> R<String> {
+pub fn directory(entry: &str) -> R<String> {
     if entry.starts_with('/') {
         return Ok(entry.trim_end_matches('/').to_string());
     }
@@ -189,7 +323,7 @@ fn foreign(base: &str) -> bool {
 }
 
 /// The file of the package or module `name` in `directory`.
-fn file_in(directory: &str, name: &str) -> R<Option<String>> {
+pub fn file_in(directory: &str, name: &str) -> R<Option<String>> {
     let base = format!("{directory}/{name}");
     let package = format!("{base}/__init__");
     let bases = if Path::new(&base).is_dir() { [Some(package), Some(base)] } else { [None, Some(base)] };
@@ -211,22 +345,91 @@ pub fn is_local(directory: &Path, module: &str) -> bool {
     directory.join(format!("{top}.py")).exists() || directory.join(top).join("__init__.py").exists()
 }
 
+/// What changes in the sources of library modules, which then say the same with what there is here.
+const EDITS: &[(&str, &[(&str, &str)])] = &[
+    // The one tag it needs, without a class of all of them.
+    ("PIL.ImageOps", &[("import ExifTags, Image,", "import Image,"), ("ExifTags.Base.Orientation", "0x0112")]),
+    (
+        "PIL.ImagePalette",
+        &[
+            // Only for `load`, which reads files of other programs.
+            ("GimpGradientFile, GimpPaletteFile, ImageColor, PaletteFile", "ImageColor"),
+            ("\nimport array\n", "\n\n"),
+            ("array.array(\"B\", self.palette)", "bytes(self.palette)"),
+            ("arr.tobytes()", "arr"),
+        ],
+    ),
+    (
+        "urllib.parse",
+        &[
+            // Few addresses need this module.
+            ("\nimport ipaddress\n", "\n\n"),
+            (" ip = ipaddress.", " import ipaddress; ip = ipaddress."),
+            // Without it, the attribute reads as false.
+            ("    result._keep_empty = missing", "    if missing_as_none: result._keep_empty = missing"),
+        ],
+    ),
+    (
+        "wave",
+        &[
+            ("    def __del__(self):\n        self.close()\n", "\n\n"),
+            // What the end of the object does if the program does not close it.
+            ("(f, 'wb')\n", "(f, 'wb'); import atexit; atexit.register(self.close)\n"),
+        ],
+    ),
+    ("uuid", &[("@_simple_enum(Enum)\nclass SafeUUID:", "\nclass SafeUUID(Enum):"), ("Enum, _simple_enum", "Enum")]),
+];
+
+/// The part of a module's source that is not built in.
+fn needed(module: &str, mut source: String) -> String {
+    if module == MIXINS {
+        return super::abcs::mixin_source(&source);
+    }
+    let end = match module {
+        "urllib.parse" => source.find("\n_hexdig = "),
+        "PIL.ImagePalette" => source.find("\ndef load("),
+        _ => None,
+    };
+    source.truncate(end.unwrap_or(source.len()));
+    for (from, to) in EDITS.iter().filter(|(name, _)| *name == module).flat_map(|(_, edits)| *edits) {
+        source = source.replace(from, to);
+    }
+    source
+}
+
 fn stamp(file: &str) -> (u64, Option<SystemTime>) {
     std::fs::metadata(file).map_or((0, None), |meta| (meta.len(), meta.modified().ok()))
 }
 
+/// A module that the interpreter finds, and its file if that is known.
+pub struct Found {
+    pub file: Option<PathBuf>,
+}
+
 impl Interp {
     /// Prepares the modules a program imports, or says why it cannot run natively.
-    pub fn prepare_imports(&mut self, program: &Resolved, search: Option<&Path>, cpython: Option<&Path>) -> R<()> {
+    pub fn prepare_imports(&mut self, program: &mut Resolved, search: Option<&Path>, cpython: Option<&Path>) -> R<()> {
         self.imports.cpython = cpython.map(Path::to_path_buf);
         self.imports.extends = program.extends_path;
         if let Some(directory) = search {
             let Some(directory) = directory.to_str() else { return unsupported("the script directory's name") };
             self.imports.path = Some(Value::list(vec![Value::str(directory), Value::None]));
         }
+        self.imports.program = program.made.shares.then(|| std::mem::take(&mut program.slots));
         let mut features = Features::default();
         self.check(program, &mut features)?;
-        features.check()
+        self.imports.features = features;
+        self.imports.awaited = program.made.runs.saturating_add(usize::from(program.attrs.contains("exec_module")));
+        self.check_attributes()
+    }
+
+    /// Fails if an attribute is used that no module defines, as soon as all modules are known.
+    fn check_attributes(&self) -> R<()> {
+        if self.imports.pending.is_empty() && self.imports.awaited == 0 {
+            self.imports.features.check()
+        } else {
+            Ok(())
+        }
     }
 
     /// Checks what a module needs, and loads the modules it imports.
@@ -248,8 +451,9 @@ impl Interp {
                 if let Some(member) = &import.member
                     && !super::modules::has_attr(name, member)
                 {
-                    if is_library_file(name) {
-                        self.load_source(name, features)?;
+                    let source = if is_library_file(name) { Some(name) } else { library_file_in(name, member) };
+                    if let Some(source) = source {
+                        self.load_source(source, features)?;
                         continue;
                     }
                     return unsupported(format!("{name}.{member} is not provided natively"));
@@ -259,6 +463,9 @@ impl Interp {
                     return unsupported(format!("module {name} is not provided natively"));
                 }
             } else if !self.require(import, features)? {
+                if !self.imports.extends && self.imports.lacks(name) {
+                    continue;
+                }
                 if !self.imports.extends {
                     return unsupported(format!("module {name} is not provided natively"));
                 }
@@ -299,13 +506,41 @@ impl Interp {
         if self.imports.logs.unsupported() {
             return unsupported("logging with tracebacks, filters or classes of the program's own");
         }
-        self.unassigned()
+        self.open_variables()
     }
 
-    /// Fails if the program assigns an attribute of a module that is loaded.
-    fn unassigned(&self) -> R<()> {
-        let module = self.imports.assigned.iter().find(|name| self.imports.named(name).is_some());
-        module.map_or(Ok(()), |name| unsupported(format!("assignment to an attribute of module {name}")))
+    /// Notes which variables of the modules that are loaded change from outside.
+    fn open_variables(&mut self) -> R<()> {
+        for (module, name) in &self.imports.assigned {
+            let Some(module) = self.imports.named(module).and_then(|index| self.imports.get(index)) else { continue };
+            let slot = module
+                .names
+                .get(name)
+                .filter(|_| !module.library && (self.native.is_none() || module.state == State::Loaded));
+            let Some(slot) = slot else {
+                return unsupported(format!("assignment to an attribute of module {}", module.name));
+            };
+            let slot = index_of(*slot);
+            if !self.imports.submodules.contains(&slot) {
+                self.imports.submodules.push(slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// `module.name = value`.
+    pub fn set_module_attr(&mut self, module: &str, name: &Text, value: Value) -> R<()> {
+        if (module, &**name) == ("sys", "argv") {
+            self.argv = value;
+            return Ok(());
+        }
+        let found = self.imports.named(module).and_then(|index| self.imports.get(index));
+        let slot = found.filter(|found| !found.library).and_then(|found| found.names.get(name)).copied();
+        let Some(slot) = slot.filter(|slot| self.imports.submodules.contains(&index_of(*slot))) else {
+            return unsupported(format!("assignment to an attribute of module {module}"));
+        };
+        self.set_slot(slot, Some(value));
+        Ok(())
     }
 
     /// Loads the module of an import, the packages it is in and the member if that is a module.
@@ -386,54 +621,66 @@ impl Interp {
             }
             return Ok(file);
         }
-        let (directories, more) = self.imports.directories();
-        for entry in directories {
-            if let Some(file) = file_in(&directory(&entry)?, name)? {
-                return Ok(Some(file));
-            }
+        let find = |entries: Vec<String>| {
+            let mut found =
+                entries.iter().map(|entry| directory(entry).and_then(|directory| file_in(&directory, name)));
+            found.find(|file| !matches!(file, Ok(None))).unwrap_or(Ok(None))
+        };
+        let (before, after) = self.imports.directories();
+        if let Some(file) = find(before)? {
+            return Ok(Some(file));
+        }
+        if name.starts_with("PIL.") {
+            self.available(name)?;
+            let file = super::pillow::package().and_then(|package| package.parent()?.to_str());
+            return Ok(file.map(|directory| format!("{directory}/{}.py", name.replace('.', "/"))));
         }
         if is_library_file(name)
             && let Some(library) = self.imports.library().and_then(Path::to_str)
         {
             return Ok(Some(format!("{library}/{}.py", name.replace('.', "/"))));
         }
-        if more {
-            return unsupported(format!("module {name} may be installed or in a directory searched last"));
+        match find(after)? {
+            Some(_) if !self.imports.is_not_installed(name) => {
+                unsupported(format!("module {name} in a directory searched last may be installed as well"))
+            }
+            file => Ok(file),
         }
-        Ok(None)
     }
 
     /// Reads a module and everything it imports. Nothing of it runs yet.
     fn load_module(&mut self, name: &str, file: String, features: &mut Features) -> R<usize> {
         let index = self.imports.modules.len();
-        let first_line = index.checked_add(1).filter(|module| *module < MODULE_LIMIT);
-        let Some(first_line) = first_line.and_then(|module| u32::try_from(module << LINE_BITS).ok()) else {
-            return unsupported("too many modules");
-        };
+        let first_line = first_line(index)?;
         let stamp = stamp(&file);
-        let library = self.imports.library().is_some_and(|library| Path::new(&file).starts_with(library));
+        let library = self.imports.library().is_some_and(|library| Path::new(&file).starts_with(library))
+            || is_library_file(name);
         let failed = |reason: String| Ex::Unsupported(format!("module {name}: {reason}"));
         let source = crate::read_source(Path::new(&file)).map_err(|error| failed(error.to_string()))?;
-        let source = if name == MIXINS { super::abcs::mixin_source(&source) } else { source };
+        let source = needed(name, source);
         if source.lines().count() >= 1 << LINE_BITS {
             return unsupported("a module of that many lines");
         }
         if let Some(external) = super::leading_external_import(&source)
             && self.find(external.split('.').next().unwrap_or(external))?.is_none()
             && !self.imports.extends
+            && !self.imports.lacks(external)
         {
             return unsupported(format!("module {external} is not provided natively"));
         }
         let package =
             if file.ends_with("/__init__.py") { name } else { name.rsplit_once('.').map_or("", |(top, _)| top) };
-        let module = super::parser::parse_module_at(&source, first_line | 1, library, package)
+        let mut module = super::parser::parse_module_at(&source, first_line | 1, library, package)
             .map_err(|(line, reason)| failed(format!("line {}: {reason}", place(line).1)))?;
         if !super::lexer::take_warnings().is_empty() {
             return Err(failed("a warning that depends on the bytecode cache".into()));
         }
+        let (mut directories, after) = self.imports.directories();
+        directories.extend(after);
+        super::stars::fill(&mut module.body, &mut directories, 0)?;
         self.add_submodule(name, features)?;
         let first = self.globals.len();
-        let mut resolved = super::resolve::resolve_at(&module, first, library).map_err(failed)?;
+        let mut resolved = super::resolve::resolve_at(&module, Slots::default(), first, library).map_err(failed)?;
         self.add_globals(&resolved.globals);
         if !library && ["__getattr__", "__path__"].iter().any(|name| resolved.slots.contains_key(*name)) {
             return Err(failed("a module with its own __getattr__ or __path__".into()));
@@ -448,6 +695,7 @@ impl Interp {
             state: State::Loaded,
             stamp,
             library,
+            chosen: false,
         });
         if library {
             for import in &resolved.imports {
@@ -467,6 +715,71 @@ impl Interp {
             self.start_native_code(None);
         }
         Ok(index)
+    }
+
+    /// Reads code that the program made, with these variables. It is one expression if it
+    /// `evaluates` to something.
+    pub fn load_made(&mut self, made: &super::execute::Made, names: Slots, shared: bool) -> R<usize> {
+        self.imports.awaited = self.imports.awaited.saturating_sub(1);
+        let index = self.imports.modules.len();
+        let first_line = first_line(index)?;
+        let failed = |reason: String| Ex::Unsupported(format!("code that the program makes: {reason}"));
+        let module = super::parser::parse_module_at(&made.source, first_line | 1, false, "")
+            .map_err(|(_, reason)| failed(reason))?;
+        if !super::lexer::take_warnings().is_empty() {
+            return Err(failed("a warning about an escape".into()));
+        }
+        let expression = matches!(module.body.as_slice(), [super::ast::Stmt { kind: StmtKind::Expr(_), .. }]);
+        if made.evaluates && (!expression || made.source.contains(';')) {
+            return Err(failed("no expression".into()));
+        }
+        let first = self.globals.len();
+        let mut resolved = super::resolve::resolve_at(&module, names, first, false).map_err(failed)?;
+        // Functions could change variables later, which a dictionary would not show.
+        if resolved.made.runs > 0 || !shared && made.source.contains("global") {
+            return Err(failed("more of such code, or a function that assigns variables".into()));
+        }
+        self.add_globals(&resolved.globals);
+        self.imports.modules.push(Imported {
+            name: if shared { &"__main__" } else { &"builtins" },
+            file: made.file.to_string(),
+            source: String::new(),
+            body: Rc::new(module),
+            names: std::mem::take(&mut resolved.slots),
+            first,
+            state: State::Loaded,
+            stamp: (0, None),
+            library: false,
+            chosen: true,
+        });
+        let mut features = std::mem::take(&mut self.imports.features);
+        let checked = self.check(&resolved, &mut features);
+        self.imports.features = features;
+        checked?;
+        self.check_attributes()?;
+        if self.native.is_some() {
+            self.add_native_code(index);
+        }
+        Ok(index)
+    }
+
+    /// Runs code that the program made, and gives its value if it is an expression.
+    pub fn run_made(&mut self, index: usize, evaluates: bool) -> R<Value> {
+        let Some(body) = self.imports.get(index).map(|module| module.body.clone()) else {
+            return unsupported("unknown code");
+        };
+        self.set_state(index, State::Done);
+        self.stack.push(("<module>", 0));
+        let mut frame = Frame::empty();
+        let result = match body.body.first() {
+            Some(statement) if evaluates && let StmtKind::Expr(expression) = &statement.kind => {
+                self.set_line(statement.line);
+                self.eval(expression, &mut frame).map_err(|error| self.leave(statement, error))
+            }
+            _ => self.block(&body.body, &mut frame).map(|_| Value::None),
+        };
+        self.stack.pop();
+        result
     }
 
     /// Gives a package a variable for a module in it.
@@ -520,20 +833,80 @@ impl Interp {
     /// `sys.path`. Once it has changed something it can no longer go to `CPython`.
     pub fn settle_imports(&mut self) -> R<()> {
         while let Some(import) = self.imports.pending.pop() {
-            self.require_now(&import)?;
+            if !self.imports.lacks(&import.module) {
+                self.require_now(&import)?;
+            }
+            self.check_attributes()?;
         }
-        Ok(())
+        if self.imports.awaited == 0 { Ok(()) } else { unsupported("an effect before code that is not known yet") }
+    }
+
+    /// Reads the file that the program is about to run as the module `name`.
+    pub fn choose_file(&mut self, name: &str, file: &str) -> R<()> {
+        if super::modules::module_static(name).is_some()
+            || self.imports.named(name).is_some()
+            || name == "__main__"
+            || name.contains('.')
+        {
+            return unsupported(format!("a file run as module {name}"));
+        }
+        self.imports.awaited = self.imports.awaited.saturating_sub(1);
+        let mut features = std::mem::take(&mut self.imports.features);
+        let loaded = if Path::new(file).exists() {
+            self.load_module(name, file.to_string(), &mut features).map(Some)
+        } else {
+            // Which attributes it would have, the program does not get to ask.
+            features.has_classes = true;
+            Ok(None)
+        };
+        self.imports.features = features;
+        if let Some(module) = loaded?.and_then(|index| self.imports.modules.get_mut(index)) {
+            module.chosen = true;
+        }
+        self.check_attributes()
+    }
+
+    /// Runs the file that the program chose for the module `name`.
+    pub fn run_file(&mut self, name: &str, file: &str) -> R<()> {
+        let index = self.imports.named(name).filter(|_| Path::new(file).exists());
+        let Some(index) = index else {
+            let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+            return Err(super::library::inside(Self::os_error(&error, file), super::loading::NO_FILE));
+        };
+        if self.imports.get(index).is_none_or(|module| !module.chosen || module.state != State::Loaded) {
+            return unsupported("a module that runs again");
+        }
+        self.run_imported(index).map_err(|error| super::library::inside(error, &[]))
+    }
+
+    /// What `importlib.util.find_spec(name)` finds.
+    pub fn locate(&self, name: &str) -> R<Option<Found>> {
+        let installed = self.imports.installed().filter(|_| !name.starts_with('_') && name.is_ascii());
+        let Some(installed) = installed else { return unsupported("where the interpreter finds modules") };
+        if installed.lacks(name) {
+            return Ok(None);
+        }
+        let own = self.imports.library();
+        let file = installed.file(name).filter(|file| {
+            own.is_some_and(|own| !file.starts_with(own) || file.starts_with(own.join("site-packages")))
+        });
+        Ok(Some(Found { file }))
     }
 
     fn require_now(&mut self, import: &Import) -> R<()> {
-        let mut features = Features::default();
-        if !self.require(import, &mut features)? {
+        let mut features = std::mem::take(&mut self.imports.features);
+        let found = self.require(import, &mut features);
+        self.imports.features = features;
+        if !found? {
             return unsupported(format!("module {} is not provided natively", import.module));
         }
-        features.check()
+        self.check_attributes()
     }
 
     fn load_now(&mut self, name: &str) -> R<usize> {
+        if self.imports.lacks(name) {
+            return Err(missing(name));
+        }
         self.require_now(&Import { module: name.into(), member: None })?;
         self.imports.named(name).ok_or_else(|| Ex::Unsupported(format!("import {name}")))
     }
@@ -551,7 +924,7 @@ impl Interp {
             return Ok(Value::Module(module));
         }
         if ABSENT.contains(&name) && self.imports.in_library(self.line()) {
-            return Err(Self::exc(ExcKind::ModuleNotFoundError, format!("No module named '{name}'")));
+            return Err(missing(name));
         }
         self.import_file(name)
     }
@@ -564,10 +937,14 @@ impl Interp {
 
     /// Imports those of `names` that `from package import names` finds as modules in the package.
     pub fn import_submodules<'a>(&mut self, package: &str, names: impl Iterator<Item = &'a str>) -> R<()> {
-        if self.imports.package(package).is_none() {
-            return Ok(());
-        }
+        let is_package = self.imports.package(package).is_some();
         for name in names {
+            if let Some(module) = library_file_in(package, name) {
+                self.import_file(module)?;
+            }
+            if !is_package {
+                continue;
+            }
             if self.holds(package, name) {
                 continue;
             }
@@ -675,7 +1052,8 @@ impl Interp {
 
     fn run_imported(&mut self, index: usize) -> R<()> {
         let Some(module) = self.imports.get(index) else { return unsupported("an unknown module") };
-        if self.find(module.name)?.as_ref() != Some(&module.file) || stamp(&module.file) != module.stamp {
+        let same = module.chosen || self.find(module.name)?.as_ref() == Some(&module.file);
+        if !same || stamp(&module.file) != module.stamp {
             return unsupported(format!("module {} changed since the program started", module.name));
         }
         let body = module.body.clone();
@@ -733,26 +1111,59 @@ impl Interp {
         }
     }
 
+    /// The variables of a module of the program.
+    pub fn names_in(&self, module: &str) -> Option<Vec<String>> {
+        let module = self.imports.named(module).and_then(|index| self.imports.get(index))?;
+        let bound = |slot: &u32| self.globals.get(index_of(*slot)).is_some_and(|value| !matches!(value, Value::Undef));
+        let names = module.names.iter().filter(|(_, slot)| bound(slot)).map(|(name, _)| name.to_string());
+        (!module.library).then(|| names.collect())
+    }
+
     /// `module.name` of a module that is a Python file.
     pub fn imported_attr(&self, module: &str, name: &str) -> R<Value> {
         let Some(module) = self.imports.named(module).and_then(|index| self.imports.get(index)) else {
-            return if self.imports.in_library(self.line()) {
-                library_attr(module, name)
-            } else {
-                unsupported(format!("{module}.{name}"))
+            let submodule = library_file_in(module, name).and_then(|name| self.imports.named(name));
+            return match submodule.and_then(|index| self.imports.get(index)) {
+                Some(submodule) => Ok(Value::Module(submodule.name)),
+                None if self.imports.in_library(self.line()) => library_attr(module, name),
+                None => unsupported(format!("{module}.{name}")),
             };
         };
         match module.names.get(name).and_then(|slot| self.globals.get(index_of(*slot))) {
-            Some(Value::Undef) | None if name.starts_with("__") || **module.name == *MIXINS => {
+            Some(Value::Undef) | None if name.starts_with("__") || module.library => {
                 unsupported(format!("{}.{name}", module.name))
             }
             Some(Value::Undef) | None if module.state != State::Done => {
                 unsupported(format!("an attribute of the partially initialized module {}", module.name))
             }
             Some(Value::Undef) | None => {
-                Err(Self::exc(ExcKind::AttributeError, format!("module '{}' has no attribute '{name}'", module.name)))
+                let owner = Value::Module(module.name);
+                Err(Self::lacking(&owner, name, format!("module '{}' has no attribute '{name}'", module.name)))
             }
             Some(value) => Ok(value.clone()),
+        }
+    }
+
+    /// What `from module import *` gives this name, if the module has it now.
+    pub fn star_member(&self, module: &str, name: &str) -> R<Option<Value>> {
+        if self.holds(module, name) {
+            return self.imported_attr(module, name).map(Some);
+        }
+        if super::builtins::is_builtin_name(name) {
+            return unsupported("a module that may define the name of a built-in function");
+        }
+        Ok(None)
+    }
+
+    /// Fails if a module has other names for `from module import *` than were expected.
+    pub fn all_known(&self, module: &str, names: &[(Text, Name)]) -> R<()> {
+        let module = self.imports.named(module).and_then(|index| self.imports.get(index));
+        let expected = |name: &Text| name.starts_with('_') || names.iter().any(|(_, known)| known.id == *name);
+        let bound = |slot: &u32| !matches!(self.globals.get(index_of(*slot)), Some(Value::Undef) | None);
+        if module.is_some_and(|module| module.names.iter().all(|(name, slot)| expected(name) || !bound(slot))) {
+            Ok(())
+        } else {
+            unsupported("the names in a module that changed")
         }
     }
 
@@ -818,6 +1229,11 @@ impl Interp {
 fn library_attr(module: &str, name: &str) -> R<Value> {
     Ok(match (module, name) {
         ("types", "GenericAlias") => Value::Builtin(&"types.GenericAlias"),
+        ("typing", "AnyStr") => Value::Builtin(&"typing.Any"),
+        ("typing", "Generic") => Value::Builtin(&"typing.Generic"),
+        ("typing", "Protocol") => Value::Builtin(&"typing.Protocol"),
+        ("typing", "TypedDict") => Value::Builtin(&"typing.TypedDict"),
+        ("typing", "overload") => Value::Builtin(&"typing.overload"),
         ("sys", "hash_info") => {
             let fields = [("modulus", (1 << 61) - 1), ("inf", 314_159), ("nan", 0), ("imag", 1_000_003)];
             let fields = fields.map(|(name, value)| (Text::from(name), Value::Int(value)));

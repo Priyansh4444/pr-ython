@@ -873,3 +873,9 @@ all(
 )
 ### nested_items
 any(x / y for x in (0, 0) for y in (1, 2, 0))
+### made code
+x = 1
+exec("y = 1\nz = y / 0")
+### made function
+exec("def f(a):\n    return a['k']")
+f({})

@@ -258,20 +258,28 @@ fn close_matches(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
     else {
         return unsupported("difflib.get_close_matches with these arguments");
     };
+    let candidates = interp.collect_values(candidates)?;
+    let texts = candidates.iter().map(|value| if let Value::Str(text) = value { Some(text.as_ref()) } else { None });
+    let texts: Option<Vec<&str>> = texts.collect();
+    let Some(texts) = texts else { return unsupported("difflib.get_close_matches of other values") };
+    Ok(Value::list(closest(word, &texts, limit, cutoff).into_iter().map(Value::str).collect()))
+}
+
+/// At most `limit` of the candidates that are like `word`, the most similar first.
+pub fn closest<'a>(word: &str, candidates: &[&'a str], limit: usize, cutoff: f64) -> Vec<&'a str> {
     let letters = |text: &str| Vec::from_iter(text.chars().map(|letter| u32::from(letter).as_()));
     let mut found = Vec::new();
-    for candidate in interp.collect_values(candidates)? {
-        let Value::Str(text) = candidate else { return unsupported("difflib.get_close_matches of other values") };
-        let matcher = Matcher::new(letters(&text), letters(word));
+    for text in candidates {
+        let matcher = Matcher::new(letters(text), letters(word));
         let length: f64 = add(matcher.a.len(), matcher.b.len()).as_();
         let same: f64 = matcher.matching_blocks().iter().map(|(_, _, size)| size).sum::<usize>().as_();
         let ratio = if length == 0.0 { 1.0 } else { 2.0 * same / length };
         if ratio >= cutoff {
-            found.push((ratio, text));
+            found.push((ratio, *text));
         }
     }
     found.sort_by(|(x, a), (y, b)| y.total_cmp(x).then_with(|| b.cmp(a)));
-    Ok(Value::list(found.into_iter().take(limit).map(|(_, text)| Value::Str(text)).collect()))
+    found.into_iter().take(limit).map(|(_, text)| text).collect()
 }
 
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {

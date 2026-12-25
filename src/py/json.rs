@@ -2,6 +2,7 @@
 
 use super::builtins::{Kw, call_method, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
+use super::library::JsonEntry;
 use super::objects::Obj;
 use super::shared::{Shared, Text};
 use super::sort::sort_values;
@@ -523,7 +524,7 @@ fn decode_error(text: &str, message: &str, byte: usize) -> Ex {
         ("lineno", int(lineno)),
         ("colno", int(colno)),
     ];
-    obj.library.set(super::library::json_decode(message, false));
+    obj.library.set(super::library::json_decode(message, JsonEntry::Loads));
     Ex::Py(Rc::new(obj))
 }
 
@@ -2239,7 +2240,7 @@ fn stmts_mention_name_outside_loops(stmts: &[super::ast::Stmt], name: &Text, all
                 expr_mentions_name(t, name) || v.as_ref().is_some_and(|e| expr_mentions_name(e, name))
             }
             StmtKind::Del(ts) => ts.iter().any(|t| expr_mentions_name(t, name)),
-            StmtKind::Assert(c, m, _) => {
+            StmtKind::Assert(c, m) => {
                 expr_mentions_name(c, name) || m.as_ref().is_some_and(|e| expr_mentions_name(e, name))
             }
             StmtKind::Raise(e, c) => {
@@ -2357,7 +2358,7 @@ fn scan_nested_key_stmt(
         }
         StmtKind::Assign(ts, v) => !ts.iter().any(mentions) && !mentions(v),
         StmtKind::AugAssign(t, _, v) => !mentions(t) && !mentions(v),
-        StmtKind::AnnAssign(t, v, _) | StmtKind::Assert(t, v, _) => !mentions(t) && !opt_mentions(v),
+        StmtKind::AnnAssign(t, v, _) | StmtKind::Assert(t, v) => !mentions(t) && !opt_mentions(v),
         StmtKind::Del(ts) => !ts.iter().any(mentions),
         StmtKind::Raise(e, c) => !opt_mentions(e) && !opt_mentions(c),
         StmtKind::Expr(e) => !mentions(e),
@@ -2466,7 +2467,7 @@ fn check_stmt_only_key_reads(
             e.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys, keep_other_keys))
                 && c.as_ref().is_none_or(|x| check_expr_only_key_reads(x, target, keys, keep_other_keys))
         }
-        StmtKind::Assert(cond, msg, _) => {
+        StmtKind::Assert(cond, msg) => {
             check_expr_only_key_reads(cond, target, keys, keep_other_keys)
                 && msg.as_ref().is_none_or(|m| check_expr_only_key_reads(m, target, keys, keep_other_keys))
         }
@@ -3058,13 +3059,71 @@ pub fn load(interp: &mut Interp, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         return Err(Interp::exc_inexact(ExcKind::TypeError, "load() missing 1 required positional argument: 'fp'"));
     };
     let text = call_method(interp, fp, "read", Vec::new(), Vec::new())?;
-    let result = loads(vec![text], kw);
+    called_as(JsonEntry::Load, loads(vec![text], kw))
+}
+
+/// The result of decoding, whose error shows the frames below a call of `entry`.
+fn called_as<T>(entry: JsonEntry, result: R<T>) -> R<T> {
     if let Err(Ex::Py(exc)) = &result
         && let Some(Value::Str(message)) = exc.attr("msg")
     {
-        exc.library.set(super::library::json_decode(&message, true));
+        exc.library.set(super::library::json_decode(&message, entry));
     }
     result
+}
+
+/// `json.JSONDecoder()` with the default options.
+#[derive(Debug)]
+struct JsonDecoder;
+
+pub fn decoder(args: &[Value], kw: &Kw) -> R<Value> {
+    if args.is_empty() && kw.is_empty() {
+        Ok(super::extension::wrap(JsonDecoder))
+    } else {
+        unsupported("options of json.JSONDecoder")
+    }
+}
+
+/// The value that starts at the character `start`, and the character after it.
+fn raw_decode(text: &str, start: usize) -> R<Value> {
+    let start = super::builtins::byte_offset(text, start);
+    let (value, end) = JSON_KEYS.with_borrow_mut(|keys| {
+        let tail = text.as_bytes().get(start..).unwrap_or_default();
+        let mut decoder = Decoder { doc: text, tail, last_dict_cap: 6, keys };
+        decoder.value(0, None).map(|value| (value, decoder.offset(decoder.tail)))
+    })?;
+    let end = super::builtins::char_len(text.get(..end).unwrap_or_default());
+    Ok(Value::tuple(vec![value, Value::Int(i64::try_from(end).unwrap_or(i64::MAX))]))
+}
+
+impl super::extension::Extension for JsonDecoder {
+    fn type_name(&self) -> &'static str {
+        "json.decoder.JSONDecoder"
+    }
+
+    fn in_python(&self) -> bool {
+        true
+    }
+
+    fn method(&self, _interp: &mut Interp, _this: &Rc<Obj>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let mut args = args.into_iter();
+        let text = args.next().or_else(|| take_kw(&mut kw, "s"));
+        let start = args.next().or_else(|| take_kw(&mut kw, "idx"));
+        let (Some(Value::Str(text)), None, true) = (text, args.next(), kw.is_empty()) else {
+            return unsupported(format!("arguments of JSONDecoder.{name}"));
+        };
+        match (name, start) {
+            ("decode", None) if !text.starts_with('\u{feff}') => called_as(JsonEntry::Decode, loads_str(&text)),
+            ("raw_decode", None) => called_as(JsonEntry::RawDecode, raw_decode(&text, 0)),
+            ("raw_decode", Some(Value::Int(start)))
+                if let Ok(start) = usize::try_from(start)
+                    && start <= super::builtins::char_len(&text) =>
+            {
+                called_as(JsonEntry::RawDecode, raw_decode(&text, start))
+            }
+            _ => unsupported(format!("JSONDecoder.{name}")),
+        }
+    }
 }
 
 #[cfg(test)]

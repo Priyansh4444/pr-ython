@@ -34,26 +34,32 @@ mod counter;
 mod csv;
 mod cursors;
 mod datetime;
+mod deflate;
 mod deque;
 mod difflib;
 mod enums;
+mod etree;
+mod execute;
 mod extension;
 #[cfg(feature = "feedback")]
 mod feedback;
 mod format;
 mod fs;
 mod generator;
+mod grammar;
 mod heapq;
 mod html;
 mod http;
 mod identity;
 pub mod imports;
+mod installed;
 mod interp;
 mod itertools;
 mod json;
 mod keys;
 mod lexer;
 mod library;
+mod loading;
 mod logging;
 mod methods;
 mod modules;
@@ -65,8 +71,10 @@ mod ordering;
 mod parser;
 mod pillow;
 mod pool;
+mod pprint;
 mod printable;
 mod process;
+mod proposals;
 mod random;
 mod re;
 mod resolve;
@@ -77,22 +85,29 @@ mod sinks;
 mod slots;
 mod sort;
 mod sqlite;
+mod stars;
 mod strindex;
 mod strings;
 mod structs;
 mod syntax;
+mod tar;
 mod tempfile;
 mod timefmt;
 mod toml;
 mod traceback;
+mod tree;
+mod unicode;
 mod urls;
 mod value;
 mod warnings;
+mod zones;
 
+use grammar::Origin;
 use interp::{Ex, Interp};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use traceback::{Shown, Source, Trees};
 use value::{ExcKind, ExcObj, Value};
 
 pub enum Mode {
@@ -160,19 +175,32 @@ pub fn leading_external_import(source: &str) -> Option<&str> {
 /// Attribute and method names the runtime implements on any object.
 #[rustfmt::skip]
 const ATTRS: &[&str] = &[
-    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__", "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft", "args", "as_integer_ratio", "as_posix", "as_uri", "astimezone", "bit_count", "bit_length", "cache_clear", "cache_info", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count", "create_system", "ctime", "currsize", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft", "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall", "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "from_iterable", "fromhex", "fromisoformat", "fromkeys", "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict", "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "hits", "home", "hour", "imag", "index", "infolist", "inode", "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "lastgroup", "lastindex", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "maxsize", "microsecond", "microseconds", "min", "minute", "misses", "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open", "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft", "pos", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip", "samefile", "search", "second", "seconds", "seek", "seekable", "send", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_atime", "st_atime_ns", "st_blocks", "st_ctime", "st_ctime_ns", "st_dev", "st_gid", "st_ino", "st_mode", "st_mtime", "st_mtime_ns", "st_nlink", "st_size", "st_uid", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "throw", "timeout", "timestamp", "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "year", "zfill",
+    "CRC", "__cause__", "__class__", "__context__", "__dict__ for reading", "__func__", "__init__", "__module__", "__name__", "__next__", "__notes__", "__qualname__", "__repr__", "__self__", "__str__", "__wrapped__", "absolute", "add", "add_note", "anchor", "append", "appendleft", "args", "as_integer_ratio", "as_posix", "as_uri", "astimezone", "bit_count", "bit_length", "cache_clear", "cache_info", "capitalize", "casefold", "center", "check_returncode", "chmod", "cleanup", "clear", "close", "closed", "cmd", "code", "colno", "comment", "compress_size", "compress_type", "conjugate", "copy", "count", "create_system", "ctime", "currsize", "cwd", "date", "date_time", "day", "days", "decode", "default_factory", "denominator", "difference", "difference_update", "digest", "discard", "doc", "drive", "dst", "elements", "encode", "encoding", "end", "endpos", "endswith", "errno", "exists", "expandtabs", "expanduser", "extend", "extendleft", "external_attr", "extra", "fget", "fieldnames", "file_size", "filename", "filename2", "fileno", "find", "findall", "finditer", "flag_bits", "flags", "flush", "fold", "format", "from_bytes", "from_iterable", "fromhex", "fromisoformat", "fromkeys", "fromordinal", "fromtimestamp", "fullmatch", "get", "getinfo", "getter", "getvalue", "glob", "group", "groupdict", "groups", "hardlink_to", "header_offset", "hex", "hexdigest", "hits", "home", "hour", "imag", "index", "infolist", "inode", "insert", "intersection", "intersection_update", "is_absolute", "is_dir", "is_file", "is_integer", "is_relative_to", "is_symlink", "isalnum", "isalpha", "isascii", "isatty", "isdecimal", "isdigit", "isdisjoint", "isidentifier", "islower", "isnumeric", "isoformat", "isoweekday", "isprintable", "isspace", "issubset", "issuperset", "istitle", "isupper", "items", "iterdir", "join", "joinpath", "keys", "lastgroup", "lastindex", "line_num", "lineno", "ljust", "lower", "lstat", "lstrip", "maketrans", "match", "max", "maxlen", "maxsize", "microsecond", "microseconds", "min", "minute", "misses", "mkdir", "mode", "month", "most_common", "move_to_end", "msg", "name", "namelist", "now", "numerator", "open", "orig_filename", "output", "parent", "parents", "partition", "parts", "pattern", "pop", "popitem", "popleft", "pos", "raw_decode", "re", "read", "read_bytes", "read_text", "readable", "readline", "readlines", "real", "relative_to", "remove", "removeprefix", "removesuffix", "rename", "replace", "resolve", "restkey", "restval", "returncode", "reverse", "rfind", "rglob", "rindex", "rjust", "rmdir", "root", "rotate", "rpartition", "rsplit", "rstrip", "samefile", "search", "second", "seconds", "seek", "seekable", "send", "setdefault", "setter", "sort", "span", "split", "splitlines", "st_atime", "st_atime_ns", "st_blocks", "st_ctime", "st_ctime_ns", "st_dev", "st_gid", "st_ino", "st_mode", "st_mtime", "st_mtime_ns", "st_nlink", "st_size", "st_uid", "start", "startswith", "stat", "stderr", "stdout", "stem", "strerror", "strftime", "string", "strip", "strptime", "sub", "subn", "subtract", "suffix", "suffixes", "swapcase", "symlink_to", "symmetric_difference", "symmetric_difference_update", "tell", "testzip", "throw", "timeout", "timestamp", "title", "tm_hour", "tm_isdst", "tm_mday", "tm_min", "tm_mon", "tm_sec", "tm_wday", "tm_yday", "tm_year", "to_bytes", "today", "toordinal", "total", "total_seconds", "touch", "translate", "tzinfo", "tzname", "union", "unlink", "update", "upper", "utc", "utcoffset", "value", "values", "vars for reading", "weekday", "with_name", "with_stem", "with_suffix", "with_traceback", "writable", "write", "write_bytes", "write_text", "writeheader", "writelines", "writerow", "writerows", "year", "zfill", 
 ];
 
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok()
         || named::ATTRS.contains(&name)
+        || loading::ATTRS.contains(&name)
         || logging::ATTRS.contains(&name)
         || sqlite::ATTRS.contains(&name)
         || pillow::ATTRS.contains(&name)
+        || pillow::drawing::ATTRS.contains(&name)
         || http::ATTRS.contains(&name)
+        || tar::ATTRS.contains(&name)
+        || etree::ATTRS.contains(&name)
+        || tree::ATTRS.contains(&name)
         || process::ATTRS.contains(&name)
         || matches!(name, "message" | "category" | "line" | "file" | "source" | "module")
         || modules::MODULES.iter().any(|m| modules::has_attr(m, name))
+}
+
+/// The message of the warning about a backslash before a character that needs none.
+fn invalid_escape(letter: char) -> String {
+    format!(
+        "\"\\{letter}\" is an invalid escape sequence. Such sequences will not work in the future. \
+         Did you mean \"\\\\{letter}\"? A raw string is also an option."
+    )
 }
 
 fn display_file(mode: &Mode) -> String {
@@ -273,28 +301,61 @@ fn syntax_error(request: &Request) -> Option<Outcome> {
     }
     // A program on the command line gets a line break at its end.
     let end = if matches!(request.mode, Mode::Command) { "\n" } else { "" };
-    let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode))?;
+    let origin = match request.mode {
+        Mode::File(_) => Origin::File,
+        Mode::Command => Origin::Text,
+        Mode::Stdin => Origin::Stdin,
+    };
+    let report = syntax::report(&format!("{}{end}", request.source), &display_file(&request.mode), origin)?;
     let mut interp = Interp::new(&[], Vec::new());
     interp.write_stderr(&report);
     interp.out.finish().then_some(Outcome::Exit(1))
 }
 
-fn run_inner(request: Request) -> Outcome {
-    let module = match parser::parse_module(&request.source) {
-        Ok(module) => module,
-        Err((line, message)) => {
-            return syntax_error(&request).unwrap_or_else(|| Outcome::Fallback(format!("line {line}: {message}")));
-        }
+/// A program that is ready to run.
+struct Loaded {
+    module: ast::Module,
+    resolved: resolve::Resolved,
+    /// The escapes that mean nothing, and their lines.
+    warnings: Vec<(u32, char)>,
+    /// Whether it is cut off after an import that must fail. What follows never runs.
+    ends_early: bool,
+}
+
+fn load(request: &Request) -> Result<Loaded, Outcome> {
+    let mut module = parser::parse_module(&request.source).map_err(|(line, message)| {
+        syntax_error(request).unwrap_or_else(|| Outcome::Fallback(format!("line {line}: {message}")))
+    })?;
+    // Those of f-strings were found last.
+    let mut warnings = lexer::take_warnings();
+    warnings.sort_by_key(|(line, _)| *line);
+    let last = imports::last_statement(&mut module, &request.mode, request.cpython.as_deref());
+    let directory = imports::script_directory(&request.mode).and_then(|directory| directory.to_str().map(String::from));
+    if let Err(Ex::Unsupported(message)) = stars::fill(&mut module.body, &mut directory.into_iter().collect(), 0) {
+        return Err(Outcome::Fallback(message));
+    }
+    let mut resolved = resolve::resolve(&module).map_err(Outcome::Fallback)?;
+    if let Some(last) = last
+        && let Ok(mut shorter) = parser::parse_module(&request.source)
+    {
+        shorter.body.truncate(last.saturating_add(1));
+        lexer::take_warnings();
+        shorter.body.last_mut().into_iter().for_each(imports::name_star);
+        resolved = resolve::resolve(&shorter).map_err(Outcome::Fallback)?;
+        module = shorter;
+    }
+    Ok(Loaded { module, resolved, warnings, ends_early: last.is_some() })
+}
+
+fn run_inner(mut request: Request) -> Outcome {
+    let Loaded { module, mut resolved, warnings, ends_early } = match load(&request) {
+        Ok(loaded) => loaded,
+        Err(outcome) => return outcome,
     };
-    let warnings = lexer::take_warnings();
-    let resolved = match resolve::resolve(&module) {
-        Ok(resolved) => resolved,
-        Err(message) => return Outcome::Fallback(message),
-    };
-    let mut interp = Interp::new(&resolved.globals, request.argv);
+    let mut interp = Interp::new(&resolved.globals, std::mem::take(&mut request.argv));
     let search = (!resolved.imports.is_empty()).then(|| imports::script_directory(&request.mode)).flatten();
     let library = request.cpython.as_deref();
-    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&resolved, search.as_deref(), library) {
+    if let Err(Ex::Unsupported(message)) = interp.prepare_imports(&mut resolved, search.as_deref(), library) {
         return Outcome::Fallback(message);
     }
     if request.check_only {
@@ -306,19 +367,7 @@ fn run_inner(request: Request) -> Outcome {
     interp.out.strict = request.strict;
     interp.optimize = request.optimize;
 
-    for (line, ch) in warnings {
-        let mut text = format!(
-            "{file}:{line}: SyntaxWarning: \"\\{ch}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{ch}\"? A raw string is also an option.\n"
-        );
-        if let Mode::File(_) = request.mode
-            && let Some(src) = source_line(&request.source, line)
-        {
-            text.push_str("  ");
-            text.push_str(src.trim_start());
-            text.push('\n');
-        }
-        interp.write_stderr(&text);
-    }
+    warn(&mut interp, &request, &file, &warnings);
     interp.file.clone_from(&file);
 
     interp.set_global("__name__", Value::str("__main__"));
@@ -341,29 +390,30 @@ fn run_inner(request: Request) -> Outcome {
     if interp.out.overflowed {
         return Outcome::Fallback("native output buffer limit exceeded".into());
     }
-    let code = match result {
+    let code = match result
+        .and_then(|()| if ends_early { interp::unsupported("a module that was missing") } else { Ok(()) })
+    {
         Ok(()) => 0,
-        Err(Ex::Unsupported(reason)) => {
-            if !interp.out.committed() {
-                return Outcome::Fallback(reason);
-            }
-            interp.out.flush(1);
-            interp.write_stderr(&format!(
-                "pr-ython: cannot continue natively after side effects ({reason}); rerun with PR_YTHON_DISABLE=1\n"
-            ));
-            let _ = interp.out.finish();
-            return Outcome::Exit(1);
-        }
+        Err(Ex::Unsupported(reason)) => return cannot_continue(&mut interp, reason),
         Err(Ex::Py(exc)) if exc.kind == ExcKind::SystemExit => system_exit(&mut interp, &exc),
         Err(Ex::Py(exc)) => {
             let library = request.cpython.as_deref().and_then(library::directory);
-            let program = Program { file: &file, source: &request.source, library: library.as_deref() };
-            if !report_exception(&mut interp, &exc, &request.mode, &program) {
+            let program = Program {
+                file: &file,
+                source: &request.source,
+                module: &module,
+                library: library.as_deref(),
+                trees: Trees::default(),
+            };
+            if !report_exception(&mut interp, &exc, &program) {
                 return Outcome::Fallback(format!("uncaught {}: {}", exc.display_name(), exc.text()));
             }
             1
         }
     };
+    if let Err(reason) = interp.run_at_exit() {
+        return cannot_continue(&mut interp, reason);
+    }
     interp.finalize();
     #[cfg(feature = "feedback")]
     feedback::dump();
@@ -384,6 +434,34 @@ fn run_inner(request: Request) -> Outcome {
         std::mem::forget((interp, module));
     }
     Outcome::Exit(code)
+}
+
+/// Warns of the escapes in the source that mean nothing.
+fn warn(interp: &mut Interp, request: &Request, file: &str, escapes: &[(u32, char)]) {
+    for (line, ch) in escapes {
+        let mut text = format!("{file}:{line}: SyntaxWarning: {}\n", invalid_escape(*ch));
+        if let Mode::File(_) = request.mode
+            && let Some(src) = source_line(&request.source, *line)
+        {
+            text.push_str("  ");
+            text.push_str(src.trim_start());
+            text.push('\n');
+        }
+        interp.write_stderr(&text);
+    }
+}
+
+/// Hands the program over or, if it is too late for that, says so.
+fn cannot_continue(interp: &mut Interp, reason: String) -> Outcome {
+    if !interp.out.committed() {
+        return Outcome::Fallback(reason);
+    }
+    interp.out.flush(1);
+    interp.write_stderr(&format!(
+        "pr-ython: cannot continue natively after side effects ({reason}); rerun with PR_YTHON_DISABLE=1\n"
+    ));
+    let _ = interp.out.finish();
+    Outcome::Exit(1)
 }
 
 fn system_exit(interp: &mut Interp, exc: &ExcObj) -> i32 {
@@ -418,106 +496,87 @@ fn colored_traceback() -> bool {
 struct Program<'a> {
     file: &'a str,
     source: &'a str,
+    module: &'a ast::Module,
     /// `CPython`'s library, when its frames can be shown.
     library: Option<&'a Path>,
+    trees: Trees,
 }
 
-/// The marker under the source line of each frame of an exception, or `None` where pr-ython does
-/// not know it. Standard input has no source lines.
-fn frame_markers(interp: &Interp, exc: &ExcObj, program: &Program<'_>) -> Vec<Option<String>> {
+/// How each frame of an exception is shown, or `None` where pr-ython does not know it.
+fn shown_frames(interp: &Interp, exc: &ExcObj, program: &Program<'_>) -> Vec<Option<Shown>> {
     let frames = exc.traceback.borrow();
-    let below = frames.iter().skip(1).map(|(function, _)| Some(&**function)).chain([None]);
-    let marker = |((_, line), below): (&(&str, u32), Option<&str>)| {
+    let own = exc.library.get().frames().and_then(|frames| frames.first()).map(library::Frame::called);
+    let below = frames.iter().skip(1).map(|(function, _)| Some(*function)).chain([own]);
+    let show = |((depth, (_, line)), below): ((usize, &(&str, u32)), Option<&'static str>)| {
         let (module, line) = imports::place(*line);
-        match module.and_then(|index| interp.imports.get(index)) {
-            Some(module) => traceback::frame_marker(&module.source, line, below, exc),
-            None if program.file == "<stdin>" => Some(String::new()),
-            None => traceback::frame_marker(program.source, line, below, exc),
-        }
+        let frame = traceback::Frame { line, at: exc.place(depth), below };
+        let source = match module.and_then(|index| interp.imports.get(index)) {
+            // On the command line it shows a line of the program instead.
+            Some(module) if module.file == "<string>" && program.file == "<string>" => return None,
+            Some(module) => Source { text: &module.source, module: module.body(), unseen: module.file == "<string>" },
+            None => Source { text: program.source, module: program.module, unseen: program.file == "<stdin>" },
+        };
+        source.show(frame, exc, &program.trees.of(module))
     };
-    frames.iter().zip(below).map(marker).collect()
+    (1..).zip(frames.iter()).zip(below).map(show).collect()
 }
 
-/// Whether all source lines of an exception, its cause and its context get the marker that
-/// `CPython` shows.
-fn marked(interp: &Interp, exc: &Rc<ExcObj>, program: &Program<'_>) -> bool {
-    let (mut seen, mut next) = (Vec::new(), Some(exc.clone()));
-    while let Some(exc) = next.filter(|exc| !seen.contains(&Rc::as_ptr(exc))) {
-        if frame_markers(interp, &exc, program).iter().any(Option::is_none) {
-            return false;
-        }
-        seen.push(Rc::as_ptr(&exc));
-        let cause = exc.cause.borrow().clone();
-        next = cause.or_else(|| exc.context.borrow().clone().filter(|_| !exc.suppress_context.get()));
-    }
-    true
-}
-
-/// Standard input has no source lines. Other programs need the failing expression's exact range.
-fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, mode: &Mode, program: &Program<'_>) -> bool {
-    let exact = match mode {
-        Mode::Stdin => marked(interp, exc, program),
-        _ => traceback::file_marker(program.source, exc).is_some(),
-    };
-    let reproducible = exact && !colored_traceback() && exc.reproducible_traceback(program.library);
+/// Writes the traceback of an uncaught exception, unless `CPython` has to.
+fn report_exception(interp: &mut Interp, exc: &Rc<ExcObj>, program: &Program<'_>) -> bool {
+    let reproducible = !colored_traceback() && exc.reproducible_traceback(program.library);
     if !interp.out.committed() && !reproducible {
         return false;
     }
     let mut text = String::new();
-    format_exception(interp, &mut text, exc, program, &mut Vec::new());
+    let certain = format_exception(interp, &mut text, exc, program, &mut Vec::new());
+    if !interp.out.committed() && !certain {
+        return false;
+    }
     interp.write_stderr(&text);
     true
 }
 
+/// Writes a traceback. Returns whether it is certain that `CPython` proposes the same names in it.
 fn format_exception(
     interp: &mut Interp,
     out: &mut String,
     exc: &Rc<ExcObj>,
     program: &Program<'_>,
     seen: &mut Vec<*const ExcObj>,
-) {
+) -> bool {
+    let mut certain = true;
     seen.push(Rc::as_ptr(exc));
     if let Some(cause) = exc.cause.borrow().as_ref() {
         if !seen.contains(&Rc::as_ptr(cause)) {
-            format_exception(interp, out, cause, program, seen);
+            certain &= format_exception(interp, out, cause, program, seen);
             out.push_str("\nThe above exception was the direct cause of the following exception:\n\n");
         }
     } else if !exc.suppress_context.get()
         && let Some(context) = exc.context.borrow().as_ref()
         && !seen.contains(&Rc::as_ptr(context))
     {
-        format_exception(interp, out, context, program, seen);
+        certain &= format_exception(interp, out, context, program, seen);
         out.push_str("\nDuring handling of the above exception, another exception occurred:\n\n");
     }
-    let Program { file, source, library } = program;
-    let markers = frame_markers(interp, exc, program);
-    let mut markers = markers.iter();
+    let shown = shown_frames(interp, exc, program);
+    certain &= shown.iter().all(Option::is_some);
     let frames = exc.traceback.borrow();
     // One that the library handled itself has no frames of the program.
-    let below = exc.library.get().frames().and_then(|frames| library::format(frames, *library)).unwrap_or_default();
+    let below =
+        exc.library.get().frames().and_then(|frames| library::format(frames, program.library)).unwrap_or_default();
     if !frames.is_empty() || !below.is_empty() {
         out.push_str("Traceback (most recent call last):\n");
+        let frames: Vec<_> = frames.iter().zip(shown).collect();
         // A frame the same as the one above is shown three times, then counted.
-        for group in frames.chunk_by(|above, below| above == below) {
-            for (at, ((function, line), marker)) in group.iter().zip(&mut markers).enumerate() {
-                if at >= 3 {
-                    continue;
-                }
+        let line = |shown: &Option<Shown>| shown.as_ref().map(|shown| shown.line);
+        for group in frames.chunk_by(|(above, a), (below, b)| above == below && line(a) == line(b)) {
+            for ((function, line), shown) in group.iter().take(3) {
                 let (module, line) = imports::place(*line);
-                let module = module.and_then(|index| interp.imports.get(index));
-                let (file, source) = module.map_or((*file, *source), |module| (&module.file, &module.source));
+                let file =
+                    module.and_then(|index| interp.imports.get(index)).map_or(program.file, |module| &module.file);
+                let line = shown.as_ref().map_or(line, |shown| shown.line);
                 let _ = writeln!(out, "  File \"{file}\", line {line}, in {function}");
-                if file != "<stdin>"
-                    && let Some(text) = source_line(source, line)
-                {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        let _ = writeln!(out, "    {text}");
-                        if let Some(mark) = marker {
-                            out.push_str(mark);
-                        }
-                    }
-                }
+                out.push_str(shown.as_ref().map_or("", |shown| &shown.text));
             }
             if let more @ 1.. = group.len().saturating_sub(3) {
                 let _ =
@@ -528,13 +587,57 @@ fn format_exception(
     }
     let message = match interp.str_value(&Value::Exc(exc.clone())) {
         Ok(message) => message,
-        Err(Ex::Unsupported(_)) if exc.class.is_none() => exc.text(),
+        Err(Ex::Unsupported(_)) if exc.class.is_none() => {
+            certain = false;
+            exc.text()
+        }
         Err(_) => "<exception str() failed>".to_string(),
     };
     let name = exc.display_name();
+    let notes = exc.notes().unwrap_or_else(|| {
+        certain = false;
+        String::new()
+    });
     if message.is_empty() {
-        let _ = writeln!(out, "{name}");
-    } else {
-        let _ = writeln!(out, "{name}: {message}");
+        let _ = write!(out, "{name}\n{notes}");
+        return certain;
     }
+    let _ = write!(out, "{name}: {message}");
+    if exc.kind == ExcKind::ModuleNotFoundError
+        && let Some(Value::Str(missing)) = exc.attr("name")
+    {
+        match interp.imports.closest(&missing) {
+            Ok(Some(other)) => {
+                let _ = write!(out, ". Did you mean: '{other}'?");
+            }
+            Ok(None) => {}
+            Err(_) => certain = false,
+        }
+    }
+    if exc.kind == ExcKind::AttributeError {
+        match interp.attribute_proposal(exc, traceback::through_self(&program.module.body, exc)) {
+            Some(proposal) => out.push_str(&proposal),
+            None => certain = false,
+        }
+    }
+    if exc.kind == ExcKind::NameError {
+        let missing = message.strip_prefix("name '").and_then(|rest| rest.strip_suffix("' is not defined"));
+        let (place, depth) = (exc.traceback.borrow().last().copied(), exc.traceback.borrow().len());
+        let propose = |(missing, (function, line)): (&str, (&str, u32))| {
+            let variables = match function {
+                "<module>" => Vec::new(),
+                _ if function.starts_with('<') => return None,
+                _ => traceback::variables(&program.module.body, exc.place(depth)?)?,
+            };
+            interp.proposal(missing, line, &variables)
+        };
+        match missing.zip(place).map(propose) {
+            Some(Some(proposal)) => out.push_str(&proposal),
+            Some(None) => certain = false,
+            None => {}
+        }
+    }
+    out.push('\n');
+    out.push_str(&notes);
+    certain
 }

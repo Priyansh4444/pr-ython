@@ -484,7 +484,7 @@ impl Member {
 }
 
 /// `stat.filemode`.
-fn file_mode(mode: u32) -> String {
+pub fn file_mode(mode: u32) -> String {
     let kind = match mode & 0o170_000 {
         0o140_000 => 's',
         0o120_000 => 'l',
@@ -519,7 +519,7 @@ fn file_mode(mode: u32) -> String {
 }
 
 /// The contents of a file object that `zipfile` or `gzip` reads from its current position on.
-fn taken(value: &Value, from_start: bool) -> R<Vec<u8>> {
+pub fn taken(value: &Value, from_start: bool) -> R<Vec<u8>> {
     if let Value::Obj(object) = value
         && let Obj::File(file) = &**object
     {
@@ -536,7 +536,7 @@ fn taken(value: &Value, from_start: bool) -> R<Vec<u8>> {
     unsupported("reading compressed data from this object")
 }
 
-fn regular(path: &str, frames: Frames) -> R<File> {
+pub fn regular(path: &str, frames: Frames) -> R<File> {
     let file = raised_in(File::open(path).map_err(|error| Interp::os_error(&error, path)), frames)?;
     if file.metadata().is_ok_and(|data| data.is_file()) { Ok(file) } else { Err(broken("no regular file")) }
 }
@@ -612,7 +612,7 @@ fn gzip_header(data: &[u8]) -> R<Result<usize, &[u8]>> {
 
 /// Decompresses all members of `data`. The error is what `BadGzipFile` says of data in no such
 /// format and whether it follows a member.
-fn gunzip(mut data: &[u8]) -> R<Result<Vec<u8>, (String, bool)>> {
+pub fn gunzip(mut data: &[u8]) -> R<Result<Vec<u8>, (String, bool)>> {
     let mut out = Vec::new();
     let mut first = true;
     while !data.is_empty() {
@@ -710,7 +710,66 @@ const HEADER: library::Frame =
 const DECOMPRESS: Frames =
     &[library::Frame::call(GZIP, "decompress", "if _read_gzip_header(fp) is None:", "_read_gzip_header("), HEADER];
 
+/// The level of compression that the arguments after the data ask for.
+fn level_of(level: Option<&Value>) -> R<u8> {
+    match level {
+        None | Some(Value::Int(-1)) => Ok(6),
+        Some(Value::Int(level @ 1..=9)) => Ok(u8::try_from(*level).unwrap_or(6)),
+        _ => unsupported("this level of compression"),
+    }
+}
+
+/// `gzip.compress`, which has no time unless it is given one.
+fn gzip_compress(args: &[Value], mut kw: Kw) -> R<Value> {
+    let level = args.get(1).cloned().or_else(|| take_kw(&mut kw, "compresslevel"));
+    let time = match take_kw(&mut kw, "mtime") {
+        None => 0,
+        Some(Value::Int(time)) if let Ok(time) = u32::try_from(time) => time,
+        Some(_) => return unsupported("the time of compressed data"),
+    };
+    no_kw(&kw, "compress")?;
+    let ([data] | [data, _]) = args else { return unsupported("the arguments of gzip.compress()") };
+    let (data, level) = (bytes(data)?, level_of(level.as_ref())?);
+    let mut out = vec![0x1f, 0x8b, 8, 0];
+    out.extend(time.to_le_bytes());
+    out.extend([
+        match level {
+            1 => 4,
+            9 => 2,
+            _ => 0,
+        },
+        255,
+    ]);
+    out.extend(super::deflate::compress(data, level));
+    out.extend(crc32fast::hash(data).to_le_bytes());
+    out.extend(u32::try_from(data.len() & 0xffff_ffff).unwrap_or(0).to_le_bytes());
+    Ok(Value::bytes(out))
+}
+
+/// `zlib.compress`.
+fn zlib_compress(args: &[Value], mut kw: Kw) -> R<Value> {
+    let level = args.get(1).cloned().or_else(|| take_kw(&mut kw, "level"));
+    no_kw(&kw, "compress")?;
+    let ([data] | [data, _]) = args else { return unsupported("the arguments of zlib.compress()") };
+    let (data, level) = (bytes(data)?, level_of(level.as_ref())?);
+    let mut out = vec![
+        0x78,
+        match level {
+            1 => 0x01,
+            2..=5 => 0x5e,
+            6 => 0x9c,
+            _ => 0xda,
+        },
+    ];
+    out.extend(super::deflate::compress(data, level));
+    out.extend(super::deflate::adler(data).to_be_bytes());
+    Ok(Value::bytes(out))
+}
+
 pub fn gzip_function(interp: &Interp, name: &str, args: &[Value], kw: Kw) -> R<Value> {
+    if name == "compress" {
+        return gzip_compress(args, kw);
+    }
     if name != "decompress" {
         return gzip_open(interp, name, args, kw);
     }
@@ -721,11 +780,15 @@ pub fn gzip_function(interp: &Interp, name: &str, args: &[Value], kw: Kw) -> R<V
         .map_err(|(message, _)| error(ExcKind::BadGzipFile, message, DECOMPRESS))
 }
 
-pub fn zlib_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+pub fn zlib_function(name: &str, args: &[Value], kw: Kw) -> R<Value> {
+    if name == "compress" {
+        return zlib_compress(args, kw);
+    }
     if !kw.is_empty() {
         return unsupported(format!("keyword arguments of zlib.{name}"));
     }
     match (name, args) {
+        ("adler32", [data]) => Ok(Value::Int(super::deflate::adler(bytes(data)?).into())),
         ("crc32", [data]) => Ok(Value::Int(crc32fast::hash(bytes(data)?).into())),
         ("crc32", [data, Value::Int(start)]) => {
             let start = u32::try_from(*start).map_err(|_| broken("start of a checksum"))?;

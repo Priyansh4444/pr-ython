@@ -8,6 +8,7 @@ use super::objects::Obj;
 use super::shared::Text;
 use super::timefmt::{self, Stamp};
 use super::value::{ExcKind, TypeKind, Value, str_repr};
+use super::zones::{Region, Shown};
 use num_bigint::BigInt;
 use num_traits::{AsPrimitive, ToPrimitive};
 use std::cmp::Ordering;
@@ -51,6 +52,8 @@ pub struct Moment {
 pub struct Zone {
     offset: i64,
     name: Option<Text>,
+    /// The place that has this offset at the time in question, for a `ZoneInfo`.
+    region: Option<Rc<Region>>,
 }
 
 pub fn of(value: &Value) -> Option<&Time> {
@@ -258,7 +261,7 @@ fn from_local(local: i64, fold: bool) -> R<i64> {
 /// The time zone in force at a Unix timestamp.
 fn local_zone(timestamp: i64) -> R<Rc<Zone>> {
     let fields = broken_down(timestamp, true)?;
-    Ok(Rc::new(Zone { offset: fields.offset.unwrap_or_default(), name: fields.zone }))
+    Ok(Rc::new(Zone { offset: fields.offset.unwrap_or_default(), name: fields.zone, region: None }))
 }
 
 /// `datetime.fromtimestamp`, the time given in seconds and microseconds.
@@ -268,7 +271,7 @@ fn from_timestamp((timestamp, micro): (i64, i64), zone: Option<Rc<Zone>>) -> R<M
     let seconds = seconds_of(&fields);
     let moment = |seconds: i64, zone, fold| Moment { micros: (W(seconds) * W(SECOND) + W(micro)).0, zone, fold };
     if let Some(zone) = zone {
-        return shifted(&moment(seconds, None, false), zone.offset.into(), Some(zone.clone()));
+        return moment(seconds, None, false).arrive(&zone);
     }
     let universal = (W(timestamp) + W(EPOCH)).0;
     let before = to_local((W(universal) - W(MAX_FOLD)).0)?;
@@ -403,7 +406,7 @@ pub fn construct(kind: TypeKind, args: Vec<Value>, kw: Kw) -> R<Value> {
             let fold = fold.as_ref().map_or(Ok(0), int_arg)?;
             let micros = combine(fields)?;
             let fold = fold_arg(Some(&Value::Int(fold)), false)?;
-            Ok(wrap(Time::Moment(Moment { micros, zone: zone_arg(zone.as_ref())?, fold })))
+            Ok(wrap(Time::Moment(Moment::new(micros, zone_arg(zone.as_ref())?, fold))))
         }
         TypeKind::Date => {
             if matches!(args.as_slice(), [Value::Bytes(_) | Value::Str(_)]) {
@@ -462,7 +465,7 @@ fn new_zone(args: Vec<Value>, kw: Kw) -> R<Value> {
 
 fn zone(offset: i128, name: Option<Text>) -> R<Rc<Zone>> {
     match i64::try_from(offset) {
-        Ok(offset) if offset.abs() < DAY => Ok(Rc::new(Zone { offset, name })),
+        Ok(offset) if offset.abs() < DAY => Ok(Rc::new(Zone { offset, name, region: None })),
         _ => Err(value_error(format!(
             "offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24), not {}",
             delta_repr(offset)
@@ -470,8 +473,21 @@ fn zone(offset: i128, name: Option<Text>) -> R<Rc<Zone>> {
     }
 }
 
+/// `zoneinfo.ZoneInfo(key)`.
+pub fn zone_info(args: Vec<Value>, kw: Kw) -> R<Value> {
+    let [key] = bind("ZoneInfo", ["key"], (0, 1), args, kw)?;
+    let Some(Value::Str(key)) = key else { return unsupported("ZoneInfo() without a key") };
+    let region = Some(super::zones::load(&key)?);
+    Ok(wrap(Time::Zone(Rc::new(Zone { offset: 0, name: None, region }))))
+}
+
+fn resolved(region: &Rc<Region>, shown: &Shown) -> Rc<Zone> {
+    let offset = shown.offset.saturating_mul(SECOND);
+    Rc::new(Zone { offset, name: Some(shown.name.clone()), region: Some(region.clone()) })
+}
+
 fn utc() -> Rc<Zone> {
-    Rc::new(Zone { offset: 0, name: None })
+    Rc::new(Zone { offset: 0, name: None, region: None })
 }
 
 fn new_delta(args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -548,7 +564,7 @@ fn shifted(moment: &Moment, by: i128, zone: Option<Rc<Zone>>) -> R<Moment> {
     i64::try_from(i128::from(moment.micros).saturating_add(by))
         .ok()
         .filter(|micros| (0..ALL_DAYS).contains(&micros.div_euclid(DAY)))
-        .map(|micros| Moment { micros, zone, fold: false })
+        .map(|micros| Moment::new(micros, zone, false))
         .ok_or_else(|| overflow("date value out of range"))
 }
 
@@ -978,6 +994,33 @@ fn delta_parts(micros: i128) -> (i64, i64, i64) {
 }
 
 impl Moment {
+    /// A local time, whose offset the time zone may have for a part of the year only.
+    fn new(micros: i64, mut zone: Option<Rc<Zone>>, fold: bool) -> Self {
+        if let Some(region) = zone.as_ref().and_then(|zone| zone.region.clone()) {
+            let year = date_of(micros.div_euclid(DAY)).0;
+            zone = Some(resolved(&region, region.at_local((W(micros.div_euclid(SECOND)) - W(EPOCH)).0, year, fold)));
+        }
+        Self { micros, zone, fold }
+    }
+
+    /// The time that clocks in a time zone show at this universal time.
+    fn arrive(&self, zone: &Rc<Zone>) -> R<Self> {
+        let Some(region) = &zone.region else { return shifted(self, zone.offset.into(), Some(zone.clone())) };
+        let year = date_of(self.micros.div_euclid(DAY)).0;
+        let (shown, fold) = region.at_universal((W(self.micros.div_euclid(SECOND)) - W(EPOCH)).0, year);
+        let zone = resolved(region, shown);
+        Ok(Self { fold, zone: Some(zone.clone()), ..shifted(self, zone.offset.into(), None)? })
+    }
+
+    /// The local times to compare or subtract if both are in one time zone, else the universal ones.
+    fn paired(&self, other: &Self) -> (i128, i128) {
+        let region = |moment: &Self| moment.zone.as_ref().and_then(|zone| zone.region.clone());
+        match (region(self), region(other)) {
+            (Some(a), Some(b)) if Rc::ptr_eq(&a, &b) => (self.micros.into(), other.micros.into()),
+            _ => (self.universal(), other.universal()),
+        }
+    }
+
     /// Microseconds since 0001-01-01 of universal time, if the time zone is known.
     fn universal(&self) -> i128 {
         i128::from(self.micros).saturating_sub(self.zone.as_ref().map_or(0, |zone| zone.offset).into())
@@ -1041,11 +1084,16 @@ impl Moment {
             Some(zone) => zone,
             None => local_zone((W(universal.micros.div_euclid(SECOND)) - W(EPOCH)).0)?,
         };
-        shifted(&universal, zone.offset.into(), Some(zone))
+        universal.arrive(&zone)
     }
 }
 
 impl Zone {
+    /// The key of a `ZoneInfo`.
+    fn key(&self) -> Option<&Text> {
+        self.region.as_ref().map(|region| &region.key)
+    }
+
     /// What `tzname` gives.
     fn label(&self) -> Text {
         match &self.name {
@@ -1058,7 +1106,9 @@ impl Zone {
 
 /// Whether both are one object: there is a single `timezone.utc`.
 pub fn same_zone(a: &Rc<Zone>, b: &Rc<Zone>) -> bool {
-    Rc::ptr_eq(a, b) || [a, b].iter().all(|zone| zone.offset == 0 && zone.name.is_none())
+    Rc::ptr_eq(a, b)
+        || a.region.is_some() && a.key() == b.key()
+        || [a, b].iter().all(|zone| zone.offset == 0 && zone.name.is_none() && zone.region.is_none())
 }
 
 /// A new object, as `copy` makes one; only `timezone.utc` is its own copy.
@@ -1130,7 +1180,7 @@ pub fn method(time: &Time, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
             let micros = combine(new)?;
             let fold = fold_arg(Some(&Value::Int(fold)), false)?;
             let zone = if zone.is_some() { zone_arg(zone.as_ref())? } else { moment.zone.clone() };
-            Ok(wrap(Time::Moment(Moment { micros, zone, fold })))
+            Ok(wrap(Time::Moment(Moment::new(micros, zone, fold))))
         }
         (Time::Date(days), "replace") => {
             let mut new: [i64; 3] = date_of(*days).into();
@@ -1153,6 +1203,9 @@ pub fn method(time: &Time, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         }
         (Time::Zone(zone), _) => {
             let [moment] = no_args(args, &kw, name)?;
+            if zone.region.is_some() {
+                return unsupported("a method of a ZoneInfo");
+            }
             if !matches!(moment, Value::None) && !matches!(of(&moment), Some(Time::Moment(_))) {
                 return unsupported("argument of a timezone method");
             }
@@ -1187,6 +1240,7 @@ fn plain_method(time: &Time, name: &str) -> R<Value> {
         (_, "ctime") => Value::string(strftime(time, "%a %b %e %H:%M:%S %Y")?),
         (_, "utcoffset") => zone.map_or(Value::None, |zone| wrap(Time::Delta(zone.offset.into()))),
         (_, "tzname") => zone.map_or(Value::None, |zone| Value::Str(zone.label())),
+        _ if zone.is_some_and(|zone| zone.region.is_some()) => return unsupported("the summer time of a ZoneInfo"),
         _ => Value::None,
     })
 }
@@ -1282,7 +1336,8 @@ fn both(op: BinOp, left: &Time, right: &Time) -> Option<R<Value>> {
             if a.zone.is_some() != b.zone.is_some() {
                 return Some(Err(Interp::type_error("can't subtract offset-naive and offset-aware datetimes")));
             }
-            Ok(wrap(Delta(a.universal().saturating_sub(b.universal()))))
+            let (a, b) = a.paired(b);
+            Ok(wrap(Delta(a.saturating_sub(b))))
         }
         (Sub, Date(a), Date(b)) => Ok(wrap(Delta(i128::from(a.saturating_sub(*b)).saturating_mul(DAY.into())))),
         (Add, Delta(a), Delta(b)) => delta(a.saturating_add(*b)),
@@ -1340,7 +1395,8 @@ pub fn order(left: &Value, right: &Value, op: CmpOp) -> R<Option<Ordering>> {
             if a.zone.is_some() != b.zone.is_some() {
                 return Err(Interp::type_error("can't compare offset-naive and offset-aware datetimes"));
             }
-            Some(a.universal().cmp(&b.universal()))
+            let (a, b) = a.paired(b);
+            Some(a.cmp(&b))
         }
         (Some(Time::Date(a)), Some(Time::Date(b))) => Some(a.cmp(b)),
         (Some(Time::Delta(a)), Some(Time::Delta(b))) => Some(a.cmp(b)),
@@ -1368,11 +1424,12 @@ impl PartialEq for Time {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Moment(a), Self::Moment(b)) => {
-                a.zone.is_some() == b.zone.is_some() && a.universal() == b.universal()
+                let (first, second) = a.paired(b);
+                a.zone.is_some() == b.zone.is_some() && first == second
             }
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Delta(a), Self::Delta(b)) => a == b,
-            (Self::Zone(a), Self::Zone(b)) => a.offset == b.offset,
+            (Self::Zone(a), Self::Zone(b)) => a.offset == b.offset && a.key() == b.key(),
             (Self::Struct(a), Self::Struct(b)) => a.fields() == b.fields(),
             _ => false,
         }
@@ -1431,7 +1488,7 @@ impl Time {
         match self {
             Self::Moment(moment) => moment.iso(' ', "auto").unwrap_or_default(),
             Self::Date(days) => iso_day(*days),
-            Self::Zone(zone) => zone.label().to_string(),
+            Self::Zone(zone) => zone.key().cloned().unwrap_or_else(|| zone.label()).to_string(),
             Self::Delta(micros) => {
                 let (days, seconds, micros) = delta_parts(*micros);
                 let mut out = match days {
@@ -1476,6 +1533,9 @@ impl Time {
                 format!("datetime.date({year}, {month}, {day})")
             }
             Self::Delta(micros) => delta_repr(*micros),
+            Self::Zone(zone) if let Some(key) = zone.key() => {
+                format!("zoneinfo.ZoneInfo(key={})", Value::Str(key.clone()).repr_string())
+            }
             Self::Zone(zone) => match &zone.name {
                 None if zone.offset == 0 => "datetime.timezone.utc".into(),
                 name => {

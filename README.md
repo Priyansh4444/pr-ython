@@ -71,15 +71,20 @@ check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
-reading with `zipfile` and `gzip`, and the quoting and query strings of
-`urllib.parse`. `argparse`, `fractions`, `numbers`, `ipaddress`, `html.parser`,
-`graphlib`, `colorsys` and the rest of `textwrap` run from the source in the
-installed CPython's library, of which a function is parsed when the program
-first calls it. Imports of the project's own Python files run natively as well,
-beside the script or in directories it adds to `sys.path`, with packages, their
-submodules and relative imports. Directories without an `__init__.py` and
-`from module import *` still go to CPython. `async`, `complex`, `tarfile`, `decimal`,
-`xml`, NumPy and pandas, among others, run in CPython.
+reading with `zipfile`, `gzip` and `tarfile`, `xml.etree.ElementTree`, `ast`, `importlib`,
+`pprint`, `unicodedata`, `zoneinfo`, `tempfile` and `atexit`. `argparse`, `fractions`, `numbers`,
+`ipaddress`, `html.parser`, `urllib.parse`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
+rest of `textwrap` run from the source in the installed CPython's library, of which a function is
+parsed when the program first calls it. So do the classes of `collections.abc`. `exec`, `eval` and
+`compile` run code that the program makes. Imports of the project's own Python files run natively
+as well, beside the script or in directories it adds to `sys.path`, with packages, their
+submodules, relative imports and `from module import *`. Directories without an `__init__.py`
+still go to CPython. `async`, `complex`, `decimal`, `concurrent.futures`, `socket`, `inspect`,
+NumPy and pandas, among others, run in CPython.
+
+A program with a syntax error does not need CPython either: a port of its tokenizer and of what
+its grammar says about invalid programs finds the same error, message and marks. Tracebacks show
+the same lines, marks and proposals ("Did you mean"), also inside the library.
 
 Three libraries run natively too, without starting CPython:
 
@@ -87,10 +92,12 @@ Three libraries run natively too, without starting CPython:
 - `urllib.request`: `urlopen` and `Request` over HTTP and HTTPS, with redirects and errors.
   Certificates are checked against those that the system's OpenSSL has.
 - Pillow, if CPython has version 13.0.0 installed: `Image.open`, `new`, `merge`, `save` and
-  the usual methods of images, for PNG and JPEG files, and `ImageChops`. Pixels and files are
-  the same to the last bit.
+  the usual methods of images, for PNG and JPEG files, `ImageDraw`, `ImageFont`, `ImageFilter`,
+  `ImageOps`, `ImageStat`, `ImageEnhance` and `ImageChops`. Pillow's own Python files run from the
+  installation, and what they call in its C library is ported; fonts go through the FreeType and
+  HarfBuzz that Pillow brings along. Pixels and files are the same to the last bit.
 
-What they lack, such as proxies, `ImageDraw` or progressive JPEG files to write, goes to CPython.
+What they lack, such as proxies, GIF files or progressive JPEG files to write, goes to CPython.
 
 | Whole run, median of 31 | CPython 3.15 | pr-ython | |
 |---|---|---|---|

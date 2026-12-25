@@ -386,9 +386,8 @@ impl Interp {
         if matches!(result, Err(Ex::Unsupported(_))) {
             return result;
         }
-        let (raised, line) = (self.raised, self.line());
+        let line = self.line();
         let given = self.give_up_iterator(source);
-        self.raised = raised;
         self.set_line(line);
         given.and(result)
     }

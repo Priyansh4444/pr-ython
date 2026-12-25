@@ -25,12 +25,12 @@ pub struct Resolved {
     pub has_classes: bool,
     /// Only functions (including lambdas), loops and comprehensions can enter the JIT.
     pub has_jit_sites: bool,
-    /// Names read somewhere but never bound in the module.
+    /// Names that are never bound in the module and stand for something that is not provided.
     pub unbound: Vec<Text>,
     /// An attribute of a module that is read or assigned and not provided natively.
     pub missing: Option<String>,
     /// What may be modules of which it assigns or deletes an attribute, by their full names.
-    pub assigned: Vec<String>,
+    pub assigned: Vec<(String, Text)>,
     /// Library modules of which it uses more than what is built in.
     pub from_source: Vec<Text>,
     /// Whether it adds to `sys.path`.
@@ -39,6 +39,16 @@ pub struct Resolved {
     pub logs: Logs,
     /// The names of the classes that its own derive from.
     pub bases: Vec<Text>,
+    pub made: MadeCode,
+}
+
+/// How a program runs code that it makes, with `exec` and `eval`.
+#[derive(Clone, Copy, Default)]
+pub struct MadeCode {
+    /// How often, at most.
+    pub runs: usize,
+    /// Whether such code has the variables of the program.
+    pub shares: bool,
 }
 
 /// Whether a `ResourceWarning` can show, which a file has that is left open.
@@ -168,7 +178,14 @@ struct Resolver<'a> {
     modules: Modules<'a>,
     resources: Resources,
     logs: Logs,
+    /// The name of a file with an image of a format that is not read or written here.
+    foreign_image: Option<Text>,
     bases: Vec<Text>,
+    made: MadeCode,
+    /// Dictionaries that hold variables of code the program makes, once for each use as such.
+    spaces: Vec<Text>,
+    /// Variables of which the program reads an entry after it made code.
+    subscripted: Vec<Text>,
     /// Whether only the names matter, and not what else the code does: nothing is checked of a
     /// library module.
     names_only: bool,
@@ -184,8 +201,10 @@ struct Modules<'a> {
     /// Names bound to anything else, anywhere in the program.
     rebound: HashSet<Text>,
     reads: Vec<(&'a Expr, &'a str)>,
+    /// The objects of which an attribute is stored, or goes to a function other than those of `re`.
+    shown: Vec<&'a Expr>,
     /// Objects of which an attribute is assigned or deleted.
-    changed: Vec<&'a Expr>,
+    changed: Vec<(&'a Expr, &'a Text)>,
     /// Whether it calls `vars`, which the parser took for the builtin.
     calls_vars: bool,
 }
@@ -207,6 +226,38 @@ impl<'a> Modules<'a> {
                 super::modules::submodule(&module, &attr.id).map(Text::from)
             }
             _ => None,
+        }
+    }
+
+    /// Notes the attributes of which this may show the value.
+    fn show(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Attr(object, _) => self.show_value(object),
+            Expr::Call(function, args, _) if !last_name(function).is_some_and(super::re::takes_flags) => {
+                for Arg::Pos(value) | Arg::Star(value) | Arg::Kw(_, value) | Arg::StarStar(value) in args {
+                    self.show_value(value);
+                }
+            }
+            Expr::FStr(parts) => {
+                for part in parts {
+                    if let FPart::Field { expr, .. } = part {
+                        self.show_value(expr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn show_value(&mut self, value: &'a Expr) {
+        match value {
+            Expr::Attr(object, _) => self.shown.push(object),
+            Expr::Bin(_, a, b) | Expr::IfExp(_, a, b) => {
+                self.show_value(a);
+                self.show_value(b);
+            }
+            Expr::Tuple(items) | Expr::List(items) => items.iter().for_each(|item| self.show_value(item)),
+            _ => {}
         }
     }
 
@@ -239,41 +290,65 @@ impl<'a> Modules<'a> {
         self.reads.iter().any(|(_, attr)| *attr == SEARCH_PATH)
     }
 
+    /// What may be attributes of modules that the program assigns.
+    fn assigned(&self) -> Vec<(String, Text)> {
+        let changed = self.changed.iter();
+        changed
+            .flat_map(|(object, attr)| self.candidates(object).into_iter().map(|module| (module, (*attr).clone())))
+            .collect()
+    }
+
     fn missing(&self, imports: &[Import]) -> Option<String> {
         if self.calls_vars && self.rebound.contains("vars") {
             return Some("a function called vars".into());
         }
         // These packages have a submodule only once an import has loaded it.
         let unloaded = |module: &str, attr: &str| {
-            let submodule = super::modules::submodule(module, attr).filter(|_| matches!(module, "urllib" | "PIL"));
+            let submodule = super::modules::submodule(module, attr)
+                .filter(|_| matches!(module, "urllib" | "PIL" | "importlib" | "xml" | "xml.etree"));
             submodule.is_some_and(|submodule| !imports.iter().any(|import| import.loads(submodule)))
         };
-        let changed = self.changed.iter().find_map(|object| self.module(object));
+        let changed = self.changed.iter().find_map(|(object, attr)| {
+            // An attribute of a file of the project is a variable there.
+            let built_in = |module: &Text| super::modules::module_static(module).is_some() || is_library_file(module);
+            self.module(object).filter(|module| built_in(module) && (&**module, &***attr) != ("sys", "argv"))
+        });
         changed.map(|module| format!("assignment to an attribute of module {module}")).or_else(|| {
             self.reads.iter().find_map(|(expr, attr)| {
                 let module = self.module(expr);
                 let module = module.as_deref().or_else(|| (*attr == SEARCH_PATH).then_some("another object's path"))?;
                 let missing = if super::modules::module_static(module).is_some() && !is_library_file(module) {
-                    !super::modules::has_attr(module, attr) || unloaded(module, attr)
+                    let submodule = super::modules::submodule(module, attr).is_some();
+                    !submodule && !super::modules::has_attr(module, attr) || unloaded(module, attr)
                 } else {
                     attr.starts_with("__") && !matches!(*attr, "__name__" | "__file__" | "__doc__")
                         || *attr == SEARCH_PATH
                 };
-                missing.then(|| format!("{module}.{attr}"))
+                // Those are plain numbers here.
+                let is_flag = module == "re" && super::re::is_flag(attr);
+                let shown = || self.shown.iter().any(|shown| std::ptr::eq(*shown, *expr));
+                (missing || is_flag && shown()).then(|| format!("{module}.{attr}"))
             })
         })
     }
 }
 
-pub fn resolve(module: &Module) -> Result<Resolved, String> {
-    resolve_at(module, 0, false)
+/// The names that a module binds.
+pub fn bound_names(body: &[Stmt]) -> Result<Vec<Text>, String> {
+    let bindings = Bindings::collect(body)?;
+    Ok(bindings.names.into_iter().collect())
 }
 
-/// Resolves a module whose variables start at `first` in the table of globals. Of `CPython`'s
-/// library, only the names and the imports are looked at.
-pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolved, String> {
+pub fn resolve(module: &Module) -> Result<Resolved, String> {
+    resolve_at(module, Slots::default(), 0, false)
+}
+
+/// Resolves a module whose variables are those in `known` and others that start at `first` in the
+/// table of globals. Of `CPython`'s library, only the names and the imports are looked at.
+pub fn resolve_at(module: &Module, known: Slots, first: usize, library: bool) -> Result<Resolved, String> {
     let module_names = ["__name__", "__file__", "__doc__"];
     let mut resolver = Resolver {
+        globals: known,
         first_global: first,
         module_bound: Bindings::collect(&module.body)?.names,
         names_only: library,
@@ -288,18 +363,23 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
     if features.count() != leading_features(&module.body) {
         return Err("from __future__ imports must occur at the beginning of the file".into());
     }
+    resolver.check_spaces()?;
     let unbound = resolver
         .loads
         .iter()
-        // Only `CPython`'s library can do with as much of these as there is.
-        .filter(|name| !resolver.module_bound.contains(*name))
-        .filter(|name| matches!(&***name, "complex" | "frozendict") || !super::builtins::is_builtin_name(name))
+        .filter(|name| !resolver.module_bound.contains(*name) && super::execute::is_beyond(name))
         .cloned()
         .collect();
     let logs = resolver.imports.iter().any(|import| &*import.module == "logging");
+    // Better now than after the first effects.
+    if let Some(file) = &resolver.foreign_image
+        && resolver.imports.iter().any(|import| import.module.starts_with("PIL"))
+    {
+        return Err(format!("the image {file:?} of another format than PNG and JPEG"));
+    }
     Ok(Resolved {
         missing: resolver.modules.missing(&resolver.imports),
-        assigned: resolver.modules.changed.iter().flat_map(|object| resolver.modules.candidates(object)).collect(),
+        assigned: resolver.modules.assigned(),
         from_source: resolver.modules.partly_built_in(),
         extends_path: resolver.modules.extends_path(),
         slots: resolver.globals,
@@ -313,6 +393,7 @@ pub fn resolve_at(module: &Module, first: usize, library: bool) -> Result<Resolv
         resources: resolver.resources,
         logs: Logs { used: logs, ..resolver.logs },
         bases: resolver.bases,
+        made: resolver.made,
     })
 }
 
@@ -510,7 +591,7 @@ fn visit_statement<'a>(stmt: &'a Stmt, visit: &mut impl FnMut(&'a Expr) -> Resul
         StmtKind::Expr(expr) | StmtKind::If(expr, ..) | StmtKind::While(expr, ..) => visit(expr),
         StmtKind::Return(value) => value.iter().try_for_each(visit),
         StmtKind::Raise(error, cause) => error.iter().chain(cause).try_for_each(visit),
-        StmtKind::Assert(test, message, _) => std::iter::once(test).chain(message).try_for_each(visit),
+        StmtKind::Assert(test, message) => std::iter::once(test).chain(message).try_for_each(visit),
         StmtKind::Try { handlers, .. } => handlers.iter().flat_map(|handler| &handler.kind).try_for_each(visit),
         StmtKind::With(items, _) => {
             items.iter().flat_map(|(context, target)| std::iter::once(context).chain(target)).try_for_each(visit)
@@ -901,6 +982,7 @@ impl<'a> Resolver<'a> {
         match &stmt.kind {
             StmtKind::Expr(e) => return self.expr(e),
             StmtKind::Assign(targets, value) => {
+                self.modules.show_value(value);
                 self.expr(value)?;
                 return targets.iter().try_for_each(|target| self.target(target));
             }
@@ -975,14 +1057,21 @@ impl<'a> Resolver<'a> {
                     self.import(module, None, bound, Some(if *full { module } else { top }))?;
                 }
             }
+            StmtKind::ImportFrom(_, names) if names.is_empty() => {
+                return Err("star imports are unsupported".to_string());
+            }
             StmtKind::ImportFrom(module, names) => {
                 for (attr, bound) in names {
+                    if attr.is_empty() {
+                        self.import(module, None, bound, None)?;
+                        continue;
+                    }
                     let bound_to = super::modules::submodule(module, attr);
                     self.import(module, Some(attr.clone()), bound, bound_to)?;
                 }
             }
             StmtKind::Del(targets) => return targets.iter().try_for_each(|target| self.target(target)),
-            StmtKind::Assert(test, msg, _) => {
+            StmtKind::Assert(test, msg) => {
                 std::iter::once(test).chain(msg).try_for_each(|expr| self.expr(expr))?;
             }
         }
@@ -1105,7 +1194,7 @@ impl<'a> Resolver<'a> {
             Expr::Starred(inner) => self.target(inner),
             Expr::Attr(obj, _) if self.names_only => self.expr(obj),
             Expr::Attr(obj, attr) => {
-                self.modules.changed.push(obj);
+                self.modules.changed.push((obj, &attr.id));
                 self.attrs.insert(attr.id.clone());
                 self.user_attrs.insert(attr.id.clone());
                 self.expr(obj)
@@ -1118,19 +1207,27 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Counts what is opened and logged.
+    /// Notes what is opened and logged.
     fn note(&mut self, expr: &Expr) {
         if opens(expr) {
             self.resources.opened = self.resources.opened.saturating_add(1);
         }
-        if let Expr::Call(_, args, _) = expr {
-            self.logs.call(args);
+        match expr {
+            Expr::Call(_, args, _) => self.logs.call(args),
+            Expr::Const(super::value::Value::Str(text)) => {
+                let suffix = std::path::Path::new(&**text).extension().and_then(std::ffi::OsStr::to_str);
+                if matches!(suffix, Some("gif" | "webp")) {
+                    self.foreign_image = Some(text.clone());
+                }
+            }
+            _ => {}
         }
     }
 
     fn expr(&mut self, expr: &'a Expr) -> Result<(), String> {
         if !self.names_only {
             self.note(expr);
+            self.modules.show(expr);
         }
         match expr {
             Expr::Name(name) => return self.load_name(name),
@@ -1156,10 +1253,23 @@ impl<'a> Resolver<'a> {
             Expr::Comp(comp) => return self.comprehension(comp),
             // __import__("name") checks like `import name`.
             Expr::Call(func, args, _)
-                if matches!(&**func, Expr::Name(name) if &*name.id == "__import__")
+                if last_name(func).is_some_and(|name| matches!(name, "__import__" | "import_module"))
                     && let [Arg::Pos(Expr::Const(super::value::Value::Str(module)))] = args.as_slice() =>
             {
                 self.imports.push(Import { module: module.clone(), member: None });
+            }
+            Expr::Call(func, args, _)
+                if let Expr::Name(name) = &**func
+                    && matches!(&*name.id, "exec" | "eval" | "globals")
+                    && !self.module_bound.contains(&name.id) =>
+            {
+                self.made_code(&name.id, args)?;
+            }
+            Expr::Sub(object, _)
+                if self.made.runs > 0
+                    && let Expr::Name(name) = &**object =>
+            {
+                self.subscripted.push(name.id.clone());
             }
             Expr::Call(func, args, _) if let Some(category) = filters_warnings(func) => {
                 self.resources.shown |= shows_resources(args, category);
@@ -1174,6 +1284,37 @@ impl<'a> Resolver<'a> {
             _ => {}
         }
         visit_children(expr, &mut |child| self.expr(child))
+    }
+
+    /// A call of `exec`, `eval` or `globals`.
+    fn made_code(&mut self, function: &str, args: &[Arg]) -> Result<(), String> {
+        if function == "globals" {
+            self.made.shares = true;
+            return Ok(());
+        }
+        let repeats = self.loop_depth > 0 || !self.scopes.is_empty();
+        self.made.runs = self.made.runs.saturating_add(if repeats { usize::MAX } else { 1 });
+        match args {
+            [Arg::Pos(_)] if !self.scopes.is_empty() => {
+                return Err(format!("{function} without variables in a function"));
+            }
+            [Arg::Pos(_)] => self.made.shares = true,
+            [_, Arg::Pos(Expr::Name(name))] if self.scopes.is_empty() => {
+                self.spaces.push(name.id.clone());
+            }
+            [_, Arg::Pos(Expr::Dict(_) | Expr::Call(..))] => {}
+            _ => return Err(format!("the arguments of {function}")),
+        }
+        Ok(())
+    }
+
+    /// Fails if a dictionary with the variables of made code is used in any other way, which could
+    /// show the order they are in or change them behind the back of a function.
+    fn check_spaces(&self) -> Result<(), String> {
+        let count = |names: &[Text], name: &Text| names.iter().filter(|other| *other == name).count();
+        let known = |name| count(&self.spaces, name).saturating_add(count(&self.subscripted, name));
+        let other = self.spaces.iter().find(|name| count(&self.loads, name) != known(name));
+        other.map_or(Ok(()), |name| Err(format!("another use of the variables in {name}")))
     }
 
     /// What a loop or comprehension goes over.

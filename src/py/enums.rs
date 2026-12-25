@@ -57,6 +57,8 @@ enum Next {
 thread_local! {
     /// Whether a class made so far has members that are numbers or strings too.
     static MIXED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the program can come across such members.
+    static DOUBTFUL: Cell<bool> = const { Cell::new(false) };
     static BASES: RefCell<Vec<Rc<ClassObj>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -158,6 +160,11 @@ pub fn hashed_by(value: &Value) -> Option<Value> {
 /// Whether there may be values that are numbers or strings without looking like it.
 pub fn mixed() -> bool {
     MIXED.with(Cell::get)
+}
+
+/// Whether an error may be about a value that is a number or string without looking like it.
+pub fn doubtful() -> bool {
+    DOUBTFUL.with(Cell::get)
 }
 
 /// The number or string that a member is too.
@@ -638,6 +645,10 @@ fn make(
     };
     if info.mixin.is_some() {
         MIXED.with(|mixed| mixed.set(true));
+        // Programs have no use for those of Pillow other than to hand them back.
+        if !module.starts_with("PIL.") {
+            DOUBTFUL.with(|doubtful| doubtful.set(true));
+        }
     }
     let layout = Layout::Enum(Rc::new(info));
     let class = Rc::new(ClassObj::new(name.clone(), module, qualname, mro, dict, layout));
@@ -656,6 +667,7 @@ fn make(
 /// An `IntEnum` of the library, whose members count from 1.
 pub fn numbers(name: &str, module: &'static str, members: &[&str]) -> Value {
     MIXED.with(|mixed| mixed.set(true));
+    DOUBTFUL.with(|doubtful| doubtful.set(true));
     let info = Rc::new(Enumeration::new(Some(TypeKind::Int), true, None));
     let mro = ["IntEnum", "ReprEnum", "Enum"].map(base).to_vec();
     let name = intern(name);
@@ -900,7 +912,7 @@ pub fn holds(interp: &mut Interp, class: &Rc<ClassObj>, info: &Enumeration, valu
 /// `Class[name]`.
 pub fn named(interp: &mut Interp, info: &Enumeration, name: &Value) -> R<Value> {
     let member = {
-        let key = interp.key_ref(name)?;
+        let key = interp.key_ref(name, "dict key")?;
         info.members.borrow().map.get(&key).cloned()
     };
     through_library(member.ok_or_else(|| Interp::key_error(name.clone())))

@@ -56,7 +56,7 @@ const LIST: [&str; 48] = [
 ];
 
 #[rustfmt::skip]
-const TUPLE: [&str; 35] = [
+pub const TUPLE: [&str; 35] = [
     "__add__", "__class__", "__class_getitem__", "__contains__", "__delattr__", "__dir__", "__doc__", "__eq__",
     "__format__", "__ge__", "__getattribute__", "__getitem__", "__getnewargs__", "__getstate__", "__gt__",
     "__hash__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mul__", "__ne__",
@@ -65,7 +65,7 @@ const TUPLE: [&str; 35] = [
 ];
 
 #[rustfmt::skip]
-const DICT: [&str; 46] = [
+pub const DICT: [&str; 46] = [
     "__class__", "__class_getitem__", "__contains__", "__delattr__", "__delitem__", "__dir__", "__doc__",
     "__eq__", "__format__", "__ge__", "__getattribute__", "__getitem__", "__getstate__", "__gt__", "__hash__",
     "__init__", "__init_subclass__", "__ior__", "__iter__", "__le__", "__len__", "__lt__", "__ne__", "__new__",
@@ -124,7 +124,12 @@ pub fn lacks(receiver: &Value, name: &AttrName) -> bool {
 
 /// Whether `receiver` has an attribute `name`, if its type is one of the built-in ones known here.
 pub fn has(receiver: &Value, name: &str) -> Option<bool> {
-    let names: &[&str] = match receiver {
+    names(receiver).map(|names| listed(names, name))
+}
+
+/// The attributes of `receiver`, if its type is one of the built-in ones known here.
+pub fn names(receiver: &Value) -> Option<&'static [&'static str]> {
+    Some(match receiver {
         Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => &INT,
         Value::Float(_) => &FLOAT,
         Value::Str(_) => &STR,
@@ -135,8 +140,7 @@ pub fn has(receiver: &Value, name: &str) -> Option<bool> {
         Value::FrozenSet(_) => &FROZENSET,
         Value::Bytes(_) => &BYTES,
         _ => return None,
-    };
-    Some(listed(names, name))
+    })
 }
 
 /// Whether sorted `names` holds `name`. A binary search compares whole strings through `memcmp` at

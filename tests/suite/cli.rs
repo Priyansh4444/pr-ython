@@ -227,7 +227,7 @@ fn path_and_handoff_skip_the_shim_and_keep_the_traceback() {
     assert!(interpreter.is_absolute());
     assert_ne!(interpreter, shim);
 
-    let code = "raise ValueError('original error') from KeyError('cause')";
+    let code = "print((1).__dir__()[0]); raise ValueError('original error')";
     let expected = clean_command(interpreter).args(["-c", code]).output().unwrap();
     let explained =
         clean_command(&shim).env("PATH", path).env("PR_YTHON_EXPLAIN", "1").args(["-c", code]).output().unwrap();
@@ -511,7 +511,7 @@ fn python_file_runs_compiled_instructions_without_cpython() {
 fn unsupported_file_uses_original_cpython_or_native_diagnostic() {
     let fixture = Fixture::new();
     let path = fixture.0.join("fallback.py");
-    fs::write(&path, "n = 10\nprint(n)\nraise ValueError('original') from KeyError(n)\n").unwrap();
+    fs::write(&path, "n = 10\nprint(n)\nprint(n.__dir__()[0])\n").unwrap();
     assert_same(
         &clean_command("python").arg(&path).output().unwrap(),
         &clean_command(BIN).arg(&path).output().unwrap(),
@@ -747,6 +747,21 @@ fn uncaught_library_errors_match_cpython_and_stay_native() {
     for program in programs.split("### ").skip(1) {
         let (title, code) = program.split_once('\n').unwrap();
         failures += &differences_among_files(&["-"], code, title.ends_with(" handoff"));
+    }
+    assert!(failures.is_empty(), "{failures}");
+}
+
+/// The marks under statements on several lines, what the messages propose, and syntax errors.
+#[test]
+fn uncaught_errors_of_programs_match_cpython_and_stay_native() {
+    let programs =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracebacks/files.txt")).unwrap();
+    let mut failures = String::new();
+    for program in programs.split("### ").skip(1) {
+        let (title, code) = program.split_once('\n').unwrap();
+        for args in [["prog.py"].as_slice(), &["-c", code]] {
+            failures += &differences_among_files(args, code, title.ends_with(" handoff"));
+        }
     }
     assert!(failures.is_empty(), "{failures}");
 }

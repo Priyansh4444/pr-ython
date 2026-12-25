@@ -363,6 +363,23 @@ impl Interp {
         self.warn_explicit(Value::str(message), &Category::Builtin(ExcKind::DeprecationWarning), place)
     }
 
+    /// The warning about an invalid escape sequence in a source that the program parses.
+    pub fn invalid_escape(&mut self, file: &Text, line: u32, letter: char) -> R<()> {
+        let matching = |filter: &Filter| matches!(filter.module, Module::Matching(_)) || filter.action == Action::Error;
+        if self.warnings.filters.iter().any(matching) {
+            return unsupported("a filter for warnings about a source");
+        }
+        let place = Place { file: file.clone(), line: line.into(), module: "", index: 0 };
+        let category = Category::Builtin(ExcKind::SyntaxWarning);
+        let message: Text = super::invalid_escape(letter).into();
+        let action = self.warning_action(&message, &category, &place)?;
+        if action == Action::Ignore {
+            return Ok(());
+        }
+        let message = Value::Exc(Rc::new(ExcObj::new(ExcKind::SyntaxWarning, vec![Value::Str(message)], true)));
+        self.show_warning(message, &category, place)
+    }
+
     fn warn_explicit(&mut self, message: Value, category: &Category, place: Place) -> R<()> {
         let (text, message) = match message {
             Value::Exc(_) => (self.str_value(&message)?.into(), message),

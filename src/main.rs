@@ -144,21 +144,21 @@ fn launch(mut invocation: impl Iterator<Item = OsString>, intact: bool) -> u8 {
         && let Ok(request) = invocation.load(false, &mut consumed)
     {
         let search = py::imports::script_directory(&request.mode);
+        let selected = reference(&interpreter);
+        let cpython = selected.as_ref().map(|(path, _)| path.as_path());
         if let Some(module) = py::leading_external_import(&request.source)
             && !search.is_some_and(|directory| py::imports::is_local(&directory, module))
+            && !py::imports::is_missing(module, &request.mode, cpython)
         {
             if env::var_os("PR_YTHON_EXPLAIN").is_some() {
                 eprintln!("  note: pr-ython native runtime declined: module {module} is not provided natively");
             }
-        } else {
-            let selected = reference(&interpreter);
-            if !matches!(selected, Some((_, true))) {
-                match py::run(py::Request { cpython: selected.map(|(path, _)| path), ..request }) {
-                    py::Outcome::Exit(code) => return exit_status(code),
-                    py::Outcome::Fallback(reason) => {
-                        if env::var_os("PR_YTHON_EXPLAIN").is_some() {
-                            eprintln!("  note: pr-ython native runtime declined: {reason}");
-                        }
+        } else if !matches!(selected, Some((_, true))) {
+            match py::run(py::Request { cpython: selected.map(|(path, _)| path), ..request }) {
+                py::Outcome::Exit(code) => return exit_status(code),
+                py::Outcome::Fallback(reason) => {
+                    if env::var_os("PR_YTHON_EXPLAIN").is_some() {
+                        eprintln!("  note: pr-ython native runtime declined: {reason}");
                     }
                 }
             }

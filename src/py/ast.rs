@@ -383,13 +383,13 @@ pub enum StmtKind {
     /// Dotted module, bound name, and whether the binding is the full dotted module (`as`).
     /// The last field says whether it is a `lazy import`.
     Import(Vec<(Text, Name, bool)>, bool),
-    /// Module, then (imported attribute, bound name).
+    /// Module, then (imported attribute, bound name). The attribute is empty for a name that `*` may
+    /// stand for, and there are no names if those are not known.
     ImportFrom(Text, Vec<(Text, Name)>),
     Global(Vec<Text>),
     Nonlocal(Vec<Text>),
     Del(Vec<Expr>),
-    /// The last field is set if the condition starts on the statement's first line.
-    Assert(Expr, Option<Expr>, bool),
+    Assert(Expr, Option<Expr>),
 }
 
 #[derive(Debug)]

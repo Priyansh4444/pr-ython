@@ -3,7 +3,7 @@
 use super::builtins::{Kw, arity, no_kw};
 use super::interp::{Interp, R, unsupported};
 use super::modules::positional_or_keyword;
-use super::value::{ExcKind, Value};
+use super::value::Value;
 use std::cmp::Ordering;
 use std::iter::once;
 
@@ -154,10 +154,7 @@ pub fn without_method(value: &Value, method: &str) -> R<Value> {
         | Value::List(_)
         | Value::Tuple(_)
         | Value::Dict(_)
-        | Value::Set(_) => Err(Interp::exc(
-            ExcKind::AttributeError,
-            format!("'{}' object has no attribute '{method}'", value.type_name()),
-        )),
+        | Value::Set(_) => Err(Interp::no_attribute(value, method)),
         _ => unsupported(format!(".{method} of this object")),
     }
 }
