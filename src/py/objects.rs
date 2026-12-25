@@ -298,6 +298,16 @@ impl Obj {
         }
     }
 
+    /// The number that the object is too, as one of Python's own.
+    pub fn plain(&self) -> Option<Value> {
+        if let Self::Extension(object) = self { object.plain() } else { None }
+    }
+
+    /// Whether its `repr` shows more than an address.
+    pub fn shows(&self) -> bool {
+        matches!(self, Self::Extension(object) if object.show(true).is_some())
+    }
+
     pub fn hash_into<H: Hasher>(&self, state: &mut H) {
         match self {
             Self::Pattern(p) => state.write_usize(Rc::as_ptr(p).addr()),
@@ -329,6 +339,7 @@ impl Obj {
             Self::Path(p) => Some(p.to_string()),
             Self::Time(time) => Some(time.text()),
             Self::Caught(caught) => Some(caught.text()),
+            Self::Extension(object) => object.show(false),
             _ => None,
         }
     }
@@ -340,6 +351,7 @@ impl Obj {
             Self::ByteArray(bytes) => super::bytearray::repr_into(&bytes.borrow(), out),
             Self::Time(time) => out.push_str(&time.repr()),
             Self::Parents(_) => out.push_str("<PosixPath.parents>"),
+            Self::Extension(object) if let Some(text) = object.show(true) => out.push_str(&text),
             Self::Entry(entry) => entry.repr_into(out),
             Self::TempDir(dir) => {
                 out.push_str("<TemporaryDirectory ");

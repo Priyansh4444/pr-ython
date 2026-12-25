@@ -344,6 +344,18 @@ const GET: library::Frame = library::Frame::lines(
 const OPEN: library::Frame = library::Frame::statement(ZIP, "open", "zinfo = self.getinfo(name)");
 const READ: library::Frame = library::Frame::call(ZIP, "read", "with self.open(name, \"r\", pwd) as fp:", "self.open(");
 
+/// The names and contents of all entries of the archive in `data`.
+pub fn entries_of(data: Vec<u8>) -> R<Vec<(Text, Vec<u8>)>> {
+    let archive = Archive::new(Source::Bytes(data), Value::None)?;
+    let members = archive.members.borrow();
+    let read = |value: &Value| {
+        let member = info(value).ok_or_else(|| broken("entry"))?;
+        let (contents, whole) = archive.contents(member)?;
+        if whole { Ok((member.name.clone(), contents)) } else { Err(broken("contents")) }
+    };
+    members.iter().map(read).collect()
+}
+
 pub fn method(archive: &Archive, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     no_kw(kw, name)?;
     match name {

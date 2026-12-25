@@ -15,10 +15,13 @@ mod raster;
 mod resample;
 mod shapes;
 
+pub use raster::vectorised;
+
 use super::builtins::{Kw, no_kw, take_kw};
 use super::extension::{Extension, cast, wrap};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::library::{Frame, Frames, IMAGE, inside};
+use super::numpy::Shown;
 use super::objects::{FileKind, Obj};
 use super::shared::Text;
 use super::value::{ExcKind, Key, Value};
@@ -104,6 +107,8 @@ pub struct Image {
     mode: Cell<Mode>,
     size: Cell<(usize, usize)>,
     core: RefCell<Option<Core>>,
+    /// The array whose memory it shows, for as long as nothing changes the image itself.
+    shown: RefCell<Option<Rc<Shown>>>,
     unread: RefCell<Option<Unread>>,
     colours: Option<Colours>,
     /// `info`, a dict.
@@ -119,6 +124,7 @@ pub struct Image {
 #[derive(Debug)]
 struct Pixels {
     core: Core,
+    shown: Option<Rc<Shown>>,
     /// The next one of an iteration.
     at: Cell<usize>,
     by_place: bool,
@@ -202,7 +208,12 @@ fn size_argument(value: &Value) -> R<(usize, usize)> {
 }
 
 /// The arguments of a method by position or name, of which none may be left over.
-fn arguments<const N: usize>(args: Vec<Value>, mut kw: Kw, names: [&str; N], method: &str) -> R<[Option<Value>; N]> {
+pub fn arguments<const N: usize>(
+    args: Vec<Value>,
+    mut kw: Kw,
+    names: [&str; N],
+    method: &str,
+) -> R<[Option<Value>; N]> {
     let mut args = args.into_iter();
     let found = names.map(|name| args.next().or_else(|| take_kw(&mut kw, name)));
     if !kw.is_empty() || args.next().is_some() {
@@ -212,7 +223,7 @@ fn arguments<const N: usize>(args: Vec<Value>, mut kw: Kw, names: [&str; N], met
     Ok(found.map(|value| value.filter(|value| !matches!(value, Value::None))))
 }
 
-fn required(value: Option<Value>, method: &str) -> R<Value> {
+pub fn required(value: Option<Value>, method: &str) -> R<Value> {
     value.ok_or_else(|| Ex::Unsupported(format!("{method}() without an argument it needs")))
 }
 
@@ -225,6 +236,46 @@ fn with_image<T>(value: &Value, work: impl FnOnce(&Image) -> R<T>) -> R<T> {
 
 pub fn is_image(value: &Value) -> bool {
     matches!(value, Value::Obj(object) if cast::<Image>(object).is_some())
+}
+
+/// The bytes of an image, its size, how many bands there are, and whether they are numbers.
+type Samples = (Vec<u8>, (usize, usize), usize, bool);
+
+/// What an array needs of an image. The bytes of one of black and white are 0 or not.
+pub fn samples(value: &Value) -> R<Samples> {
+    with_image(value, |image| {
+        let core = image.load()?;
+        let core = core.borrow();
+        if matches!(core.mode, Mode::GreyScaled | Mode::RgbaScaled) {
+            return unsupported("an array of an image in this mode");
+        }
+        Ok((core.data.clone(), core.size(), core.mode.bands(), core.mode != Mode::Bit))
+    })
+}
+
+/// `Image.fromarray`.
+fn from_array(value: &Value, asked: Option<&Value>) -> R<Value> {
+    let (data, shown) = super::numpy::image_samples(value)?;
+    let (mode, (width, height)) = match (shown.shape(), shown.is_whole()) {
+        ([height, width], false) => (Mode::Bit, (*width, *height)),
+        ([height, width], true) => (Mode::Grey, (*width, *height)),
+        ([height, width, 2], true) => (Mode::GreyAlpha, (*width, *height)),
+        ([height, width, 3], true) => (Mode::Rgb, (*width, *height)),
+        ([height, width, 4], true) => (Mode::Rgba, (*width, *height)),
+        _ => return unsupported("an image of an array of this shape"),
+    };
+    if !matches!(asked, None | Some(Value::None)) && !matches!(asked, Some(Value::Str(name)) if **name == *mode.name())
+    {
+        return unsupported("an array as an image of another mode");
+    }
+    if width.saturating_mul(height) > MOST_PIXELS || width == 0 || height == 0 {
+        return unsupported("an image of that many pixels");
+    }
+    let image = Image::made(Raster { mode, width, height, data });
+    if matches!(mode, Mode::Grey | Mode::Rgba) {
+        image.shown.replace(Some(Rc::new(shown)));
+    }
+    Ok(wrap(image))
 }
 
 /// `ImageColor.getrgb`, with its alpha.
@@ -412,6 +463,7 @@ fn open(args: Vec<Value>, kw: Kw) -> R<Value> {
         mode: Cell::new(mode),
         size: Cell::new(size),
         core: RefCell::new(None),
+        shown: RefCell::new(None),
         colours: match &unread.header {
             Header::Png(header) => header.palette.clone().map(Rc::new),
             Header::Jpeg(..) => None,
@@ -444,6 +496,7 @@ impl Image {
             size: Cell::new(raster.size()),
             colours: self.colours.clone().filter(|_| raster.mode == Mode::Palette),
             core: RefCell::new(Some(Rc::new(RefCell::new(raster)))),
+            shown: RefCell::new(None),
             unread: RefCell::new(None),
             info,
             opaque: self.opaque.clone(),
@@ -457,6 +510,7 @@ impl Image {
             mode: Cell::new(raster.mode),
             size: Cell::new(raster.size()),
             core: RefCell::new(Some(Rc::new(RefCell::new(raster)))),
+            shown: RefCell::new(None),
             unread: RefCell::new(None),
             colours: None,
             info: Value::dict(super::value::Map::default()),
@@ -469,6 +523,7 @@ impl Image {
     /// The pixels, which are read from the file the first time.
     fn load(&self) -> R<Core> {
         if let Some(core) = &*self.core.borrow() {
+            refresh(core, self.shown.borrow().as_deref());
             return Ok(core.clone());
         }
         let Some(unread) = self.unread.take() else { return unsupported("the pixels of a closed image") };
@@ -482,6 +537,22 @@ impl Image {
         self.opaque.set(self.opaque.get() || info.opaque);
         *self.core.borrow_mut() = Some(core.clone());
         Ok(core)
+    }
+
+    /// The pixels to change, which are the image's own from then on: `Image._ensure_mutable`.
+    fn own(&self) -> R<Core> {
+        let core = self.load()?;
+        if self.shown.take().is_none() {
+            return Ok(core);
+        }
+        let core = Rc::new(core.as_ref().clone());
+        self.core.replace(Some(core.clone()));
+        Ok(core)
+    }
+
+    /// The pixels as something that Python can go through.
+    fn pixels(&self, by_place: bool) -> R<Pixels> {
+        Ok(Pixels { core: self.load()?, shown: self.shown.borrow().clone(), at: Cell::new(0), by_place })
     }
 
     /// What `work` makes of the pixels, as a new image.
@@ -642,6 +713,7 @@ impl Image {
         if size != self.size.get() {
             let small = self.resize(size, filter, area, gap)?;
             self.core.replace(small.core.take());
+            self.shown.take();
             self.size.set(size);
         }
         Ok(())
@@ -703,7 +775,7 @@ impl Image {
             }
             None => None,
         };
-        let core = self.load()?;
+        let core = self.own()?;
         core.borrow_mut().paste(&source, mask.as_ref(), left, top);
         Ok(())
     }
@@ -732,7 +804,7 @@ impl Image {
                 (length(x, right, "right' is less than 'left'")?, length(y, bottom, "lower' is less than 'upper'")?);
             Ok(above.load()?.borrow().crop(x, y, size))
         })?;
-        let core = self.load()?;
+        let core = self.own()?;
         let below = core.borrow().crop(left, top, above.size());
         let covered = composited(&below, &above)?;
         core.borrow_mut().paste(&Source::Image(&covered), None, left, top);
@@ -741,7 +813,7 @@ impl Image {
 
     /// `Image.putalpha`.
     fn put_alpha(&self, alpha: &Value) -> R<()> {
-        let core = self.load()?;
+        let core = self.own()?;
         let mode = match self.mode.get() {
             Mode::Rgb | Mode::Rgba => Mode::Rgba,
             Mode::Bit | Mode::Grey | Mode::GreyAlpha => Mode::GreyAlpha,
@@ -1138,12 +1210,9 @@ impl Extension for Image {
 
     fn method(&self, interp: &mut Interp, this: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
         match name {
-            "load" => {
-                let core = self.load()?;
-                Ok(wrap(Pixels { core, at: Cell::new(0), by_place: true }))
-            }
+            "load" => self.pixels(true).map(wrap),
             "_ensure_mutable" => {
-                self.load()?;
+                self.own()?;
                 Ok(Value::None)
             }
             "close" => {
@@ -1180,7 +1249,7 @@ impl Extension for Image {
             }
             "putpixel" => {
                 let [place, value] = arguments(args, kw, ["xy", "value"], name)?;
-                let core = self.load()?;
+                let core = self.own()?;
                 set_pixel(&core, &required(place, name)?, &required(value, name)?)?;
                 Ok(Value::None)
             }
@@ -1314,7 +1383,7 @@ impl Image {
                          Use get_flattened_data instead.",
                     )?;
                 }
-                let pixels = Pixels { core: self.load()?, at: Cell::new(0), by_place: false };
+                let pixels = self.pixels(false)?;
                 if name == "getdata" {
                     return Ok(wrap(pixels));
                 }
@@ -1394,6 +1463,13 @@ const fn band_names(mode: Mode) -> &'static [&'static str] {
     }
 }
 
+/// Takes over what a program wrote to the array that an image shows.
+fn refresh(core: &Core, shown: Option<&Shown>) {
+    if let Some(data) = shown.and_then(Shown::news) {
+        core.borrow_mut().data = data;
+    }
+}
+
 fn pixel_at(core: &Core, place: &Value) -> R<Value> {
     let (x, y) = coordinates(place)?;
     let core = core.borrow();
@@ -1420,6 +1496,7 @@ impl Extension for Pixels {
     }
 
     fn item(&self, _interp: &mut Interp, index: &Value) -> R<Value> {
+        refresh(&self.core, self.shown.as_deref());
         if self.by_place {
             return pixel_at(&self.core, index);
         }
@@ -1435,7 +1512,13 @@ impl Extension for Pixels {
     }
 
     fn set_item(&self, _interp: &mut Interp, index: &Value, value: &Value) -> R<()> {
-        if self.by_place { set_pixel(&self.core, index, value) } else { unsupported("assigning to these pixels") }
+        if !self.by_place {
+            return unsupported("assigning to these pixels");
+        }
+        if self.shown.is_some() {
+            return Err(value_error("image is readonly"));
+        }
+        set_pixel(&self.core, index, value)
     }
 
     fn len(&self) -> R<usize> {
@@ -1447,10 +1530,11 @@ impl Extension for Pixels {
         if self.by_place {
             return unsupported("iterating these pixels");
         }
-        Ok(wrap(Self { core: self.core.clone(), at: Cell::new(0), by_place: false }))
+        Ok(wrap(Self { core: self.core.clone(), shown: self.shown.clone(), at: Cell::new(0), by_place: false }))
     }
 
     fn next(&self, _interp: &mut Interp, _this: &Rc<Obj>) -> R<Option<Value>> {
+        refresh(&self.core, self.shown.as_deref());
         let core = self.core.borrow();
         let bands = core.mode.bands();
         let end = self.at.get().saturating_add(bands);
@@ -1536,6 +1620,10 @@ pub fn function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
             let length = width.saturating_mul(height).saturating_mul(mode.bands());
             let Some(data) = data.get(..length) else { return Err(value_error("not enough image data")) };
             Ok(wrap(Image::made(Raster { mode, width, height, data: data.to_vec() })))
+        }
+        "fromarray" => {
+            let [array, mode] = arguments(args, kw, ["obj", "mode"], name)?;
+            from_array(&required(array, name)?, mode.as_ref())
         }
         "getmodebase" => {
             let [mode] = arguments(args, kw, ["mode"], name)?;

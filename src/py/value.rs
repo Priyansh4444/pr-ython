@@ -855,6 +855,9 @@ impl Value {
             Self::Func(f) => {
                 let _ = write!(out, "<function {} at 0x7f0000000000>", f.def.name);
             }
+            Self::Builtin(name) if super::numpy::is_class(name) => {
+                let _ = write!(out, "<class '{name}'>");
+            }
             Self::Builtin(name) => {
                 let _ = write!(out, "<built-in function {name}>");
             }
@@ -1269,6 +1272,7 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         }
         (Value::Set(x), Value::Set(y)) => set_eq(&x.borrow(), &y.borrow()),
         (Value::FrozenSet(x), Value::FrozenSet(y)) => set_eq(x, y),
+        (Value::Obj(x), y) | (y, Value::Obj(x)) if let Some(equal) = super::numpy::equal(x, y) => equal,
         (Value::Set(x), Value::FrozenSet(y)) | (Value::FrozenSet(y), Value::Set(x)) => set_eq(&x.borrow(), y),
         (Value::Range(x), Value::Range(y)) => {
             let (lx, ly) = (range_len(x.0, x.1, x.2), range_len(y.0, y.1, y.2));

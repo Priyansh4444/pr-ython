@@ -477,14 +477,14 @@ fn library_sources_run_natively() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Packages that pr-ython runs itself once it has found the version it knows, each with a
-/// directory of fixtures.
+/// Packages that pr-ython runs itself once it has found the version it knows. Each directory of
+/// fixtures needs some of them.
 #[test]
 fn installed_packages_run_natively() {
     let fixture = Fixture::new();
-    for (package, directory) in [("PIL", "pillow")] {
-        if !fixture.has_package(package) {
-            eprintln!("skipped: {package} is not installed");
+    for (directory, packages) in [("pillow", &["PIL"][..]), ("numpy", &["numpy", "PIL"])] {
+        if !packages.iter().all(|package| fixture.has_package(package)) {
+            eprintln!("skipped: {packages:?} are not all installed");
             continue;
         }
         for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(directory)).unwrap()

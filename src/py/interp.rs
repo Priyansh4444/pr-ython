@@ -3048,7 +3048,7 @@ impl Interp {
                     return Ok(());
                 }
                 let obj = self.eval(obj, f)?;
-                if matches!(**index, Expr::Slice(..)) {
+                if matches!(**index, Expr::Slice(..)) && !super::numpy::is_numbers(&obj) {
                     return unsupported("augmented slice assignment");
                 }
                 let index = self.eval(index, f)?;
@@ -3128,7 +3128,8 @@ impl Interp {
             }
         }
         match (&current, op) {
-            (Value::List(list), BinOp::Add) => {
+            _ if let Some(done) = super::numpy::inplace(self, op, &current, &rhs) => done?,
+            (Value::List(list), BinOp::Add) if !super::numpy::is_numbers(&rhs) => {
                 self.extend_list(list, &rhs)?;
             }
             (Value::Obj(_), BinOp::Add) if let Some(deque) = super::deque::deque(&current) => {
@@ -3329,6 +3330,7 @@ impl Interp {
             Value::Builtin(name) if **name == "NotImplemented" => {
                 Err(Self::type_error("NotImplemented should not be used in a boolean context"))
             }
+            Value::Obj(object) if let Obj::Extension(object) = &**object => object.truth(),
             Value::Iter(_) | Value::Func(_) | Value::Builtin(_) | Value::Method(_) => Ok(true),
             Value::Instance(_) => {
                 if let Some(v) = super::classes::call_special(self, value, "__bool__", Vec::new())? {
@@ -3440,7 +3442,11 @@ impl Interp {
             Expr::Name(name) => self.load(name, f),
             Expr::Attr(obj, name) => self.eval_attr(obj, name, f),
             Expr::Sub(obj, index) => self.eval_item(obj, index, f),
-            Expr::Slice(..) => unsupported("slice objects"),
+            Expr::Slice(lo, hi, step) => {
+                let mut part =
+                    |part: &Option<Box<Expr>>| part.as_ref().map_or(Ok(Value::None), |part| self.eval(part, f));
+                Ok(super::extension::wrap(super::extension::Slice([part(lo)?, part(hi)?, part(step)?])))
+            }
             Expr::Call(func, args, line) => match &**func {
                 Expr::Attr(obj, attr) => self.eval_attr_call(obj, attr, args, *line, f),
                 func => self.eval_call(func, args, *line, f),
@@ -3530,6 +3536,11 @@ impl Interp {
         let obj = self.eval(obj, f)?;
         match index {
             Expr::Const(index) => self.get_item(&obj, index),
+            // A class of the program's gets the slice itself.
+            Expr::Slice(..) if super::classes::has_special(&obj, "__getitem__") => {
+                let slice = self.eval(index, f)?;
+                self.get_item(&obj, &slice)
+            }
             Expr::Slice(lo, hi, step) => {
                 let (lo, hi, step) = self.slice_parts(lo.as_deref(), hi.as_deref(), step.as_deref(), f, Some(&obj))?;
                 Self::get_slice(&obj, lo, hi, step)
@@ -3559,6 +3570,9 @@ impl Interp {
                 super::counter::unary(op == Neg, &dict)
             }
             (op, other) => {
+                if let Some(result) = super::numpy::prefixed(self, op, &other) {
+                    return result;
+                }
                 if op == Invert
                     && let Some(result) = super::enums::inverted(self, &other)?
                 {
@@ -3690,6 +3704,9 @@ impl Interp {
     fn eval_subscript(&mut self, obj: &Value, index: &Expr, f: &mut Frame) -> R<Subscript> {
         match index {
             // To others the slice itself is a key, if they take any.
+            Expr::Slice(..) if super::numpy::is_numbers(obj) || matches!(obj, Value::Instance(_)) => {
+                self.eval(index, f).map(Subscript::Index)
+            }
             Expr::Slice(..) if !matches!(obj, Value::List(_)) && super::bytearray::of(obj).is_none() => {
                 unsupported("changing a slice of no list")
             }
@@ -5278,6 +5295,11 @@ impl Interp {
         if matches!(left, Int(_) | Bool(_) | Float(_)) && matches!(right, Int(_) | Bool(_) | Float(_)) {
             return Self::float_binop(op, &left, &right);
         }
+        if matches!((&left, &right), (Value::Obj(_), _) | (_, Value::Obj(_)))
+            && let Some(result) = super::numpy::binop(self, op, &left, &right)
+        {
+            return result;
+        }
         match (op, &left, &right) {
             (Add, Str(lhs), Str(rhs)) => Ok(Value::string([lhs.as_ref(), rhs.as_ref()].concat())),
             (Add, List(lhs), List(rhs)) => Ok(Value::list([lhs.borrow().as_slice(), rhs.borrow().as_slice()].concat())),
@@ -5457,11 +5479,12 @@ impl Interp {
         }
         let mut left = self.eval(first, f)?;
         let mut result = Value::Bool(true);
-        for (op, right) in rest {
+        for (index, (op, right)) in rest.iter().enumerate() {
             let right = self.eval(right, f)?;
             feedback!("compare {op:?} {} {}", shape!(&left), shape!(&right));
             result = self.compare_value(*op, &left, &right)?;
-            if !matches!(result, Value::Bool(true)) && !self.truthy(&result)? {
+            let is_last = index.saturating_add(1) == rest.len();
+            if !is_last && !matches!(result, Value::Bool(true)) && !self.truthy(&result)? {
                 return Ok(result);
             }
             left = right;
@@ -5476,6 +5499,9 @@ impl Interp {
         {
             return super::classes::rich_compare_value(self, op, a, b);
         }
+        if let Some(result) = super::numpy::compare(self, op, a, b) {
+            return result;
+        }
         self.compare(op, a, b).map(Value::Bool)
     }
 
@@ -5487,6 +5513,9 @@ impl Interp {
         };
         if let Some(result) = numbers {
             return Ok(result);
+        }
+        if let Some(result) = super::numpy::compare(self, op, a, b) {
+            return self.truthy(&result?);
         }
         match op {
             CmpOp::Eq | CmpOp::Ne => {
@@ -5556,6 +5585,9 @@ impl Interp {
             }),
             _ if super::datetime::of(a).is_some() || super::datetime::of(b).is_some() => {
                 super::datetime::order(a, b, op)
+            }
+            (Obj(_), _) | (_, Obj(_)) if let Some((a, b)) = super::enums::plain_pair(a, b) => {
+                super::enums::unwrapped(self.order(&a, &b, op))
             }
             (Obj(_), _) | (_, Obj(_)) if let (Some(lhs), Some(rhs)) = (bytes_of(a), bytes_of(b)) => {
                 Ok(Some(lhs.cmp(&rhs)))
@@ -5765,6 +5797,13 @@ impl Interp {
                 if let Some(plain) = super::enums::plain(index) =>
             {
                 self.get_item(obj, &plain)
+            }
+            Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Bytes(_) | Value::Range(_)
+                if let Value::Obj(object) = index
+                    && let Some(slice) = super::extension::cast::<super::extension::Slice>(object) =>
+            {
+                let [lo, hi, step] = slice.parts()?;
+                Self::get_slice(obj, lo, hi, step)
             }
             Value::List(list) => Self::sequence_item(&list.borrow(), index, "list").cloned(),
             Value::Tuple(tuple) => Self::sequence_item(tuple, index, "tuple").cloned(),
@@ -6132,7 +6171,8 @@ fn has_keys(value: &Value) -> bool {
 /// Whether the `repr` of a value shows an address, or a path or name that is not known here.
 fn address_repr(value: &Value) -> bool {
     match value {
-        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
+        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Module(_) => true,
+        Value::Builtin(name) => !super::numpy::is_class(name),
         Value::Obj(obj) => {
             matches!(
                 &**obj,
@@ -6148,8 +6188,7 @@ fn address_repr(value: &Value) -> bool {
                     | Obj::DictWriter(_)
                     | Obj::Random(_)
                     | Obj::Context(_)
-                    | Obj::Extension(_)
-            )
+            ) || matches!(&**obj, Obj::Extension(_)) && !obj.shows()
         }
         _ => false,
     }
@@ -6160,7 +6199,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
         return true;
     }
     match value {
-        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Builtin(_) | Value::Module(_) => true,
+        Value::Func(_) | Value::Iter(_) | Value::Method(_) | Value::Module(_) => true,
+        Value::Builtin(name) => !super::numpy::is_class(name),
         Value::Exc(e) => !e.exact,
         Value::Obj(o) => match &**o {
             Obj::File(_)
@@ -6169,8 +6209,8 @@ fn contains_opaque(value: &Value, depth: usize) -> bool {
             | Obj::Partial(..)
             | Obj::ItemGetter(_)
             | Obj::AttrGetter(_)
-            | Obj::Context(_)
-            | Obj::Extension(_) => true,
+            | Obj::Context(_) => true,
+            Obj::Extension(_) => !o.shows(),
             object => object.any_content(|v| contains_opaque(v, depth.saturating_add(1))),
         },
         Value::List(l) => l.borrow().iter().any(|v| contains_opaque(v, depth.saturating_add(1))),

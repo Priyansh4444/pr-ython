@@ -162,6 +162,11 @@ pub fn mixed() -> bool {
     MIXED.with(Cell::get)
 }
 
+/// Says that there may be such values.
+pub fn mix() {
+    MIXED.with(|mixed| mixed.set(true));
+}
+
 /// Whether an error may be about a value that is a number or string without looking like it.
 pub fn doubtful() -> bool {
     DOUBTFUL.with(Cell::get)
@@ -169,8 +174,11 @@ pub fn doubtful() -> bool {
 
 /// The number or string that a member is too.
 pub fn plain(value: &Value) -> Option<Value> {
-    let Value::Instance(inst) = value else { return None };
-    plain_of(inst)
+    match value {
+        Value::Instance(inst) => plain_of(inst),
+        Value::Obj(object) => object.plain(),
+        _ => None,
+    }
 }
 
 pub fn plain_of(inst: &Instance) -> Option<Value> {
@@ -278,7 +286,7 @@ pub fn formatted(interp: &mut Interp, value: &Value) -> R<Option<Value>> {
     match member(value) {
         Some((_, info)) if info.shows_plain => Ok(plain(value)),
         Some(_) => through_library(interp.str_value(value)).map(|text| Some(Value::string(text))),
-        None => Ok(None),
+        None => Ok(plain(value)),
     }
 }
 
