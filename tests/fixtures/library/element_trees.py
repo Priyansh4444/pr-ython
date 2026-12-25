@@ -24,8 +24,9 @@ t = ET.ElementTree(r); print(t.getroot() is r, len(t.findall('.//w:t', ns)), [e.
 b = ET.Element('root', {'k': 'v"<'}, x='1'); c = ET.SubElement(b, 'c'); c.text = 'hi'; d = ET.SubElement(b, 'd', a='b'); ET.SubElement(d, 'e').tail = 'zz'
 b.append(ET.Element('f')); b.insert(0, ET.Element('g')); b.remove(c); d.set('n', 'm')
 print(ET.tostring(b, 'unicode')); ET.indent(b); print(ET.tostring(b, 'unicode')); print(ET.tostring(b, 'unicode', short_empty_elements=False))
-ET.ElementTree(b).write('/tmp/q/x.xml', encoding='utf-8', xml_declaration=True); print(open('/tmp/q/x.xml').read())
-print([e.tag for e in ET.parse('/tmp/q/x.xml').getroot()], ET.parse(open('/tmp/q/x.xml', 'rb')).find('d').attrib)
+import os, tempfile; x = os.path.join(tempfile.mkdtemp(), 'x.xml')
+ET.ElementTree(b).write(x, encoding='utf-8', xml_declaration=True); print(open(x).read())
+print([e.tag for e in ET.parse(x).getroot()], ET.parse(open(x, 'rb')).find('d').attrib)
 try: ET.parse('/nope/x')
 except FileNotFoundError as e: print(e)
 print(b[0:2] == list(b)[:2], [x.tag for x in b.iterfind('*')], next(b.iter()).tag, next((x for x in b.iter() if x.tag == 'e'), None).tag)

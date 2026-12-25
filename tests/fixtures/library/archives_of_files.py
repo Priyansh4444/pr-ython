@@ -1,4 +1,8 @@
-import tarfile, io, os, subprocess, tempfile, pathlib, stat, json
+import tarfile, io, os, shutil, subprocess, tempfile, pathlib, stat
+# Only GNU's writes all these formats.
+TAR = shutil.which('gtar') or 'tar'
+if 'GNU' not in subprocess.run([TAR, '--version'], capture_output=True, text=True).stdout:
+    print('no GNU tar'); raise SystemExit
 d = pathlib.Path(tempfile.mkdtemp())
 src = d/'src'; (src/'sub'/('long'*30)).mkdir(parents=True)
 (src/'a.txt').write_text('alpha\nbeta\n'); (src/'run.sh').write_text('#!/bin/sh\n'); os.chmod(src/'run.sh',0o755)
@@ -13,8 +17,7 @@ def show(t):
 for fmt in ('gnu','posix','ustar','pax'):
     for z,ext in (('z','.tar.gz'),('','.tar')):
         f = d/(fmt+ext)
-        r = subprocess.run(['tar','--format='+fmt,'--sort=name','-c'+z+'f',str(f),'-C',str(src),'.'],capture_output=True)
-        if r.returncode: print(fmt,'failed'); 
+        subprocess.run([TAR,'--format='+fmt,'--sort=name','-c'+z+'f',str(f),'-C',str(src),'.'],capture_output=True)
         with tarfile.open(f) as t:
             print(fmt, ext, len(t.getmembers()), t.getnames()==[m.name for m in t])
             show(t)
