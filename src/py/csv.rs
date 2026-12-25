@@ -8,9 +8,9 @@
 
 use super::builtins::{Kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
-use super::objects::Obj;
+use super::objects::{Obj, ViewKind};
 use super::shared::Text;
-use super::value::{ExcKind, Key, KeySet, Map, Value, set_order_checked};
+use super::value::{Dict, ExcKind, Key, KeySet, Map, Value, set_order_checked};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -215,7 +215,9 @@ pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw: Kw) -
         "DictWriter" => {
             let fieldnames = args.next().or_else(|| take_kw(&mut kw, "fieldnames"));
             let Some(fieldnames) = fieldnames else { return unsupported("csv.DictWriter without fieldnames") };
-            let fieldnames = field_list(interp, fieldnames)?;
+            // A dictionary or its keys stay as they are, so that keys added later count.
+            let fieldnames =
+                if dict_keys(&fieldnames).is_some() { fieldnames } else { field_list(interp, fieldnames)? };
             let restval = args.next().or_else(|| take_kw(&mut kw, "restval")).unwrap_or_else(|| Value::str(""));
             let action = args.next().or_else(|| take_kw(&mut kw, "extrasaction"));
             let raise_extra = match &action {
@@ -493,7 +495,19 @@ fn sequence_items(value: &Value) -> R<Vec<Value>> {
     match value {
         Value::List(items) => Ok(items.borrow().clone()),
         Value::Tuple(items) => Ok(items.to_vec()),
-        _ => unsupported("csv fieldnames type"),
+        _ => {
+            let Some(dict) = dict_keys(value) else { return unsupported("csv fieldnames type") };
+            Ok(dict.borrow().map.keys().map(|key| key.0.clone()).collect())
+        }
+    }
+}
+
+/// The dictionary whose keys `value` lists: itself, or the one its `keys()` came from.
+fn dict_keys(value: &Value) -> Option<&Rc<RefCell<Dict>>> {
+    match value {
+        Value::Dict(dict) => Some(dict),
+        Value::Obj(obj) if let Obj::DictView(ViewKind::Keys, dict) = &**obj => Some(dict),
+        _ => None,
     }
 }
 

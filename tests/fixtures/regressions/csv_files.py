@@ -74,6 +74,20 @@ try:
 except ValueError as e:
     print("ValueError:", e)
 print(csv.DictWriter(sys.stdout, ("x", "y")).fieldnames)
+row = {"a": 1, "b": 2}
+for names in row.keys(), row:
+    dw = csv.DictWriter(sys.stdout, names)
+    dw.writeheader()
+    dw.writerow(row)
+    print(dw.fieldnames)
+    try:
+        dw.writerow({"a": 1, "z": 3})
+    except ValueError as e:
+        print("ValueError:", e)
+    row["c"] = 3
+    dw.writeheader()
+    dw.writerow({"c": 4})
+    del row["c"]
 
 print(list(csv.DictReader(["h1,h2", "1", "1,2,3", "", "4,5"], restkey="extra", restval="R")))
 d = csv.DictReader(iter(["", "", "a,a,b", "1,2,3", ""]))
