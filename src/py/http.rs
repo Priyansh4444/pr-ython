@@ -931,14 +931,17 @@ pub fn error_method(interp: &mut Interp, error: &ExcObj, name: &str, args: Vec<V
 // ------------------------------------------------------------------ opening
 
 /// Fails where the environment sends requests elsewhere, or changes whom to trust.
-fn check_environment(interp: &Interp) -> R<()> {
+fn check_environment(interp: &Interp, inline: bool) -> R<()> {
     let Value::Dict(environ) = interp.environ() else { return unsupported("os.environ") };
     let special = |name: &Key| {
         let Value::Str(name) = &name.0 else { return false };
-        name.to_ascii_lowercase().ends_with("_proxy") || matches!(&**name, "SSL_CERT_DIR" | "SSLKEYLOGFILE")
+        let proxy = name.to_ascii_lowercase();
+        // Nothing is sent for a URL that holds its data, except to a proxy for just those.
+        let elsewhere = if inline { proxy == "data_proxy" } else { proxy.ends_with("_proxy") };
+        elsewhere || &**name == "SSLKEYLOGFILE" || !inline && &**name == "SSL_CERT_DIR"
     };
     // Elsewhere the system's settings can name a proxy too.
-    if !cfg!(target_os = "linux") || environ.borrow().map.keys().any(special) {
+    if !cfg!(target_os = "linux") && !inline || environ.borrow().map.keys().any(special) {
         return unsupported("network settings");
     }
     Ok(())
@@ -974,10 +977,11 @@ fn open(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
         Some(Value::Float(seconds)) if seconds > 0.0 => Duration::try_from_secs_f64(seconds).ok(),
         Some(_) => return unsupported("this timeout"),
     };
-    check_environment(interp)?;
+    let inline = matches!(&url, Some(Value::Str(url)) if url.starts_with("data:"));
+    check_environment(interp, inline)?;
     let made;
     let mut request = match &url {
-        Some(Value::Str(url)) if url.starts_with("data:") => return Inline::new(interp, url).map(wrap),
+        Some(Value::Str(url)) if inline => return Inline::new(interp, url).map(wrap),
         Some(Value::Str(url)) => {
             made = Request::new(url, given(data), None, None)?;
             &made

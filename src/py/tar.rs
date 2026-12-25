@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -518,7 +518,8 @@ fn create(folder: &str, member: &Member, data: &[u8]) -> R<()> {
         && !parent.is_empty()
         && !Path::new(parent).exists()
     {
-        fs::create_dir_all(parent).map_err(failed)?;
+        // A folder that is made first cannot be named by a `.` in it.
+        fs::create_dir_all(Path::new(parent).components().collect::<PathBuf>()).map_err(failed)?;
     }
     if member.is_dir() {
         return match fs::create_dir(path) {

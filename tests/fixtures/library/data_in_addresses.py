@@ -5,3 +5,7 @@ for u in ("data:,hello%20w","data:text/html;charset=utf-8,<b>é","data:;base64,a
         print(r.read(3), r.read())
 r=urllib.request.urlopen("data:,a%0Ab%0A", timeout=3)
 print(list(r), r.headers.get_content_charset())
+# A proxy does not matter for data that is not sent.
+import os
+os.environ["http_proxy"] = "http://127.0.0.1:1"
+print(urllib.request.urlopen("data:,here").read())

@@ -456,6 +456,7 @@ fn corpus_regressions_match_cpython() {
 fn library_sources_run_natively() {
     let fixture = Fixture::new();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/library");
+    let mut wrong = Vec::new();
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let args = [path.to_str().unwrap()];
@@ -468,9 +469,12 @@ fn library_sources_run_natively() {
                 command.arg("--native");
             }
             let native = command.env(name, value).args(args).output().unwrap();
-            assert_same(&format!("{} with {name}={value}", path.display()), &expected, &native);
+            if native != expected {
+                wrong.push(format!("{} with {name}={value}: {native:#?} is not {expected:#?}", path.display()));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Packages that pr-ython runs itself once it has found the version it knows, each with a
