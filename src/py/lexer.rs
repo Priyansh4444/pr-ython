@@ -156,7 +156,7 @@ pub fn tokenize(source: &str) -> LexResult<Vec<Token>> {
 /// The tokens of a source whose lines count from `line`.
 pub fn tokenize_at(source: &str, line: u32) -> LexResult<Vec<Token>> {
     let mut lexer = Lexer { line, ..Lexer::new(source) };
-    lexer.run(|_, _| {})?;
+    lexer.run()?;
     Ok(lexer.tokens)
 }
 
@@ -164,33 +164,8 @@ pub fn tokenize_at(source: &str, line: u32) -> LexResult<Vec<Token>> {
 /// not in others.
 pub fn tokenize_library(source: &str, line: u32) -> LexResult<Vec<Token>> {
     let mut lexer = Lexer { line, length: source.len(), ..Lexer::new(source) };
-    lexer.run(|_, _| {})?;
+    lexer.run()?;
     Ok(lexer.tokens)
-}
-
-/// Observe token boundaries on a single line. Parsing a program needs no offset table.
-pub fn tokenize_with(source: &str, mut observe: impl FnMut(std::ops::Range<usize>)) -> LexResult<Vec<Token>> {
-    let mut lexer = Lexer::new(source);
-    lexer.run(|before, after| observe(source.len().saturating_sub(before)..source.len().saturating_sub(after)))?;
-    Ok(lexer.tokens)
-}
-
-/// Where a lexer gave up.
-pub struct Stop {
-    /// The start of the token it was reading.
-    pub start: usize,
-    /// What it had not read.
-    pub rest: usize,
-    pub line: u32,
-}
-
-/// The tokens before the first error, and where that is.
-pub fn tokenize_until(source: &str, mut observe: impl FnMut(std::ops::Range<usize>)) -> (Vec<Token>, Option<Stop>) {
-    let mut lexer = Lexer::new(source);
-    let place = |rest: usize| source.len().saturating_sub(rest);
-    let failed = lexer.run(|before, after| observe(place(before)..place(after))).is_err();
-    let stop = Stop { start: place(lexer.start), rest: place(lexer.rest.len()), line: lexer.line };
-    (lexer.tokens, failed.then_some(stop))
 }
 
 struct Lexer<'a> {
@@ -201,8 +176,6 @@ struct Lexer<'a> {
     /// as wide as a space. They have to agree on what belongs together.
     indents: Vec<(usize, usize)>,
     depth: usize,
-    /// How much was left to read where the last token starts.
-    start: usize,
     /// The length of the source if bodies of functions can be left out, or 0.
     length: usize,
     /// How far the function is indented whose body is not left out.
@@ -217,7 +190,6 @@ impl<'a> Lexer<'a> {
             tokens: Vec::new(),
             indents: vec![(0, 0)],
             depth: 0,
-            start: 0,
             length: 0,
             whole: None,
         }
@@ -269,7 +241,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn run(&mut self, mut observe: impl FnMut(usize, usize)) -> LexResult<()> {
+    fn run(&mut self) -> LexResult<()> {
         let mut at_line_start = true;
         let mut first = 0;
         loop {
@@ -285,9 +257,6 @@ impl<'a> Lexer<'a> {
                 }
             }
             let Some(c) = self.rest.chars().next() else { break };
-            let before = self.rest.len();
-            self.start = before;
-            let count = self.tokens.len();
             match c {
                 ' ' | '\t' | '\x0c' | '\r' => {
                     self.take(1);
@@ -318,9 +287,6 @@ impl<'a> Lexer<'a> {
                 '"' | '\'' => self.string("")?,
                 c if c.is_alphabetic() || c == '_' => self.word()?,
                 _ => self.operator()?,
-            }
-            if count != self.tokens.len() {
-                observe(before, self.rest.len());
             }
         }
         if self.depth != 0 {
@@ -682,6 +648,11 @@ pub fn take_warnings() -> Vec<(u32, char)> {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
+/// How many invalid escape sequences there were since the last call.
+pub fn warning_count() -> usize {
+    WARNINGS.with(|w| w.borrow().len())
+}
+
 fn hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, count: usize) -> Result<u32, String> {
     let mut value = 0u32;
     for _ in 0..count {
@@ -692,13 +663,14 @@ fn hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, count: usize
 }
 
 /// Process Python escape sequences. Bytes literals map `\xhh` to code points below 256.
-/// Invalid escapes are kept verbatim and recorded as `SyntaxWarnings`.
+/// Invalid escapes are kept verbatim, and the first is recorded as a `SyntaxWarning`.
 pub fn unescape(body: &str, bytes: bool, mut line: u32) -> Result<String, String> {
     if !body.contains('\\') {
         return Ok(body.replace("\r\n", "\n"));
     }
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
+    let mut warned = false;
     while let Some(c) = chars.next() {
         match c {
             '\n' => line = line.saturating_add(1),
@@ -757,7 +729,9 @@ pub fn unescape(body: &str, bytes: bool, mut line: u32) -> Result<String, String
             }
             'N' if !bytes => return Err("named unicode escapes are unsupported".into()),
             other => {
-                WARNINGS.with(|w| w.borrow_mut().push((line, other)));
+                if !std::mem::replace(&mut warned, true) {
+                    WARNINGS.with(|w| w.borrow_mut().push((line, other)));
+                }
                 out.push('\\');
                 other
             }

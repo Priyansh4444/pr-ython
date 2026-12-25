@@ -9,7 +9,7 @@ pub use super::re::match_group;
 use super::ast::{BinOp, CmpOp};
 use super::builtins::{Kw, arity, call_builtin, char_len, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
-use super::objects::{FileKind, HashState, Obj};
+use super::objects::{FileKind, HashState, Obj, Origin};
 use super::shared::{Shared, Text};
 use super::strings::encode_hex;
 use super::value::{ExcKind, Hasher64, Key, TypeKind, Value, float_repr};
@@ -47,7 +47,7 @@ macro_rules! stdlib {
                 return false;
             }
             function_name(module, name).is_some() || match module {
-                "builtins" => super::builtins::is_builtin_name(name) && !matches!(name, "complex" | "frozendict"),
+                "builtins" => super::builtins::is_builtin_name(name) && !super::builtins::is_for_library(name),
                 $($($module => matches!(name, $($($attr)|+)|+),)?)+
                 _ => false,
             }
@@ -87,7 +87,7 @@ stdlib! { interp, name;
         "hexversion" => interp.version()?.1,
     },
     "os" => [
-        getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count,
+        getcwd, listdir, walk, makedirs, mkdir, remove, unlink, rmdir, rename, replace, getenv, getpid, cpu_count, close, fdopen,
         stat, lstat, fspath, system, chdir, kill, readlink, symlink, link, get_terminal_size, uname, scandir, chmod, access, truncate, utime,
         removedirs, sched_getaffinity, sched_setaffinity, process_cpu_count, fsencode, fsdecode, urandom, isatty, umask,
         strerror, getppid, getuid, geteuid, getgid, getegid, getpgrp, getloadavg, write, _exit,
@@ -95,6 +95,7 @@ stdlib! { interp, name;
         "stat_result" => Value::Class(super::named::stat_class()),
         "terminal_size" => Value::Class(super::named::terminal_size_class()),
         "uname_result" => Value::Class(super::named::uname_class()),
+        "PathLike" => Value::Builtin(&"os.PathLike"),
         "F_OK" | "EX_OK" => Value::Int(0),
         "X_OK" => Value::Int(1),
         "W_OK" => Value::Int(2),
@@ -105,6 +106,7 @@ stdlib! { interp, name;
         "sep" => Value::str("/"),
         "linesep" => Value::str("\n"),
         "pathsep" => Value::str(":"),
+        "defpath" => Value::str("/bin:/usr/bin"),
         "name" => Value::str("posix"),
         "curdir" | "extsep" => Value::str("."),
         "pardir" => Value::str(".."),
@@ -118,7 +120,7 @@ stdlib! { interp, name;
     ] {
         "sep" => Value::str("/"),
     },
-    "json" => [loads, dumps, load, dump] {
+    "json" => [loads, dumps, load, dump, JSONDecoder] {
         "JSONDecodeError" => Value::ExcType(ExcKind::JSONDecodeError),
     },
     "re" => [compile, match, search, fullmatch, findall, finditer, sub, subn, split, escape, purge] {
@@ -141,7 +143,22 @@ stdlib! { interp, name;
         | "SIGSTOP" | "SIGTSTP" | "SIGTTIN" | "SIGTTOU" | "SIGURG" | "SIGXCPU" | "SIGXFSZ" | "SIGVTALRM"
         | "SIGPROF" | "SIGWINCH" | "SIGIO" | "SIGSYS" => super::signals::member(name)?,
     },
-    "ast" => [parse],
+    "ast" => [parse, dump, walk, iter_child_nodes, iter_fields, get_docstring, get_source_segment, literal_eval] {
+        "AST" | "Add" | "And" | "AnnAssign" | "Assert" | "Assign" | "AsyncFor" | "AsyncFunctionDef"
+        | "AsyncWith" | "Attribute" | "AugAssign" | "Await" | "BinOp" | "BitAnd" | "BitOr" | "BitXor" | "BoolOp"
+        | "Break" | "Call" | "ClassDef" | "Compare" | "Constant" | "Continue" | "Del" | "Delete" | "Dict"
+        | "DictComp" | "Div" | "Eq" | "ExceptHandler" | "Expr" | "Expression" | "FloorDiv" | "For"
+        | "FormattedValue" | "FunctionDef" | "GeneratorExp" | "Global" | "Gt" | "GtE" | "If" | "IfExp"
+        | "Import" | "ImportFrom" | "In" | "Invert" | "Is" | "IsNot" | "JoinedStr" | "LShift" | "Lambda"
+        | "List" | "ListComp" | "Load" | "Lt" | "LtE" | "MatMult" | "Match" | "MatchAs" | "MatchClass"
+        | "MatchMapping" | "MatchOr" | "MatchSequence" | "MatchSingleton" | "MatchStar" | "MatchValue" | "Mod"
+        | "Module" | "Mult" | "Name" | "NamedExpr" | "Nonlocal" | "Not" | "NotEq" | "NotIn" | "Or" | "ParamSpec"
+        | "Pass" | "Pow" | "RShift" | "Raise" | "Return" | "Set" | "SetComp" | "Slice" | "Starred" | "Store"
+        | "Sub" | "Subscript" | "Try" | "TryStar" | "Tuple" | "TypeAlias" | "TypeVar" | "TypeVarTuple" | "UAdd"
+        | "USub" | "UnaryOp" | "While" | "With" | "Yield" | "YieldFrom" | "alias" | "arg" | "arguments"
+        | "boolop" | "cmpop" | "comprehension" | "excepthandler" | "expr" | "expr_context" | "keyword"
+        | "match_case" | "mod" | "operator" | "pattern" | "stmt" | "type_param" | "unaryop" | "withitem" => super::tree::member(name)?,
+    },
     "subprocess" => [run, check_output, call, check_call, getoutput, getstatusoutput, Popen] {
         "PIPE" => Value::Int(super::process::PIPE),
         "STDOUT" => Value::Int(super::process::STDOUT),
@@ -184,8 +201,16 @@ stdlib! { interp, name;
         "__version__" => Value::str(super::pillow::VERSION),
         "Image" => Value::Module(&"PIL.Image"),
         "ImageChops" => Value::Module(&"PIL.ImageChops"),
+        "_imagingft" => Value::Module(&"PIL._imagingft"),
     },
-    "PIL.Image" => [open, new, merge, Image] {
+    // What Pillow has in C.
+    "PIL._imaging" => [draw, fill, outline],
+    "PIL._imagingft" => [getfont] {
+        "HAVE_RAQM" | "HAVE_FRIBIDI" | "HAVE_HARFBUZZ" => super::pillow::drawing::has_raqm(),
+    },
+    "PIL.Image" => [
+        open, new, merge, Image, alpha_composite, blend, composite, frombytes, getmodebase, _decompression_bomb_check,
+    ] {
         "__version__" => Value::str(super::pillow::VERSION),
         "NEAREST" | "FLIP_LEFT_RIGHT" => Value::Int(0),
         "LANCZOS" | "FLIP_TOP_BOTTOM" => Value::Int(1),
@@ -196,6 +221,7 @@ stdlib! { interp, name;
         "TRANSVERSE" => Value::Int(6),
         "Resampling" => Value::Module(&"PIL.Image.Resampling"),
         "Transpose" => Value::Module(&"PIL.Image.Transpose"),
+        "core" => Value::Module(&"PIL._imaging"),
     },
     // Enumerations, whose members here are the numbers that they are equal to.
     "PIL.Image.Resampling" => [] {
@@ -231,7 +257,7 @@ stdlib! { interp, name;
     "math" => [
         sqrt, isqrt, floor, ceil, trunc, log, log2, log10, log1p, exp, expm1, pow, fabs, isnan, isinf, isfinite, gcd,
         lcm, factorial, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, isclose, comb, perm, prod, copysign,
-        degrees, radians, fsum, hypot, dist,
+        degrees, radians, fsum, hypot, dist, nextafter, modf, fmod,
     ] {
         "pi" => Value::Float(std::f64::consts::PI),
         "e" => Value::Float(std::f64::consts::E),
@@ -339,25 +365,39 @@ stdlib! { interp, name;
     ] {
         "TYPE_CHECKING" => Value::Bool(false),
     },
-    "types" => [SimpleNamespace],
+    "types" => [SimpleNamespace] {
+        "ModuleType" => Value::Type(TypeKind::Module),
+    },
     "copy" => [copy, deepcopy],
     "base64" => [
         b64encode, b64decode, urlsafe_b64encode, urlsafe_b64decode, standard_b64encode, standard_b64decode, b16encode,
     ],
     "hashlib" => [md5, sha1, sha256, sha512, new, file_digest],
     "fnmatch" => [fnmatch, fnmatchcase, filter],
+    "unicodedata" => [combining, is_normalized, normalize] {
+        "unidata_version" => Value::str("17.0.0"),
+    },
     "__future__" => [] {
         "absolute_import" | "annotations" | "division" | "generator_stop" | "generators" | "nested_scopes"
             | "print_function" | "unicode_literals" | "with_statement" => Value::Builtin(&"__future__.feature"),
     },
     "dataclasses" => [dataclass, field, asdict, astuple, is_dataclass, replace],
-    "tempfile" => [gettempdir, mkdtemp, TemporaryDirectory],
+    "tempfile" => [gettempdir, mkdtemp, mktemp, mkstemp, NamedTemporaryFile, TemporaryDirectory],
     "shlex" => [quote, split, join],
+    "zoneinfo" => [ZoneInfo],
+    "atexit" => [register, unregister],
+    "pprint" => [pprint, pp, pformat, saferepr],
     "difflib" => [unified_diff, get_close_matches],
     "tomllib" => [load, loads] {
         "TOMLDecodeError" => Value::ExcType(ExcKind::TomlDecodeError),
     },
     "html" => [escape, unescape],
+    "importlib" => [import_module] {
+        "util" => Value::Module(&"importlib.util"),
+        "machinery" => Value::Module(&"importlib.machinery"),
+    },
+    "importlib.util" => [find_spec, module_from_spec, spec_from_file_location, spec_from_loader],
+    "importlib.machinery" => [SourceFileLoader],
     "urllib" => [] {
         "parse" => Value::Module(&"urllib.parse"),
         "error" => Value::Module(&"urllib.error"),
@@ -371,15 +411,51 @@ stdlib! { interp, name;
     "urllib.parse" => [
         quote, quote_plus, unquote, unquote_plus, unquote_to_bytes, urlencode, parse_qs, parse_qsl,
     ],
+    "xml" => [] {
+        "etree" => Value::Module(&"xml.etree"),
+    },
+    "xml.etree" => [] {
+        "ElementTree" => Value::Module(&"xml.etree.ElementTree"),
+    },
+    "xml.etree.ElementTree" => [parse, fromstring, XML, tostring, indent, Element, SubElement, ElementTree] {
+        "ParseError" => Value::ExcType(ExcKind::ParseError),
+    },
     "zipfile" => [ZipFile, is_zipfile] {
         "BadZipFile" | "BadZipfile" | "error" => Value::ExcType(ExcKind::BadZipFile),
         "ZIP_STORED" => Value::Int(0),
         "ZIP_DEFLATED" => Value::Int(8),
     },
-    "gzip" => [open, decompress, GzipFile] {
+    "stat" => [
+        S_IFMT, S_IMODE, S_ISBLK, S_ISCHR, S_ISDIR, S_ISFIFO, S_ISLNK, S_ISREG, S_ISSOCK, filemode,
+    ] {
+        "S_IFSOCK" => Value::Int(0o140_000),
+        "S_IFLNK" => Value::Int(0o120_000),
+        "S_IFREG" => Value::Int(0o100_000),
+        "S_IFBLK" => Value::Int(0o060_000),
+        "S_IFDIR" => Value::Int(0o040_000),
+        "S_IFCHR" => Value::Int(0o020_000),
+        "S_IFIFO" => Value::Int(0o010_000),
+        "S_ISUID" => Value::Int(0o4000),
+        "S_ISGID" => Value::Int(0o2000),
+        "S_ISVTX" => Value::Int(0o1000),
+        "S_IRWXU" => Value::Int(0o700),
+        "S_IRUSR" | "S_IREAD" => Value::Int(0o400),
+        "S_IWUSR" | "S_IWRITE" => Value::Int(0o200),
+        "S_IXUSR" | "S_IEXEC" => Value::Int(0o100),
+        "S_IRWXG" => Value::Int(0o070),
+        "S_IRGRP" => Value::Int(0o040),
+        "S_IWGRP" => Value::Int(0o020),
+        "S_IXGRP" => Value::Int(0o010),
+        "S_IRWXO" => Value::Int(0o007),
+        "S_IROTH" => Value::Int(0o004),
+        "S_IWOTH" => Value::Int(0o002),
+        "S_IXOTH" => Value::Int(0o001),
+    },
+    "tarfile" => [open],
+    "gzip" => [open, compress, decompress, GzipFile] {
         "BadGzipFile" => Value::ExcType(ExcKind::BadGzipFile),
     },
-    "zlib" => [crc32, decompress],
+    "zlib" => [adler32, compress, crc32, decompress],
     "io" => [StringIO, BytesIO, TextIOWrapper, open] {
         "SEEK_SET" => Value::Int(0),
         "SEEK_CUR" => Value::Int(1),
@@ -411,12 +487,16 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
         ("urllib", "parse") => Some("urllib.parse"),
         ("urllib", "error") => Some("urllib.error"),
         ("urllib", "request") => Some("urllib.request"),
+        ("importlib", "util") => Some("importlib.util"),
+        ("importlib", "machinery") => Some("importlib.machinery"),
+        ("xml", "etree") => Some("xml.etree"),
+        ("xml.etree", "ElementTree") => Some("xml.etree.ElementTree"),
         ("PIL", "Image") => Some("PIL.Image"),
         ("PIL", "ImageChops") => Some("PIL.ImageChops"),
         ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
         ("PIL.Image", "Transpose") => Some("PIL.Image.Transpose"),
         ("collections", "abc") => Some("collections.abc"),
-        _ => None,
+        _ => super::imports::library_file_in(module, name),
     }
 }
 
@@ -469,10 +549,17 @@ pub fn type_of_builtin(name: &str) -> &'static str {
         "" => "builtin_function_or_method",
         "itertools" | "types" => "type",
         "zipfile" | "gzip" | "io" if func.starts_with(|c: char| c.is_ascii_uppercase()) => "type",
-        "csv" | "functools" | "operator" | "random" | "tempfile"
+        "csv" | "functools" | "json" | "operator" | "random" | "tempfile"
             if matches!(
                 func,
-                "DictReader" | "DictWriter" | "partial" | "itemgetter" | "attrgetter" | "Random" | "TemporaryDirectory"
+                "DictReader"
+                    | "DictWriter"
+                    | "partial"
+                    | "JSONDecoder"
+                    | "itemgetter"
+                    | "attrgetter"
+                    | "Random"
+                    | "TemporaryDirectory"
             ) =>
         {
             "type"
@@ -511,10 +598,10 @@ pub fn type_of_method(owner: &Value, name: &str) -> &'static str {
 fn implemented_in_c(module: &str, func: &str) -> bool {
     match module {
         "sys" | "math" | "time" | "itertools" | "itertools.chain" | "operator" | "types" | "struct" | "bisect"
-        | "zlib" | "io" | "sqlite3" => true,
+        | "zlib" | "io" | "sqlite3" | "unicodedata" => true,
         "functools" => matches!(func, "reduce" | "partial"),
         "heapq" => !matches!(func, "nlargest" | "nsmallest"),
-        "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode"),
+        "os" => !matches!(func, "makedirs" | "walk" | "getenv" | "removedirs" | "fsencode" | "fsdecode" | "fdopen"),
         "hashlib" => !matches!(func, "new" | "file_digest"),
         "warnings" => func == "warn",
         "os.path" => func == "normpath",
@@ -597,6 +684,24 @@ fn call_python_function(
     if result.is_ok() || implemented_in_c(module, func) { result } else { through_library(result) }
 }
 
+fn atexit_function(interp: &mut Interp, func: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    let mut args = args.into_iter();
+    let Some(function) = args.next() else { return unsupported("atexit without a function") };
+    if func == "register" {
+        interp.at_exit.push((function.clone(), args.collect(), kw));
+        return Ok(function);
+    }
+    if interp
+        .at_exit
+        .iter()
+        .any(|(known, ..)| !matches!((known, &function), (Value::Func(a), Value::Func(b)) if Rc::ptr_eq(a, b)))
+    {
+        return unsupported("unregistering one of several functions");
+    }
+    interp.at_exit.clear();
+    Ok(Value::None)
+}
+
 fn module_function(
     interp: &mut Interp,
     module: &'static str,
@@ -621,6 +726,7 @@ fn module_function(
             "dumps" => super::json::dumps(interp, args, kw),
             "load" => super::json::load(interp, args, kw),
             "dump" => super::json::dump(interp, args, kw),
+            "JSONDecoder" => super::json::decoder(&args, &kw),
             _ => unsupported(name),
         },
         "re" => super::re::module_function(interp, func, args, kw),
@@ -631,6 +737,8 @@ fn module_function(
         "sqlite3" => super::sqlite::function(interp, func, &args, kw),
         "PIL.Image" => super::pillow::function(func, args, kw),
         "PIL.ImageChops" => super::pillow::chops_function(func, args, kw),
+        "PIL._imaging" => super::pillow::drawing::function(func, &args, &kw),
+        "PIL._imagingft" => super::pillow::drawing::font(&args, kw),
         "random" => super::random::function(interp, func, &args, kw),
         "time" => time_function(interp, func, &args, &kw),
         "math" => math_function(interp, func, &args, kw),
@@ -653,6 +761,7 @@ fn module_function(
         "_colorize" => super::colorize::function(interp, func, &args, kw),
         "gettext" => gettext_function(interp, func, &args, &kw),
         "string" => capwords(interp, &args, kw),
+        "typing" if func == "overload" => super::builtins::owned_args(args, name).map(|[function]| function),
         "typing" if func == "cast" => {
             let [_, value] = exact_args(&args, func)?;
             Ok(value.clone())
@@ -673,16 +782,17 @@ fn module_function(
             }
             Ok(Value::Obj(Rc::new(Obj::Namespace(RefCell::new(kw)))))
         }
-        "copy" => {
-            no_kw(&kw, func)?;
-            let [value] = exact_args(&args, func)?;
-            if func == "copy" { super::copying::shallow(interp, value) } else { super::copying::deep(interp, value) }
-        }
+        "copy" => super::copying::function(interp, func, &args, &kw),
         "base64" => base64_function(func, &args, &kw),
         "hashlib" => hashlib_function(func, args, kw),
         "fnmatch" => fnmatch_function(interp, func, &args, &kw),
         "tempfile" => super::tempfile::function(interp, func, args, kw),
-        "ast" => super::syntax::check(interp, func, &args, kw),
+        "ast" => through_library(super::tree::function(interp, func, &args, kw)),
+        "xml.etree.ElementTree" => super::etree::function(interp, func, args, kw),
+        "unicodedata" => super::unicode::function(func, args, &kw),
+        "zoneinfo" => super::datetime::zone_info(args, kw),
+        "atexit" => atexit_function(interp, func, args, kw),
+        "pprint" => super::pprint::function(interp, func, args, kw),
         "shlex" => super::strings::shlex_function(interp, func, args, kw),
         "difflib" => super::difflib::function(interp, func, args, kw),
         "heapq" => super::heapq::function(interp, func, &args, kw),
@@ -690,14 +800,39 @@ fn module_function(
         "struct" => super::structs::function(interp, func, &args, kw),
         "tomllib" => super::toml::function(func, &args, kw),
         "html" => super::html::function(interp, func, &args, kw),
+        "importlib" | "importlib.util" | "importlib.machinery" => super::loading::function(interp, func, args, &kw),
         "urllib.parse" => super::urls::function(interp, func, args, kw),
         "urllib.request" => super::http::function(interp, func, args, kw),
         "zipfile" => super::archive::zipfile_function(func, &args, &kw),
+        "stat" => stat_function(func, &args, &kw),
+        "tarfile" => super::tar::function(func, args, kw),
         "gzip" => super::archive::gzip_function(interp, func, &args, kw),
-        "zlib" => super::archive::zlib_function(func, &args, &kw),
+        "zlib" => super::archive::zlib_function(func, &args, kw),
         "io" => super::fs::io_function(interp, func, args, kw),
         _ => unsupported(name),
     }
+}
+
+/// The functions of `stat` that take the mode of a file.
+fn stat_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    no_kw(kw, name)?;
+    let [Value::Int(mode)] = exact_args(args, name)? else { return unsupported("a mode that is no int") };
+    let mode = u32::try_from(*mode).map_err(|_| Ex::Unsupported("a mode out of range".into()))?;
+    let kind = mode & 0o170_000;
+    let is = match name {
+        "S_IFMT" => return Ok(Value::Int(kind.into())),
+        "S_IMODE" => return Ok(Value::Int((mode & 0o7777).into())),
+        "filemode" => return Ok(Value::str(&super::archive::file_mode(mode))),
+        "S_ISSOCK" => 0o140_000,
+        "S_ISLNK" => 0o120_000,
+        "S_ISREG" => 0o100_000,
+        "S_ISBLK" => 0o060_000,
+        "S_ISDIR" => 0o040_000,
+        "S_ISCHR" => 0o020_000,
+        "S_ISFIFO" => 0o010_000,
+        _ => return unsupported(format!("stat.{name}")),
+    };
+    Ok(Value::Bool(kind == is))
 }
 
 fn dataclasses_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
@@ -788,10 +923,8 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
             if name.starts_with("__") {
                 return unsupported(format!("namespace attribute {name}"));
             }
-            Err(Interp::exc(
-                ExcKind::AttributeError,
-                format!("'types.SimpleNamespace' object has no attribute '{name}'"),
-            ))
+            let message = format!("'types.SimpleNamespace' object has no attribute '{name}'");
+            Err(Interp::lacking(&Value::Obj(o.clone()), name, message))
         }
         Obj::Archive(archive) => Ok(super::archive::attr(archive, name)),
         Obj::Member(member) => Ok(member.attr(name)),
@@ -801,7 +934,10 @@ pub fn object_attr(interp: &Interp, o: &Rc<Obj>, name: &str) -> R<Option<Value>>
             {
                 return unsupported(format!("{name} of this file object"));
             }
-            "name" => Some(Value::Str(f.borrow().path.clone())),
+            "name" => Some(match f.borrow().origin {
+                Origin::Descriptor(descriptor) => Value::Int(i64::from(descriptor)),
+                Origin::Path | Origin::Temporary(_) => Value::Str(f.borrow().path.clone()),
+            }),
             "mode" => Some(Value::Str(f.borrow().mode.clone())),
             "closed" => Some(Value::Bool(f.borrow().closed)),
             _ => None,
@@ -1077,6 +1213,31 @@ fn math_function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) ->
         "gcd" | "lcm" => math_gcd(name == "lcm", args),
         "comb" | "perm" => math_combinatorics(name, args),
         "log" | "log2" | "log10" | "pow" | "atan2" | "copysign" => math_binary(name, args),
+        "nextafter" => {
+            let [from, to] = exact_args(args, name)?;
+            let (from, to) = (num(from)?, num(to)?);
+            Ok(Value::new_float(match from.partial_cmp(&to) {
+                None => from + to,
+                Some(Ordering::Equal) => to,
+                Some(Ordering::Less) => from.next_up(),
+                Some(Ordering::Greater) => from.next_down(),
+            }))
+        }
+        "modf" => {
+            let [number] = exact_args(args, name)?;
+            let number = num(number)?;
+            let part = if number.is_infinite() { 0.0 } else { number.fract() };
+            Ok(Value::pair(Value::new_float(part.copysign(number)), Value::new_float(number.trunc())))
+        }
+        "fmod" => {
+            let [number, divisor] = exact_args(args, name)?;
+            let (number, divisor) = (num(number)?, num(divisor)?);
+            let undefined = number.is_infinite() || divisor == 0.0;
+            if undefined && !number.is_nan() && !divisor.is_nan() {
+                return Err(Interp::exc(ExcKind::ValueError, "math domain error"));
+            }
+            Ok(Value::new_float(number % divisor))
+        }
         "hypot" => {
             let values = args.iter().map(|value| num(value).map(f64::abs)).collect::<R<_>>()?;
             Ok(Value::new_float(super::norm::length(values)))
@@ -1636,7 +1797,9 @@ fn functools_function(interp: &mut Interp, name: &str, args: Vec<Value>, mut kw:
         "cache" | "lru_cache" => {
             let bound = name == "lru_cache";
             let config = take_kw(&mut kw, "maxsize").or_else(|| args.into_iter().next());
-            if take_kw(&mut kw, "typed").is_some_and(|t| t.truthy()) {
+            // In the library, only text and bytes need telling apart, which are never equal anyway.
+            let typed = take_kw(&mut kw, "typed").is_some_and(|typed| typed.truthy());
+            if typed && !interp.imports.in_library(interp.line()) {
                 return unsupported("lru_cache(typed=True)");
             }
             no_kw(&kw, name)?;
@@ -1875,7 +2038,7 @@ const B64_DECODE: [u8; 256] = [
     65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, // 240..256
 ];
 
-fn decode_base64(data: &[u8], urlsafe: bool) -> R<Vec<u8>> {
+pub fn decode_base64(data: &[u8], urlsafe: bool) -> R<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len().saturating_div(4).saturating_mul(3));
     if !urlsafe {
         let mut at = 0usize;

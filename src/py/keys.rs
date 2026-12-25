@@ -135,23 +135,46 @@ fn unusual_hashing(class: &ClassObj) -> Hashing {
     own(class).or_else(|| class.mro.iter().find_map(|base| own(base))).unwrap_or(Hashing::Address)
 }
 
+/// The error about a value that cannot have this role.
+pub fn unfit(value: &Value, role: &str) -> Ex {
+    let (owner, kind) = (value.type_name(), identity::unhashable(value).type_name());
+    Interp::type_error(format!("cannot use '{owner}' as a {role} (unhashable type: '{kind}')"))
+}
+
 impl Interp {
+    /// The value as the key of a dict.
     pub fn key(&mut self, value: Value) -> R<Key> {
         if matches!(value, Value::Iter(_)) {
             return unsupported("hashing an iterator");
         }
         self.identify(&value)?;
-        // CPython words this by context ("cannot use 'list' as a dict key ..."), so the
-        // message is not reproduced.
-        Key::new(value).map_err(Self::unhashable)
+        if is_hashable(&value) { Ok(Key(value)) } else { Err(unfit(&value, "dict key")) }
     }
 
-    pub(super) fn key_ref<'a>(&mut self, value: &'a Value) -> R<KeyRef<'a>> {
+    /// As `key`, where the error does not say what the value is for.
+    pub fn hashed(&mut self, value: Value) -> R<Key> {
+        if matches!(value, Value::Iter(_)) || is_hashable(&value) {
+            return self.key(value);
+        }
+        Err(Self::type_error(format!("unhashable type: '{}'", identity::unhashable(&value).type_name())))
+    }
+
+    /// As `key`, for an element of a set.
+    pub fn element(&mut self, value: Value) -> R<Key> {
+        if matches!(value, Value::Iter(_)) {
+            return unsupported("hashing an iterator");
+        }
+        self.identify(&value)?;
+        if is_hashable(&value) { Ok(Key(value)) } else { Err(unfit(&value, "set element")) }
+    }
+
+    /// The value as a key to look up in a dict or a set.
+    pub(super) fn key_ref<'a>(&mut self, value: &'a Value, role: &str) -> R<KeyRef<'a>> {
         self.identify(value)?;
         match value {
             Value::Iter(_) => unsupported("hashing an iterator"),
             _ if is_hashable(value) => Ok(KeyRef(value)),
-            _ => Err(Self::unhashable(value.type_name())),
+            _ => Err(unfit(value, role)),
         }
     }
 

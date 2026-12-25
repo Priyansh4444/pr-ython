@@ -792,6 +792,86 @@ impl Extension for Response {
     }
 }
 
+// ------------------------------------------------------------------ data in an address
+
+/// `urllib.response.addinfourl` around the data of an address.
+#[derive(Debug)]
+struct Inline {
+    url: Text,
+    headers: Value,
+    file: Value,
+}
+
+impl Inline {
+    fn new(interp: &mut Interp, url: &Text) -> R<Self> {
+        let parts = url.split_once(':').and_then(|(_, rest)| rest.split_once(','));
+        let Some((kind, data)) = parts.filter(|(kind, _)| !kind.contains(char::is_control) && kind.is_ascii()) else {
+            return unsupported("this address with data");
+        };
+        let mut data = super::urls::unquote_to_bytes(data.as_bytes());
+        let mut kind = kind;
+        if let Some(rest) = kind.strip_suffix(";base64") {
+            let end = data.iter().position(|byte| *byte == b'=').unwrap_or(data.len());
+            let plain = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/');
+            if data.len() % 4 != 0 || !data.get(..end).is_some_and(|data| data.iter().all(plain)) {
+                return unsupported("this base64 data in an address");
+            }
+            data = super::modules::decode_base64(&data, false)?;
+            kind = rest;
+        }
+        let kind = if kind.is_empty() { "text/plain;charset=US-ASCII" } else { kind };
+        let headers = vec![
+            ("Content-type".to_owned(), kind.trim_start().to_owned()),
+            ("Content-length".to_owned(), data.len().to_string()),
+        ];
+        let file = super::fs::io_function(interp, "BytesIO", vec![bytes(data)], Kw::new())?;
+        Ok(Self { url: url.clone(), headers: wrap(Headers(headers)), file })
+    }
+}
+
+impl Extension for Inline {
+    fn type_name(&self) -> &'static str {
+        "urllib.response.addinfourl"
+    }
+
+    fn in_python(&self) -> bool {
+        true
+    }
+
+    fn attr(&self, _interp: &mut Interp, name: &str) -> R<Option<Value>> {
+        Ok(Some(match name {
+            "url" => Value::Str(self.url.clone()),
+            "headers" => self.headers.clone(),
+            "status" | "code" => Value::None,
+            _ => return Ok(None),
+        }))
+    }
+
+    fn method(&self, interp: &mut Interp, _this: &Rc<Obj>, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+        Ok(match name {
+            "geturl" => Value::Str(self.url.clone()),
+            "info" => self.headers.clone(),
+            "getcode" => Value::None,
+            "read" | "readline" | "readlines" | "close" => {
+                return super::builtins::call_method(interp, self.file.clone(), name, args, kw);
+            }
+            _ => return unsupported(format!("{name}() of data in an address")),
+        })
+    }
+
+    fn iterate(&self, interp: &mut Interp, _this: &Rc<Obj>) -> R<Value> {
+        interp.iter_value(&self.file)
+    }
+
+    fn enter(&self) -> R<()> {
+        Ok(())
+    }
+
+    fn leave(&self, interp: &mut Interp, _failed: bool) -> R<()> {
+        super::builtins::call_method(interp, self.file.clone(), "close", Vec::new(), Kw::new()).map(drop)
+    }
+}
+
 // ------------------------------------------------------------------ errors
 
 /// The exception of a failed read, or of a connection within its `URLError`.
@@ -897,6 +977,7 @@ fn open(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
     check_environment(interp)?;
     let made;
     let mut request = match &url {
+        Some(Value::Str(url)) if url.starts_with("data:") => return Inline::new(interp, url).map(wrap),
         Some(Value::Str(url)) => {
             made = Request::new(url, given(data), None, None)?;
             &made

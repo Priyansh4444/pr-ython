@@ -98,6 +98,8 @@ pub enum FileKind {
     Disk,
     /// An entry of a zip archive.
     Member,
+    /// A member of a tar archive.
+    Tar,
     Gzip,
     /// `BytesIO` and `StringIO`.
     Memory,
@@ -120,6 +122,18 @@ pub struct FileObj {
     pub closed: bool,
     /// Why the contents cannot be decompressed, which the first read reports.
     pub fault: Option<Text>,
+    pub origin: Origin,
+}
+
+/// Where a file object comes from.
+#[derive(Debug)]
+pub enum Origin {
+    /// The path it was opened with.
+    Path,
+    /// `NamedTemporaryFile`, with what deletes the file once it is closed.
+    Temporary(Option<super::tempfile::Removal>),
+    /// A file descriptor, which is the name of the file.
+    Descriptor(i32),
 }
 
 impl Drop for FileObj {
@@ -147,6 +161,7 @@ impl FileObj {
             writer: None,
             closed: false,
             fault: None,
+            origin: Origin::Path,
         })))))
     }
 }
@@ -218,6 +233,7 @@ impl Obj {
                     (_, false) => "_io.TextIOWrapper",
                     (FileKind::Disk, true) => "_io.BufferedReader",
                     (FileKind::Member, true) => "ZipExtFile",
+                    (FileKind::Tar, true) => "ExFileObject",
                     (FileKind::Gzip, true) => "GzipFile",
                 }
             }
@@ -269,6 +285,7 @@ impl Obj {
             Self::ByteArray(bytes) => !bytes.borrow().is_empty(),
             Self::Time(time) => time.truthy(),
             Self::Parents(items) => items.truthy(),
+            Self::Extension(object) => object.truthy(),
             _ => true,
         }
     }
@@ -448,7 +465,7 @@ pub fn is_set_view(value: &Value) -> bool {
 /// `a | b`, `a & b`, `a - b` or `a ^ b` where one is such a view and the other any iterable.
 pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -> R<Value> {
     let keys = |interp: &mut Interp, value: &Value| {
-        interp.collect_unordered(value)?.into_iter().map(|item| interp.key(item)).collect::<R<KeySet>>()
+        interp.collect_unordered(value)?.into_iter().map(|item| interp.element(item)).collect::<R<KeySet>>()
     };
     if op == BinOp::BitAnd {
         // Keys of the operand that is not looked up need not be hashable one by one.
@@ -462,7 +479,7 @@ pub fn view_binop(interp: &mut Interp, op: BinOp, left: &Value, right: &Value) -
         let mut result = KeySet::default();
         for item in interp.collect_unordered(other)? {
             if interp.contains(view, &item)? {
-                result.insert(interp.key(item)?);
+                result.insert(interp.element(item)?);
             }
         }
         result.disorder();

@@ -2163,7 +2163,7 @@ fn binds(s: &Stmt) -> bool {
         StmtKind::AugAssign(target, _, value) => target_binds(target) || binds_expr(target) || binds_expr(value),
         StmtKind::Return(Some(value)) => binds_expr(value),
         StmtKind::Raise(a, b) => [a, b].into_iter().flatten().any(binds_expr),
-        StmtKind::Assert(a, b, _) => [Some(a), b.as_ref()].into_iter().flatten().any(binds_expr),
+        StmtKind::Assert(a, b) => [Some(a), b.as_ref()].into_iter().flatten().any(binds_expr),
         StmtKind::Del(targets) => targets.iter().any(|t| target_binds(t) || binds_expr(t)),
         _ => true,
     }
@@ -2177,7 +2177,7 @@ fn mentions_line(scope: &Scope, stmt: &Stmt) -> bool {
             hit(target) || hit(value)
         }
         StmtKind::Return(Some(value)) | StmtKind::Expr(value) => hit(value),
-        StmtKind::Assert(cond, msg, _) => hit(cond) || msg.as_ref().is_some_and(hit),
+        StmtKind::Assert(cond, msg) => hit(cond) || msg.as_ref().is_some_and(hit),
         StmtKind::Del(targets) => targets.iter().any(hit),
         StmtKind::Raise(exc, cause) => exc.as_ref().is_some_and(hit) || cause.as_ref().is_some_and(hit),
         _ => false,
@@ -2461,7 +2461,7 @@ fn count_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Name)) {
         StmtKind::Import(names, _) => names.iter().for_each(|(_, n, _)| f(n)),
         StmtKind::ImportFrom(_, names) => names.iter().for_each(|(_, n)| f(n)),
         StmtKind::Del(ts) => ts.iter().for_each(|t| targets(t, f)),
-        StmtKind::Assert(a, b, _) => {
+        StmtKind::Assert(a, b) => {
             count_expr(a, f);
             if let Some(b) = b {
                 count_expr(b, f);

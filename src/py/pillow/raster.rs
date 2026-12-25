@@ -1,6 +1,7 @@
 //! Pixels, and what Pillow's C library does to them. Every result is the same to the last bit.
 
 use num_traits::AsPrimitive;
+use std::borrow::Cow;
 
 /// The layouts of pixels that Pillow calls modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,9 +128,19 @@ fn unscaled(value: u8, alpha: u8) -> u8 {
 
 /// `below` covered by `above`, which hides all of it where `mask` is 255.
 #[inline]
-fn blend(mask: u8, below: u8, above: u8) -> u8 {
+pub fn blend(mask: u8, below: u8, above: u8) -> u8 {
     let below = u16::from(below).wrapping_mul(u16::from(255_u8.wrapping_sub(mask)));
     by_255(below.wrapping_add(u16::from(above).wrapping_mul(mask.into())))
+}
+
+/// Shades of two things that cover a pixel, `above` the other one.
+#[inline]
+pub fn over(below: u8, above: u8) -> u8 {
+    match (below, above) {
+        (_, 0) => below,
+        (0, _) => above,
+        _ => above.saturating_add(by_255(u16::from(below).wrapping_mul(255_u8.wrapping_sub(above).into()))),
+    }
 }
 
 /// The brightness of a colour, by ITU-R 601-2.
@@ -195,6 +206,18 @@ impl Raster {
 
     pub fn rows(&self) -> std::slice::ChunksExact<'_, u8> {
         self.data.chunks_exact(self.stride().max(1))
+    }
+
+    /// The pixels as Pillow gives them away: eight to a byte if they are black and white.
+    pub fn packed(&self) -> Cow<'_, [u8]> {
+        if self.mode != Mode::Bit {
+            return Cow::Borrowed(&self.data);
+        }
+        let byte = |pixels: &[u8]| {
+            let bit = |(place, value): (u8, &u8)| if *value == 0 { 0 } else { 0x80_u8 >> place };
+            (0..8).zip(pixels).map(bit).fold(0, |byte, bit| byte | bit)
+        };
+        Cow::Owned(self.rows().flat_map(|row| row.chunks(8).map(byte)).collect())
     }
 
     /// Where the bands of a pixel are. Negative coordinates count from the end.
@@ -309,6 +332,31 @@ impl Raster {
             {
                 row.copy_from_slice(source);
             }
+        }
+        out
+    }
+
+    /// This image covered by one of the same mode and size: `ImagingAlphaComposite`.
+    pub fn under(&self, above: &Self) -> Self {
+        let mut out = self.clone();
+        let bands = self.mode.bands();
+        for (below, above) in out.data.chunks_exact_mut(bands).zip(above.data.chunks_exact(bands)) {
+            let (Some((alpha, below)), Some((cover, above))) = (below.split_last_mut(), above.split_last()) else {
+                continue;
+            };
+            if *cover == 0 {
+                continue;
+            }
+            let (cover, clear) = (u32::from(*cover), u32::from(!*cover));
+            let whole = cover.wrapping_mul(255).wrapping_add(u32::from(*alpha).wrapping_mul(clear));
+            let share = cover.wrapping_mul(255 * 255 * 128).checked_div(whole).unwrap_or(0);
+            let rest = (255_u32 * 128).wrapping_sub(share);
+            let divided = |value: u32| (value >> 8).wrapping_add(value) >> 8;
+            for (below, above) in below.iter_mut().zip(above) {
+                let sum = u32::from(*above).wrapping_mul(share).wrapping_add(u32::from(*below).wrapping_mul(rest));
+                *below = (divided(sum.wrapping_add(0x80 << 7)) >> 7).as_();
+            }
+            *alpha = divided(whole.wrapping_add(0x80)).as_();
         }
         out
     }
@@ -467,11 +515,17 @@ impl Raster {
         Some(first.with(mode, data))
     }
 
-    /// How often each value of each band occurs.
-    pub fn histogram(&self) -> Vec<[i64; 256]> {
+    /// How often each value of each band occurs, where a mask of the same size is not zero.
+    pub fn histogram(&self, mask: Option<&Self>) -> Vec<[i64; 256]> {
         let bands = self.mode.bands();
         let mut counts = vec![[0_i64; 256]; bands];
+        let mut mask = mask.map(|mask| mask.data.iter());
         for pixel in self.data.chunks_exact(bands) {
+            if let Some(mask) = &mut mask
+                && mask.next() == Some(&0)
+            {
+                continue;
+            }
             for (value, counts) in pixel.iter().zip(&mut counts) {
                 if let Some(count) = counts.get_mut(usize::from(*value)) {
                     *count = count.wrapping_add(1);

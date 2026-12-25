@@ -1,7 +1,9 @@
 //! `copy`: values that hold what others hold, or copies of that.
 
 use super::attrs::AttrMap;
+use super::builtins::{Kw, no_kw};
 use super::interp::{Interp, R, unsupported};
+use super::modules::exact_args;
 use super::named::Layout;
 use super::objects::Obj;
 use super::shared::Shared;
@@ -31,7 +33,7 @@ fn atomic(value: &Value) -> bool {
 /// attributes.
 fn check_plain(object: &Instance) -> R<()> {
     let class = &object.class;
-    if !matches!(class.layout, Layout::Object) || HOOKS.iter().any(|name| class.has_special(name)) {
+    if matches!(class.layout, Layout::Tuple(_) | Layout::Enum(_)) || HOOKS.iter().any(|name| class.has_special(name)) {
         return unsupported("copying this object");
     }
     Ok(())
@@ -40,6 +42,12 @@ fn check_plain(object: &Instance) -> R<()> {
 fn like(object: &Instance) -> Rc<Instance> {
     let dict = RefCell::new(AttrMap::with_capacity(object.dict.borrow().len()));
     Rc::new(Instance { class: object.class.clone(), dict })
+}
+
+pub fn function(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+    no_kw(kw, name)?;
+    let [value] = exact_args(args, name)?;
+    if name == "copy" { shallow(interp, value) } else { deep(interp, value) }
 }
 
 /// `copy.copy`.
@@ -134,7 +142,7 @@ fn deep_copy(interp: &mut Interp, v: &Value, memo: &mut Memo, depth: usize) -> R
         Value::Set(source) => {
             let items = source.borrow().iter().map(|key| key.0.clone()).collect();
             let items = copies(items, memo)?;
-            Value::set(items.into_iter().map(|item| interp.key(item)).collect::<R<KeySet>>()?)
+            Value::set(items.into_iter().map(|item| interp.element(item)).collect::<R<KeySet>>()?)
         }
         Value::Tuple(source) => {
             let items = copies(source.to_vec(), memo)?;

@@ -5,8 +5,10 @@ use super::attrs::{AttrMap, AttrName, Found, intern};
 use super::library::Trace;
 use super::named::Layout;
 use super::shared::{Shared, Text};
+use super::traceback::Place;
 use indexmap::Equivalent;
 use num_traits::ToPrimitive;
+use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
@@ -79,6 +81,7 @@ pub enum TypeKind {
     ByteArray,
     Object,
     NoneType,
+    Module,
     Range,
     Path,
     PosixPath,
@@ -108,6 +111,7 @@ impl TypeKind {
             Self::ByteArray => "bytearray",
             Self::Object => "object",
             Self::NoneType => "NoneType",
+            Self::Module => "module",
             Self::Range => "range",
             Self::Path => "pathlib.Path",
             Self::PosixPath => "pathlib.PosixPath",
@@ -375,6 +379,8 @@ exc_kinds! {
     RecursionError => "RecursionError", Some(ExcKind::RuntimeError);
     StopIteration => "StopIteration", Some(ExcKind::Exception);
     SyntaxError => "SyntaxError", Some(ExcKind::Exception);
+    IndentationError => "IndentationError", Some(ExcKind::SyntaxError);
+    TabError => "TabError", Some(ExcKind::IndentationError);
     TypeError => "TypeError", Some(ExcKind::Exception);
     ValueError => "ValueError", Some(ExcKind::Exception);
     UnicodeError => "UnicodeError", Some(ExcKind::ValueError);
@@ -414,6 +420,7 @@ exc_kinds! {
     UrlError => "urllib.error.URLError", Some(ExcKind::OSError);
     HttpError => "urllib.error.HTTPError", Some(ExcKind::UrlError);
     StructError => "struct.error", Some(ExcKind::Exception);
+    ParseError => "xml.etree.ElementTree.ParseError", Some(ExcKind::SyntaxError);
     TomlDecodeError => "tomllib.TOMLDecodeError", Some(ExcKind::ValueError);
     BadZipFile => "zipfile.BadZipFile", Some(ExcKind::Exception);
     BadGzipFile => "gzip.BadGzipFile", Some(ExcKind::OSError);
@@ -443,6 +450,9 @@ impl ExcKind {
     }
 }
 
+/// The attribute that has the notes of an exception.
+const NOTES: &str = "__notes__";
+
 #[derive(Debug)]
 pub struct ExcObj {
     pub kind: ExcKind,
@@ -464,9 +474,37 @@ pub struct ExcObj {
     /// The frames `CPython`'s traceback would show below the program's own. They are unknown
     /// too after a generator expression spanning several lines, whose line is not recorded.
     pub library: std::cell::Cell<Trace>,
+    /// What failed in the frames that it left, the innermost first.
+    places: RefCell<SmallVec<[Place; 2]>>,
 }
 
 impl ExcObj {
+    /// Notes what failed in the frame at this depth, unless something inside of it did.
+    pub fn failed_in(&self, depth: usize, at: usize) {
+        let mut places = self.places.borrow_mut();
+        if places.last().is_none_or(|last| last.depth > depth) {
+            places.push(Place { depth, at });
+        }
+    }
+
+    /// What failed in the frame at this depth, if that is known.
+    pub fn place(&self, depth: usize) -> Option<usize> {
+        let places = self.places.borrow();
+        places.iter().find(|place| place.depth == depth).map(|place| place.at).filter(|at| *at != 0)
+    }
+
+    /// Changes the depths of the frames along with the traceback, which loses the first `outer`.
+    pub fn drop_frames(&self, outer: usize) {
+        let mut places = self.places.borrow_mut();
+        places.retain(|place| place.depth > outer);
+        places.iter_mut().for_each(|place| place.depth = place.depth.saturating_sub(outer));
+    }
+
+    /// Changes the depths of the frames along with the traceback, which gets others above.
+    pub fn add_frames(&self, outer: usize) {
+        self.places.borrow_mut().iter_mut().for_each(|place| place.depth = place.depth.saturating_add(outer));
+    }
+
     /// `type(e).__name__`.
     pub fn short_name(&self) -> &'static str {
         self.class.as_ref().map_or_else(|| self.kind.short_name(), |class| class.type_name)
@@ -504,7 +542,7 @@ impl ExcObj {
         self.dict.borrow().iter().find(|(k, _)| &**k == name).map(|(_, v)| v.clone())
     }
 
-    pub const fn new(kind: ExcKind, args: Vec<Value>, exact: bool) -> Self {
+    pub fn new(kind: ExcKind, args: Vec<Value>, exact: bool) -> Self {
         Self {
             kind,
             args: RefCell::new(args),
@@ -516,6 +554,7 @@ impl ExcObj {
             context: RefCell::new(None),
             cause: RefCell::new(None),
             suppress_context: std::cell::Cell::new(false),
+            places: RefCell::new(SmallVec::new()),
             message: None,
             library: std::cell::Cell::new(Trace::None),
         }
@@ -546,6 +585,39 @@ impl ExcObj {
         self.attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())
     }
 
+    /// `add_note(text)`. Returns whether the notes are still a list.
+    pub fn add_note(&self, text: Value) -> bool {
+        let mut dict = self.dict.borrow_mut();
+        match dict.iter().find(|(name, _)| **name == *NOTES).map(|(_, notes)| notes) {
+            Some(Value::List(notes)) => notes.borrow_mut().push(text),
+            Some(_) => return false,
+            None => dict.push((NOTES.into(), Value::list(vec![text]))),
+        }
+        true
+    }
+
+    /// The lines that a traceback shows for the notes; `None` if they are not strings in a list.
+    pub fn notes(&self) -> Option<String> {
+        let dict = self.dict.borrow();
+        let Some((_, notes)) = dict.iter().find(|(name, _)| **name == *NOTES) else { return Some(String::new()) };
+        let Value::List(notes) = notes else { return None };
+        let line = |note: &Value| if let Value::Str(note) = note { Some(format!("{note}\n")) } else { None };
+        notes.borrow().iter().map(line).collect()
+    }
+
+    /// What the repr of an `ImportError` shows after its arguments.
+    pub fn push_keywords(&self, out: &mut String) {
+        if !self.kind.is_subclass(ExcKind::ImportError) {
+            return;
+        }
+        for name in ["name", "path"] {
+            if let Some(value) = self.attr(name).filter(|value| !matches!(value, Value::None)) {
+                let comma = if out.ends_with('(') { "" } else { ", " };
+                let _ = write!(out, "{comma}{name}={}", value.repr_string());
+            }
+        }
+    }
+
     /// str(exception) following `BaseException`.__str__ and `KeyError`.__str__.
     pub fn text(&self) -> String {
         if let Some(message) = &self.message {
@@ -574,6 +646,10 @@ impl Value {
 
     pub fn string(text: String) -> Self {
         if text.len() == 1 { Self::str(&text) } else { Self::Str(Text::from(text)) }
+    }
+
+    pub fn bytes(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Shared::from(bytes))
     }
 
     pub fn list(items: Vec<Self>) -> Self {
@@ -798,12 +874,14 @@ impl Value {
                 out.push_str(exc.short_name());
                 out.push('(');
                 repr_items(&exc.args.borrow(), out, depth);
+                exc.push_keywords(out);
                 out.push(')');
             }
             Self::Iter(_) => out.push_str("<iterator object>"),
             Self::Obj(o) => o.repr_into(out, depth),
             Self::Class(c) => {
                 let _ = match &c.qualname {
+                    Some(q) if c.module == "builtins" => write!(out, "<class '{q}'>"),
                     Some(q) => write!(out, "<class '{}.{q}'>", c.module),
                     None => write!(out, "<class '{}'>", c.name),
                 };

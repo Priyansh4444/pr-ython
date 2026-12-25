@@ -20,6 +20,8 @@ pub enum Layout {
     Object,
     Tuple(Rc<Fields>),
     Enum(Rc<super::enums::Enumeration>),
+    /// The nodes of `ast`; the groups of classes have no kind.
+    Node(Option<&'static super::grammar::node::Class>),
 }
 
 #[derive(Debug)]
@@ -70,6 +72,11 @@ const PROHIBITED: &[&str] = &[
 ];
 
 impl Fields {
+    /// Whether a program made the class, not the system.
+    pub const fn is_made(&self) -> bool {
+        self.maker.is_some()
+    }
+
     /// A copy of a tuple with these fields.
     pub fn copied(&self, tuple: &Shared<Value>, items: Vec<Value>) -> R<Value> {
         if self.maker.is_some() { Ok(tuple.like(items)) } else { unsupported("copying a result of the system") }
@@ -450,10 +457,7 @@ pub fn attr(interp: &mut Interp, receiver: &Value, class: &Rc<ClassObj>, name: &
         "__class__" => Ok(Value::Class(class.clone())),
         "count" | "index" => Ok(Value::Method(Rc::new((receiver.clone(), name.into())))),
         _ if is_special(name) || name.starts_with("n_") => unsupported(format!("attribute {name}")),
-        _ => {
-            let message = format!("'{}' object has no attribute '{name}'", class.type_name);
-            Err(Interp::exc(ExcKind::AttributeError, message))
-        }
+        _ => Err(Interp::no_attribute(receiver, name)),
     }
 }
 
@@ -472,13 +476,10 @@ pub fn set_attr(interp: &mut Interp, receiver: &Value, class: &Rc<ClassObj>, nam
         }
     }
     if named && class.mro.is_empty() && !is_special(name) {
-        return error(match found {
-            Some(_) => format!("'{}' object attribute '{name}' is read-only", class.type_name),
-            None => format!(
-                "'{}' object has no attribute '{name}' and no __dict__ for setting new attributes",
-                class.type_name
-            ),
-        });
+        if found.is_some() {
+            return error(format!("'{}' object attribute '{name}' is read-only", class.type_name));
+        }
+        return Err(Interp::no_new_attribute(receiver, name));
     }
     unsupported("attributes of a tuple beside its fields")
 }

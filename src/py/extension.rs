@@ -24,6 +24,11 @@ pub trait Extension: Debug + Any {
         true
     }
 
+    /// `bool(x)`.
+    fn truthy(&self) -> bool {
+        true
+    }
+
     /// `self == other`, where they are not the same object.
     fn equals(&self, _other: &Obj) -> bool {
         false
@@ -88,6 +93,16 @@ pub trait Extension: Debug + Any {
     /// The end of a `with` block, which `failed` if an exception leaves it.
     fn leave(&self, _interp: &mut Interp, _failed: bool) -> R<()> {
         Ok(())
+    }
+}
+
+/// `object()`, or a `sentinel` of the library's.
+#[derive(Debug)]
+pub struct Bare;
+
+impl Extension for Bare {
+    fn type_name(&self) -> &'static str {
+        "object"
     }
 }
 

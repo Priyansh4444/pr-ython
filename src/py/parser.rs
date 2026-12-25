@@ -10,7 +10,6 @@ use super::lexer::{StrTok, Tok, Token, is_keyword, tokenize, tokenize_at, tokeni
 use super::shared::{Shared, Text};
 use super::value::Value;
 use std::cell::{Cell, RefCell};
-use std::ops::Range;
 use std::rc::Rc;
 
 mod patterns;
@@ -47,6 +46,13 @@ pub fn parse_module_at(source: &str, line: u32, library: bool, package: &str) ->
             parser.statement(&mut body)?;
         }
     }
+    if library {
+        // Nothing reads the docstrings that it gives its classes and their members.
+        body.retain(|statement| {
+            !matches!(&statement.kind, StmtKind::Assign(targets, _)
+                if matches!(targets.as_slice(), [Expr::Attr(_, name)] if &*name.id == "__doc__"))
+        });
+    }
     Ok(Module { body })
 }
 
@@ -59,23 +65,10 @@ pub fn parse_body(source: &str, later: &Later) -> ParseResult<Vec<Stmt>> {
     if parser.yields || !parser.at(&Tok::Eof) { parser.err("not the body of a function") } else { Ok(body) }
 }
 
-/// How many of the tokens can begin a program, or the expression in a replacement field.
-pub fn reach(tokens: &[Token], field: bool) -> usize {
-    let mut parser = Parser::new(tokens.to_vec());
-    let mut body = Vec::new();
-    if field {
-        let _ = parser.star_expressions();
-        return parser.pos;
-    }
-    while parser.pos < tokens.len() && (parser.eat(&Tok::Newline) || parser.statement(&mut body).is_ok()) {}
-    parser.pos
-}
-
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     end: Token,
-    locations: Option<Box<Locations>>,
     /// Whether a `yield` here belongs to a function, and whether there was one in the statement.
     in_function: bool,
     yields: bool,
@@ -96,72 +89,6 @@ const fn never_indexed(expr: &Expr, index: &Expr) -> bool {
         Expr::Const(_) | Expr::Set(_) | Expr::Lambda(_) => true,
         _ => false,
     }
-}
-
-/// Only populated when reparsing a failed line for a traceback.
-#[derive(Default)]
-struct Locations {
-    tokens: Vec<Range<usize>>,
-    sites: Vec<Site>,
-    test: Option<Range<usize>>,
-}
-
-pub struct Site {
-    pub expression: Range<usize>,
-    pub operator: Range<usize>,
-}
-
-/// A source line parsed by itself.
-pub struct Line {
-    pub statements: Vec<StmtKind>,
-    pub sites: Vec<Site>,
-    /// How many of the sites are in the first statement.
-    pub first: usize,
-    /// The condition of its `assert`.
-    pub test: Option<Range<usize>>,
-    /// Every identifier, with where it stands.
-    pub names: Vec<(Text, Range<usize>)>,
-    /// The texts of its f-strings, whose expressions have no sites.
-    pub formats: Vec<String>,
-}
-
-/// `None` unless the line is one or more complete statements, or the header of an `if`,
-/// `while`, `for` or `with`.
-pub fn parse_line(text: &str) -> Option<Line> {
-    let mut locations = Box::<Locations>::default();
-    let header = text.ends_with(':').then(|| format!("{text} pass"));
-    let tokens =
-        super::lexer::tokenize_with(header.as_deref().unwrap_or(text), |range| locations.tokens.push(range)).ok()?;
-    let (mut names, mut formats) = (Vec::new(), Vec::new());
-    for (token, range) in tokens.iter().zip(&locations.tokens) {
-        match &token.tok {
-            Tok::Name(name) if !token.keyword => names.push((name.clone(), range.clone())),
-            Tok::Str(StrTok::Format { body, .. }) => formats.push(body.clone()),
-            _ => {}
-        }
-    }
-    let mut parser = Parser::new(tokens);
-    parser.locations = Some(locations);
-    parser.in_function = true;
-    let (mut statements, mut first) = (Vec::new(), None);
-    if matches!(parser.tok(), Tok::Name(word) if matches!(&**word, "if" | "while" | "for" | "with")) {
-        let mut body = Vec::new();
-        parser.statement(&mut body).ok()?;
-        statements.extend(body.into_iter().map(|statement| statement.kind));
-    } else {
-        loop {
-            statements.push(parser.small_statement().ok()?);
-            first = first.or_else(|| parser.locations.as_ref().map(|locations| locations.sites.len()));
-            if !parser.eat_op(";") || parser.at(&Tok::Newline) {
-                break;
-            }
-        }
-        if !parser.eat(&Tok::Newline) {
-            return None;
-        }
-    }
-    let Locations { sites, test, .. } = *parser.locations.take()?;
-    parser.at(&Tok::Eof).then_some(Line { statements, sites, first: first.unwrap_or_default(), test, names, formats })
 }
 
 /// How tightly a binary operator binds, and what it does. `**` is read with its operands.
@@ -275,21 +202,10 @@ impl Parser {
             tokens,
             pos: 0,
             end: Token { tok: Tok::Eof, line, keyword: false },
-            locations: None,
             in_function: false,
             yields: false,
             notices: false,
             package: String::new(),
-        }
-    }
-
-    fn site(&mut self, start: usize, op: usize) {
-        if let Some(locations) = &mut self.locations
-            && let Some(first) = locations.tokens.get(start)
-            && let Some(operator) = locations.tokens.get(op)
-            && let Some(last) = locations.tokens.get(self.pos.saturating_sub(1))
-        {
-            locations.sites.push(Site { expression: first.start..last.end, operator: operator.clone() });
         }
     }
 
@@ -311,14 +227,6 @@ impl Parser {
         let rest = self.tokens.get(self.pos..).unwrap_or_default();
         let end = rest.iter().find(|token| matches!(token.tok, Tok::Newline)).unwrap_or(&self.end);
         (line, end.line != line)
-    }
-
-    /// Whether the coming expression starts on the line of the token before it, even if it is in
-    /// parentheses, whose contents may start on a later one.
-    fn starts_here(&self) -> bool {
-        let line = self.pos.checked_sub(1).and_then(|last| self.tokens.get(last)).map(|token| token.line);
-        let mut rest = self.tokens.get(self.pos..).unwrap_or_default().iter();
-        rest.find(|token| token.tok != Tok::Op("(")).map(|token| token.line) == line
     }
 
     const fn advance(&mut self, n: usize) {
@@ -712,7 +620,6 @@ impl Parser {
     }
 
     fn small_statement(&mut self) -> ParseResult<StmtKind> {
-        let start = self.pos;
         if let Tok::Name(word) = self.tok().clone()
             && let Some(kind) = self.keyword_statement(&word)?
         {
@@ -730,14 +637,12 @@ impl Parser {
             _ => "",
         };
         if let Some((_, aug)) = AUG_OPS.iter().find(|(text, _)| *text == op) {
-            let operator = self.pos;
             self.advance(1);
             self.check(&first, false)?;
             if matches!(first, Expr::Tuple(_) | Expr::List(_)) {
                 return self.err("illegal expression for augmented assignment");
             }
             let right = self.star_expressions()?;
-            self.site(start, operator);
             return Ok(StmtKind::AugAssign(first, *aug, right));
         }
         match op {
@@ -844,15 +749,7 @@ impl Parser {
                 StmtKind::Del(targets)
             }
             "assert" => {
-                let starts_here = self.starts_here();
-                let start = self.pos;
                 let test = self.test()?;
-                if let Some(locations) = &mut self.locations
-                    && let Some(first) = locations.tokens.get(start)
-                    && let Some(last) = locations.tokens.get(self.pos.saturating_sub(1))
-                {
-                    locations.test = Some(first.start..last.end);
-                }
                 if matches!(&test, Expr::Tuple(items) if !items.is_empty()) {
                     return self.err("assertion on a tuple emits a SyntaxWarning");
                 }
@@ -862,7 +759,6 @@ impl Parser {
                         p.advance(1);
                         p.test()
                     })?,
-                    starts_here,
                 )
             }
             "import" => self.import()?,
@@ -926,8 +822,8 @@ impl Parser {
         }
         let module = if level == 0 { self.dotted()? } else { self.relative(level)? };
         self.expect_kw("import")?;
-        if self.at_op("*") {
-            return self.err("star imports are unsupported");
+        if self.eat_op("*") {
+            return Ok(StmtKind::ImportFrom(module, Vec::new()));
         }
         let paren = self.eat_op("(");
         let mut names = Vec::new();
@@ -1220,16 +1116,13 @@ impl Parser {
 
     /// An expression of binary operators that bind at least as tightly as `least`.
     fn binary(&mut self, least: u8) -> ParseResult<Expr> {
-        let start = self.pos;
         let mut left = self.factor()?;
         while let Tok::Op(text) = self.tok()
             && let Some((level, op)) = binary_operator(text)
             && level >= least
         {
-            let operator = self.pos;
             self.advance(1);
             left = Expr::Bin(op, boxed(left), boxed(self.binary(level.saturating_add(1))?));
-            self.site(start, operator);
         }
         Ok(left)
     }
@@ -1260,12 +1153,10 @@ impl Parser {
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
-        let position = self.pos;
         let start = self.line();
         let mut expr = self.atom()?;
         let mut named = start;
         loop {
-            let operator = self.pos;
             if self.eat_op(".") {
                 named = self.line();
                 let name = self.ident()?;
@@ -1292,15 +1183,16 @@ impl Parser {
                 let line = if matches!(expr, Expr::Attr(..)) && named != start { 0 } else { start };
                 let args = snapshots(&expr, self.call_args()?);
                 expr = Expr::Call(boxed(expr), args, line);
-                self.site(position, operator);
             } else if self.eat_op("[") {
                 let index = self.subscript_list()?;
                 self.expect_op("]")?;
+                if matches!(&index, Expr::Slice(None, Some(end), None) if matches!(**end, Expr::Const(Value::Int(0)))) {
+                    expr = search_path(expr);
+                }
                 if never_indexed(&expr, &index) {
                     return self.err("such a subscript emits a SyntaxWarning");
                 }
                 expr = Expr::Sub(boxed(snapshot(expr)), boxed(index));
-                self.site(position, operator);
             } else {
                 return Ok(expr);
             }
@@ -1308,7 +1200,21 @@ impl Parser {
     }
 
     fn call_args(&mut self) -> ParseResult<Vec<Arg>> {
-        self.items_until(")", Self::argument)
+        let args = self.items_until(")", Self::argument)?;
+        let mut unpacked = false;
+        let mut named = false;
+        for arg in &args {
+            match arg {
+                Arg::StarStar(_) => unpacked = true,
+                Arg::Kw(..) => named = true,
+                Arg::Pos(_) if named || unpacked => return self.err("positional argument follows keyword argument"),
+                Arg::Star(_) if unpacked => {
+                    return self.err("iterable argument unpacking follows keyword argument unpacking");
+                }
+                Arg::Pos(_) | Arg::Star(_) => {}
+            }
+        }
+        Ok(args)
     }
 
     fn argument(&mut self) -> ParseResult<Arg> {
@@ -1323,9 +1229,14 @@ impl Parser {
             return Ok(Arg::Kw(name, self.test()?));
         }
         let start = self.line();
+        let first = self.pos.checked_sub(1).and_then(|before| self.tokens.get(before));
+        let first = first.is_some_and(|token| token.tok == Tok::Op("("));
         let value = self.named_test()?;
-        let value = if self.at_kw("for") { self.comprehension(CompKind::Gen, value, None, start)? } else { value };
-        Ok(Arg::Pos(value))
+        if !self.at_kw("for") {
+            return Ok(Arg::Pos(value));
+        }
+        let value = self.comprehension(CompKind::Gen, value, None, start)?;
+        if first && self.at_op(")") { Ok(Arg::Pos(value)) } else { self.err("generator without parentheses") }
     }
 
     fn subscript_list(&mut self) -> ParseResult<Expr> {
@@ -1644,8 +1555,10 @@ impl Cursor {
 
 fn flush_literal(literal: &mut String, parts: &mut Vec<FPart>, raw: bool, line: u32) -> Result<(), String> {
     let text = if raw { std::mem::take(literal) } else { unescape(&std::mem::take(literal), false, line)? };
-    if !text.is_empty() {
-        parts.push(FPart::Lit(Text::from(text)));
+    match parts.last_mut() {
+        _ if text.is_empty() => {}
+        Some(FPart::Lit(before)) => *before = Text::from(format!("{before}{text}")),
+        _ => parts.push(FPart::Lit(Text::from(text))),
     }
     Ok(())
 }
@@ -1654,6 +1567,7 @@ pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, Str
     let mut cur = Cursor { chars: body.chars().collect(), pos: 0, line, counted: 0 };
     let mut parts = Vec::new();
     let mut literal = String::new();
+    let warnings = super::lexer::warning_count();
     while let Some(c) = cur.peek(0) {
         match (c, cur.peek(1)) {
             ('\\', Some('N')) if !raw => return Err("named unicode escapes are unsupported".into()),
@@ -1664,6 +1578,7 @@ pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, Str
             }
             ('{', Some('{')) | ('}', Some('}')) => {
                 literal.push(c);
+                flush_literal(&mut literal, &mut parts, raw, line)?;
                 cur.bump(2);
             }
             ('{', _) => {
@@ -1679,6 +1594,9 @@ pub fn parse_fstring(body: &str, raw: bool, line: u32) -> Result<Vec<FPart>, Str
         }
     }
     flush_literal(&mut literal, &mut parts, raw, line)?;
+    if body.contains('\n') && super::lexer::warning_count() != warnings {
+        return Err("an invalid escape sequence in an f-string of several lines".into());
+    }
     Ok(parts)
 }
 

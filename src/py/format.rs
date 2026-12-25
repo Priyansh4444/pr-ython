@@ -652,12 +652,12 @@ fn percent_value(interp: &mut Interp, value: &Value, spec: &Spec, ty: char) -> R
     }
 }
 
-fn next_percent_arg<'a>(items: &mut std::slice::Iter<'a, Value>) -> R<&'a Value> {
-    // Newer CPythons append the counts to these messages, so they are not reproduced.
-    items.next().ok_or_else(|| Interp::exc_inexact(ExcKind::TypeError, "not enough arguments for format string"))
+fn next_percent_arg<'a>(items: &mut std::slice::Iter<'a, Value>, all: usize) -> R<&'a Value> {
+    items.next().ok_or_else(|| Interp::type_error(format!("not enough arguments for format string (got {all})")))
 }
 
 pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String> {
+    let all = if let Value::Tuple(all) = args { all.len() } else { 1 };
     let mut items = match args {
         Value::Tuple(t) => t.iter(),
         value => std::slice::from_ref(value).iter(),
@@ -685,7 +685,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         } else {
             None
         };
-        let mut spec = percent_spec(&mut rest, || match next_percent_arg(&mut items)? {
+        let mut spec = percent_spec(&mut rest, || match next_percent_arg(&mut items, all)? {
             value @ (Value::Int(_) | Value::Bool(_)) => Ok(as_int(value)),
             Value::BigInt(_) => unsupported("a format width beyond 64 bits"),
             _ => Err(Interp::exc_inexact(ExcKind::TypeError, "* requires int")),
@@ -713,7 +713,7 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         } else if keyed {
             return unsupported("% conversions with and without a key");
         } else {
-            let value = next_percent_arg(&mut items)?;
+            let value = next_percent_arg(&mut items, all)?;
             if let Value::Tuple(all) = args {
                 spec.argument = Argument::Number(all.len().saturating_sub(items.len()));
             }
@@ -722,7 +722,8 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
         out.push_str(&percent_value(interp, arg, &spec, ty)?);
     }
     if !mapping && items.len() > 0 {
-        return Err(Interp::exc_inexact(ExcKind::TypeError, "not all arguments converted during string formatting"));
+        let counts = format!("required {}, got {all}", all.saturating_sub(items.len()));
+        return Err(Interp::type_error(format!("not all arguments converted during string formatting ({counts})")));
     }
     out.push_str(rest);
     Ok(out)

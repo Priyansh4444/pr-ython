@@ -5,15 +5,20 @@
 //! to `CPython`.
 
 mod colours;
+pub mod drawing;
 mod files;
+mod filters;
+mod font;
 mod jpeg;
 mod png;
 mod raster;
 mod resample;
+mod shapes;
 
-use super::builtins::{Kw, arity, no_kw, take_kw};
+use super::builtins::{Kw, no_kw, take_kw};
 use super::extension::{Extension, cast, wrap};
 use super::interp::{Ex, Interp, R, unsupported};
+use super::library::{Frame, Frames, IMAGE, inside};
 use super::objects::{FileKind, Obj};
 use super::shared::Text;
 use super::value::{ExcKind, Key, Value};
@@ -23,11 +28,13 @@ use raster::{Mode, Palette, Pixel, Raster, Source};
 use resample::Filter;
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 /// The names of what images have.
 pub const ATTRS: &[&str] = &[
+    "alpha_composite",
     "close",
     "convert",
     "copy",
@@ -50,6 +57,7 @@ pub const ATTRS: &[&str] = &[
     "mode",
     "paste",
     "point",
+    "putalpha",
     "putpixel",
     "resize",
     "rotate",
@@ -118,6 +126,13 @@ struct Pixels {
 
 // ------------------------------------------------------------------ which Pillow
 
+/// The directory of the installed Pillow, once it is known to be the one ported here.
+static PACKAGE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn package() -> Option<&'static Path> {
+    PACKAGE.get().map(PathBuf::as_path)
+}
+
 /// The version of Pillow ported here.
 pub const VERSION: &str = "13.0.0";
 
@@ -131,6 +146,7 @@ pub fn installed(directories: &[std::path::PathBuf]) -> R<()> {
     let version = std::fs::read_to_string(package.join("_version.py")).unwrap_or_default();
     let libraries = package.with_file_name("pillow.libs");
     if version.contains(&format!("__version__ = \"{VERSION}\"")) && (libraries.is_dir() || cfg!(target_os = "macos")) {
+        PACKAGE.get_or_init(|| package);
         Ok(())
     } else {
         unsupported("another version of Pillow")
@@ -187,10 +203,9 @@ fn size_argument(value: &Value) -> R<(usize, usize)> {
 
 /// The arguments of a method by position or name, of which none may be left over.
 fn arguments<const N: usize>(args: Vec<Value>, mut kw: Kw, names: [&str; N], method: &str) -> R<[Option<Value>; N]> {
-    arity(&args, 0, N, method)?;
     let mut args = args.into_iter();
     let found = names.map(|name| args.next().or_else(|| take_kw(&mut kw, name)));
-    if !kw.is_empty() {
+    if !kw.is_empty() || args.next().is_some() {
         return unsupported(format!("{method}() with these arguments"));
     }
     // None is the same as nothing for all of them.
@@ -208,7 +223,7 @@ fn with_image<T>(value: &Value, work: impl FnOnce(&Image) -> R<T>) -> R<T> {
     }
 }
 
-fn is_image(value: &Value) -> bool {
+pub fn is_image(value: &Value) -> bool {
     matches!(value, Value::Obj(object) if cast::<Image>(object).is_some())
 }
 
@@ -352,6 +367,9 @@ impl Unread {
     }
 }
 
+const OPEN: Frames = &[Frame::statement(IMAGE, "open", "fp = builtins.open(filename, \"rb\")")];
+const SAVE: Frames = &[Frame::statement(IMAGE, "save", "fp = builtins.open(filename, \"w+b\")")];
+
 /// `Image.open`.
 fn open(args: Vec<Value>, kw: Kw) -> R<Value> {
     let [source, mode, formats] = arguments(args, kw, ["fp", "mode", "formats"], "open")?;
@@ -373,7 +391,7 @@ fn open(args: Vec<Value>, kw: Kw) -> R<Value> {
         _ => {
             let path = super::fs::fspath(&source)?;
             let failed = |error| Interp::os_error(&error, &path);
-            let mut file = std::fs::File::open(&path).map_err(failed)?;
+            let mut file = std::fs::File::open(&path).map_err(failed).map_err(|error| inside(error, OPEN))?;
             if !file.metadata().is_ok_and(|known| known.is_file()) {
                 return unsupported("an image that is no regular file");
             }
@@ -690,6 +708,98 @@ impl Image {
         Ok(())
     }
 
+    /// `Image.alpha_composite` of an image, which changes it.
+    fn cover(&self, above: &Value, place: Option<Value>, part: Option<Value>) -> R<()> {
+        let origin = || Value::pair(Value::Int(0), Value::Int(0));
+        let [left, top] = integers::<2>(&place.unwrap_or_else(origin))?;
+        let part = part.unwrap_or_else(origin);
+        let above = with_image(above, |above| {
+            let (width, height) = above.size.get();
+            let [x, y, right, bottom] = if items(&part).is_some_and(|part| part.len() == 4) {
+                integers::<4>(&part)?
+            } else {
+                let [x, y] = integers::<2>(&part)?;
+                [x, y, width.as_(), height.as_()]
+            };
+            if x.min(y).min(right).min(bottom) < 0 {
+                return Err(value_error("Source must be non-negative"));
+            }
+            let length = |start: i64, end: i64, side: &str| {
+                let wrong = || value_error(&format!("Coordinate '{side}"));
+                usize::try_from(end.saturating_sub(start)).map_err(|_| wrong())
+            };
+            let size =
+                (length(x, right, "right' is less than 'left'")?, length(y, bottom, "lower' is less than 'upper'")?);
+            Ok(above.load()?.borrow().crop(x, y, size))
+        })?;
+        let core = self.load()?;
+        let below = core.borrow().crop(left, top, above.size());
+        let covered = composited(&below, &above)?;
+        core.borrow_mut().paste(&Source::Image(&covered), None, left, top);
+        Ok(())
+    }
+
+    /// `Image.putalpha`.
+    fn put_alpha(&self, alpha: &Value) -> R<()> {
+        let core = self.load()?;
+        let mode = match self.mode.get() {
+            Mode::Rgb | Mode::Rgba => Mode::Rgba,
+            Mode::Bit | Mode::Grey | Mode::GreyAlpha => Mode::GreyAlpha,
+            _ => return unsupported("putalpha() of an image of this mode"),
+        };
+        let alpha = match alpha {
+            Value::Int(alpha) => Raster::new(Mode::Grey, self.size.get(), [(*alpha).clamp(0, 255).as_(), 0, 0, 0]),
+            alpha => with_image(alpha, |alpha| {
+                let core = alpha.load()?;
+                let alpha = core.borrow();
+                match alpha.mode {
+                    Mode::Bit | Mode::Grey => alpha.convert(Mode::Grey, None),
+                    _ => return Err(value_error("illegal image mode")),
+                }
+                .ok_or_else(|| Ex::Unsupported("this alpha".into()))
+            })?,
+        };
+        if alpha.size() != self.size.get() {
+            return Err(value_error("images do not match"));
+        }
+        let mut changed = core.borrow().convert(mode, None).ok_or_else(|| Ex::Unsupported("this image".into()))?;
+        for (pixel, alpha) in changed.data.chunks_exact_mut(mode.bands()).zip(alpha.data) {
+            if let Some(last) = pixel.last_mut() {
+                *last = alpha;
+            }
+        }
+        // What draws on the image goes on with this one, unless Pillow makes another as well.
+        if self.mode.get().bands() == 1 {
+            self.core.replace(Some(Rc::new(RefCell::new(changed))));
+        } else {
+            *core.borrow_mut() = changed;
+        }
+        self.mode.set(mode);
+        Ok(())
+    }
+
+    /// The image through one of `PIL.ImageFilter`, which are written in Python.
+    fn filtered(&self, interp: &mut Interp, filter: Value) -> R<Self> {
+        let filter =
+            if super::builtins::callable(&filter) { interp.call(filter, Vec::new(), Vec::new())? } else { filter };
+        let Value::Instance(object) = &filter else {
+            return unsupported("something else than a filter of ImageFilter");
+        };
+        let all_bands = object.class.mro.iter().any(|class| &*class.name == "MultibandFilter");
+        let mut pass = |raster: Raster| {
+            let core = wrap(drawing::Pixels(Rc::new(RefCell::new(raster))));
+            let made = super::builtins::call_method(interp, filter.clone(), "filter", vec![core], Vec::new())?;
+            drawing::core_of(&made).map(|core| core.borrow().clone())
+        };
+        let raster = self.load()?.borrow().clone();
+        if all_bands || raster.mode.bands() == 1 {
+            return self.derived(pass(raster)?);
+        }
+        let bands = (0..raster.mode.bands()).map(|band| pass(raster.band(band))).collect::<R<Vec<_>>>()?;
+        let merged = Raster::merge(raster.mode, &bands.iter().collect::<Vec<_>>());
+        merged.map_or_else(|| unsupported("the bands of this image"), |raster| Ok(Self::made(raster)))
+    }
+
     fn point(&self, interp: &mut Interp, table: &Value) -> R<Self> {
         let bands = self.mode.get().bands();
         let values = if let Some(values) = items(table) {
@@ -736,8 +846,9 @@ impl Image {
             _ => return unsupported("saving an image of another format than PNG and JPEG"),
         };
         let Some(path) = path else { return write_to_object(target, &data) };
-        let mut file =
-            interp.commit_after(|| std::fs::File::create(&path).map_err(|error| Interp::os_error(&error, &path)))?;
+        let created =
+            interp.commit_after(|| std::fs::File::create(&path).map_err(|error| Interp::os_error(&error, &path)));
+        let mut file = created.map_err(|error| inside(error, SAVE))?;
         file.write_all(&data).map_err(|error| Interp::os_error_bare(&error))
     }
 
@@ -844,6 +955,43 @@ impl Image {
         };
         self.derive(|raster| turned(raster, method))
     }
+}
+
+/// `ImagingBlend`, for a share of any size.
+fn blended(first: &Raster, second: &Raster, share: f32) -> R<Raster> {
+    if [first, second].iter().any(|image| matches!(image.mode, Mode::Bit | Mode::Palette)) {
+        return Err(value_error("image has wrong mode"));
+    }
+    if first.mode.bands() != second.mode.bands() || first.size() != second.size() {
+        return Err(value_error("images do not match"));
+    }
+    Ok(first.combine(second, |first, second| {
+        let (first, second) = (f32::from(first), f32::from(second));
+        let change = share * (second - first);
+        (first + change).as_()
+    }))
+}
+
+/// `core.alpha_composite`.
+fn composited(below: &Raster, above: &Raster) -> R<Raster> {
+    if !matches!(below.mode, Mode::GreyAlpha | Mode::Rgba) {
+        return Err(value_error("image has wrong mode"));
+    }
+    if below.mode != above.mode || below.size() != above.size() {
+        return Err(value_error("images do not match"));
+    }
+    Ok(below.under(above))
+}
+
+/// What `work` makes of the pixels of two images, as an image like the first.
+fn combined(
+    first: Option<Value>,
+    second: Option<Value>,
+    name: &str,
+    work: impl FnOnce(&Raster, &Raster) -> R<Raster>,
+) -> R<Value> {
+    let second = with_image(&required(second, name)?, Image::load)?;
+    with_image(&required(first, name)?, |first| first.derive(|raster| work(raster, &second.borrow()))).map(wrap)
 }
 
 fn turned(raster: &Raster, method: i64) -> R<Raster> {
@@ -980,6 +1128,10 @@ impl Extension for Image {
             "filename" if let Some(filename) = &self.filename => filename.clone(),
             "info" if !self.opaque.get() => self.info.clone(),
             "info" => return unsupported("the info of this image"),
+            // Pillow asks for it, and no image has it.
+            "getdraw" => return Err(Interp::exc_inexact(ExcKind::AttributeError, "getdraw")),
+            "im" => wrap(drawing::Pixels(self.load()?)),
+            "palette" if self.colours.is_none() && self.mode.get() != Mode::Palette => Value::None,
             _ => return Ok(None),
         }))
     }
@@ -989,6 +1141,10 @@ impl Extension for Image {
             "load" => {
                 let core = self.load()?;
                 Ok(wrap(Pixels { core, at: Cell::new(0), by_place: true }))
+            }
+            "_ensure_mutable" => {
+                self.load()?;
+                Ok(Value::None)
             }
             "close" => {
                 self.core.take();
@@ -1010,6 +1166,16 @@ impl Extension for Image {
                     Some(_) => return unsupported("this reducing_gap"),
                 };
                 self.thumbnail(numbers::<2>(&required(size, name)?)?, filter_argument(filter.as_ref())?, gap)?;
+                Ok(Value::None)
+            }
+            "alpha_composite" => {
+                let [image, place, part] = arguments(args, kw, ["im", "dest", "source"], name)?;
+                self.cover(&required(image, name)?, place, part)?;
+                Ok(Value::None)
+            }
+            "putalpha" => {
+                let [alpha] = arguments(args, kw, ["alpha"], name)?;
+                self.put_alpha(&required(alpha, name)?)?;
                 Ok(Value::None)
             }
             "putpixel" => {
@@ -1098,6 +1264,10 @@ impl Image {
                 let [table] = arguments(args, kw, ["lut"], name)?;
                 self.point(interp, &required(table, name)?)?
             }
+            "filter" => {
+                let [filter] = arguments(args, kw, ["filter"], name)?;
+                self.filtered(interp, required(filter, name)?)?
+            }
             "getchannel" => {
                 let [band] = arguments(args, kw, ["channel"], name)?;
                 let bands = band_names(self.mode.get());
@@ -1153,13 +1323,24 @@ impl Image {
                 Ok(Value::tuple(all.collect()))
             }
             "histogram" => {
-                let [] = arguments(args, kw, [], name)?;
-                let counts = self.load()?.borrow().histogram();
+                let [mask] = arguments(args, kw, ["mask"], name)?;
+                let mask = mask.map(|mask| with_image(&mask, Self::load)).transpose()?;
+                let core = self.load()?;
+                let counts = match mask {
+                    None => core.borrow().histogram(None),
+                    Some(mask) if mask.borrow().size() != core.borrow().size() => {
+                        return Err(value_error("images do not match"));
+                    }
+                    Some(mask) if !matches!(mask.borrow().mode, Mode::Bit | Mode::Grey) => {
+                        return Err(value_error("bad transparency mask"));
+                    }
+                    Some(mask) => core.borrow().histogram(Some(&mask.borrow())),
+                };
                 Ok(Value::list(counts.iter().flatten().copied().map(count).collect()))
             }
             "getextrema" => {
                 let [] = arguments(args, kw, [], name)?;
-                let counts = self.load()?.borrow().histogram();
+                let counts = self.load()?.borrow().histogram(None);
                 let ends = |counts: &[i64; 256]| {
                     let (first, last) = (counts.iter().position(|n| *n > 0)?, counts.iter().rposition(|n| *n > 0)?);
                     Some(Value::pair(count(first.as_()), count(last.as_())))
@@ -1172,7 +1353,7 @@ impl Image {
             "getcolors" => {
                 let [most] = arguments(args, kw, ["maxcolors"], name)?;
                 let core = self.load()?;
-                let ([counts], Value::Int(most)) = (&*core.borrow().histogram(), most.unwrap_or(Value::Int(256)))
+                let ([counts], Value::Int(most)) = (&*core.borrow().histogram(None), most.unwrap_or(Value::Int(256)))
                 else {
                     return unsupported("the colours of an image of several bands");
                 };
@@ -1193,10 +1374,7 @@ impl Image {
                 let [] = arguments(args, kw, [], name)?;
                 let core = self.load()?;
                 let core = core.borrow();
-                if core.mode == Mode::Bit {
-                    return unsupported("the bytes of a black and white image");
-                }
-                Ok(Value::Bytes(core.data.as_slice().into()))
+                Ok(Value::Bytes((*core.packed()).into()))
             }
             _ => super::builtins::no_method(interp, &Value::Obj(this.clone()), name),
         }
@@ -1327,6 +1505,53 @@ pub fn function(name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
             let rasters: Vec<&Raster> = cores.iter().map(|core| &**core).collect();
             let Some(raster) = Raster::merge(mode, &rasters) else { return unsupported("merging nothing") };
             with_image(first, |first| first.derived(raster)).map(wrap)
+        }
+        "alpha_composite" => {
+            let [below, above] = arguments(args, kw, ["im1", "im2"], name)?;
+            combined(below, above, name, composited)
+        }
+        "blend" => {
+            let [first, second, share] = arguments(args, kw, ["im1", "im2", "alpha"], name)?;
+            let share: f32 = match required(share, name)? {
+                Value::Float(share) => share.as_(),
+                Value::Int(share) => share.as_(),
+                _ => return unsupported("this share of an image"),
+            };
+            combined(first, second, name, |first, second| blended(first, second, share))
+        }
+        "composite" => {
+            let [above, below, mask] = arguments(args, kw, ["image1", "image2", "mask"], name)?;
+            let image = with_image(&required(below, name)?, |below| below.derive(|raster| Ok(raster.clone())))?;
+            image.paste(&required(above, name)?, None, Some(required(mask, name)?))?;
+            Ok(wrap(image))
+        }
+        "frombytes" => {
+            let [mode, size, data, decoder] = arguments(args, kw, ["mode", "size", "data", "decoder_name"], name)?;
+            let (Some(Value::Str(mode)), Some(Value::Bytes(data)), None) = (mode, data, decoder) else {
+                return unsupported("Image.frombytes() with these arguments");
+            };
+            let mode = Mode::named(&mode).filter(|mode| !matches!(mode, Mode::Bit | Mode::Palette));
+            let Some(mode) = mode else { return unsupported("an image of this mode") };
+            let (width, height) = size_argument(&required(size, name)?)?;
+            let length = width.saturating_mul(height).saturating_mul(mode.bands());
+            let Some(data) = data.get(..length) else { return Err(value_error("not enough image data")) };
+            Ok(wrap(Image::made(Raster { mode, width, height, data: data.to_vec() })))
+        }
+        "getmodebase" => {
+            let [mode] = arguments(args, kw, ["mode"], name)?;
+            Ok(Value::str(match required(mode, name)? {
+                Value::Str(mode) => match &*mode {
+                    "1" | "L" | "LA" | "La" | "I" | "F" => "L",
+                    "RGB" | "RGBA" | "RGBa" | "CMYK" | "HSV" | "YCbCr" | "LAB" => "RGB",
+                    "P" => "P",
+                    _ => return unsupported("the base of this mode"),
+                },
+                _ => return unsupported("the base of this mode"),
+            }))
+        }
+        "_decompression_bomb_check" => {
+            let [size] = arguments(args, kw, ["size"], name)?;
+            size_argument(&required(size, name)?).map(|_| Value::None)
         }
         _ => unsupported(format!("Image.{name}()")),
     }

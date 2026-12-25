@@ -4,7 +4,7 @@
 use super::attrs::{intern, is_special};
 use super::interp::{Interp, R, unsupported};
 use super::shared::Text;
-use super::value::{ClassObj, ExcKind, Value};
+use super::value::{ClassObj, ExcKind, Instance, Value};
 use std::rc::Rc;
 
 /// Takes in the `__slots__` of a new class.
@@ -60,17 +60,14 @@ pub fn is_slot(class: &ClassObj, name: &str) -> bool {
 }
 
 /// Why an instance does not take the attribute.
-pub fn refuse(class: &ClassObj, name: &str) -> R<()> {
+pub fn refuse(owner: &Rc<Instance>, name: &str) -> R<()> {
+    let class = &owner.class;
     if class.frozen.get() || is_special(name) {
         return unsupported("assigning to an instance of a frozen dataclass");
     }
-    let class_name = &class.name;
-    Err(Interp::exc(
-        ExcKind::AttributeError,
-        if class.lookup(name).is_some() {
-            format!("'{class_name}' object attribute '{name}' is read-only")
-        } else {
-            format!("'{class_name}' object has no attribute '{name}' and no __dict__ for setting new attributes")
-        },
-    ))
+    Err(if class.lookup(name).is_some() {
+        Interp::exc(ExcKind::AttributeError, format!("'{}' object attribute '{name}' is read-only", class.name))
+    } else {
+        Interp::no_new_attribute(&Value::Instance(owner.clone()), name)
+    })
 }
