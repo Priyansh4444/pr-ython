@@ -2017,7 +2017,7 @@ fn text_arg(p: &Pattern, v: &Value) -> R<Text> {
     match v {
         Value::Str(_) if p.bytes => mixed("bytes", "string-like"),
         Value::Str(s) => Ok(s.clone()),
-        _ if let Some(bytes) = super::bytearray::bytes_of(v) => {
+        _ if let Some(bytes) = super::mapping::bytes_like(v)? => {
             if p.bytes {
                 Ok(decoded(&bytes))
             } else {

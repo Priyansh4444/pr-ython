@@ -902,6 +902,12 @@ impl Interp {
         Ok(Some(Found { file }))
     }
 
+    /// `__file__` of an installed package.
+    pub fn file_of(&self, package: &str) -> R<Value> {
+        let file = self.locate(package)?.and_then(|found| found.file).and_then(|file| Some(file.to_str()?.to_owned()));
+        file.map(Value::string).ok_or_else(|| Ex::Unsupported(format!("the file of {package}")))
+    }
+
     fn require_now(&mut self, import: &Import) -> R<()> {
         let mut features = std::mem::take(&mut self.imports.features);
         let found = self.require(import, &mut features);

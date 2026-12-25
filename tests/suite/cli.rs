@@ -1266,3 +1266,18 @@ fn uv_shim_runs_standalone_natively_and_delegates_others() {
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("FAKE_UV:"), "{args:?}: {out:?}");
     }
 }
+
+#[test]
+fn the_version_text_is_that_of_the_interpreter() {
+    let code = "import sys; print(sys.version); print(sys.version_info, sys.hexversion)";
+    let expected = clean_command("python3").args(["-c", code]).output().unwrap();
+    let actual = clean_command(BIN).args(["--as", "python3", "--native", "-c", code]).output().unwrap();
+    // It is read from the interpreter's program, which not every build has it in.
+    if actual.status.success() {
+        assert_same(&expected, &actual);
+    } else {
+        assert!(String::from_utf8_lossy(&actual.stderr).contains("not runnable natively: "));
+    }
+    let direct = clean_command(BIN).args(["--as", "python3", "-c", code]).output().unwrap();
+    assert_same(&expected, &direct);
+}

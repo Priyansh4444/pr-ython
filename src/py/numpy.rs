@@ -141,7 +141,7 @@ fn plain_list(array: &Array) -> Value {
     })
 }
 
-fn length_value(length: usize) -> Value {
+pub fn length_value(length: usize) -> Value {
     Value::Int(length.as_())
 }
 

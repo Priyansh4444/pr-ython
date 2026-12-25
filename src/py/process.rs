@@ -1,18 +1,22 @@
 //! subprocess.run / `check_output` / call / `check_call` / getoutput, and in a module of its own `Popen`.
 
+mod exchange;
 mod popen;
 
-pub use popen::ATTRS;
+pub use popen::{ATTRS, popen, popen_status, wait_for};
 
 use super::builtins::{Kw, no_kw, take_kw};
-use super::fs::{decode_text, fspath};
+use super::fs::{decode_text, errors_arg, fspath};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::objects::{Completed, Obj};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Value, float_repr};
+use exchange::{Exchange, Input};
 use num_traits::AsPrimitive;
+use std::fs::File;
 use std::io::{PipeReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
@@ -41,7 +45,7 @@ enum Target {
     Pipe,
     Null,
     Merge,
-    File(std::fs::File),
+    File(File),
 }
 
 fn target(v: Option<Value>, allow_merge: bool) -> R<Target> {
@@ -106,6 +110,8 @@ struct Spec {
     cwd: Option<(String, Value)>,
     timeout: Option<f64>,
     text: bool,
+    /// What becomes of output that is no UTF-8.
+    errors: Option<Text>,
     env: Option<Vec<(String, String)>>,
     /// Whether the program is to lead a session of its own.
     session: bool,
@@ -141,10 +147,8 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     }) {
         return unsupported("subprocess encoding");
     }
-    if errors.is_some() {
-        return unsupported("subprocess errors handler");
-    }
-    let text = text || encoding.is_some();
+    let text = text || encoding.is_some() || errors.is_some();
+    let errors = errors_arg(errors)?;
     let shell = take_kw(kw, "shell").is_some_and(|v| v.truthy());
     let cwd = optional_kw(kw, "cwd").map(|v| fspath(&v).map(|path| (path, v))).transpose()?;
     let timeout = match optional_kw(kw, "timeout") {
@@ -157,12 +161,7 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
     for ignored in ["close_fds", "bufsize"] {
         take_kw(kw, ignored);
     }
-    let input = match input {
-        None => None,
-        Some(Value::Str(s)) if text => Some(s.as_bytes().to_vec()),
-        Some(input) if !text && let Some(bytes) = super::bytearray::bytes_of(&input) => Some(bytes.to_vec()),
-        Some(_) => return unsupported("subprocess input type"),
-    };
+    let input = input_bytes(input, text)?;
     Ok((
         cmd,
         Spec {
@@ -174,10 +173,20 @@ fn parse_spec(interp: &mut Interp, args: Vec<Value>, kw: &mut Kw, default_out: O
             cwd,
             timeout,
             text,
+            errors,
             env,
             session: false,
         },
     ))
+}
+
+fn input_bytes(input: Option<Value>, text: bool) -> R<Option<Vec<u8>>> {
+    Ok(match input {
+        None | Some(Value::None) => None,
+        Some(Value::Str(input)) if text => Some(input.as_bytes().to_vec()),
+        Some(input) if !text && let Some(bytes) = super::bytearray::bytes_of(&input) => Some(bytes.to_vec()),
+        Some(_) => return unsupported("subprocess input type"),
+    })
 }
 
 fn optional_kw(kw: &mut Kw, name: &str) -> Option<Value> {
@@ -258,39 +267,33 @@ fn redirect_output(command: &mut Command, out: Target, err: Target) -> R<Option<
     Ok(None)
 }
 
-/// The exit status, or `None` when the program still runs at the end of the time for it.
-fn wait(child: &mut Child, timeout: Option<Duration>) -> std::io::Result<Option<ExitStatus>> {
-    let Some(limit) = timeout else { return child.wait().map(Some) };
-    let start = Instant::now();
-    let mut pause = Duration::from_micros(50);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        if start.elapsed() >= limit {
-            return Ok(None);
-        }
-        std::thread::sleep(pause);
-        pause = pause.saturating_mul(2).min(Duration::from_millis(5));
+/// The file of a program that `PATH` leads to. The standard library can start one that it need not
+/// look for without copying this process.
+fn found(program: &str, environment: &[(String, String)]) -> Option<String> {
+    let (_, folders) = environment.iter().find(|(name, _)| name == "PATH")?;
+    if program.is_empty() || program.contains('/') || !folders.split(':').all(|folder| folder.starts_with('/')) {
+        return None;
     }
-}
-
-fn read_output(mut pipe: impl Read) -> Vec<u8> {
-    let mut data = Vec::new();
-    let _ = pipe.read_to_end(&mut data);
-    data
-}
-
-fn capture<R: Read + Send + 'static>(pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || read_output(pipe))
+    let runs = |path: &String| {
+        std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+    };
+    folders.split(':').map(|folder| format!("{folder}/{program}")).find(runs)
 }
 
 /// Starts the program. The second result has both of its outputs if it writes them to one pipe.
 fn spawn(interp: &mut Interp, args: &Value, spec: Spec) -> R<(Child, Option<PipeReader>)> {
     let command_line = argv_of(args, spec.shell)?;
     let (program, arguments) = command_line.split_first().ok_or_else(|| Ex::Unsupported("empty argv".into()))?;
-    let mut command = Command::new(program);
-    command.args(arguments).env_clear().envs(spec.env.unwrap_or_else(|| environ_pairs(interp)));
+    let environment = spec.env.unwrap_or_else(|| environ_pairs(interp));
+    let mut command = found(program, &environment).map_or_else(
+        || Command::new(program),
+        |path| {
+            let mut command = Command::new(path);
+            command.arg0(program);
+            command
+        },
+    );
+    command.args(arguments).env_clear().envs(environment);
     if let Some((cwd, named)) = spec.cwd {
         let directory = std::fs::metadata(&cwd).and_then(|found| {
             if found.is_dir() { Ok(()) } else { Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)) }
@@ -320,34 +323,40 @@ fn spawn(interp: &mut Interp, args: &Value, spec: Spec) -> R<(Child, Option<Pipe
 }
 
 fn execute(interp: &mut Interp, args: Value, mut spec: Spec) -> R<Completed> {
-    let (input, timeout, text) = (spec.input.take(), spec.timeout, spec.text);
-    let deadline = timeout.map(|n| Duration::try_from_secs_f64(n.max(0.0))).transpose();
-    let deadline = deadline.map_err(|_| Ex::Unsupported("subprocess timeout out of range".into()))?;
+    let (input, timeout, text, errors) = (spec.input.take(), spec.timeout, spec.text, spec.errors.take());
+    let deadline = deadline(timeout)?;
     let (mut child, merged) = spawn(interp, &args, spec)?;
-    let writer = child.stdin.take().zip(input).map(|(mut stdin, data)| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&data);
-        })
-    });
-    let stderr = child.stderr.take().map(capture);
-    let (stdout, out_thread) = if deadline.is_none() {
-        (merged.map(read_output).or_else(|| child.stdout.take().map(read_output)), None)
-    } else {
-        (None, merged.map(capture).or_else(|| child.stdout.take().map(capture)))
-    };
-    let status = wait(&mut child, deadline).map_err(|e| Interp::os_error_bare(&e))?;
-    if status.is_none() {
+    let [pipe, output, errors_pipe] = pipes(&mut child, merged);
+    let input = pipe.zip(input).map(|(pipe, data)| Input { pipe, data, written: 0 });
+    let piped = [output.is_some(), errors_pipe.is_some()];
+    let mut exchange = Exchange { input, open: [output, errors_pipe], ..Exchange::default() };
+    let failed = |error: std::io::Error| Interp::os_error_bare(&error);
+    let all = exchange.finish(deadline).map_err(failed)?;
+    let status = if all { exchange::wait(&mut child, deadline).map_err(failed)? } else { None };
+    let Some(status) = status else {
         let _ = child.kill();
         let _ = child.wait();
-    }
-    let [thread_stdout, stderr] = [out_thread, stderr].map(|thread| thread.map(|t| t.join().unwrap_or_default()));
-    let stdout = stdout.or(thread_stdout);
-    let status = status.ok_or_else(|| timeout_error(&args, timeout.unwrap_or(0.0)))?;
-    if let Some(writer) = writer {
-        let _ = writer.join();
-    }
-    let (stdout, stderr) = (output_value(stdout, text)?, output_value(stderr, text)?);
+        let partial = if all { [Value::None, Value::None] } else { exchange.partial() };
+        return Err(timeout_error(&args, timeout.unwrap_or(0.0), partial));
+    };
+    let [stdout, stderr] = exchange.gathered.map(|data| output_value(data, text, errors.as_deref()));
+    let given = |piped: bool, value: R<Value>| if piped { value } else { Ok(Value::None) };
+    let (stdout, stderr) = (given(piped[0], stdout)?, given(piped[1], stderr)?);
     Ok(Completed { args, returncode: returncode(status), stdout, stderr })
+}
+
+/// The ends of the program's pipes: to its input, from its output and from its errors.
+fn pipes(child: &mut Child, merged: Option<PipeReader>) -> [Option<File>; 3] {
+    let output = child.stdout.take().map(OwnedFd::from).or_else(|| merged.map(OwnedFd::from));
+    [child.stdin.take().map(OwnedFd::from), output, child.stderr.take().map(OwnedFd::from)]
+        .map(|pipe| pipe.map(File::from))
+}
+
+fn deadline(timeout: Option<f64>) -> R<Option<Instant>> {
+    let Some(seconds) = timeout else { return Ok(None) };
+    let limit = Duration::try_from_secs_f64(seconds.max(0.0)).ok();
+    let end = limit.and_then(|limit| Instant::now().checked_add(limit));
+    end.map(Some).ok_or_else(|| Ex::Unsupported("subprocess timeout out of range".into()))
 }
 
 /// The status as Python has it, where a signal is a negative number.
@@ -355,15 +364,16 @@ fn returncode(status: ExitStatus) -> i64 {
     status.code().map_or_else(|| i64::from(status.signal().unwrap_or(0)).saturating_neg(), i64::from)
 }
 
-fn output_value(data: Option<Vec<u8>>, text: bool) -> R<Value> {
-    match data {
-        Some(data) if text => decode_text(data, None, true).map(Value::string),
-        Some(data) => Ok(Value::Bytes(Shared::from(data))),
-        None => Ok(Value::None),
-    }
+fn output_value(data: Vec<u8>, text: bool, errors: Option<&str>) -> R<Value> {
+    if text { decode_text(data, errors, true).map(Value::string) } else { Ok(Value::Bytes(Shared::from(data))) }
 }
 
-fn timeout_error(args: &Value, seconds: f64) -> Ex {
+/// Reads into `room` once there is anything, or finds the end.
+pub fn read_some(pipe: &mut File, room: &mut [u8]) -> std::io::Result<usize> {
+    exchange::retried(|| pipe.read(room))
+}
+
+fn timeout_error(args: &Value, seconds: f64, [stdout, stderr]: [Value; 2]) -> Ex {
     let secs = if seconds.fract().classify() == std::num::FpCategory::Zero && seconds.abs() < 1e15 {
         let whole: i64 = seconds.as_();
         whole.to_string()
@@ -374,12 +384,7 @@ fn timeout_error(args: &Value, seconds: f64) -> Ex {
     };
     let message = format!("Command '{}' timed out after {secs} seconds", interp_repr(args));
     let mut obj = ExcObj::new(ExcKind::TimeoutExpired, vec![args.clone(), Value::Float(seconds)], true);
-    obj.attrs = vec![
-        ("cmd", args.clone()),
-        ("timeout", Value::Float(seconds)),
-        ("stdout", Value::None),
-        ("stderr", Value::None),
-    ];
+    obj.attrs = vec![("cmd", args.clone()), ("timeout", Value::Float(seconds)), ("stdout", stdout), ("stderr", stderr)];
     obj.message = Some(Text::from(message));
     Ex::Py(Rc::new(obj))
 }

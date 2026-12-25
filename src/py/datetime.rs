@@ -184,7 +184,8 @@ fn combine([year, month, day, hour, minute, second, micro]: [i64; 7]) -> R<i64> 
 
 // ------------------------------------------------------------------ local time
 
-fn now() -> R<(i64, i64)> {
+/// The Unix time in seconds, and the microseconds after that.
+pub fn now() -> R<(i64, i64)> {
     let ns = super::modules::clock_ns(libc::CLOCK_REALTIME)?;
     Ok((ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000).div_euclid(1000)))
 }

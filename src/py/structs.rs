@@ -1,11 +1,12 @@
 //! `struct`, and the conversions between `int` and `bytes`.
 
-use super::builtins::{Kw, expect_int, no_kw, take_kw};
+use super::builtins::{Kw, expect_index, expect_int, no_kw, take_kw};
 use super::interp::{Ex, Interp, Iter, R, unsupported};
 use super::shared::Shared;
 use super::value::{ExcKind, Value};
 use num_bigint::{BigInt, Sign};
 use num_traits::AsPrimitive;
+use std::ops::Range;
 
 fn error(message: impl Into<String>) -> Ex {
     Interp::exc(ExcKind::StructError, message)
@@ -100,14 +101,15 @@ impl Format {
         Ok(parsed)
     }
 
-    fn pack(&self, interp: &mut Interp, values: &[Value]) -> R<Vec<u8>> {
+    /// Fails unless there are as many values as the format describes.
+    fn expects(&self, values: &[Value], function: &str) -> R<()> {
         if values.len() != self.values {
-            return Err(error(format!("pack expected {} items for packing (got {})", self.values, values.len())));
+            return Err(error(format!("{function} expected {} items for packing (got {})", self.values, values.len())));
         }
-        if self.size > 1 << 28 {
-            return unsupported("huge struct");
-        }
-        let mut out = Vec::with_capacity(self.size);
+        if self.size > 1 << 28 { unsupported("huge struct") } else { Ok(()) }
+    }
+
+    fn pack(&self, interp: &mut Interp, values: &[Value], out: &mut Vec<u8>) -> R<()> {
         let mut values = values.iter();
         let missing = || Ex::Unsupported("missing struct value".into());
         for item in &self.items {
@@ -130,7 +132,7 @@ impl Format {
                 code => {
                     for value in values.by_ref().take(item.count) {
                         let start = out.len();
-                        Self::pack_value(interp, code, item.size, value, &mut out)?;
+                        Self::pack_value(interp, code, item.size, value, out)?;
                         if self.big_endian {
                             out.get_mut(start..).unwrap_or_default().reverse();
                         }
@@ -139,7 +141,7 @@ impl Format {
             }
             out.resize(end, 0);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Appends one value, the least significant byte first.
@@ -320,9 +322,12 @@ fn half_value(bits: u16) -> f32 {
     if bits & 0x8000 == 0 { magnitude } else { -magnitude }
 }
 
-fn buffer(value: &Value) -> R<Shared<u8>> {
+/// What `work` makes of the bytes in a buffer, which it reads in place.
+fn with_buffer<T>(value: &Value, work: impl FnOnce(&[u8]) -> R<T>) -> R<T> {
     match value {
-        _ if let Some(bytes) = super::bytearray::bytes_of(value) => Ok(bytes),
+        Value::Bytes(bytes) => work(bytes),
+        _ if let Some(bytes) = super::bytearray::of(value) => work(&bytes.borrow()),
+        _ if let Some(file) = super::mapping::of(value) => work(file.data()?),
         Value::Obj(_) | Value::Instance(_) => unsupported("the buffer of an object"),
         other => Err(Interp::type_error(format!("a bytes-like object is required, not '{}'", other.type_name()))),
     }
@@ -338,26 +343,29 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
         no_kw(&kw, name)?;
         let (Some(data), None) = (data, rest.get(2)) else { return unsupported("unpack_from arguments") };
         let format = Format::parse(format)?;
-        let data = buffer(&data)?;
         let offset = offset.map_or(Ok(0), |offset| expect_int(&offset, "offset"))?;
-        return unpack_from(&format, &data, offset);
+        return with_buffer(&data, |data| unpack_from(&format, data, offset));
     }
     no_kw(&kw, name)?;
     let format = Format::parse(format)?;
     if name == "pack" {
-        return Ok(Value::Bytes(Shared::from(format.pack(interp, rest)?)));
+        format.expects(rest, name)?;
+        let mut packed = Vec::with_capacity(format.size);
+        format.pack(interp, rest, &mut packed)?;
+        return Ok(Value::Bytes(Shared::from(packed)));
+    }
+    if name == "pack_into" {
+        return pack_into(interp, &format, rest);
     }
     match (name, rest) {
         ("calcsize", []) => i64::try_from(format.size).map(Value::Int).map_err(|_| error("total struct size too long")),
-        ("unpack", [data]) => {
-            let data = buffer(data)?;
+        ("unpack", [data]) => with_buffer(data, |data| {
             if data.len() != format.size {
                 return Err(error(format!("unpack requires a buffer of {} bytes", format.size)));
             }
-            format.unpack(&data)
-        }
-        ("iter_unpack", [data]) => {
-            let data = buffer(data)?;
+            format.unpack(data)
+        }),
+        ("iter_unpack", [data]) => with_buffer(data, |data| {
             if format.size == 0 {
                 return Err(error("cannot iteratively unpack with a struct of length 0"));
             }
@@ -369,36 +377,67 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
             }
             let rows = data.chunks_exact(format.size).map(|chunk| format.unpack(chunk)).collect::<R<Vec<_>>>()?;
             Ok(Interp::make_iter(Iter::Values(rows.into_iter(), "_struct.unpack_iterator")))
-        }
+        }),
         _ => unsupported(format!("struct.{name} arguments")),
     }
 }
 
 fn unpack_from(format: &Format, data: &[u8], offset: i64) -> R<Value> {
-    let size = format.size;
+    let place = place_at(format.size, data.len(), offset, ["not enough data to unpack", "unpack_from", "unpacking"])?;
+    data.get(place).map_or_else(|| unsupported("a place outside a buffer"), |data| format.unpack(data))
+}
+
+/// `pack_into(format, buffer, offset, *values)`.
+fn pack_into(interp: &mut Interp, format: &Format, args: &[Value]) -> R<Value> {
+    let [target, offset, values @ ..] = args else {
+        let given = args.len().saturating_add(1);
+        return Err(Interp::type_error(format!("pack_into expected at least 3 arguments, got {given}")));
+    };
+    format.expects(values, "pack_into")?;
+    let Some(target) = super::bytearray::of(target) else {
+        return Err(Interp::type_error(format!(
+            "pack_into() argument 2 must be read-write bytes-like object, not {}",
+            target.type_name()
+        )));
+    };
+    let offset = expect_index(offset)?;
+    let length = target.borrow().len();
+    let place = place_at(format.size, length, offset, ["no space to pack", "pack_into", "packing"])?;
+    let mut packed = Vec::with_capacity(format.size);
+    let result = format.pack(interp, values, &mut packed);
+    if let Err(Ex::Unsupported(_)) = result {
+        return result.map(|()| Value::None);
+    }
+    // A value that does not fit leaves zeros from its place on.
+    packed.resize(format.size, 0);
+    if let Some(place) = super::bytearray::change(target)?.get_mut(place) {
+        place.copy_from_slice(&packed);
+    }
+    result.map(|()| Value::None)
+}
+
+/// Where in a buffer the `size` bytes at `offset` are. The texts are those of the errors.
+fn place_at(size: usize, length: usize, offset: i64, [short, function, work]: [&str; 3]) -> R<Range<usize>> {
     let start = if offset < 0 {
         let back = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
         if back < size {
-            return Err(error(format!("not enough data to unpack {size} bytes at offset {offset}")));
+            return Err(error(format!("{short} {size} bytes at offset {offset}")));
         }
-        let Some(start) = data.len().checked_sub(back) else {
-            return Err(error(format!("offset {offset} out of range for {}-byte buffer", data.len())));
+        let Some(start) = length.checked_sub(back) else {
+            return Err(error(format!("offset {offset} out of range for {length}-byte buffer")));
         };
         start
     } else {
         usize::try_from(offset).unwrap_or(usize::MAX)
     };
     let end = start.saturating_add(size);
-    data.get(start..end).map_or_else(
-        || {
-            Err(error(format!(
-                "unpack_from requires a buffer of at least {end} bytes for unpacking {size} bytes at offset {start} \
-                 (actual buffer size is {})",
-                data.len()
-            )))
-        },
-        |data| format.unpack(data),
-    )
+    if end > length {
+        return Err(error(format!(
+            "{function} requires a buffer of at least {end} bytes for {work} {size} bytes at offset {start} (actual \
+             buffer size is {length})"
+        )));
+    }
+    Ok(start..end)
 }
 
 /// The `byteorder` argument of the conversions below: whether the most significant byte comes

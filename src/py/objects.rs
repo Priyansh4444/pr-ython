@@ -10,6 +10,7 @@ use super::value::{
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
+use std::process::Child;
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -103,6 +104,8 @@ pub enum FileKind {
     Gzip,
     /// `BytesIO` and `StringIO`.
     Memory,
+    /// An end of a pipe to a program.
+    Pipe,
 }
 
 #[derive(Debug)]
@@ -119,6 +122,8 @@ pub struct FileObj {
     /// The unread rest of a large file opened for reading before any side effect.
     pub rest: Option<Box<super::fs::Unread>>,
     pub writer: Option<std::io::BufWriter<std::fs::File>>,
+    /// The open file itself, once the program asked for the number of a file that it reads.
+    pub handle: Option<std::fs::File>,
     pub closed: bool,
     /// Why the contents cannot be decompressed, which the first read reports.
     pub fault: Option<Text>,
@@ -134,6 +139,8 @@ pub enum Origin {
     Temporary(Option<super::tempfile::Removal>),
     /// A file descriptor, which is the name of the file.
     Descriptor(i32),
+    /// `os.popen`, with the program that writes to the pipe.
+    Program(Child),
 }
 
 impl Drop for FileObj {
@@ -148,7 +155,15 @@ impl Drop for FileObj {
 impl FileObj {
     /// A file object for contents that are in memory.
     pub fn in_memory(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Value {
-        Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(Self {
+        Self::new(kind, path, binary, data).into_value()
+    }
+
+    pub fn into_value(self) -> Value {
+        Value::Obj(Rc::new(Obj::File(Box::new(RefCell::new(self)))))
+    }
+
+    pub fn new(kind: FileKind, path: Text, binary: bool, data: Vec<u8>) -> Self {
+        Self {
             kind,
             path,
             mode: Text::from(if binary { "rb" } else { "r" }),
@@ -159,10 +174,11 @@ impl FileObj {
             pos: 0,
             rest: None,
             writer: None,
+            handle: None,
             closed: false,
             fault: None,
             origin: Origin::Path,
-        })))))
+        }
     }
 }
 
@@ -246,10 +262,12 @@ impl Obj {
             Self::File(f) => {
                 let file = f.borrow();
                 match (file.kind, file.binary) {
+                    _ if matches!(file.origin, Origin::Program(_)) => "os._wrap_close",
                     (FileKind::Memory, true) => "_io.BytesIO",
                     (FileKind::Memory, false) => "_io.StringIO",
                     (_, false) => "_io.TextIOWrapper",
-                    (FileKind::Disk, true) => "_io.BufferedReader",
+                    (FileKind::Pipe, true) if !file.reading => "_io.BufferedWriter",
+                    (FileKind::Disk | FileKind::Pipe, true) => "_io.BufferedReader",
                     (FileKind::Member, true) => "ZipExtFile",
                     (FileKind::Tar, true) => "ExFileObject",
                     (FileKind::Gzip, true) => "GzipFile",

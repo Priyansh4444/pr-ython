@@ -2,6 +2,10 @@
 //! An archive is checked as a whole when it is opened, so that one with anything unusual in it
 //! is left to `CPython` before the program has done anything with it.
 
+mod writer;
+
+pub use writer::ATTRS;
+
 use super::builtins::{Kw, arity, no_kw, take_kw};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::library::{self, Frames, inside, raised_in};
@@ -554,7 +558,15 @@ pub fn regular(path: &str, frames: Frames) -> R<File> {
 }
 
 /// `zipfile.ZipFile` and `zipfile.is_zipfile`.
-pub fn zipfile_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
+pub fn zipfile_function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    let mode = args.get(1).or_else(|| kw.iter().find(|(name, _)| &**name == "mode").map(|(_, mode)| mode));
+    if name == "ZipFile" && matches!(mode, Some(Value::Str(mode)) if &**mode != "r") {
+        return writer::create(interp, args, kw);
+    }
+    open_archive(name, &args, &kw)
+}
+
+fn open_archive(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
     const MISSING: Frames = &[library::Frame::call(ZIP, "__init__", "self.fp = io.open(file, filemode)", "io.open(")];
     if !kw.is_empty() {
         return unsupported(format!("keyword arguments of zipfile.{name}"));
@@ -565,7 +577,7 @@ pub fn zipfile_function(name: &str, args: &[Value], kw: &Kw) -> R<Value> {
         _ => return unsupported(format!("arguments of zipfile.{name}")),
     };
     if mode.is_some_and(|mode| !matches!(mode, Value::Str(mode) if &**mode == "r")) {
-        return unsupported("writing an archive");
+        return unsupported("the mode of an archive");
     }
     let path = match file {
         Value::Str(path) => Some(path.clone()),

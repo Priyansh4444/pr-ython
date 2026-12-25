@@ -1032,10 +1032,46 @@ fn open(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
     }
 }
 
+/// `urllib.request.urlretrieve` to a file with a name.
+fn retrieve(interp: &mut Interp, args: Vec<Value>, kw: Kw) -> R<Value> {
+    let [url, target, hook, data] = arguments("urlretrieve", ["url", "filename", "reporthook", "data"], args, kw)?;
+    let (Some(url @ Value::Str(_)), Some(target), None) = (url, given(target), given(hook)) else {
+        return unsupported("the arguments of urlretrieve()");
+    };
+    let mut asked = vec![url];
+    asked.extend(given(data));
+    let answer = open(interp, asked, Vec::new()).map_err(redirected)?;
+    let Value::Obj(answer) = &answer else { return unsupported("this answer") };
+    let Some(response) = cast::<Response>(answer) else { return unsupported("an address with its contents") };
+    let file = super::fs::open(interp, vec![target.clone(), Value::str("wb")], Vec::new())?;
+    let Value::Obj(file) = &file else { return unsupported("this file") };
+    let mut read = 0_u64;
+    loop {
+        let part = response.take(|body| body.read(Some(1 << 16)))?;
+        if part.is_empty() {
+            break;
+        }
+        read = read.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
+        super::fs::file_write(file, &bytes(part))?;
+    }
+    if let Obj::File(file) = &**file {
+        super::fs::close_file(&mut file.borrow_mut()).map_err(|error| Interp::os_error_bare(&error))?;
+    }
+    let length = response.header("content-length").and_then(|length| length.parse().ok());
+    if length.is_some_and(|length: u64| read < length) {
+        unsupported("an answer that ends early")
+    } else {
+        Ok(Value::tuple(vec![target, response.headers.clone()]))
+    }
+}
+
 /// A function of `urllib.request`.
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
     if name == "urlopen" {
         return open(interp, args, kw);
+    }
+    if name == "urlretrieve" {
+        return retrieve(interp, args, kw);
     }
     let [url, data, headers, origin, unverifiable, method] =
         arguments(name, ["url", "data", "headers", "origin_req_host", "unverifiable", "method"], args, kw)?;
