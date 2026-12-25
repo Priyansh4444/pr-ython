@@ -804,6 +804,12 @@ fn generated_loops_match_cpython() {
     generated("fuzz_loops.py", 100, 65);
 }
 
+/// Functions that change the lists they are given, and give up or fail halfway.
+#[test]
+fn generated_functions_of_lists_match_cpython() {
+    generated("fuzz_lists.py", 100, 90);
+}
+
 /// Dicts and sets that grow, shrink and are combined, and the order they are in then.
 #[test]
 fn generated_tables_match_cpython() {
