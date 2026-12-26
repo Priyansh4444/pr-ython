@@ -35,6 +35,12 @@ pub fn collect(interp: &mut Interp, value: &Value) -> R<KeySet> {
                 set.insert(interp.element(item.clone())?);
             }
         }
+        Value::Str(_) | Value::Bytes(_) | Value::Range(_) => {
+            interp.each_value(value, |interp, item| {
+                set.insert(interp.element(item)?);
+                Ok(())
+            })?;
+        }
         _ => {
             for item in interp.collect_values(value)? {
                 set.insert(interp.element(item)?);
@@ -115,12 +121,13 @@ fn intersection(interp: &mut Interp, set: &KeySet, source: &Value) -> R<KeySet> 
         return with_argument(interp, source, |other| set.intersection(other));
     }
     let mut result = KeySet::default();
-    for item in interp.collect_values(source)? {
+    interp.each_value(source, |interp, item| {
         let key = interp.hashed(item)?;
         if set.contains(&key) {
             result.insert(key);
         }
-    }
+        Ok(())
+    })?;
     Ok(result)
 }
 
