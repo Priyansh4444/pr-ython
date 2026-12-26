@@ -248,6 +248,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
                 e.for_loop(target, &source, Some(bail), (body, orelse))?;
                 e.builder.ins().jump(done, &[]);
                 e.builder.switch_to_block(bail);
+                e.publish_line_leaving()?;
                 for (i, cursor) in cursors.into_iter().enumerate() {
                     if let Some(cursor) = cursor {
                         let (at, value) = (e.state_at(i)?, e.builder.use_var(cursor));
@@ -266,6 +267,7 @@ pub fn loop_region(builder: FunctionBuilder, sh: Shared, scope: &Scope, order: V
             e.while_loop(cond, body, orelse)?;
             e.builder.ins().jump(done, &[]);
             e.builder.switch_to_block(bail);
+            e.publish_line_leaving()?;
             e.leave(3)?;
             e.builder.switch_to_block(done);
             Ok(())
@@ -438,8 +440,9 @@ impl Emitter<'_, '_, '_> {
             self.builder.ins().store(MemFlagsData::trusted(), at, self.ctx, field::RET_BITS);
             self.builder.ins().jump(self.bail.ok_or(Reject)?, &[]);
         }
-        // Error exit: record the line, then leave with status 1.
+        // Error exit: publish a borrowed line, record the source line, then leave with status 1.
         self.builder.switch_to_block(self.last);
+        self.publish_line_leaving()?;
         if reports {
             let line = self.builder.use_var(self.line_var);
             let none = self.int(0);
@@ -1477,6 +1480,7 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// Ends the region with a `return` of the value in the context.
     fn return_from_loop(&mut self) -> Res<()> {
+        self.publish_line_leaving()?;
         self.leave(2)?;
         let dead = self.builder.create_block();
         self.builder.switch_to_block(dead);
@@ -1587,6 +1591,18 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     /// Writes the current line into its frame slot when the loop has bound one.
     fn publish_line(&mut self) -> Res<()> {
+        self.emit_published_line(false)
+    }
+
+    /// Publishes the current line on a path that is already leaving the region.
+    ///
+    /// A span that does not pack is skipped: bailing or failing here would jump back into this
+    /// block or replace the error that is already leaving.
+    fn publish_line_leaving(&mut self) -> Res<()> {
+        self.emit_published_line(true)
+    }
+
+    fn emit_published_line(&mut self, leaving: bool) -> Res<()> {
         let Some(span) = self.spans else { return Ok(()) };
         let (skip, write) = (self.builder.create_block(), self.builder.create_block());
         let bound = self.builder.use_var(span.bound);
@@ -1594,7 +1610,13 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         self.builder.ins().brif(missing, skip, &[], write, &[]);
         self.builder.switch_to_block(write);
         let (start, bytes) = (self.builder.use_var(span.start), self.builder.use_var(span.bytes));
-        let packed = self.pack_span(start, bytes)?;
+        if leaving {
+            let wide = self.span_too_wide(start, bytes);
+            let pack = self.builder.create_block();
+            self.builder.ins().brif(wide, skip, &[], pack, &[]);
+            self.builder.switch_to_block(pack);
+        }
+        let packed = if leaving { self.pack_span_bits(start, bytes) } else { self.pack_span(start, bytes)? };
         let dest = self.int(i64::from(span.key.1).saturating_mul(2).saturating_add(i64::from(span.key.0)));
         let slot = self.int(i64::try_from(span.slot).map_err(|_| Reject)?);
         let mode = self.int(1);
@@ -1604,16 +1626,27 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
         Ok(())
     }
 
-    /// `start` in the high 32 bits and `bytes` in the low 32.
-    fn pack_span(&mut self, start: Cv, bytes: Cv) -> Res<Cv> {
+    /// Whether `start` or `bytes` does not fit in the 32-bit halves of a packed span.
+    fn span_too_wide(&mut self, start: Cv, bytes: Cv) -> Cv {
         let limit = self.int(0xffff_ffff);
         let wide = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, start, limit);
         let wide_bytes = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, bytes, limit);
-        let either = self.builder.ins().bor(wide, wide_bytes);
-        self.unless(either, self.bail, 4)?;
+        self.builder.ins().bor(wide, wide_bytes)
+    }
+
+    /// `start` in the high 32 bits and `bytes` in the low 32, without checking that they fit.
+    fn pack_span_bits(&mut self, start: Cv, bytes: Cv) -> Cv {
+        let limit = self.int(0xffff_ffff);
         let shifted = self.builder.ins().ishl_imm_u(start, 32);
         let low = self.builder.ins().band(bytes, limit);
-        Ok(self.builder.ins().bor(shifted, low))
+        self.builder.ins().bor(shifted, low)
+    }
+
+    /// `start` in the high 32 bits and `bytes` in the low 32.
+    fn pack_span(&mut self, start: Cv, bytes: Cv) -> Res<Cv> {
+        let either = self.span_too_wide(start, bytes);
+        self.unless(either, self.bail, 4)?;
+        Ok(self.pack_span_bits(start, bytes))
     }
 
     /// Assigns a loop's item to its target. A value that is no number goes to the interpreter's
@@ -1641,12 +1674,13 @@ impl<'a, 'w, 'f> Emitter<'a, 'w, 'f> {
 
     fn callout(&mut self, at: usize, kind_of: i64) -> Res<Cv> {
         let Mode::Loop { vars, .. } = self.mode else { return Err(Reject) };
-        if let Some(span) = self.spans
-            && span.key.0
-        {
+        if let Some(span) = self.spans {
+            // The interpreter reads frame slots, so a callout must see the current line.
             self.publish_line()?;
-            let zero = self.int(0);
-            self.builder.def_var(span.bound, zero);
+            if span.key.0 {
+                let zero = self.int(0);
+                self.builder.def_var(span.bound, zero);
+            }
         }
         self.spill();
         let node = i64::try_from(at).map_err(|_| Reject)?;
