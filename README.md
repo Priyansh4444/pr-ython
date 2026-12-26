@@ -73,9 +73,10 @@ check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
 reading with `gzip` and `tarfile`, reading and writing with `zipfile`, read-only `mmap`, `resource`, `xml.etree.ElementTree`, `ast`, `importlib`,
 `pprint`, `unicodedata`, `zoneinfo`, `tempfile` and `atexit`. `argparse`, `fractions`, `numbers`,
-`ipaddress`, `html.parser`, `urllib.parse`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
+`ipaddress`, `html.parser`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
 rest of `textwrap` run from the source in the installed CPython's library, of which a function is
-parsed when the program first calls it. So do the classes of `collections.abc`. `exec`, `eval` and
+parsed when the program first calls it. The quoting, query strings and URL splitting of
+`urllib.parse` run natively; its other names still come from that library source. So do the classes of `collections.abc`. `exec`, `eval` and
 `compile` run code that the program makes. Imports of the project's own Python files run natively
 as well, beside the script or in directories it adds to `sys.path`, with packages, their
 submodules, relative imports and `from module import *`. Directories without an `__init__.py`

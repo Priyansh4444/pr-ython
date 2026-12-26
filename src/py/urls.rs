@@ -1,4 +1,4 @@
-//! Quoting and query strings of `urllib.parse`. Splitting addresses is left to `CPython`.
+//! Quoting and query strings of `urllib.parse`. Splitting addresses is in `urlsplit`.
 
 use super::builtins::{Kw, decode_bytes, length, no_kw, take_kw};
 use super::html::without_method;
@@ -262,6 +262,9 @@ fn fields(interp: &mut Interp, function: &str, args: Vec<Value>, kw: Kw) -> R<Ve
 }
 
 pub fn function(interp: &mut Interp, name: &str, args: Vec<Value>, kw: Kw) -> R<Value> {
+    if super::urlsplit::is_split_function(name) {
+        return super::urlsplit::function(interp, name, args, kw);
+    }
     match name {
         "quote" | "quote_plus" => {
             let [value, safe, encoding, errors] = parameters(name, ["string", "safe", "encoding", "errors"], args, kw)?;

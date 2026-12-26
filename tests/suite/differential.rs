@@ -316,7 +316,6 @@ fn common_python3_packages_delegate_before_output() {
     let cases = [
         ("decimal", "from decimal import Decimal; print(Decimal('0.1') + Decimal('0.2'))"),
         ("fractions", "from fractions import Fraction; print(Fraction(1, 3) + Fraction(1, 7))"),
-        ("urllib", "from urllib.parse import urlsplit; print(urlsplit('https://example.test:8080/a?b=c').port)"),
         (
             "zipfile",
             "from zipfile import ZipFile; from io import BytesIO; print(ZipFile(BytesIO(), 'w', 12).namelist())",
