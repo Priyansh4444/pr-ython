@@ -418,7 +418,7 @@ pub fn bind_descriptor(attr: Value, receiver: Option<(&mut Interp, &Value)>, cla
     Ok(match (&attr, receiver) {
         (Value::Func(_), Some((_, receiver))) => attr.bound_to(receiver),
         (Value::Builtin(name), Some((_, receiver)))
-            if ["namedtuple.", "collections.abc.", super::ordering::PREFIX]
+            if ["namedtuple.", "collections.abc.", "html.parser.", super::ordering::PREFIX]
                 .iter()
                 .any(|prefix| name.starts_with(prefix)) =>
         {

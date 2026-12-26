@@ -1,5 +1,5 @@
-# Modules that run from CPython's own source: fractions, ipaddress, html.parser, graphlib and
-# colorsys, and `platform`, which is built in.
+# Modules that run from CPython's own source: fractions, ipaddress, graphlib and
+# colorsys, and `platform` and `html.parser`, which are built in.
 import builtins
 import colorsys
 import copy

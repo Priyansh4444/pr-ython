@@ -71,9 +71,9 @@ check a source, `shutil`, `glob`, `fnmatch`, `time`, `math`, `statistics`,
 `collections`, `itertools`, `functools`, `operator`, `textwrap`, `string`,
 `copy`, `base64`, `hashlib`, `struct`, `datetime`, `heapq`, `bisect`, `types`,
 `typing`, `enum`, `warnings`, `contextlib`, `logging`, `abc`, `collections.abc`, `io` (`StringIO`, `BytesIO`, `TextIOWrapper`), `tomllib`, `html`,
-reading with `gzip` and `tarfile`, reading and writing with `zipfile`, read-only `mmap`, `resource`, `xml.etree.ElementTree`, `ast`, `importlib`,
+`html.parser`, reading with `gzip` and `tarfile`, reading and writing with `zipfile`, read-only `mmap`, `resource`, `xml.etree.ElementTree`, `ast`, `importlib`,
 `pprint`, `unicodedata`, `zoneinfo`, `tempfile` and `atexit`. `argparse`, `fractions`, `numbers`,
-`ipaddress`, `html.parser`, `urllib.parse`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
+`ipaddress`, `urllib.parse`, `shlex`, `uuid`, `wave`, `graphlib`, `colorsys` and the
 rest of `textwrap` run from the source in the installed CPython's library, of which a function is
 parsed when the program first calls it. So do the classes of `collections.abc`. `exec`, `eval` and
 `compile` run code that the program makes. Imports of the project's own Python files run natively

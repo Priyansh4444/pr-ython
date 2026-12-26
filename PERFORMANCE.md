@@ -692,10 +692,12 @@ took 15% longer at the median in the later run, and up to 44%:
 | n bodies as objects | 26.2 | 25.0 | 29.1 | 11.4 |
 | a tree walked with `yield from` | 38.0 | 34.5 | 47.2 | 22.7 |
 
-What is left below CPython's speed, looking at the work alone, are `html.parser` on pages of over
-100 kB (0.6x), a parser of small methods (0.8x), objects that are their own iterators (0.8x) and
-some of `itertools` (0.9x). No function stands out in their profiles. The time goes to walking the
-tree one node at a time and to calls that are not compiled.
+What is left below CPython's speed, looking at the work alone, are a parser of small methods
+(0.8x), objects that are their own iterators (0.8x) and some of `itertools` (0.9x). No function
+stands out in their profiles. The time goes to walking the tree one node at a time and to calls
+that are not compiled. `html.parser` used to sit in that list at about 0.5x, because the page was
+walked by `CPython`'s own `HTMLParser`. The scanner is native now: on a 580 kB page of tags it
+takes 53 ms where `CPython` takes 105 ms, and peak RSS falls from 15.3 MB to 13.1 MB.
 
 ## All recorded scripts
 

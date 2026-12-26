@@ -49,6 +49,7 @@ mod generator;
 mod grammar;
 mod heapq;
 mod html;
+mod htmlparser;
 mod http;
 mod identity;
 pub mod imports;

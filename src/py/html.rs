@@ -20,7 +20,7 @@ const LONGEST: usize = 32;
 /// `int()` refuses longer decimal numbers.
 const DIGITS: usize = 4300;
 
-fn entity(name: &str) -> Option<&'static str> {
+pub(super) fn entity(name: &str) -> Option<&'static str> {
     let mut rest = ENTITIES;
     loop {
         let (before, _) = rest.split_at_checked(rest.floor_char_boundary(rest.len().checked_div(2)?))?;
@@ -54,7 +54,7 @@ fn numeric(digits: &str, radix: u32, out: &mut String) {
     }
 }
 
-fn unescape(text: &str) -> R<String> {
+pub(super) fn unescape(text: &str) -> R<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('&') {

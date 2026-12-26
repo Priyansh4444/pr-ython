@@ -28,7 +28,6 @@ const LIBRARY: &[&str] = &[
     "fractions",
     "graphlib",
     "html.entities",
-    "html.parser",
     "ipaddress",
     "numbers",
     "PIL.ExifTags",
