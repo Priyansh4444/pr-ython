@@ -5026,11 +5026,46 @@ impl Interp {
 
     /// Hands on the values of an iterable. Those that code of the program may make come one by
     /// one, so that it sees what became of the ones before, and an error leaves them in place.
+    /// Strings, bytes and ranges come one by one as well: collecting them first would keep every
+    /// character or number until the consumer had finished, which for a long string is most of
+    /// the memory `Counter`, `set.update` and `deque` would otherwise take.
     pub fn each_value(&mut self, value: &Value, mut add: impl FnMut(&mut Self, Value) -> R<()>) -> R<()> {
-        if !matches!(value, Value::Iter(_) | Value::Instance(_)) {
-            return self.collect_values(value)?.into_iter().try_for_each(|item| add(self, item));
+        match value {
+            Value::Str(text) => {
+                let text = text.clone();
+                if text.is_ascii() {
+                    for &byte in text.as_bytes() {
+                        add(self, ascii_char(byte))?;
+                    }
+                } else {
+                    for character in text.chars() {
+                        add(self, char_value(character))?;
+                    }
+                }
+                Ok(())
+            }
+            Value::Bytes(bytes) => {
+                let bytes = bytes.clone();
+                for &byte in bytes.iter() {
+                    add(self, Value::Int(i64::from(byte)))?;
+                }
+                Ok(())
+            }
+            Value::Range(range) => {
+                let (start, end, step) = **range;
+                if range_len(start, end, step) > 50_000_000 {
+                    return unsupported("range too large to materialize");
+                }
+                for number in range_iter(start, end, step) {
+                    add(self, Value::Int(number))?;
+                }
+                Ok(())
+            }
+            Value::Iter(_) | Value::Instance(_) => {
+                self.each(value, |this, item| add(this, item).map(|()| true)).map(drop)
+            }
+            _ => self.collect_values(value)?.into_iter().try_for_each(|item| add(self, item)),
         }
-        self.each(value, |this, item| add(this, item).map(|()| true)).map(drop)
     }
 
     pub fn extend_list(&mut self, list: &RefCell<ListItems>, source: &Value) -> R<()> {
