@@ -754,6 +754,39 @@ into scalar moves even with AVX2 allowed. The register version took the 211,000 
 from 52 to 23 ms to save and from 35 to 20 to open, and the whole script from 130 to 62 ms against
 82 in CPython. All files and pixels are those that Pillow makes.
 
+## Native urllib.parse splitting
+
+`urlsplit`, `urlparse` and `urljoin` used to run from CPython's library source. On the fat-LTO
+`--native` release build they were about twice as slow as CPython. They now run in Rust, with the
+same result tuples, properties and errors.
+
+Times below are the best of 5 interleaved fresh processes, in ms, including startup. Peak RSS is
+the best `ru_maxrss` of those processes, in KiB. CPython is 3.15.3. "Before" is `main` at
+`ec1dc8b`.
+
+| Workload | CPython | Before | After |
+|---|---:|---:|---:|
+| 160,000 `urlsplit` | 824.0 | 1882.0 | 223.2 |
+| 160,000 `urlparse` | 827.4 | 1963.3 | 239.3 |
+| 52,000 `urljoin` | 319.5 | 768.7 | 82.2 |
+| 160,000 `urlsplit` of bytes | 1406.3 | 2742.2 | 221.4 |
+
+| Workload | CPython RSS | Before RSS | After RSS |
+|---|---:|---:|---:|
+| 160,000 `urlsplit` | 12664 | 12032 | 11592 |
+| 160,000 `urlparse` | 12604 | 11784 | 11336 |
+| 52,000 `urljoin` | 12552 | 12264 | 11464 |
+| 160,000 `urlsplit` of bytes | 12584 | 12092 | 11208 |
+
+Control workloads on the same builds, best of 9:
+
+| Workload | Before | After |
+|---|---:|---:|
+| 200 `json.loads` of 2,000 records | 105.8 | 111.4 |
+| 40,000 `quote` | 287.7 | 294.4 |
+| 80 `csv.reader` of 2,000 rows | 198.0 | 195.9 |
+| print `1` | 4.0 | 3.9 |
+
 ## Items, keys and characters
 
 Subscripts whose object and index are names, constants or simple arithmetic on

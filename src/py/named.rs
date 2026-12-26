@@ -28,10 +28,10 @@ pub enum Layout {
 pub struct Fields {
     pub names: Vec<Text>,
     /// The values of the last fields, which a call may leave out.
-    defaults: Vec<Value>,
+    pub(super) defaults: Vec<Value>,
     /// The name the first class with these fields was made with, which errors show. The results of
     /// the system have none: a program cannot make them.
-    maker: Option<Text>,
+    pub(super) maker: Option<Text>,
 }
 
 /// The names of the attributes of results of the system that other values do not have.
@@ -452,6 +452,9 @@ pub fn attr(interp: &mut Interp, receiver: &Value, class: &Rc<ClassObj>, name: &
             return items.field(*index).cloned().ok_or_else(|| Ex::Unsupported(format!("field {name}")));
         }
         return bind_descriptor(attr, Some((interp, receiver)), class);
+    }
+    if let Some(attr) = super::urlsplit::attr(receiver, class, name)? {
+        return Ok(attr);
     }
     match name {
         "__class__" => Ok(Value::Class(class.clone())),

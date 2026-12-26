@@ -102,6 +102,7 @@ mod traceback;
 mod tree;
 mod unicode;
 mod urls;
+mod urlsplit;
 mod value;
 mod version;
 mod warnings;
@@ -186,6 +187,7 @@ const ATTRS: &[&str] = &[
 pub fn attr_supported(name: &str) -> bool {
     ATTRS.binary_search(&name).is_ok()
         || named::ATTRS.contains(&name)
+        || urlsplit::ATTRS.contains(&name)
         || loading::ATTRS.contains(&name)
         || logging::ATTRS.contains(&name)
         || sqlite::ATTRS.contains(&name)
