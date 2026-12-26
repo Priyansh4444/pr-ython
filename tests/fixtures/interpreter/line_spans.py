@@ -123,3 +123,179 @@ def peek_global():
 for line in (("a\n" * 12000) + "stop\nb\n").splitlines():
     if len(line) == 4:
         print(peek_global())
+
+
+# Assigning the borrowed line into a kept name or a sequence must see this iteration.
+def assign_seed(text):
+    last = "seed"
+    n = 0
+    for line in text.splitlines():
+        last = line
+        n = len(line)
+    return last, n
+
+
+def assign_list(text):
+    last = []
+    n = 0
+    for line in text.splitlines():
+        last = line
+        n = len(line)
+    return last, n
+
+
+def assign_unicode(text):
+    last = "éé"
+    n = 0
+    for line in text.splitlines():
+        last = line
+        n = len(line)
+    return last, n
+
+
+def assign_unbound(text):
+    n = 0
+    for line in text.splitlines():
+        last = line
+        n = len(line)
+    return last, n
+
+
+def augassign_line(text):
+    last = "seed"
+    n = 0
+    for line in text.splitlines():
+        last += line
+        n = len(line)
+    return last[-2:], n
+
+
+plain = "\n".join(["aa"] * 20000 + ["zz"])
+print(assign_seed(plain))
+print(assign_list(plain))
+print(assign_unicode(plain))
+print(assign_unbound(plain))
+print(augassign_line(plain))
+
+
+# Leaving the loop through return, raise, assert or a native error must publish the line.
+boom = "\n".join(["aa"] * 20000 + ["boom"])
+
+
+def except_raise(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            if line == "boom":
+                raise ValueError("x")
+    except ValueError:
+        return line, n
+
+
+def except_div(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            if line == "boom":
+                n = 1 // 0
+    except ZeroDivisionError:
+        return line, n
+
+
+def finally_raise(text):
+    seen = []
+    n = 0
+    try:
+        try:
+            for line in text.splitlines():
+                n = len(line)
+                if line == "boom":
+                    raise ValueError("x")
+        finally:
+            seen.append(line)
+    except ValueError:
+        return seen, n
+
+
+def finally_return(text):
+    seen = []
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            if line == "boom":
+                return seen
+    finally:
+        seen.append(line)
+    return seen
+
+
+def finally_nested_return(text):
+    seen = []
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            if line == "boom":
+                if n == 4:
+                    return seen
+    finally:
+        seen.append(line)
+    return seen
+
+
+def except_continue_raise(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            if line == "aa":
+                continue
+            raise ValueError("x")
+    except ValueError:
+        return line, n
+
+
+def except_assert(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            assert line == "aa"
+    except AssertionError:
+        return line, n
+
+
+def except_assert_len(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            assert len(line) != 4
+    except AssertionError:
+        return line, n
+
+
+def except_assert_msg(text):
+    try:
+        for line in text.splitlines():
+            n = len(line)
+            assert n != 4, line
+    except AssertionError as error:
+        return str(error), n
+
+
+print(except_raise(boom))
+print(except_div(boom))
+print(finally_raise(boom))
+print(finally_return(boom))
+print(finally_nested_return(boom))
+print(except_continue_raise(boom))
+print(except_assert(boom))
+print(except_assert_len(boom))
+print(except_assert_msg(boom))
+
+
+try:
+    for line in boom.splitlines():
+        n = len(line)
+        if line == "boom":
+            n = 1 // 0
+except ZeroDivisionError:
+    print("mod", line, n)
+

@@ -1162,7 +1162,7 @@ impl Typer<'_, '_> {
             StmtKind::Assign(targets, value) => self.assign(s, targets, value),
             StmtKind::AugAssign(target @ Expr::Name(name), op, value) => {
                 if self.gathers(name, *op)? {
-                    if binds_expr(value) {
+                    if binds_expr(value) || mentions_line(self.scope, s) {
                         return Err(Reject);
                     }
                     self.changed |= self.scope.callouts.insert(addr(s));
@@ -1286,7 +1286,7 @@ impl Typer<'_, '_> {
             && (names().all(|name| self.keeps(name)) || matches!(value, Expr::Name(name) if self.keeps(name)))
             && names().all(|name| self.keep(name).is_ok())
         {
-            if binds_expr(value) {
+            if binds_expr(value) || mentions_line(self.scope, s) {
                 return Err(Reject);
             }
             let simple = matches!(targets, [_]) && !self.scope.callouts.contains(&addr(s));
@@ -1296,7 +1296,7 @@ impl Typer<'_, '_> {
             return Ok(());
         }
         if self.rebinds_seqs(targets)? {
-            if binds_expr(value) {
+            if binds_expr(value) || mentions_line(self.scope, s) {
                 return Err(Reject);
             }
             self.changed |= self.scope.callouts.insert(addr(s));
@@ -1423,14 +1423,14 @@ impl Typer<'_, '_> {
     }
 
     fn callout(&self, s: &Stmt) -> Res<()> {
-        if self.scope.is_loop && !binds(s) { Ok(()) } else { Err(Reject) }
+        if self.scope.is_loop && !binds(s) && !mentions_line(self.scope, s) { Ok(()) } else { Err(Reject) }
     }
 
     /// Types a statement natively when possible, otherwise leaves it to the interpreter.
     fn tentative(&mut self, s: &Stmt, pass: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
         let key = addr(s);
         if self.scope.callouts.contains(&key) {
-            return Ok(());
+            return if mentions_line(self.scope, s) { Err(Reject) } else { Ok(()) };
         }
         match self.attempt(pass) {
             Ok(()) => Ok(()),
@@ -1656,7 +1656,7 @@ impl Typer<'_, '_> {
     fn test(&mut self, cond: &Expr) -> Res<()> {
         let key = addr(cond);
         if self.scope.tests.contains(&key) {
-            return Ok(());
+            return if mentions_line_expr(self.scope, cond) { Err(Reject) } else { Ok(()) };
         }
         let (plans, guards, seeded) = (self.session.plans.len(), self.session.guards.clone(), self.seeded.len());
         match self.cond(cond) {
