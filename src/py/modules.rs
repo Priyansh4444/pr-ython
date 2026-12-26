@@ -431,7 +431,12 @@ stdlib! { interp, name;
     "tomllib" => [load, loads] {
         "TOMLDecodeError" => Value::ExcType(ExcKind::TomlDecodeError),
     },
-    "html" => [escape, unescape],
+    "html" => [escape, unescape] {
+        "parser" => Value::Module(&"html.parser"),
+    },
+    "html.parser" => [] {
+        "HTMLParser" => super::htmlparser::class(),
+    },
     "importlib" => [import_module] {
         "util" => Value::Module(&"importlib.util"),
         "machinery" => Value::Module(&"importlib.machinery"),
@@ -543,6 +548,7 @@ pub fn submodule(module: &str, name: &str) -> Option<&'static str> {
         ("PIL.Image", "Resampling") => Some("PIL.Image.Resampling"),
         ("PIL.Image", "Transpose") => Some("PIL.Image.Transpose"),
         ("collections", "abc") => Some("collections.abc"),
+        ("html", "parser") => Some("html.parser"),
         _ => super::imports::library_file_in(module, name),
     }
 }
@@ -843,6 +849,7 @@ fn module_function(
         "struct" => super::structs::function(interp, func, &args, kw),
         "tomllib" => super::toml::function(func, &args, kw),
         "html" => super::html::function(interp, func, &args, kw),
+        "html.parser" => super::htmlparser::function(interp, func, args, kw),
         "importlib" | "importlib.util" | "importlib.machinery" => super::loading::function(interp, func, args, &kw),
         "urllib.parse" => super::urls::function(interp, func, args, kw),
         "urllib.request" => super::http::function(interp, func, args, kw),
