@@ -2,7 +2,7 @@
 
 use super::attrs::Quick;
 use super::builtins::{Kw, arity, ascii_of, char_len, expect_int, expect_str, no_kw, no_method, py_isspace, take_kw};
-use super::format::{format_value, pad_sections, take_balanced};
+use super::format::{pad_sections, take_balanced};
 use super::interp::{Ex, Interp, R, unsupported};
 use super::shared::{Shared, Text};
 use super::value::{ExcKind, ExcObj, Key, Map, Value};
@@ -1056,7 +1056,7 @@ pub fn format_method(interp: &mut Interp, mut fmt: &str, args: &[Value], kw: &Kw
         } else {
             spec
         };
-        out.push_str(&format_value(interp, &value, spec)?);
+        super::format::format_value_into(interp, &mut out, &value, spec)?;
     }
     out.push_str(fmt);
     Ok(out)
