@@ -527,6 +527,14 @@ priv fn digits_at(text: [u8], at: u64) -> Option<(u64, u64)> {
 /// `format(x, spec)` with the specifier as text, read as pr-ython's
 /// `parse_spec` reads it. The fill, when given, is `text[0..fill_len]`.
 pub fn float_text(x: f64, text: [u8], mut out: [u8]) -> i64 {
+    // The common `.Nf`, read without the general parser.
+    if text.len() == 3 && text[0] == '.' && text[2] == 'f' && text[1] >= '0' && text[1] <= '9' {
+        let p = Spec {
+            align: 0u8, sign: 0u8, alt: false, zero: false, width: 0, grouping: 0u8,
+            has_precision: true, precision: (text[1] - 48u8).to_u64(), ty: 'f',
+        }
+        return float(x, text[0..0], p, mut out)
+    }
     let s = Spec {
         align: 0u8, sign: 0u8, alt: false, zero: false, width: 0, grouping: 0u8,
         has_precision: false, precision: 0, ty: 0u8,

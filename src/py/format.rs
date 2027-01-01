@@ -436,6 +436,81 @@ impl TextSink for String {
     }
 }
 
+/// Text built on the stack while it fits, as one `format()` call's result.
+struct ShortText {
+    bytes: [u8; 64],
+    len: usize,
+    spill: Option<String>,
+}
+
+impl ShortText {
+    const fn new() -> Self {
+        Self { bytes: [0; 64], len: 0, spill: None }
+    }
+
+    fn spill_with(&mut self, additional: usize) -> Option<&mut String> {
+        if self.spill.is_none() {
+            let mut text = String::new();
+            text.try_reserve(self.len.checked_add(additional)?).ok()?;
+            text.push_str(self.as_str());
+            self.spill = Some(text);
+        }
+        self.spill.as_mut()
+    }
+
+    fn as_str(&self) -> &str {
+        if let Some(text) = &self.spill {
+            return text;
+        }
+        // SAFETY: only whole UTF-8 text is ever committed to `bytes`.
+        unsafe { std::str::from_utf8_unchecked(self.bytes.get(..self.len).unwrap_or_default()) }
+    }
+}
+
+impl TextSink for ShortText {
+    fn push_str(&mut self, text: &str) {
+        if let Some(spill) = &mut self.spill {
+            spill.push_str(text);
+        } else if let Some(end) = self.len.checked_add(text.len())
+            && let Some(room) = self.bytes.get_mut(self.len..end)
+        {
+            room.copy_from_slice(text.as_bytes());
+            self.len = end;
+        } else if let Some(spill) = self.spill_with(text.len()) {
+            spill.push_str(text);
+        }
+    }
+    fn try_reserve_bytes(&mut self, additional: usize) -> bool {
+        if let Some(spill) = &mut self.spill {
+            return spill.try_reserve(additional).is_ok();
+        }
+        self.len.checked_add(additional).is_some_and(|end| end <= self.bytes.len())
+            || self.spill_with(additional).is_some()
+    }
+    fn spare(&mut self) -> (*mut u8, usize) {
+        if let Some(spill) = &mut self.spill {
+            return TextSink::spare(spill);
+        }
+        let room = self.bytes.get_mut(self.len..).unwrap_or_default();
+        (room.as_mut_ptr(), room.len())
+    }
+    unsafe fn commit(&mut self, written: usize) {
+        if let Some(spill) = &mut self.spill {
+            // SAFETY: passed on from the caller.
+            unsafe { TextSink::commit(spill, written) };
+        } else {
+            self.len = self.len.saturating_add(written);
+        }
+    }
+}
+
+/// `format(x, spec)` as a value, built without a heap buffer when it is short.
+pub(super) fn float_value(x: f64, spec: &str) -> R<Value> {
+    let mut out = ShortText::new();
+    float_text_into(&mut out, x, spec)?;
+    Ok(Value::str(out.as_str()))
+}
+
 /// How Blood refused a float, as `prython.format.Refusal.code` numbers it.
 const NEED_MORE: i64 = -1;
 /// Not Blood's: the room a result needs could not be reserved.

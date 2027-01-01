@@ -447,7 +447,10 @@ fn inspect_value(interp: &mut Interp, name: &str, args: &[Value], kw: &Kw) -> R<
         "ascii" => Ok(Value::string(ascii_of(&interp.repr(value)?))),
         "format" => match tail.first() {
             None => super::format::format_value(interp, value, "").map(Value::string),
-            Some(Value::Str(spec)) => super::format::format_value(interp, value, spec).map(Value::string),
+            Some(Value::Str(spec)) => match value {
+                Value::Float(x) if !spec.is_empty() => super::format::float_value(*x, spec),
+                _ => super::format::format_value(interp, value, spec).map(Value::string),
+            },
             Some(Value::None) => Err(Interp::type_error("format() argument 2 must be str, not None")),
             Some(spec) => Err(Interp::type_error(format!("format() argument 2 must be str, not {}", spec.type_name()))),
         },
