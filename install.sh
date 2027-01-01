@@ -126,10 +126,18 @@ sha256() {
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
+# The last release built for Intel Macs. Later versions link Blood code, which has no
+# x86_64-apple-darwin static library, so they neither ship nor build there.
+INTEL_MAC_RELEASE=v0.5.0
+
 download_release() {
     triple=$(target_triple) || return 1
     work=$(mktemp -d)
     base="https://github.com/$REPO/releases/latest/download/pr-ython-$triple"
+    if [ "$triple" = x86_64-apple-darwin ]; then
+        say "Intel Macs get pr-ython ${INTEL_MAC_RELEASE#v}, the last release built for them"
+        base="https://github.com/$REPO/releases/download/$INTEL_MAC_RELEASE/pr-ython-$triple"
+    fi
     if fetch "$base.tar.gz" "$work/pr-ython.tar.gz" 2> /dev/null && fetch "$base.tar.gz.sha256" "$work/sum" 2> /dev/null; then
         [ "$(sha256 "$work/pr-ython.tar.gz")" = "$(cut -d' ' -f1 < "$work/sum")" ] || die "checksum mismatch for $base.tar.gz"
         tar -xzf "$work/pr-ython.tar.gz" -C "$work"
@@ -338,6 +346,8 @@ mkdir -p "$BIN" "$SHIMS"
 if [ -n "${PR_YTHON_BINARY:-}" ]; then
     install -m 755 "$PR_YTHON_BINARY" "$BIN/pr-ython"
 elif ! download_release; then
+    [ "$(target_triple 2> /dev/null || true)" != x86_64-apple-darwin ] \
+        || die "could not download pr-ython ${INTEL_MAC_RELEASE#v} for this Intel Mac, and newer versions do not build on Intel Macs"
     build_from_source
 fi
 
