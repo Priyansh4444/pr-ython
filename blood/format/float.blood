@@ -1,0 +1,595 @@
+/// `format(x, spec)` for a float: the format-spec mini-language as CPython
+/// 3.15 reads it, for the specifiers pr-ython runs itself.
+namespace prython.format
+
+/// What `float` returns instead of a length when it did not write the text.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// `out` is too short; the length it needs is in `out[0..8]`.
+    NeedMore
+    /// The type is not one a float formats with.
+    UnknownCode
+    /// Zero padding and grouping together, which pr-ython leaves to CPython.
+    ZeroGrouping
+    // Refusals while reading a specifier's text.
+    UnsupportedZ
+    UnsupportedSize
+    UnsupportedTwoGroupings
+    UnsupportedNonAsciiType
+    MissingPrecision
+    InvalidSpec
+    /// `out[0]` is the separator and `out[1]` the type letter.
+    CannotGroup
+}
+
+pub fn Refusal.code(r: Refusal) -> i64 {
+    match r {
+        .NeedMore => -1, .UnknownCode => -2, .ZeroGrouping => -3, .UnsupportedZ => -4,
+        .UnsupportedSize => -5, .UnsupportedTwoGroupings => -6, .UnsupportedNonAsciiType => -7,
+        .MissingPrecision => -8, .InvalidSpec => -9, .CannotGroup => -10,
+    }
+}
+
+/// A parsed format specifier, as pr-ython's `Spec` holds it. The fill
+/// character travels beside it as UTF-8; an empty fill means the default.
+@derive(Copy)
+pub struct Spec {
+    align: u8
+    sign: u8
+    alt: bool
+    zero: bool
+    width: u64
+    grouping: u8
+    has_precision: bool
+    precision: u64
+    /// The type letter, or 0 for none and 255 for one outside ASCII.
+    ty: u8
+}
+
+/// Decimal digits the integer part of `x` can need: at least 1.
+priv fn integer_room(x: f64) -> u64 {
+    let biased = (x.to_bits() >> MANTISSA_BITS) & 2047u64
+    if biased <= 1075u64 { return 17 }
+    // log10(2) < 0.30103; one more for rounding up and one for safety.
+    (biased - 1075u64 + 53u64) * 30103u64 / 100000u64 + 2u64
+}
+
+priv fn push(mut b: [u8], mut n: u64, c: u8) {
+    b[n] = c
+    n = n + 1
+}
+
+/// Fixed-point text of a non-negative `x` at `b[n..]`: the 128-bit path when
+/// it fits, otherwise the arbitrary-precision one.
+priv fn push_fixed(x: f64, precision: u64, mut b: [u8], mut n: u64) {
+    let bits = x.to_bits()
+    let biased = (bits >> MANTISSA_BITS) & 2047u64
+    let fraction = bits & FRACTION_MASK
+    if biased == 2047u64 {
+        let word = if fraction != 0u64 { "NaN" } else { "inf" }
+        for i in 0..word.len() { push(mut b, mut n, word.byte(i)) }
+        return
+    }
+    let mantissa = if biased == 0u64 { fraction } else { fraction | (1u64 << MANTISSA_BITS) }
+    let up = if biased == 0u64 { 0u64 } else { biased - 1u64 }
+    if precision <= 17 && up <= 1084u64 {
+        n = n + small(mantissa, up, precision, mut b, n)
+    } else {
+        n = n + exact(mantissa, up, precision, mut b, n)
+    }
+}
+
+/// The digits of round-half-even(mantissa * 2^(up - 1074) * 10^decimals)
+/// into `d` when they fit; returns how many there are either way.
+priv fn scaled_digits(mantissa: u64, up: u64, decimals: i64, mut d: [u8]) -> u64 {
+    if decimals >= 0 && decimals <= 17 && up <= 1084u64 {
+        let room: [u8; 48] = [0u8; 48]
+        let len = small(mantissa, up, decimals.to_u64(), mut room, 0)
+        let start: u64 = 0
+        while start + 1 < len && (room[start] == '0' || room[start] == '.') { start = start + 1 }
+        let count: u64 = 0
+        for i in start..len {
+            if room[i] != '.' {
+                if count < d.len() { d[count] = room[i] }
+                count = count + 1
+            }
+        }
+        return count
+    }
+    if decimals < 0 && decimals >= -19 && up <= 1084u64 {
+        if divided_digits(mantissa, up, (-decimals).to_u64(), mut d) is .Some(count) { return count }
+    }
+    let m = std.bigint.BigInt.from_u64(mantissa)
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    let numerator = m
+    let denominator = std.bigint.BigInt.one()
+    if up >= 1074u64 { numerator = numerator.shl(up - 1074u64) } else { denominator = denominator.shl(1074u64 - up) }
+    if decimals >= 0 { numerator = numerator.mul(ten.pow(decimals.to_u32())) } else { denominator = denominator.mul(ten.pow((-decimals).to_u32())) }
+    let (q, r) = numerator.div_rem(denominator) catch { std.DivByZero { .. } => return 0 }
+    let order = r.shl(1).cmp(denominator)
+    let odd = !q.bit_and(std.bigint.BigInt.one()).is_zero()
+    let rounded = if order == .Greater || (order == .Equal && odd) { q.add(std.bigint.BigInt.one()) } else { q }
+    let text = rounded.to_str()
+    for i in 0..text.len() { if i < d.len() { d[i] = text.byte(i) } }
+    text.len()
+}
+
+/// round-half-even(x / 10^j) for x = mantissa * 2^(up - 1074) below 2^63,
+/// in 64 and 128-bit arithmetic: its digits into `d` and their count, or
+/// none when the value has more fraction bits than the fast path handles.
+priv fn divided_digits(mantissa: u64, up: u64, j: u64, mut d: [u8]) -> Option<u64> {
+    let p = POW10[j]
+    let q: u64 = 0
+    if up >= 1074u64 {
+        let whole = mantissa << (up - 1074u64)
+        q = whole / p
+        let r = whole - q * p
+        // Compare 2r with p without overflow: r < p.
+        if r > p - r || (r == p - r && (q & 1u64) == 1u64) { q = q + 1u64 }
+    } else {
+        let shift = 1074u64 - up
+        if shift > 60 { return .None }
+        let whole = mantissa >> shift
+        let frac = mantissa & ((1u64 << shift) - 1u64)
+        q = whole / p
+        let r = whole - q * p
+        // The remainder is (r * 2^shift + frac) / 2^shift; compare twice it with p.
+        let r_hi = if shift == 0 { 0u64 } else { r >> (64u64 - shift) }
+        let r_lo = (r << shift) | frac
+        let two_hi = (r_hi << 1) | (r_lo >> 63)
+        let two_lo = r_lo << 1
+        let p_hi = if shift == 0 { 0u64 } else { p >> (64u64 - shift) }
+        let p_lo = p << shift
+        let above = two_hi > p_hi || (two_hi == p_hi && two_lo > p_lo)
+        let tie = two_hi == p_hi && two_lo == p_lo
+        if above || (tie && (q & 1u64) == 1u64) { q = q + 1u64 }
+    }
+    let count = digit_count(q)
+    let rest = q
+    let i = count
+    while i > 0 {
+        i = i - 1
+        if i < d.len() { d[i] = (48u64 + rest % 10u64).to_u8() }
+        rest = rest / 10u64
+    }
+    .Some(count)
+}
+
+/// The `digits + 1` significant digits of `x > 0` into `d`, correctly
+/// rounded, and the decimal exponent of the first, as
+/// `format!("{x:.digits$e}")` gives them. `d` holds at least `digits + 3`.
+priv fn scientific_digits(x: f64, digits: u64, mut d: [u8]) -> i64 {
+    let bits = x.to_bits()
+    let biased = (bits >> MANTISSA_BITS) & 2047u64
+    let fraction = bits & FRACTION_MASK
+    let mantissa = if biased == 0u64 { fraction } else { fraction | (1u64 << MANTISSA_BITS) }
+    let up: u64 = if biased == 0u64 { 0u64 } else { biased - 1u64 }
+    // floor(log2 x), then an estimate of floor(log10 x) that the digit count corrects.
+    let bit_len: i64 = 64 - mantissa.leading_zeros().to_i64()
+    let log2 = up.to_i64() - 1074 + bit_len - 1
+    let exponent = if log2 >= 0 { log2 * 78913 / 262144 } else { -((-log2 * 78913 + 262143) / 262144) }
+    let want = digits + 1
+    while true {
+        let count = scaled_digits(mantissa, up, digits.to_i64() - exponent, mut d)
+        if count > want {
+            exponent = exponent + 1
+        } else if count < want {
+            exponent = exponent - 1
+        } else {
+            return exponent
+        }
+    }
+    exponent
+}
+
+/// Python's `repr` of a finite `x >= 0`: shortest round-trip digits, fixed
+/// from 1e-4 up to 1e16, scientific otherwise.
+priv fn push_repr(x: f64, mut b: [u8], mut n: u64) {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    // Without an exponent the shortest text is already Python's, except that
+    // Python writes 1e-5 and smaller in scientific form.
+    let plain = !s.contains("e") && !s.starts_with("0.0000")
+    if plain {
+        for i in 0..s.len() { push(mut b, mut n, s.byte(i)) }
+        return
+    }
+    // The significant digits, and the decimal exponent of the first of them.
+    let digits: [u8; 24] = [0u8; 24]
+    let count: u64 = 0
+    let lead: i64 = 0
+    let before_point: i64 = 0
+    let saw_digit = false
+    let saw_point = false
+    let j: u64 = 0
+    while j < s.len() && s.byte(j) != 'e' {
+        let c = s.byte(j)
+        if c == '.' {
+            saw_point = true
+        } else if !saw_digit && c == '0' {
+            if saw_point { lead = lead + 1 }
+        } else {
+            if !saw_point { before_point = before_point + 1 }
+            saw_digit = true
+            if count < 24 {
+                digits[count] = c
+                count = count + 1
+            }
+        }
+        j = j + 1
+    }
+    let shifted: i64 = if j < s.len() { std.num.parse_i64(s[j + 1..].clone()) ?? 0 } else { 0 }
+    let e: i64 = if !saw_digit { 0 } else if before_point > 0 { before_point - 1 + shifted } else { -lead - 1 + shifted }
+    while count > 1 && digits[count - 1] == '0' { count = count - 1 }
+    if count == 0 {
+        digits[0] = '0'
+        count = 1
+    }
+    let k = count.to_i64()
+    if e < -4 || e >= 16 {
+        push(mut b, mut n, digits[0])
+        if count > 1 {
+            push(mut b, mut n, '.')
+            for i in 1..count { push(mut b, mut n, digits[i]) }
+        }
+        push(mut b, mut n, 'e')
+        push_exponent(e, mut b, mut n)
+        return
+    }
+    if e < 0 {
+        push(mut b, mut n, '0')
+        push(mut b, mut n, '.')
+        for _ in 0..(-e - 1) { push(mut b, mut n, '0') }
+        for i in 0..count { push(mut b, mut n, digits[i]) }
+        return
+    }
+    let whole = e + 1
+    for i in 0..whole { push(mut b, mut n, if i < k { digits[i.to_u64()] } else { '0' }) }
+    push(mut b, mut n, '.')
+    if k > whole {
+        for i in whole..k { push(mut b, mut n, digits[i.to_u64()]) }
+    } else {
+        push(mut b, mut n, '0')
+    }
+}
+
+/// `+05`, `-310`: a sign and at least two digits.
+priv fn push_exponent(e: i64, mut b: [u8], mut n: u64) {
+    push(mut b, mut n, if e < 0 { '-' } else { '+' })
+    let a = if e < 0 { (-e).to_u64() } else { e.to_u64() }
+    if a >= 100 { push(mut b, mut n, (48u64 + a / 100).to_u8()) }
+    push(mut b, mut n, (48u64 + a / 10 % 10).to_u8())
+    push(mut b, mut n, (48u64 + a % 10).to_u8())
+}
+
+priv fn has_point(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if b[i] == '.' { return true } }
+    false
+}
+
+priv fn scientific_body(x: f64, precision: u64, ty: u8, alt: bool, upper: bool, mut b: [u8], mut n: u64) {
+    let general = ty != 'e' && ty != 'E'
+    let repr_like = ty == 0u8
+    let digits = if general { if precision > 0 { precision - 1 } else { 0u64 } } else { precision }
+    let exponent: i64 = 0
+    let zero = x == 0.0
+    // The mantissa digits go straight into `b`, with the point after the first.
+    let start = n
+    if zero {
+        push(mut b, mut n, '0')
+        if digits > 0 {
+            push(mut b, mut n, '.')
+            for _ in 0..digits { push(mut b, mut n, '0') }
+        }
+    } else {
+        // Digits land one place to the right, so the point can go in front of all but the first.
+        exponent = scientific_digits(x, digits, mut b[start + 1..])
+        b[start] = b[start + 1]
+        n = start + 1
+        if digits > 0 {
+            b[n] = '.'
+            n = n + 1 + digits
+        }
+    }
+    let limit = if repr_like { digits } else if precision > 0 { precision } else { 1u64 }
+    let scientific = !general || (!zero && (exponent < -4 || (exponent >= 0 && exponent.to_u64() >= limit)))
+    if scientific {
+        if general && !alt && has_point(b, start, n) {
+            while b[n - 1] == '0' { n = n - 1 }
+            if b[n - 1] == '.' { n = n - 1 }
+        }
+        if alt && !has_point(b, start, n) { push(mut b, mut n, '.') }
+        push(mut b, mut n, if upper { 'E' } else { 'e' })
+        push_exponent(exponent, mut b, mut n)
+        return
+    }
+    n = start
+    let shift = if exponent < 0 { (-exponent).to_u64() } else { exponent.to_u64() }
+    let decimals = if exponent < 0 { digits + shift } else if digits > shift { digits - shift } else { 0u64 }
+    push_fixed(x, decimals, mut b, mut n)
+    let point = has_point(b, start, n)
+    if !alt {
+        if point {
+            while b[n - 1] == '0' { n = n - 1 }
+            if b[n - 1] == '.' { n = n - 1 }
+        }
+    } else if !point {
+        push(mut b, mut n, '.')
+    }
+    if repr_like && !has_point(b, start, n) {
+        push(mut b, mut n, '.')
+        push(mut b, mut n, '0')
+    }
+}
+
+/// The body of `format(a, spec)` for `a >= 0` at `b[0..]`, grouped: its
+/// length, or a negative refusal code.
+priv fn body_of(a: f64, s: Spec, mut b: [u8]) -> i64 {
+    let ty = s.ty
+    let upper = ty == 'E' || ty == 'F' || ty == 'G'
+    let percent = ty == '%'
+    let precision = if s.has_precision { s.precision } else { 6u64 }
+    let n: u64 = 0
+    let infinity: f64 = 1.0 / 0.0
+    if a == a && a != infinity {
+        if ty == 'f' || ty == 'F' || percent {
+            push_fixed(if percent { a * 100.0 } else { a }, precision, mut b, mut n)
+            if s.alt && !has_point(b, 0, n) { push(mut b, mut n, '.') }
+        } else if ty == 'e' || ty == 'E' || ty == 'g' || ty == 'G' || ty == 'n' || (ty == 0u8 && s.has_precision) {
+            scientific_body(a, precision, ty, s.alt, upper, mut b, mut n)
+        } else if ty == 0u8 {
+            push_repr(a, mut b, mut n)
+        } else {
+            return Refusal.UnknownCode.code()
+        }
+    } else {
+        let known = ty == 0u8 || ty == 'e' || ty == 'E' || ty == 'f' || ty == 'F' || ty == 'g' || ty == 'G' || ty == 'n' || percent
+        if !known { return Refusal.UnknownCode.code() }
+        let word = if a != a { if upper { "NAN" } else { "nan" } } else if upper { "INF" } else { "inf" }
+        for i in 0..word.len() { push(mut b, mut n, word.byte(i)) }
+    }
+    if percent { push(mut b, mut n, '%') }
+    if s.grouping != 0u8 {
+        if s.zero { return Refusal.ZeroGrouping.code() }
+        let split: u64 = 0
+        while split < n && b[split] >= '0' && b[split] <= '9' { split = split + 1 }
+        let extra = if split > 0 { (split - 1) / 3 } else { 0u64 }
+        if extra > 0 {
+            // Move everything right by `extra`, inserting separators from the right.
+            let i = n
+            while i > split {
+                i = i - 1
+                b[i + extra] = b[i]
+            }
+            let w = split + extra
+            let r: u64 = 0
+            let j = split
+            while j > 0 {
+                j = j - 1
+                w = w - 1
+                b[w] = b[j]
+                r = r + 1
+                if r % 3 == 0 && j > 0 {
+                    w = w - 1
+                    b[w] = s.grouping
+                }
+            }
+            n = n + extra
+        }
+    }
+    n.to_i64()
+}
+
+/// The room the body of `format(a, spec)` can need.
+priv fn body_room(a: f64, s: Spec) -> u64 {
+    let precision = if s.has_precision { s.precision } else { 6u64 }
+    let digits = integer_room(a * 100.0) + precision + 16
+    digits + digits / 3
+}
+
+/// Writes `format(x, spec)` into `out` and returns its length, or a negative
+/// `Refusal` code.
+pub fn float(x: f64, fill: [u8], s: Spec, mut out: [u8]) -> i64 {
+    let negative = (x.to_bits() >> 63) != 0u64 && x == x
+    let a = if (x.to_bits() >> 63) != 0u64 { -x } else { x }
+    let room = body_room(a, s)
+    let sign: u8 = if negative { '-' } else if s.sign == '+' { '+' } else if s.sign == ' ' { ' ' } else { 0u8 }
+    let sign_len: u64 = if sign == 0u8 { 0u64 } else { 1u64 }
+    if room + sign_len <= out.len() {
+        // Straight into `out`, then make room for padding if there is any.
+        let n = body_of(a, s, mut out[sign_len..])
+        if n < 0 { return n }
+        return pad_in_place(n.to_u64(), sign, sign_len, fill, s, mut out)
+    }
+    slow_path(a, room, sign, sign_len, fill, s, mut out)
+}
+
+/// Bodies too long for `out`: build them aside, then pad into `out`.
+priv fn slow_path(a: f64, room: u64, sign: u8, sign_len: u64, fill: [u8], s: Spec, mut out: [u8]) -> i64 {
+    if room <= 128 {
+        let b: [u8; 128] = [0u8; 128]
+        let n = body_of(a, s, mut b)
+        if n < 0 { return n }
+        return finish(b, n.to_u64(), sign, sign_len, fill, s, mut out)
+    }
+    let b: Vec<u8> = Vec.filled(room, 0u8)
+    let n = body_of(a, s, mut b)
+    if n < 0 { return n }
+    finish(b.view_of(), n.to_u64(), sign, sign_len, fill, s, mut out)
+}
+
+/// `out` holds the body after `sign_len` bytes: put in the sign and padding.
+priv fn pad_in_place(n: u64, sign: u8, sign_len: u64, fill_text: [u8], s: Spec, mut out: [u8]) -> i64 {
+    let used = n + sign_len
+    if s.width <= used {
+        if sign_len == 1 { out[0] = sign }
+        return used.to_i64()
+    }
+    let total = s.width - used
+    let fill_len = if fill_text.len() == 0 { 1u64 } else { fill_text.len() }
+    let align = if s.align != 0u8 { s.align } else if s.zero { '=' } else { '>' }
+    let (left, middle, right) = if align == '<' { (0u64, 0u64, total) }
+        else if align == '>' { (total, 0u64, 0u64) }
+        else if align == '^' { (total / 2, 0u64, total - total / 2) }
+        else { (0u64, total, 0u64) }
+    let huge = total > (18446744073709551615u64 - used) / fill_len
+    let needed = if huge { 18446744073709551615u64 } else { total * fill_len + used }
+    if needed > out.len() {
+        if out.len() >= 8 {
+            for k in 0..8 { out[k] = ((needed >> (8 * k)) & 255u64).to_u8() }
+        }
+        return Refusal.NeedMore.code()
+    }
+    let body_at = (left + middle) * fill_len + sign_len
+    std.slice.copy_within(mut out, body_at, sign_len, n)
+    let w = fill(mut out, 0, left, fill_text, s)
+    if sign_len == 1 {
+        out[w] = sign
+        w = w + 1
+    }
+    w = fill(mut out, w, middle, fill_text, s)
+    w = fill(mut out, w + n, right, fill_text, s)
+    w.to_i64()
+}
+
+/// Sign, padding and the body into `out`.
+priv fn finish(b: [u8], n: u64, sign: u8, sign_len: u64, fill_text: [u8], s: Spec, mut out: [u8]) -> i64 {
+    let used = n + sign_len
+    let total = if s.width > used { s.width - used } else { 0u64 }
+    let fill_len = if fill_text.len() == 0 { 1u64 } else { fill_text.len() }
+    let align = if s.align != 0u8 { s.align } else if s.zero { '=' } else { '>' }
+    let (left, middle, right) = if total == 0 { (0u64, 0u64, 0u64) }
+        else if align == '<' { (0u64, 0u64, total) }
+        else if align == '>' { (total, 0u64, 0u64) }
+        else if align == '^' { (total / 2, 0u64, total - total / 2) }
+        else { (0u64, total, 0u64) }
+    let huge = total > (18446744073709551615u64 - used) / fill_len
+    let needed = if huge { 18446744073709551615u64 } else { total * fill_len + used }
+    if needed > out.len() {
+        if out.len() >= 8 {
+            for k in 0..8 { out[k] = ((needed >> (8 * k)) & 255u64).to_u8() }
+        }
+        return Refusal.NeedMore.code()
+    }
+    let w = fill(mut out, 0, left, fill_text, s)
+    if sign_len == 1 {
+        out[w] = sign
+        w = w + 1
+    }
+    w = fill(mut out, w, middle, fill_text, s)
+    let copied = std.slice.copy_from(mut out[w..w + n], b[0..n])
+    w = w + copied
+    w = fill(mut out, w, right, fill_text, s)
+    w.to_i64()
+}
+
+priv fn fill(mut out: [u8], at: u64, count: u64, fill_text: [u8], s: Spec) -> u64 {
+    let w = at
+    if count == 0 { return w }
+    if fill_text.len() == 0 {
+        let c: u8 = if s.zero { '0' } else { ' ' }
+        for _ in 0..count {
+            out[w] = c
+            w = w + 1
+        }
+        return w
+    }
+    for _ in 0..count {
+        for k in 0..fill_text.len() {
+            out[w] = fill_text[k]
+            w = w + 1
+        }
+    }
+    w
+}
+
+priv fn char_len_at(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    let n: u64 = if b < 128u8 { 1 } else if b >= 240u8 { 4 } else if b >= 224u8 { 3 } else if b >= 192u8 { 2 } else { 1 }
+    if at + n > text.len() { text.len() - at } else { n }
+}
+
+priv fn is_align(b: u8) -> bool { b == '<' || b == '>' || b == '=' || b == '^' }
+
+/// A run of decimal digits at `at`: (value, end), or none when it overflows 64 bits.
+priv fn digits_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    let v: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+        let d = (text[i] - 48u8).to_u64()
+        if v > 1844674407370955161u64 || (v == 1844674407370955161u64 && d > 5u64) { return .None }
+        v = v * 10u64 + d
+        i = i + 1
+    }
+    .Some((v, i))
+}
+
+/// `format(x, spec)` with the specifier as text, read as pr-ython's
+/// `parse_spec` reads it. The fill, when given, is `text[0..fill_len]`.
+pub fn float_text(x: f64, text: [u8], mut out: [u8]) -> i64 {
+    let s = Spec {
+        align: 0u8, sign: 0u8, alt: false, zero: false, width: 0, grouping: 0u8,
+        has_precision: false, precision: 0, ty: 0u8,
+    }
+    let fill_len: u64 = 0
+    let i: u64 = 0
+    if text.len() > 0 {
+        let first = char_len_at(text, 0)
+        if first < text.len() && is_align(text[first]) {
+            fill_len = first
+            s.align = text[first]
+            i = first + 1
+        } else if is_align(text[0]) {
+            s.align = text[0]
+            i = 1
+        }
+    }
+    if i < text.len() && (text[i] == '+' || text[i] == '-' || text[i] == ' ') {
+        s.sign = text[i]
+        i = i + 1
+    }
+    if i < text.len() && text[i] == 'z' { return Refusal.UnsupportedZ.code() }
+    if i < text.len() && text[i] == '#' {
+        s.alt = true
+        i = i + 1
+    }
+    if i < text.len() && text[i] == '0' {
+        s.zero = true
+        i = i + 1
+    }
+    let (width, after_width) = digits_at(text, i) ?? return Refusal.UnsupportedSize.code()
+    s.width = width
+    i = after_width
+    if i < text.len() && (text[i] == ',' || text[i] == '_') {
+        s.grouping = text[i]
+        i = i + 1
+    }
+    if i < text.len() && text[i] == '.' {
+        let (precision, end) = digits_at(text, i + 1) ?? return Refusal.UnsupportedSize.code()
+        if end == i + 1 { return Refusal.MissingPrecision.code() }
+        s.has_precision = true
+        s.precision = precision
+        i = end
+    }
+    let ty_len: u64 = 0
+    if i < text.len() {
+        ty_len = char_len_at(text, i)
+        if i + ty_len != text.len() { return Refusal.InvalidSpec.code() }
+        s.ty = if ty_len == 1 { text[i] } else { 255u8 }
+    }
+    if s.grouping != 0u8 && ty_len > 0 {
+        let t = s.ty
+        let ok = t == 'd' || t == 'e' || t == 'f' || t == 'g' || t == 'E' || t == 'F' || t == 'G' || t == '%'
+        let binary = s.grouping == '_' && (t == 'b' || t == 'o' || t == 'x' || t == 'X')
+        if !ok && !binary {
+            if t == ',' || t == '_' { return Refusal.UnsupportedTwoGroupings.code() }
+            if t == 255u8 { return Refusal.UnsupportedNonAsciiType.code() }
+            if out.len() >= 2 {
+                out[0] = s.grouping
+                out[1] = t
+            }
+            return Refusal.CannotGroup.code()
+        }
+    }
+    float(x, text[0..fill_len], s, mut out)
+}

@@ -200,7 +200,10 @@ curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.
 ```
 
 The installer downloads a release binary and checks its sha256, or builds
-from source with Rust 1.97+ when no release fits. It puts `python3` (and
+from source with Rust 1.97+ and Clang 16+ when no release fits. A source build
+also downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler
+(`scripts/setup-blood.sh` checks its sha256), which needs glibc on x86-64 or arm64
+Linux, or an Apple Silicon Mac. It puts `python3` (and
 `python`, if you already have one) shims in `~/.local/share/pr-ython/shims`,
 smoke-tests them, and only then adds that directory to the front of PATH in
 your bash, zsh and fish startup files, inside a marked block. Every program

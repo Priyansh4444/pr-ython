@@ -857,7 +857,7 @@ fn round(interp: &mut Interp, args: &[Value], mut kw: Kw) -> R<Value> {
             let Ok(digits @ 0..=300) = usize::try_from(digits) else {
                 return unsupported("round() with extreme ndigits");
             };
-            Ok(Value::Float(super::format::fixed(*value, digits).parse().unwrap_or(*value)))
+            Ok(Value::Float(super::format::round_float(*value, digits)))
         }
         other => super::classes::call_special(interp, other, "__round__", digits.cloned())?
             .ok_or_else(|| Interp::type_error(format!("type {} doesn't define __round__ method", other.type_name()))),
