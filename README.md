@@ -192,18 +192,26 @@ programs too short to compile them).
 
 ## Install and enable
 
-On Linux or macOS (x86_64 or arm64), with Python 3 installed. Any x86-64 processor will do, and any
-Linux distribution, Alpine included. Windows needs WSL.
+On Linux (x86_64 or arm64) or an Apple Silicon Mac running macOS 14.4 or newer, with Python 3
+installed. Any x86-64 Linux processor will do, and any Linux distribution, Alpine included.
+Windows needs WSL. Intel Macs get 0.5.0, the last release built for them: later versions link
+code written in Blood, which can't build for Intel Macs, so they don't build from source there
+either. Older macOS is not supported; the installer stops with a message.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
 ```
 
 The installer downloads a release binary and checks its sha256, or builds
-from source with Rust 1.97+ and Clang 16+ when no release fits. A source build
-also downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler
+from source with Rust 1.97+ and Clang 16+ (Clang 18+ on arm64 Linux) when no
+release fits. A source build also downloads the pinned
+[Blood](https://github.com/anomalyco/blood) compiler
 (`scripts/setup-blood.sh` checks its sha256), which needs glibc on x86-64 or arm64
-Linux, or an Apple Silicon Mac. It puts `python3` (and
+Linux, or an Apple Silicon Mac. Alpine and other musl systems install the musl
+release binary; they cannot build from source. Linux release builds stay on
+Ubuntu 22.04 and install pinned LLVM 20.1.8 (`scripts/setup-clang.sh` checks its
+sha256) because that image's newest Clang is 15. Mac builds require macOS 14.4,
+the lowest Blood supports. It puts `python3` (and
 `python`, if you already have one) shims in `~/.local/share/pr-ython/shims`,
 smoke-tests them, and only then adds that directory to the front of PATH in
 your bash, zsh and fish startup files, inside a marked block. Every program
