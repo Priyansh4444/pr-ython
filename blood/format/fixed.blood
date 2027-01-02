@@ -57,9 +57,11 @@ priv const POW10: [u64; 20] = [
 
 /// Decimal digits in `v`.
 priv fn digit_count(v: u64) -> u64 {
-    let n: u64 = 1
-    while n < 20 && v >= POW10[n] { n = n + 1 }
-    n
+    // floor(bits * log10(2)) is the count or one short of it.
+    let bits = 64u64 - std.u64.leading_zeros(v | 1u64)
+    let t = (bits * 1233u64) >> 12
+    let n = if v >= POW10[t] { t + 1u64 } else { t }
+    if n == 0u64 { 1u64 } else { n }
 }
 
 priv const PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
@@ -86,6 +88,22 @@ priv fn put_digits(mut out: [u8], end: u64, value: u64, width: u64, gap: u64) {
         if pos == gap { pos = pos - 1 }
         out[pos] = (48u64 + rest % 10u64).to_u8()
     }
+}
+
+/// `value` as exactly `width` digits ending just before `end`.
+priv fn put_plain(mut out: [u8], end: u64, value: u64, width: u64) {
+    let rest = value
+    let left = width
+    let pos = end
+    while left >= 2 {
+        let pair = (rest % 100u64) * 2u64
+        rest = rest / 100u64
+        pos = pos - 2
+        out[pos] = PAIRS[pair]
+        out[pos + 1] = PAIRS[pair + 1]
+        left = left - 2
+    }
+    if left == 1 { out[pos - 1] = (48u64 + rest % 10u64).to_u8() }
 }
 
 /// The exact 128-bit path: `mantissa * 10^p` fits, and the value is below
@@ -140,7 +158,16 @@ priv fn small(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) ->
         let len = if precision == 0 { whole_digits } else { whole_digits + 1 + precision }
         let rest = lo
         let pos = at + len
-        for _ in 0..precision {
+        let left = precision
+        while left >= 2 {
+            let pair = (rest % 100u64) * 2u64
+            rest = rest / 100u64
+            pos = pos - 2
+            out[pos] = PAIRS[pair]
+            out[pos + 1] = PAIRS[pair + 1]
+            left = left - 2
+        }
+        if left == 1 {
             pos = pos - 1
             out[pos] = (48u64 + rest % 10u64).to_u8()
             rest = rest / 10u64
@@ -149,7 +176,7 @@ priv fn small(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) ->
             pos = pos - 1
             out[pos] = '.'
         }
-        put_digits(mut out, pos, rest, whole_digits, 18446744073709551615u64)
+        put_plain(mut out, pos, rest, whole_digits)
         return len
     }
     // hi * 2^64 + lo is below 2^120: split it into a top part and 19 low digits.

@@ -438,14 +438,14 @@ impl TextSink for String {
 
 /// Text built on the stack while it fits, as one `format()` call's result.
 struct ShortText {
-    bytes: [u8; 64],
+    bytes: [std::mem::MaybeUninit<u8>; 64],
     len: usize,
     spill: Option<String>,
 }
 
 impl ShortText {
     const fn new() -> Self {
-        Self { bytes: [0; 64], len: 0, spill: None }
+        Self { bytes: [std::mem::MaybeUninit::uninit(); 64], len: 0, spill: None }
     }
 
     fn spill_with(&mut self, additional: usize) -> Option<&mut String> {
@@ -462,8 +462,8 @@ impl ShortText {
         if let Some(text) = &self.spill {
             return text;
         }
-        // SAFETY: only whole UTF-8 text is ever committed to `bytes`.
-        unsafe { std::str::from_utf8_unchecked(self.bytes.get(..self.len).unwrap_or_default()) }
+        // SAFETY: the first `len` bytes were written, and only whole UTF-8 text is committed.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes.as_ptr().cast(), self.len)) }
     }
 }
 
@@ -474,12 +474,15 @@ impl TextSink for ShortText {
         } else if let Some(end) = self.len.checked_add(text.len())
             && let Some(room) = self.bytes.get_mut(self.len..end)
         {
-            room.copy_from_slice(text.as_bytes());
+            for (slot, &byte) in room.iter_mut().zip(text.as_bytes()) {
+                slot.write(byte);
+            }
             self.len = end;
         } else if let Some(spill) = self.spill_with(text.len()) {
             spill.push_str(text);
         }
     }
+    #[inline]
     fn try_reserve_bytes(&mut self, additional: usize) -> bool {
         if let Some(spill) = &mut self.spill {
             return spill.try_reserve(additional).is_ok();
@@ -487,13 +490,15 @@ impl TextSink for ShortText {
         self.len.checked_add(additional).is_some_and(|end| end <= self.bytes.len())
             || self.spill_with(additional).is_some()
     }
+    #[inline]
     fn spare(&mut self) -> (*mut u8, usize) {
         if let Some(spill) = &mut self.spill {
             return TextSink::spare(spill);
         }
         let room = self.bytes.get_mut(self.len..).unwrap_or_default();
-        (room.as_mut_ptr(), room.len())
+        (room.as_mut_ptr().cast(), room.len())
     }
+    #[inline]
     unsafe fn commit(&mut self, written: usize) {
         if let Some(spill) = &mut self.spill {
             // SAFETY: passed on from the caller.

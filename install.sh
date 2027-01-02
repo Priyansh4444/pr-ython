@@ -109,7 +109,7 @@ target_triple() {
     case "$arch" in arm64 | aarch64) arch=aarch64 ;; x86_64 | amd64) arch=x86_64 ;; *) return 1 ;; esac
     case "$os" in
         Darwin) echo "$arch-apple-darwin" ;;
-        # Release builds link glibc; musl systems such as Alpine build from source.
+        # Release builds link glibc; musl systems such as Alpine build 0.5.0 from source.
         Linux) ldd --version 2>&1 | grep -qi musl && return 1; echo "$arch-unknown-linux-gnu" ;;
         *) return 1 ;;
     esac
@@ -126,17 +126,37 @@ sha256() {
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
-# The last release built for Intel Macs. Later versions link Blood code, which has no
-# x86_64-apple-darwin static library, so they neither ship nor build there.
-INTEL_MAC_RELEASE=v0.5.0
+# The last release for machines that Blood can't build for: Intel Macs, macOS before 14.4 and
+# musl systems such as Alpine. Later versions link Blood code, which has no x86_64-apple-darwin
+# static library, needs macOS 14.4 or newer, and whose compiler needs glibc.
+LEGACY_RELEASE=v0.5.0
+
+# Why this machine stays on LEGACY_RELEASE, or nothing when newer versions fit it.
+legacy_reason() {
+    case "$(uname -s)" in
+        Darwin)
+            case "$(uname -m)" in x86_64 | amd64) echo "Intel Macs"; return 0 ;; esac
+            macos=$(sw_vers -productVersion 2> /dev/null || echo 0)
+            major=${macos%%.*}
+            minor=$(echo "$macos" | cut -d. -f2 -s)
+            [ -n "$minor" ] || minor=0
+            if [ "$major" -lt 14 ] 2> /dev/null || { [ "$major" = 14 ] && [ "$minor" -lt 4 ]; }; then
+                echo "macOS before 14.4"
+            fi
+            ;;
+        Linux) ldd --version 2>&1 | grep -qi musl && echo "musl systems such as Alpine" ;;
+    esac
+    return 0
+}
 
 download_release() {
     triple=$(target_triple) || return 1
     work=$(mktemp -d)
     base="https://github.com/$REPO/releases/latest/download/pr-ython-$triple"
-    if [ "$triple" = x86_64-apple-darwin ]; then
-        say "Intel Macs get pr-ython ${INTEL_MAC_RELEASE#v}, the last release built for them"
-        base="https://github.com/$REPO/releases/download/$INTEL_MAC_RELEASE/pr-ython-$triple"
+    reason=$(legacy_reason)
+    if [ -n "$reason" ]; then
+        say "$reason get pr-ython ${LEGACY_RELEASE#v}, the last release built for them"
+        base="https://github.com/$REPO/releases/download/$LEGACY_RELEASE/pr-ython-$triple"
     fi
     if fetch "$base.tar.gz" "$work/pr-ython.tar.gz" 2> /dev/null && fetch "$base.tar.gz.sha256" "$work/sum" 2> /dev/null; then
         [ "$(sha256 "$work/pr-ython.tar.gz")" = "$(cut -d' ' -f1 < "$work/sum")" ] || die "checksum mismatch for $base.tar.gz"
@@ -190,6 +210,12 @@ build_from_source() {
     ensure_rust
     flags=$(link_flags)
     here=$(cd "$(dirname "$0")" 2> /dev/null && pwd || true)
+    # Musl systems build the last release that builds there, not this checkout.
+    if [ -n "$(legacy_reason)" ]; then
+        here=
+        PR_YTHON_REF=$LEGACY_RELEASE
+        REF_KIND=tag
+    fi
     if [ -n "$here" ] && [ -f "$here/Cargo.toml" ] && grep -q '^name = "pr-ython"' "$here/Cargo.toml"; then
         say "building from $here (a minute or two)"
         (cd "$here" && RUSTFLAGS="${RUSTFLAGS:-$flags}" $CARGO build --release --locked --quiet)
@@ -197,7 +223,7 @@ build_from_source() {
     else
         ref="${PR_YTHON_REF:-main}"
         say "building $REPO@$ref from source (a minute or two)"
-        RUSTFLAGS="${RUSTFLAGS:-$flags}" $CARGO install --locked --quiet --git "https://github.com/$REPO" --branch "$ref" --root "$HOME_DIR/build" pr-ython
+        RUSTFLAGS="${RUSTFLAGS:-$flags}" $CARGO install --locked --quiet --git "https://github.com/$REPO" "--${REF_KIND:-branch}" "$ref" --root "$HOME_DIR/build" pr-ython
         install -m 755 "$HOME_DIR/build/bin/pr-ython" "$BIN/pr-ython"
         rm -rf "$HOME_DIR/build"
     fi
@@ -346,8 +372,9 @@ mkdir -p "$BIN" "$SHIMS"
 if [ -n "${PR_YTHON_BINARY:-}" ]; then
     install -m 755 "$PR_YTHON_BINARY" "$BIN/pr-ython"
 elif ! download_release; then
-    [ "$(target_triple 2> /dev/null || true)" != x86_64-apple-darwin ] \
-        || die "could not download pr-ython ${INTEL_MAC_RELEASE#v} for this Intel Mac, and newer versions do not build on Intel Macs"
+    if [ "$(uname -s)" = Darwin ] && [ -n "$(legacy_reason)" ]; then
+        die "could not download pr-ython ${LEGACY_RELEASE#v} for this Mac, and newer versions do not build on $(legacy_reason)"
+    fi
     build_from_source
 fi
 

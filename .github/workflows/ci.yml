@@ -43,6 +43,7 @@ jobs:
 
   # The installer builds from source where the C library is musl. There is no CPython 3.15 to
   # compare with, so this only checks that it builds, installs and runs.
+  # Alpine builds 0.5.0 from source, the last release that builds on musl.
   alpine:
     runs-on: ubuntu-latest
     container: alpine:3.20

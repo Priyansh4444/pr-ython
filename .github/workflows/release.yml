@@ -16,9 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu 22.04 keeps the glibc requirement old enough for most distributions.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, optimize: true }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, optimize: true }
+          # Ubuntu 24.04 has the Clang 16+ that Blood needs. The binary links glibc statically
+          # (see .cargo/config.toml), so the runner's glibc doesn't limit where it runs.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, optimize: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, optimize: true }
           - { target: aarch64-apple-darwin, os: macos-latest, optimize: true }
           # No Intel Mac build: Blood, which pr-ython is moving to, cannot build a static library
           # for x86_64-apple-darwin. 0.5.0 is the last release with one, and install.sh fetches it.
