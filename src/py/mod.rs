@@ -44,6 +44,7 @@ mod extension;
 #[cfg(feature = "feedback")]
 mod feedback;
 mod format;
+mod freeze;
 mod fs;
 mod generator;
 mod grammar;

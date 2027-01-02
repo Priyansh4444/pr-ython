@@ -75,6 +75,23 @@ pub fn is_in_span(line: u32) -> bool {
     SPANS.with_borrow(|spans| spans.iter().any(|(first, last)| (*first..=*last).contains(&line)))
 }
 
+/// How many logical lines of several lines the parser has recorded so far.
+#[cfg(test)]
+pub fn span_count() -> usize {
+    SPANS.with_borrow(Vec::len)
+}
+
+/// The logical lines recorded after `start`.
+#[cfg(test)]
+pub fn spans_since(start: usize) -> Vec<(u32, u32)> {
+    SPANS.with_borrow(|spans| spans.get(start..).unwrap_or(&[]).to_vec())
+}
+
+/// Records logical lines of a module that was parsed earlier.
+pub fn add_spans(spans: &[(u32, u32)]) {
+    SPANS.with_borrow_mut(|recorded| recorded.extend_from_slice(spans));
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,

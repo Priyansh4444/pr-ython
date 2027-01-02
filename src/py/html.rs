@@ -3,7 +3,8 @@
 use super::builtins::{Kw, arity, no_kw};
 use super::interp::{Interp, R, unsupported};
 use super::modules::positional_or_keyword;
-use super::value::Value;
+use super::value::{Key, Map, Value};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::iter::once;
 
@@ -142,6 +143,101 @@ pub fn function(interp: &mut Interp, name: &str, args: &[Value], mut kw: Kw) -> 
     }
     let Value::Str(text) = &text else { return unsupported("html.unescape() of a container") };
     unescape(text).map(Value::string)
+}
+
+/// The `html.entities` of `CPython` 3.15.3, as the hash of that file.
+const ENTITIES_SOURCE: [u8; 32] = [
+    0xd9, 0xc6, 0x5f, 0xb2, 0x82, 0x8d, 0xbc, 0x1f, 0x3e, 0x39, 0x90, 0x58, 0xa3, 0x41, 0xd5, 0x1e, 0x93, 0x75, 0xec,
+    0x5b, 0xca, 0x95, 0xa8, 0xe9, 0x25, 0x99, 0xc4, 0x1b, 0xd5, 0xb7, 0x8b, 0xde,
+];
+
+/// What that module runs instead of building its tables one assignment at a time.
+pub const ENTITIES_STUB: &str = "\"\"\"HTML character entity references.\"\"\"\n\
+\n\
+__all__ = ['html5', 'name2codepoint', 'codepoint2name', 'entitydefs']\n\
+\n\
+html5 = None\n\
+name2codepoint = None\n\
+codepoint2name = None\n\
+entitydefs = None\n";
+
+const HTML5: &str = include_str!("data/html5.txt");
+const NAME2CODEPOINT: &str = include_str!("data/name2codepoint.txt");
+
+/// Whether `source` is the `html.entities` whose tables are built in here.
+pub fn entities_source(source: &str) -> bool {
+    Sha256::digest(source.as_bytes()).as_slice() == ENTITIES_SOURCE
+}
+
+/// The names `html.entities` binds, with the tables of `CPython` 3.15.3.
+pub fn entity_bindings() -> [(&'static str, Value); 5] {
+    let html5 = html5_table();
+    let name2codepoint = name2codepoint_table();
+    let (codepoint2name, entitydefs) = derived_tables(&name2codepoint);
+    [
+        ("__all__", Value::list(["html5", "name2codepoint", "codepoint2name", "entitydefs"].map(Value::str).into())),
+        ("html5", html5),
+        ("name2codepoint", name2codepoint),
+        ("codepoint2name", codepoint2name),
+        ("entitydefs", entitydefs),
+    ]
+}
+
+fn html5_table() -> Value {
+    let mut map = Map::with_capacity(HTML5.lines().count());
+    for line in HTML5.lines() {
+        let Some((name, value)) = line.split_once('\t') else { continue };
+        map.insert(Key(Value::string(unescape_field(name))), Value::string(unescape_field(value)));
+    }
+    Value::dict(map)
+}
+
+fn name2codepoint_table() -> Value {
+    let mut map = Map::with_capacity(NAME2CODEPOINT.lines().count());
+    for line in NAME2CODEPOINT.lines() {
+        let Some((name, value)) = line.split_once('\t') else { continue };
+        let Ok(code) = value.parse::<i64>() else { continue };
+        map.insert(Key(Value::string(unescape_field(name))), Value::Int(code));
+    }
+    Value::dict(map)
+}
+
+fn derived_tables(name2codepoint: &Value) -> (Value, Value) {
+    let Value::Dict(table) = name2codepoint else {
+        return (Value::dict(Map::default()), Value::dict(Map::default()));
+    };
+    let table = table.borrow();
+    let mut codepoint2name = Map::with_capacity(table.map.keys().len());
+    let mut entitydefs = Map::with_capacity(table.map.keys().len());
+    for (name, code) in table.map.keys().zip(table.map.values()) {
+        let Value::Int(code) = code else { continue };
+        let Ok(point) = u32::try_from(*code) else { continue };
+        let Some(ch) = char::from_u32(point) else { continue };
+        codepoint2name.insert(Key(Value::Int(*code)), name.0.clone());
+        entitydefs.insert(Key(name.0.clone()), Value::string(ch.to_string()));
+    }
+    (Value::dict(codepoint2name), Value::dict(entitydefs))
+}
+
+fn unescape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('\\') | None => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 /// The error of a library function that calls a method of strings on `value`.
