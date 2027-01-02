@@ -40,7 +40,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bindir=$(sh scripts/setup-clang.sh)
-          echo "$bindir" >> "$GITHUB_PATH"
+          # Prepending /usr/bin would hide the CPython 3.15 that setup-python put first.
+          case ":$PATH:" in
+            *":$bindir:"*) ;;
+            *) echo "$bindir" >> "$GITHUB_PATH" ;;
+          esac
       - name: macOS 14.4 minimum
         if: runner.os == 'macOS'
         run: echo "MACOSX_DEPLOYMENT_TARGET=14.4" >> "$GITHUB_ENV"
