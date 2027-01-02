@@ -20,8 +20,8 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, optimize: true }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, optimize: true }
           - { target: aarch64-apple-darwin, os: macos-latest, optimize: true }
-          # An ARM runner cannot train this one at its real speed, so it is a plain build.
-          - { target: x86_64-apple-darwin, os: macos-latest, optimize: false }
+          # No Intel Mac build: Blood, which pr-ython is moving to, cannot build a static library
+          # for x86_64-apple-darwin. 0.5.0 is the last release with one, and install.sh fetches it.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

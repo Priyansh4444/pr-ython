@@ -192,8 +192,10 @@ programs too short to compile them).
 
 ## Install and enable
 
-On Linux or macOS (x86_64 or arm64), with Python 3 installed. Any x86-64 processor will do, and any
-Linux distribution, Alpine included. Windows needs WSL.
+On Linux (x86_64 or arm64) or an Apple Silicon Mac, with Python 3 installed. Any x86-64 processor
+will do, and any Linux distribution, Alpine included. Windows needs WSL. Intel Macs get 0.5.0, the
+last release built for them: later versions link code written in Blood, which can't build for
+Intel Macs, so they don't build from source there either.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
