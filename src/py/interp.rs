@@ -1572,6 +1572,38 @@ impl Interp {
         }
     }
 
+    /// Whether `peek` can see this expression without cloning a nested value.
+    fn simple_peek(expr: &Expr) -> bool {
+        match expr {
+            Expr::Const(_) | Expr::Name(_) => true,
+            Expr::Attr(object, _) => matches!(&**object, Expr::Name(_)),
+            _ => false,
+        }
+    }
+
+    /// `look` at a value at hand, including an item, a nested attribute, or arithmetic.
+    fn peek_hand<T>(&self, expr: &Expr, f: &Frame, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        if Self::simple_peek(expr) {
+            return self.peek(expr, f, look);
+        }
+        look(&self.peek_value(expr, f)?)
+    }
+
+    /// The value of a peekable expression, cloned.
+    fn peek_value(&self, expr: &Expr, f: &Frame) -> Option<Value> {
+        match expr {
+            Expr::Const(value) => Some(value.clone()),
+            Expr::Name(name) => self.peek_name(name, f, |value| Some(value.clone())),
+            Expr::Attr(object, attr) => {
+                let object = self.peek_value(object, f)?;
+                peek_attr(&object, attr, |value| Some(value.clone()))
+            }
+            Expr::Bin(op, a, b) => self.peek_arithmetic(*op, a, b, f),
+            Expr::Sub(object, index) => self.peek_item(object, index, f),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn peek_name<T>(&self, name: &Name, f: &Frame, look: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
         let cell = match name.var.get() {
@@ -1600,24 +1632,28 @@ impl Interp {
         if let (Expr::Tuple(parts), CmpOp::In | CmpOp::NotIn) = (first, op) {
             return self.peek_member(parts, second, f).map(|found| found == (*op == CmpOp::In));
         }
-        self.peek(first, f, |a| {
-            self.peek(second, f, |b| {
-                let result = plain_compare(*op, a, b)?;
-                feedback!("compare {op:?} {} {}", shape!(a), shape!(b));
-                Some(result)
-            })
-        })
+        let compare = |a: &Value, b: &Value| {
+            let result = plain_compare(*op, a, b)?;
+            feedback!("compare {op:?} {} {}", shape!(a), shape!(b));
+            Some(result)
+        };
+        if Self::simple_peek(first) && Self::simple_peek(second) {
+            return self.peek(first, f, |a| self.peek(second, f, |b| compare(a, b)));
+        }
+        self.peek_hand(first, f, |a| self.peek_hand(second, f, |b| compare(a, b)))
     }
 
     /// Arithmetic on numbers that are at hand.
     fn peek_arithmetic(&self, op: BinOp, a: &Expr, b: &Expr, f: &Frame) -> Option<Value> {
-        self.peek(a, f, |a| {
-            self.peek(b, f, |b| {
-                let result = arithmetic(op, a, b)?;
-                feedback!("binop {op:?} {} {}", shape!(a), shape!(b));
-                Some(result)
-            })
-        })
+        let arith = |a: &Value, b: &Value| {
+            let result = arithmetic(op, a, b)?;
+            feedback!("binop {op:?} {} {}", shape!(a), shape!(b));
+            Some(result)
+        };
+        if Self::simple_peek(a) && Self::simple_peek(b) {
+            return self.peek(a, f, |a| self.peek(b, f, |b| arith(a, b)));
+        }
+        self.peek_hand(a, f, |a| self.peek_hand(b, f, |b| arith(a, b)))
     }
 
     /// An integer that is at hand, or the result of simple arithmetic on two.
@@ -1625,7 +1661,7 @@ impl Interp {
         let int = |value: &Value| if let Value::Int(n) = value { Some(*n) } else { None };
         match expr {
             Expr::Bin(op, a, b) => int(&self.peek_arithmetic(*op, a, b, f)?),
-            _ => self.peek(expr, f, int),
+            _ => self.peek(expr, f, int).or_else(|| self.peek_hand(expr, f, int)),
         }
     }
 
@@ -1635,7 +1671,7 @@ impl Interp {
         match expr {
             Expr::Bin(op, a, b) => self.peek_arithmetic(*op, a, b, f),
             Expr::Sub(object, index) => self.peek_item(object, index, f).as_ref().and_then(number),
-            _ => self.peek(expr, f, number),
+            _ => self.peek_hand(expr, f, number),
         }
     }
 
@@ -1666,8 +1702,14 @@ impl Interp {
     fn peek_member(&self, parts: &[Expr], container: &Expr, f: &Frame) -> Option<bool> {
         self.peek(container, f, |container| {
             let found = match container {
-                Value::Set(set) => set.borrow().contains(&TupleKey(&self.peek_parts(parts, f)?)),
-                Value::Dict(dict) => dict.borrow().map.contains_key(&TupleKey(&self.peek_parts(parts, f)?)),
+                Value::Set(set) => {
+                    let parts = self.peek_parts(parts, f)?;
+                    set.borrow().contains(&TupleKey(&parts))
+                }
+                Value::Dict(dict) => {
+                    let parts = self.peek_parts(parts, f)?;
+                    dict.borrow().map.contains_key(&TupleKey(&parts))
+                }
                 _ => return None,
             };
             if take_user_eq() { None } else { Some(found) }
@@ -1676,12 +1718,20 @@ impl Interp {
 
     /// Changes a number in a list or dict at hand by one at hand.
     fn update_item(&self, (object, index): (&Expr, &Expr), op: BinOp, by: &Expr, f: &Frame) -> Option<()> {
-        self.peek(object, f, |object| {
+        self.peek_hand(object, f, |object| {
+            // Resolve the index and the addend before borrowing: either may itself be an item of
+            // this container, and a nested peek must not meet a mutable borrow.
             let by = self.peek_number(by, f)?;
             match object {
                 Value::List(items) => {
+                    // A constant or name index cannot read this list, so it can be resolved under the borrow.
+                    let nested = (!matches!(index, Expr::Const(_) | Expr::Name(_))).then(|| self.peek_int(index, f)).flatten();
+                    if !matches!(index, Expr::Const(_) | Expr::Name(_)) && nested.is_none() {
+                        return None;
+                    }
                     let mut items = items.borrow_mut();
-                    let place = item_place(self.peek_int(index, f)?, items.len())?;
+                    let index = nested.or_else(|| self.peek_int(index, f))?;
+                    let place = item_place(index, items.len())?;
                     let number = items.get_mut(place)?;
                     *number = arithmetic(op, number, &by)?;
                 }
@@ -1699,15 +1749,24 @@ impl Interp {
 
     /// An item of a list, tuple, dict or ASCII string at hand.
     fn peek_item(&self, object: &Expr, index: &Expr, f: &Frame) -> Option<Value> {
-        self.peek(object, f, |object| {
-            let item = |items: &[Value]| items.get(item_place(self.peek_int(index, f)?, items.len())?).cloned();
+        self.peek_hand(object, f, |object| {
             let item = match object {
-                Value::List(items) => item(&items.borrow())?,
-                Value::Tuple(items) => item(items)?,
+                Value::List(items) => {
+                    let nested = (!matches!(index, Expr::Const(_) | Expr::Name(_))).then(|| self.peek_int(index, f)).flatten();
+                    if !matches!(index, Expr::Const(_) | Expr::Name(_)) && nested.is_none() {
+                        return None;
+                    }
+                    let items = items.borrow();
+                    let index = nested.or_else(|| self.peek_int(index, f))?;
+                    items.get(item_place(index, items.len())?).cloned()?
+                }
+                Value::Tuple(items) => {
+                    let index = self.peek_int(index, f)?;
+                    items.get(item_place(index, items.len())?).cloned()?
+                }
                 Value::Dict(dict) => {
-                    let map = &dict.borrow().map;
-                    let Lookup::At(place) = self.peek_key(map, index, f) else { return None };
-                    map.get_index(place)?.1.clone()
+                    let Lookup::At(place) = self.peek_key(&dict.borrow().map, index, f) else { return None };
+                    dict.borrow().map.get_index(place)?.1.clone()
                 }
                 Value::Str(text) => {
                     let place = item_place(self.peek_int(index, f)?, text.len())?;
@@ -1723,10 +1782,15 @@ impl Interp {
 
     /// Replaces an item of a list at hand, taking `value`.
     fn replace_item(&self, object: &Expr, index: &Expr, value: &mut Option<Value>, f: &Frame) -> Option<()> {
-        self.peek(object, f, |object| match object {
+        self.peek_hand(object, f, |object| match object {
             Value::List(items) => {
+                let nested = (!matches!(index, Expr::Const(_) | Expr::Name(_))).then(|| self.peek_int(index, f)).flatten();
+                if !matches!(index, Expr::Const(_) | Expr::Name(_)) && nested.is_none() {
+                    return None;
+                }
                 let mut items = items.borrow_mut();
-                let place = item_place(self.peek_int(index, f)?, items.len())?;
+                let index = nested.or_else(|| self.peek_int(index, f))?;
+                let place = item_place(index, items.len())?;
                 let slot = items.get_mut(place)?;
                 *slot = value.take()?;
                 Some(())
@@ -1744,6 +1808,10 @@ impl Interp {
     fn with_key<T>(&self, key: &Expr, f: &Frame, look: impl FnOnce(&KeyRef<'_>) -> Option<T>) -> Option<T> {
         if matches!(key, Expr::Bin(..)) {
             return look(&KeyRef(&Value::Int(self.peek_int(key, f)?)));
+        }
+        if matches!(key, Expr::Sub(..)) {
+            let key = self.peek_value(key, f)?;
+            return if matches!(key, Value::Int(_) | Value::Str(_)) { look(&KeyRef(&key)) } else { None };
         }
         self.peek(key, f, |key| if matches!(key, Value::Int(_) | Value::Str(_)) { look(&KeyRef(key)) } else { None })
     }
@@ -1968,12 +2036,21 @@ impl Interp {
                     LoopSource::SplitLines(text) => self.line_loop(stmt, target, &text, blocks, f),
                     LoopSource::Iterable(Value::Range(range)) => self.range_loop(stmt, target, *range, blocks, f),
                     LoopSource::Iterable(Value::List(items)) => self.list_loop(stmt, target, &items, blocks, f),
+                    LoopSource::Iterable(Value::Dict(dict)) if matches!(dict.borrow().kind, DictKind::Plain) => {
+                        self.dict_loop(stmt, target, &dict, ViewKind::Keys, blocks, f)
+                    }
                     LoopSource::Iterable(value) => {
                         if matches!(iter, Expr::Call(..)) {
                             if let Some(flow) = self.try_jsonl_file_loop(stmt, target, &value, body, orelse, f) {
                                 return flow;
                             }
                             self.try_attach_glob_skip_parts(target, &value, body, f);
+                        }
+                        if let Value::Obj(object) = &value
+                            && let Obj::DictView(kind, dict) = &**object
+                            && matches!(dict.borrow().kind, DictKind::Plain)
+                        {
+                            return self.dict_loop(stmt, target, dict, *kind, blocks, f);
                         }
                         self.for_stmt(stmt, target, value, blocks, f)
                     }
@@ -2253,6 +2330,64 @@ impl Interp {
             at = at.saturating_add(1);
             self.set_line(stmt.line);
             self.assign(target, item, f)?;
+            match self.block(body, f)? {
+                Flow::Break => return Ok(Flow::Normal),
+                result @ Flow::Return(_) => return Ok(result),
+                _ => {}
+            }
+        }
+        self.block(orelse, f)
+    }
+
+    /// A loop over a plain dict or one of its views, without building an iterator object.
+    fn dict_loop(
+        &mut self,
+        stmt: &Stmt,
+        target: &Expr,
+        dict: &Rc<RefCell<Dict>>,
+        kind: ViewKind,
+        (body, orelse): (&[Stmt], &[Stmt]),
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let (mut at, mut count) = (0, 0);
+        let mut seen = dict.borrow().map.seen();
+        loop {
+            if let Some(visit) = super::native::Visit::after(count) {
+                let mut iter = Iter::Dict(dict.clone(), at, seen, kind);
+                if let Some(result) = self.run_compiled(stmt, f, Some(&mut iter), visit) {
+                    return result;
+                }
+                if let Iter::Dict(_, next, next_seen, _) = iter {
+                    at = next;
+                    seen = next_seen;
+                }
+            }
+            count = count.saturating_add(1);
+            let next = {
+                let held = dict.borrow();
+                if held.map.seen() != seen {
+                    dict_changed::<()>(&held, &mut seen)?;
+                }
+                held.map.next_from(at).map(|(next, key, value)| (next, key.0.clone(), value.clone()))
+            };
+            let Some((next, key, value)) = next else { break };
+            at = next;
+            self.set_line(stmt.line);
+            match (kind, target) {
+                (ViewKind::Items, Expr::Tuple(targets) | Expr::List(targets))
+                    if targets.len() == 2 && !targets.iter().any(|target| matches!(target, Expr::Starred(_))) =>
+                {
+                    if let [first, second] = targets.as_slice() {
+                        self.assign(first, key, f)?;
+                        self.assign(second, value, f)?;
+                    } else {
+                        self.assign(target, Value::tuple(vec![key, value]), f)?;
+                    }
+                }
+                (ViewKind::Values, _) => self.assign(target, value, f)?,
+                (ViewKind::Items, _) => self.assign(target, Value::tuple(vec![key, value]), f)?,
+                (ViewKind::Keys, _) => self.assign(target, key, f)?,
+            }
             match self.block(body, f)? {
                 Flow::Break => return Ok(Flow::Normal),
                 result @ Flow::Return(_) => return Ok(result),
@@ -2737,16 +2872,33 @@ impl Interp {
     #[inline]
     fn fill_slots(scope: &ScopeInfo, frame: &mut Frame) {
         frame.reassigned = scope.reassigned.get();
-        let slots = &mut frame.slots;
-        for _ in slots.len()..slot_index(scope.slots.get()) {
-            slots.push(Value::Undef);
+        let needed = slot_index(scope.slots.get());
+        if frame.slots.len() < needed {
+            frame.slots.resize(needed, Value::Undef);
         }
-        for &cell in scope.cells.borrow().iter() {
-            if let Some(slot) = slots.get_mut(slot_index(cell)) {
+        let cells = scope.cells.borrow();
+        if cells.is_empty() {
+            return;
+        }
+        for &cell in cells.iter() {
+            if let Some(slot) = frame.slots.get_mut(slot_index(cell)) {
                 let value = std::mem::replace(slot, Value::Undef);
                 *slot = Value::Cell(Rc::new(RefCell::new(value)));
             }
         }
+    }
+
+    /// Calls a function of two arguments, as a special method of a user class is.
+    pub(super) fn invoke_pair(&mut self, func: &Function, receiver: Value, arg: Value) -> R<Value> {
+        let def = &func.def;
+        if def.params.len() == 2 && def.positional == 2 && !def.collects() {
+            let mut frame = Frame::new(func.closure.clone());
+            frame.make_room(&def.scope);
+            frame.slots.push(receiver);
+            frame.slots.push(arg);
+            return self.enter(func, &mut frame);
+        }
+        self.invoke(func, Some(receiver), [arg], Vec::new())
     }
 
     /// Calls a function with a receiver, if any, before its other arguments.
@@ -2827,6 +2979,11 @@ impl Interp {
             self.stack.pop();
             return result;
         }
+        if !self.out.overflowed
+            && let Some(result) = self.enter_if_return(def, body, frame)
+        {
+            return result;
+        }
         self.stack.push((def.label, 0));
         let result = self.block(body, frame);
         self.stack.pop();
@@ -2834,6 +2991,41 @@ impl Interp {
             Flow::Return(value) => Ok(value),
             _ => Ok(Value::None),
         }
+    }
+
+    /// A body that is an `if` with a single `return` in each branch it takes, as recursion often is.
+    fn enter_if_return(&mut self, def: &FuncDef, body: &[Stmt], frame: &mut Frame) -> Option<R<Value>> {
+        let (if_stmt, cond, then_stmt, then_val, else_stmt, else_val) = match body {
+            [if_stmt, else_stmt] => {
+                let StmtKind::If(cond, then, orelse) = &if_stmt.kind else { return None };
+                if !orelse.is_empty() {
+                    return None;
+                }
+                let [then_stmt] = then.as_slice() else { return None };
+                let StmtKind::Return(Some(then_val)) = &then_stmt.kind else { return None };
+                let StmtKind::Return(Some(else_val)) = &else_stmt.kind else { return None };
+                (if_stmt, cond, then_stmt, then_val, else_stmt, else_val)
+            }
+            [if_stmt] => {
+                let StmtKind::If(cond, then, orelse) = &if_stmt.kind else { return None };
+                let [then_stmt] = then.as_slice() else { return None };
+                let [else_stmt] = orelse.as_slice() else { return None };
+                let StmtKind::Return(Some(then_val)) = &then_stmt.kind else { return None };
+                let StmtKind::Return(Some(else_val)) = &else_stmt.kind else { return None };
+                (if_stmt, cond, then_stmt, then_val, else_stmt, else_val)
+            }
+            _ => return None,
+        };
+        self.stack.push((def.label, if_stmt.line));
+        self.set_line(if_stmt.line);
+        let taken = self.test(cond, frame).map_err(|error| self.leave(if_stmt, error));
+        let result = taken.and_then(|taken| {
+            let (stmt, value) = if taken { (then_stmt, then_val) } else { (else_stmt, else_val) };
+            self.set_line(stmt.line);
+            self.eval(value, frame).map_err(|error| self.leave(stmt, error))
+        });
+        self.stack.pop();
+        Some(result)
     }
 
     /// The arguments from `at` on, as the tuple for `*args`.
@@ -3468,9 +3660,9 @@ impl Interp {
 
     #[inline(never)]
     fn eval_attr(&mut self, obj: &Expr, name: &AttrName, f: &mut Frame) -> R<Value> {
-        match self.peek(obj, f, |obj| super::classes::plain_attr(obj, name)) {
+        match self.peek_hand(obj, f, |obj| super::classes::plain_attr(obj, name)) {
             Some(Attr::Value(value)) => Ok(value),
-            Some(Attr::Getter(getter, receiver)) => self.invoke(&getter, Some(receiver), [], Vec::new()),
+            Some(Attr::Getter(getter, receiver)) => self.eval_function(&getter, Some(receiver), &[], 0, f),
             None => {
                 let obj = self.eval(obj, f)?;
                 self.read_attr(&obj, name)
@@ -3486,6 +3678,12 @@ impl Interp {
         let a = self.eval(a, f)?;
         let b = self.eval(b, f)?;
         feedback!("binop {op:?} {} {}", shape!(&a), shape!(&b));
+        if let Some(result) = arithmetic(op, &a, &b) {
+            return Ok(result);
+        }
+        if matches!(&a, Value::Instance(_)) && matches!(&b, Value::Instance(_)) {
+            return super::classes::binop(self, op, a, b);
+        }
         match (op, a, b) {
             (BinOp::Add, Value::Int(a), Value::Int(b)) => {
                 a.checked_add(b).map_or_else(|| super::bigint::promote(op, a, b), |v| Ok(Value::Int(v)))
@@ -3849,14 +4047,74 @@ impl Interp {
         }
     }
 
+    /// `append`, `pop` and their like on a list, deque or dict that is at hand.
+    fn peek_container_call(
+        &mut self,
+        obj: &Expr,
+        quick: Quick,
+        args: &[Arg],
+        f: &mut Frame,
+    ) -> Option<R<Value>> {
+        match (quick, args) {
+            (Quick::Append | Quick::AppendLeft, [Arg::Pos(arg)]) => {
+                enum Dest {
+                    List(Rc<RefCell<ListItems>>),
+                    Deque(Rc<Obj>, super::deque::Side),
+                }
+                let dest = self.peek_hand(obj, f, |receiver| match (quick, receiver) {
+                    (Quick::Append, Value::List(list)) => Some(Dest::List(list.clone())),
+                    (Quick::Append, Value::Obj(object)) => {
+                        super::deque::deque(receiver)?;
+                        Some(Dest::Deque(object.clone(), super::deque::Side::Right))
+                    }
+                    (Quick::AppendLeft, Value::Obj(object)) => {
+                        super::deque::deque(receiver)?;
+                        Some(Dest::Deque(object.clone(), super::deque::Side::Left))
+                    }
+                    _ => None,
+                })?;
+                Some(self.eval(arg, f).map(|item| {
+                    match dest {
+                        Dest::List(list) => list.borrow_mut().push(item),
+                        Dest::Deque(object, side) => {
+                            if let Some(deque) = super::deque::deque(&Value::Obj(object)) {
+                                deque.borrow_mut().push(item, side);
+                            }
+                        }
+                    }
+                    Value::None
+                }))
+            }
+            (Quick::Pop, []) => self
+                .peek_hand(obj, f, |receiver| match receiver {
+                    Value::List(list) => list.borrow_mut().pop(),
+                    other => super::deque::deque(other)?.borrow_mut().take(super::deque::Side::Right),
+                })
+                .map(Ok),
+            (Quick::PopLeft, []) => self
+                .peek_hand(obj, f, |receiver| super::deque::deque(receiver)?.borrow_mut().take(super::deque::Side::Left))
+                .map(Ok),
+            (Quick::PopItem, []) => self
+                .peek_hand(obj, f, |receiver| {
+                    let Value::Dict(dict) = receiver else { return None };
+                    dict.borrow_mut().map.pop().map(|(key, value)| Value::tuple(vec![key.0, value]))
+                })
+                .map(Ok),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn eval_attr_call(&mut self, obj: &Expr, attr: &AttrName, args: &[Arg], line: u32, f: &mut Frame) -> R<Value> {
+        enum CallTarget {
+            Value(Value),
+            Method(Rc<Function>, Option<Value>),
+        }
         if let Some(quick) = attr.quick {
-            enum CallTarget {
-                Value(Value),
-                Method(Rc<Function>, Option<Value>),
+            if let Some(result) = self.peek_container_call(obj, quick, args, f) {
+                return result;
             }
-            let found = self.peek(obj, f, |receiver| {
+            let found = self.peek_hand(obj, f, |receiver| {
                 let value = match args {
                     [] => text_method(receiver, quick),
                     _ => self.keyed_value(receiver, quick, args, f),
@@ -3872,7 +4130,7 @@ impl Interp {
                 None => return self.eval_attr_call_slow(obj, attr, args, line, f),
             }
         }
-        if let Some((method, first)) = self.peek(obj, f, |receiver| super::classes::method(receiver, attr)) {
+        if let Some((method, first)) = self.peek_hand(obj, f, |receiver| super::classes::method(receiver, attr)) {
             return self.eval_function(&method, first, args, line, f);
         }
         self.eval_attr_call_slow(obj, attr, args, line, f)
@@ -6344,12 +6602,34 @@ pub fn plain_compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// The result of an operation on two numbers of the same type that cannot fail and is as small.
+/// A float, or an int or bool that becomes one, for mixed arithmetic.
+fn arith_float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(number) => Some(*number),
+        _ => Some(int_like(value)?.as_()),
+    }
+}
+
+/// The result of an operation on two numbers that cannot fail and is as small.
 fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
+    if !matches!(a, Value::Int(_) | Value::Bool(_) | Value::Float(_))
+        || !matches!(b, Value::Int(_) | Value::Bool(_) | Value::Float(_))
+    {
+        return None;
+    }
     Some(match (op, a, b) {
         (BinOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_add(*b)?),
         (BinOp::Sub, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_sub(*b)?),
         (BinOp::Mul, Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b)?),
+        (BinOp::Add, a, b) if int_like(a).is_some() && int_like(b).is_some() => {
+            Value::Int(int_like(a)?.checked_add(int_like(b)?)?)
+        }
+        (BinOp::Sub, a, b) if int_like(a).is_some() && int_like(b).is_some() => {
+            Value::Int(int_like(a)?.checked_sub(int_like(b)?)?)
+        }
+        (BinOp::Mul, a, b) if int_like(a).is_some() && int_like(b).is_some() => {
+            Value::Int(int_like(a)?.checked_mul(int_like(b)?)?)
+        }
         (BinOp::BitAnd, Value::Int(a), Value::Int(b)) => Value::Int(a & b),
         (BinOp::BitOr, Value::Int(a), Value::Int(b)) => Value::Int(a | b),
         (BinOp::BitXor, Value::Int(a), Value::Int(b)) => Value::Int(a ^ b),
@@ -6358,6 +6638,16 @@ fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
         (BinOp::Add, Value::Float(a), Value::Float(b)) => Value::new_float(a + b),
         (BinOp::Sub, Value::Float(a), Value::Float(b)) => Value::new_float(a - b),
         (BinOp::Mul, Value::Float(a), Value::Float(b)) => Value::new_float(a * b),
+        (BinOp::Add | BinOp::Sub | BinOp::Mul, a, b)
+            if matches!(a, Value::Float(_)) || matches!(b, Value::Float(_)) =>
+        {
+            let (lhs, rhs) = (arith_float(a)?, arith_float(b)?);
+            Value::new_float(match op {
+                BinOp::Add => lhs + rhs,
+                BinOp::Sub => lhs - rhs,
+                _ => lhs * rhs,
+            })
+        }
         _ => return None,
     })
 }
