@@ -103,14 +103,37 @@ confirm() {
     return 1
 }
 
+# The last release built for Intel Macs. Later versions link Blood code, which has no
+# x86_64-apple-darwin static library, so they neither ship nor build there.
+INTEL_MAC_RELEASE=v0.5.0
+MIN_MACOS=14.4
+
+macos_too_old() {
+    version=$(sw_vers -productVersion 2> /dev/null) || return 0
+    major=${version%%.*}
+    case "$version" in
+        *.*) minor=${version#*.}; minor=${minor%%.*} ;;
+        *) minor=0 ;;
+    esac
+    [ -n "$major" ] && [ "$major" -eq "$major" ] 2> /dev/null || return 0
+    [ -n "$minor" ] && [ "$minor" -eq "$minor" ] 2> /dev/null || minor=0
+    [ "$major" -gt 14 ] && return 1
+    [ "$major" -eq 14 ] && [ "$minor" -ge 4 ] && return 1
+    return 0
+}
+
 target_triple() {
     os=$(uname -s)
     arch=$(uname -m)
     case "$arch" in arm64 | aarch64) arch=aarch64 ;; x86_64 | amd64) arch=x86_64 ;; *) return 1 ;; esac
     case "$os" in
         Darwin) echo "$arch-apple-darwin" ;;
-        # Release builds link glibc; musl systems such as Alpine build from source.
-        Linux) ldd --version 2>&1 | grep -qi musl && return 1; echo "$arch-unknown-linux-gnu" ;;
+        # glibc systems take the gnu binary; musl systems such as Alpine take the musl one.
+        # Source builds need glibc, because the Blood compiler does.
+        Linux)
+            if ldd --version 2>&1 | grep -qi musl; then echo "$arch-unknown-linux-musl"
+            else echo "$arch-unknown-linux-gnu"; fi
+            ;;
         *) return 1 ;;
     esac
 }
@@ -130,6 +153,10 @@ download_release() {
     triple=$(target_triple) || return 1
     work=$(mktemp -d)
     base="https://github.com/$REPO/releases/latest/download/pr-ython-$triple"
+    if [ "$triple" = x86_64-apple-darwin ]; then
+        say "Intel Macs get pr-ython ${INTEL_MAC_RELEASE#v}, the last release built for them"
+        base="https://github.com/$REPO/releases/download/$INTEL_MAC_RELEASE/pr-ython-$triple"
+    fi
     if fetch "$base.tar.gz" "$work/pr-ython.tar.gz" 2> /dev/null && fetch "$base.tar.gz.sha256" "$work/sum" 2> /dev/null; then
         [ "$(sha256 "$work/pr-ython.tar.gz")" = "$(cut -d' ' -f1 < "$work/sum")" ] || die "checksum mismatch for $base.tar.gz"
         tar -xzf "$work/pr-ython.tar.gz" -C "$work"
@@ -325,6 +352,9 @@ if [ "$MODE" = uninstall ]; then
 fi
 
 case "$(uname -s)" in Linux | Darwin) ;; *) die "pr-ython supports Linux and macOS" ;; esac
+if [ "$(uname -s)" = Darwin ] && macos_too_old; then
+    die "pr-ython needs macOS $MIN_MACOS or newer (this Mac is $(sw_vers -productVersion 2> /dev/null || echo unknown))"
+fi
 
 cpython=$(real_python python3) || die "no python3 on PATH; pr-ython hands everything it cannot run to CPython, so install Python 3 first"
 version=$("$cpython" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
@@ -338,6 +368,11 @@ mkdir -p "$BIN" "$SHIMS"
 if [ -n "${PR_YTHON_BINARY:-}" ]; then
     install -m 755 "$PR_YTHON_BINARY" "$BIN/pr-ython"
 elif ! download_release; then
+    if [ "$(uname -s)" = Linux ] && ldd --version 2>&1 | grep -qi musl; then
+        die "no pr-ython release binary for this musl system, and a source build needs glibc because the Blood compiler does"
+    fi
+    [ "$(target_triple 2> /dev/null || true)" != x86_64-apple-darwin ] \
+        || die "could not download pr-ython ${INTEL_MAC_RELEASE#v} for this Intel Mac, and newer versions do not build on Intel Macs"
     build_from_source
 fi
 

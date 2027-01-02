@@ -17,11 +17,17 @@ jobs:
       matrix:
         include:
           # Ubuntu 22.04 keeps the glibc requirement old enough for most distributions.
+          # Its newest Clang is 15; Blood needs Clang 16+ on x86-64 and Clang 18+ on
+          # aarch64, so each Linux job installs the pinned LLVM 20.1.8 archive.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, optimize: true }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, optimize: true }
+          # musl binaries keep Alpine working: the Blood compiler cannot run there, so
+          # those systems install a release binary instead of building from source.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04, optimize: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04-arm, optimize: true }
           - { target: aarch64-apple-darwin, os: macos-latest, optimize: true }
-          # An ARM runner cannot train this one at its real speed, so it is a plain build.
-          - { target: x86_64-apple-darwin, os: macos-latest, optimize: false }
+          # No Intel Mac build: Blood, which pr-ython is moving to, cannot build a static library
+          # for x86_64-apple-darwin. 0.5.0 is the last release with one, and install.sh fetches it.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +36,17 @@ jobs:
         with:
           python-version: "3.15"
       - run: rustup toolchain install stable --profile minimal --component llvm-tools --target ${{ matrix.target }} && rustup default stable
+      - name: Clang for Blood
+        if: runner.os == 'Linux'
+        run: |
+          bindir=$(sh scripts/setup-clang.sh)
+          echo "$bindir" >> "$GITHUB_PATH"
+      - name: macOS 14.4 minimum
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=14.4" >> "$GITHUB_ENV"
+      - name: musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
       - name: build
         env:
           TARGET: ${{ matrix.target }}
@@ -50,6 +67,13 @@ jobs:
             dist/pr-ython --native "$program" > actual < /dev/null
             cmp expected actual
           done
+      - name: run musl binary on Alpine
+        if: contains(matrix.target, 'linux-musl')
+        run: |
+          docker run --rm \
+            -v "$PWD/dist/pr-ython:/pr-ython:ro" \
+            alpine:3.20 \
+            /pr-ython --native -c 'print(sum(i * i for i in range(10 ** 6)))'
       - name: package
         shell: bash
         run: |

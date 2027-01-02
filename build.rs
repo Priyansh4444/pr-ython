@@ -19,7 +19,19 @@ fn blood(dir: &Path) -> Result<()> {
         println!("cargo::rerun-if-changed={}", root.join(input).display());
     }
     let (host, target) = (std::env::var("HOST")?, std::env::var("TARGET")?);
-    if host != target {
+    if target == "x86_64-apple-darwin" {
+        return Err(
+            "pr-ython does not build for Intel Macs: Blood cannot emit an x86_64-apple-darwin static library".into()
+        );
+    }
+    // The Blood compiler itself needs glibc, so a musl binary is cross-built on a glibc host
+    // of the same architecture. Any other host/target pair is refused.
+    let musl_cross = matches!(
+        (host.as_str(), target.as_str()),
+        ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")
+            | ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl")
+    );
+    if host != target && !musl_cross {
         return Err(format!("the Blood code builds only for the machine it runs on ({host}), not {target}").into());
     }
     let setup = Command::new("sh").arg(root.join("scripts/setup-blood.sh")).output()?;
@@ -30,13 +42,17 @@ fn blood(dir: &Path) -> Result<()> {
     let library = dir.join("libprython_format.a");
     let mut command = Command::new(toolchain.join("blood"));
     command.current_dir(root.join("blood")).args(["build", "prython.format.abi", "--emit", "staticlib"]);
+    if musl_cross {
+        command.args(["--target", &target]);
+    }
     // A unique runtime prefix keeps this library's runtime apart from any other Blood library.
     command.args(["--rt-prefix", "prython_format_rt", "-o"]).arg(&library);
     // Release binaries run on any x86-64, as the Rust code does.
     command.env("BLOOD_CPU", "generic");
     if target.ends_with("apple-darwin") {
-        // The oldest macOS Blood code supports.
+        // The oldest macOS this project supports, and the lowest Blood supports.
         command.env("MACOSX_DEPLOYMENT_TARGET", "14.4");
+        println!("cargo::rustc-link-arg=-mmacosx-version-min=14.4");
     }
     let built = command.output()?;
     if !built.status.success() {
