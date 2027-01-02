@@ -2,8 +2,7 @@
 
 use super::builtins::{ascii_of, byte_offset, char_len};
 use super::interp::{Ex, Interp, R, as_float, as_int, unsupported};
-use super::value::{ExcKind, Value, float_repr};
-use std::cmp::Ordering;
+use super::value::{ExcKind, Value};
 use std::iter::repeat_n;
 
 struct Spec {
@@ -173,6 +172,11 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
             }
         };
     }
+    if let Value::Float(x) = value {
+        let mut out = String::new();
+        float_text_into(&mut out, *x, spec)?;
+        return Ok(out);
+    }
     let s = parse_spec(spec, value)?;
     match value {
         Value::Str(text) => format_str(text, &s),
@@ -183,9 +187,19 @@ pub fn format_value(interp: &mut Interp, value: &Value, spec: &str) -> R<String>
             }
             _ => format_int(value, &s),
         },
-        Value::Float(f) => format_float(*f, &s),
         _ => unsupported(format!("format spec for {}", value.type_name())),
     }
+}
+
+/// Appends `format(value, spec)` to `out`: a float straight into its buffer.
+pub(super) fn format_value_into(interp: &mut Interp, out: &mut impl TextSink, value: &Value, spec: &str) -> R<()> {
+    if let Value::Float(x) = value
+        && !spec.is_empty()
+    {
+        return float_text_into(out, *x, spec);
+    }
+    out.push_str(&format_value(interp, value, spec)?);
+    Ok(())
 }
 
 fn format_code(ty: char, name: &str) -> Ex {
@@ -365,156 +379,267 @@ fn format_int(value: &Value, s: &Spec) -> R<String> {
     pad_int(&digits, negative, prefix, s)
 }
 
-/// Correctly rounded fixed-point text with `precision` digits after the point.
-pub fn fixed(x: f64, precision: usize) -> String {
-    fixed_exact(x, precision).unwrap_or_else(|| format!("{x:.precision$}"))
+// Float formatting is written in Blood (`blood/format`); build.rs links it.
+unsafe extern "C" {
+    fn prython_format_float_text(x: f64, spec: *const u8, spec_len: usize, out: *mut u8, out_len: usize) -> i64;
+    #[allow(clippy::too_many_arguments)]
+    fn prython_format_float(
+        x: f64,
+        fill: *const u8,
+        fill_len: usize,
+        align: u8,
+        sign: u8,
+        flags: u8,
+        width: u64,
+        grouping: u8,
+        precision: u64,
+        ty: u8,
+        out: *mut u8,
+        out_len: usize,
+    ) -> i64;
+    fn prython_format_round(x: f64, digits: u64) -> f64;
 }
 
-/// Exact fixed-point rendering for finite values below 2^63 with at most 17 decimals. The double
-/// is `m * 2^e`, so `x * 10^precision` is the exact rational `m * 10^precision / 2^-e`, which fits
-/// in 128 bits. Ties round to even, as `format!` does.
-fn fixed_exact(x: f64, precision: usize) -> Option<String> {
-    const MANTISSA_BITS: u32 = 52;
-    if !x.is_finite() || precision > 17 {
-        return None;
+/// A byte buffer that Blood code can write text into directly.
+pub(super) trait TextSink {
+    fn push_str(&mut self, text: &str);
+    /// Makes room for at least `additional` more bytes, or fails.
+    fn try_reserve_bytes(&mut self, additional: usize) -> bool;
+    /// The unused capacity, as a pointer and a length.
+    fn spare(&mut self) -> (*mut u8, usize);
+    /// Marks `written` more bytes as part of the text.
+    ///
+    /// # Safety
+    /// The first `written` bytes of `spare()` hold valid UTF-8.
+    unsafe fn commit(&mut self, written: usize);
+}
+
+impl TextSink for String {
+    fn push_str(&mut self, text: &str) {
+        Self::push_str(self, text);
     }
-    let bits = x.to_bits();
-    let biased = u32::try_from((bits >> MANTISSA_BITS) & 0x7ff).ok()?;
-    let fraction = bits & ((1_u64 << MANTISSA_BITS) - 1);
-    let (mantissa, exponent) = if biased == 0 {
-        (fraction, -1074_i32)
-    } else {
-        (fraction | (1_u64 << MANTISSA_BITS), i32::try_from(biased).ok()?.checked_sub(1075)?)
-    };
-    let scale = 10_u128.checked_pow(u32::try_from(precision).ok()?)?;
-    let scaled = u128::from(mantissa).checked_mul(scale)?;
-    let quotient = if exponent >= 0 {
-        // Below 2^63: a 53-bit mantissa shifted at most 10 places.
-        if exponent > 10 {
-            return None;
+    fn try_reserve_bytes(&mut self, additional: usize) -> bool {
+        self.try_reserve(additional).is_ok()
+    }
+    fn spare(&mut self) -> (*mut u8, usize) {
+        // SAFETY: only the spare capacity is exposed, never the text itself.
+        let bytes = unsafe { self.as_mut_vec() };
+        let spare = bytes.spare_capacity_mut();
+        (spare.as_mut_ptr().cast(), spare.len())
+    }
+    unsafe fn commit(&mut self, written: usize) {
+        // SAFETY: the caller promises the new bytes are initialized UTF-8.
+        unsafe {
+            let bytes = self.as_mut_vec();
+            bytes.set_len(bytes.len().saturating_add(written));
         }
-        scaled.checked_shl(exponent.unsigned_abs())?
-    } else {
-        let shift = exponent.unsigned_abs();
-        // `scaled` is below 2^110, so past that shift it is under half a unit and rounds to 0.
-        if shift > 110 {
-            0
+    }
+}
+
+/// Text built on the stack while it fits, as one `format()` call's result.
+struct ShortText {
+    bytes: [std::mem::MaybeUninit<u8>; 64],
+    len: usize,
+    spill: Option<String>,
+}
+
+impl ShortText {
+    const fn new() -> Self {
+        Self { bytes: [std::mem::MaybeUninit::uninit(); 64], len: 0, spill: None }
+    }
+
+    fn spill_with(&mut self, additional: usize) -> Option<&mut String> {
+        if self.spill.is_none() {
+            let mut text = String::new();
+            text.try_reserve(self.len.checked_add(additional)?).ok()?;
+            text.push_str(self.as_str());
+            self.spill = Some(text);
+        }
+        self.spill.as_mut()
+    }
+
+    fn as_str(&self) -> &str {
+        if let Some(text) = &self.spill {
+            return text;
+        }
+        // SAFETY: the first `len` bytes were written, and only whole UTF-8 text is committed.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes.as_ptr().cast(), self.len)) }
+    }
+}
+
+impl TextSink for ShortText {
+    fn push_str(&mut self, text: &str) {
+        if let Some(spill) = &mut self.spill {
+            spill.push_str(text);
+        } else if let Some(end) = self.len.checked_add(text.len())
+            && let Some(room) = self.bytes.get_mut(self.len..end)
+        {
+            for (slot, &byte) in room.iter_mut().zip(text.as_bytes()) {
+                slot.write(byte);
+            }
+            self.len = end;
+        } else if let Some(spill) = self.spill_with(text.len()) {
+            spill.push_str(text);
+        }
+    }
+    #[inline]
+    fn try_reserve_bytes(&mut self, additional: usize) -> bool {
+        if let Some(spill) = &mut self.spill {
+            return spill.try_reserve(additional).is_ok();
+        }
+        self.len.checked_add(additional).is_some_and(|end| end <= self.bytes.len())
+            || self.spill_with(additional).is_some()
+    }
+    #[inline]
+    fn spare(&mut self) -> (*mut u8, usize) {
+        if let Some(spill) = &mut self.spill {
+            return TextSink::spare(spill);
+        }
+        let room = self.bytes.get_mut(self.len..).unwrap_or_default();
+        (room.as_mut_ptr().cast(), room.len())
+    }
+    #[inline]
+    unsafe fn commit(&mut self, written: usize) {
+        if let Some(spill) = &mut self.spill {
+            // SAFETY: passed on from the caller.
+            unsafe { TextSink::commit(spill, written) };
         } else {
-            let quotient = scaled.checked_shr(shift)?;
-            let remainder = scaled.checked_rem(1_u128.checked_shl(shift)?)?;
-            let half = 1_u128.checked_shl(shift.checked_sub(1)?)?;
-            if remainder > half || (remainder == half && quotient & 1 == 1) {
-                quotient.checked_add(1)?
-            } else {
-                quotient
-            }
+            self.len = self.len.saturating_add(written);
         }
+    }
+}
+
+/// `format(x, spec)` as a value, built without a heap buffer when it is short.
+pub(super) fn float_value(x: f64, spec: &str) -> R<Value> {
+    let mut out = ShortText::new();
+    float_text_into(&mut out, x, spec)?;
+    Ok(Value::str(out.as_str()))
+}
+
+/// How Blood refused a float, as `prython.format.Refusal.code` numbers it.
+const NEED_MORE: i64 = -1;
+/// Not Blood's: the room a result needs could not be reserved.
+const NO_ROOM: i64 = i64::MIN;
+
+fn float_refusal(code: i64, spec: &str, ty: Option<char>, detail: [u8; 2]) -> Ex {
+    let message = match code {
+        -2 => return format_code(ty.unwrap_or(' '), "float"),
+        -3 => "zero padding with grouping",
+        -4 => "z format option",
+        -5 => "format size exceeds native limits",
+        -6 => "two kinds of grouping",
+        -7 => "a format type outside ASCII",
+        -8 => return Interp::exc(ExcKind::ValueError, "Format specifier missing precision"),
+        -9 => {
+            let message = format!("Invalid format specifier '{spec}' for object of type 'float'");
+            return Interp::exc(ExcKind::ValueError, message);
+        }
+        -10 => {
+            let [separator, ty] = detail.map(char::from);
+            return Interp::exc(ExcKind::ValueError, format!("Cannot specify '{separator}' with '{ty}'."));
+        }
+        _ => "float formatting",
     };
-    let mut buffer = itoa::Buffer::new();
-    let digits = buffer.format(quotient);
-    let mut out = String::with_capacity(digits.len().max(precision.saturating_add(1)).saturating_add(2));
-    if x.is_sign_negative() {
-        out.push('-');
-    }
-    if precision == 0 {
-        out.push_str(digits);
-        return Some(out);
-    }
-    // At least one digit before the point, then exactly `precision` after it.
-    out.extend(std::iter::repeat_n('0', precision.saturating_add(1).saturating_sub(digits.len())));
-    out.push_str(digits);
-    out.insert(out.len().checked_sub(precision)?, '.');
-    Some(out)
+    Ex::Unsupported(message.into())
 }
 
-fn float_scientific(x: f64, precision: usize, s: &Spec, upper: bool) -> R<String> {
-    let general = !matches!(s.ty, Some('e' | 'E'));
-    let repr_like = s.ty.is_none();
-    let digits = if general { precision.saturating_sub(1) } else { precision };
-    let rendered = format!("{x:.digits$e}");
-    let (mantissa, exponent) = rendered
-        .split_once('e')
-        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
-        .ok_or_else(|| Ex::Unsupported("invalid float exponent".into()))?;
-    let limit = if repr_like { digits } else { precision.max(1) };
-    let zero = x.partial_cmp(&0.0) == Some(Ordering::Equal);
-    let scientific = !general || (!zero && (exponent < -4 || usize::try_from(exponent).is_ok_and(|e| e >= limit)));
-    if scientific {
-        let marker = if upper { 'E' } else { 'e' };
-        let mantissa = if general && !s.alt { trim_fraction(mantissa) } else { mantissa };
-        let point = if s.alt && !mantissa.contains('.') { "." } else { "" };
-        return Ok(format!("{mantissa}{point}{marker}{exponent:+03}"));
+/// Runs one Blood formatting call into `out`'s spare room, once more with the room it asks for.
+fn into_sink(out: &mut impl TextSink, call: impl Fn(*mut u8, usize) -> i64) -> Result<(), (i64, [u8; 2])> {
+    const FIRST_ROOM: usize = 48;
+    if !out.try_reserve_bytes(FIRST_ROOM) {
+        return Err((NO_ROOM, [0; 2]));
     }
-    let shift = usize::try_from(exponent.unsigned_abs()).unwrap_or_default();
-    let decimals = if exponent < 0 { digits.saturating_add(shift) } else { digits.saturating_sub(shift) };
-    let mut body = fixed(x, decimals);
-    if !s.alt {
-        body.truncate(trim_fraction(&body).len());
-    } else if !body.contains('.') {
-        // The alternate form always keeps the decimal point, as `'%#.1g' % 2.5` gives `2.`.
-        body.push('.');
-    }
-    if repr_like && !body.contains('.') {
-        body.push_str(".0");
-    }
-    Ok(body)
-}
-
-fn trim_fraction(body: &str) -> &str {
-    if body.contains('.') { body.trim_end_matches('0').trim_end_matches('.') } else { body }
-}
-
-fn float_body(x: f64, s: &Spec) -> R<String> {
-    let upper = matches!(s.ty, Some('E'..='G'));
-    let percent = s.ty == Some('%');
-    let precision = s.precision.unwrap_or(6);
-    let mut body = if x.is_finite() {
-        match s.ty {
-            Some('f' | 'F' | '%') => {
-                let mut body = fixed(if percent { x * 100.0 } else { x }, precision);
-                if s.alt && !body.contains('.') {
-                    body.push('.');
-                }
-                body
-            }
-            Some('e' | 'E' | 'g' | 'G' | 'n') => return float_scientific(x, precision, s, upper),
-            None if s.precision.is_some() => return float_scientific(x, precision, s, upper),
-            None => {
-                let mut out = String::new();
-                float_repr(x, &mut out);
-                out
-            }
-            Some(t) => return Err(format_code(t, "float")),
+    for _ in 0..2 {
+        let (spare, room) = out.spare();
+        // A refusal's detail is read back from here, so start it initialized.
+        // SAFETY: `room` is at least FIRST_ROOM bytes.
+        unsafe { std::ptr::write_bytes(spare, 0, 8) };
+        let written = call(spare, room);
+        if let Ok(written) = usize::try_from(written) {
+            // SAFETY: Blood wrote `written` bytes of UTF-8, built from ASCII and the
+            // specifier's own fill character.
+            unsafe { out.commit(written) };
+            return Ok(());
         }
-    } else {
-        if let Some(code) = s.ty.filter(|code| !"eEfFgGn%".contains(*code)) {
-            return Err(format_code(code, "float"));
+        // A refusal leaves its detail (the room needed, or a separator and a type) at the start.
+        let mut head = [0_u8; 8];
+        // SAFETY: `room` is at least FIRST_ROOM, and Blood wrote these bytes before refusing.
+        unsafe { std::ptr::copy_nonoverlapping(spare, head.as_mut_ptr(), head.len()) };
+        if written != NEED_MORE {
+            let [separator, ty, ..] = head;
+            return Err((written, [separator, ty]));
         }
-        String::from(match (x.is_nan(), upper) {
-            (true, true) => "NAN",
-            (true, false) => "nan",
-            (false, true) => "INF",
-            (false, false) => "inf",
-        })
-    };
-    if percent {
-        body.push('%');
+        let needed = usize::try_from(u64::from_le_bytes(head)).unwrap_or(usize::MAX);
+        if !out.try_reserve_bytes(needed) {
+            return Err((NO_ROOM, [0; 2]));
+        }
     }
-    Ok(body)
+    Err((NO_ROOM, [0; 2]))
 }
 
+/// Appends `format(x, spec)` to `out`, the specifier given as text.
+pub(super) fn float_text_into(out: &mut impl TextSink, x: f64, spec: &str) -> R<()> {
+    into_sink(out, |buffer, room| {
+        // SAFETY: `spec` and the spare room are valid for their lengths and disjoint.
+        unsafe { prython_format_float_text(x, spec.as_ptr(), spec.len(), buffer, room) }
+    })
+    .map_err(|(code, detail)| {
+        if code == NO_ROOM {
+            return Ex::Unsupported("width exceeds native allocation limits".into());
+        }
+        float_refusal(code, spec, spec.chars().next_back(), detail)
+    })
+}
+
+/// `format(x, spec)` for a specifier already parsed, as `%` formatting has it.
 fn format_float(x: f64, s: &Spec) -> R<String> {
-    let mut body = float_body(x.abs(), s)?;
-    if let Some(sep) = s.grouping {
-        if s.zero {
-            return unsupported("zero padding with grouping");
+    let mut out = String::new();
+    format_float_into(&mut out, x, s)?;
+    Ok(out)
+}
+
+/// Appends `format(x, spec)` to `out`, for a specifier already parsed.
+fn format_float_into(out: &mut impl TextSink, x: f64, s: &Spec) -> R<()> {
+    let mut fill = [0_u8; 4];
+    let default_fill = if s.zero { '0' } else { ' ' };
+    let fill: &[u8] = if s.fill == default_fill { &[] } else { s.fill.encode_utf8(&mut fill).as_bytes() };
+    let ascii = |c: Option<char>| c.and_then(|c| u8::try_from(c).ok()).unwrap_or(0);
+    let ty = s.ty.map_or(0, |c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(u8::MAX));
+    let flags = u8::from(s.alt) | (u8::from(s.zero) << 1) | (u8::from(s.precision.is_some()) << 2);
+    let width = u64::try_from(s.width).unwrap_or(u64::MAX);
+    let precision = u64::try_from(s.precision.unwrap_or(0)).unwrap_or(u64::MAX);
+    let (align, sign, grouping) = (ascii(s.align), ascii(Some(s.sign)), ascii(s.grouping));
+    into_sink(out, |buffer, room| {
+        // SAFETY: `fill` and the spare room are valid for their lengths and disjoint.
+        unsafe {
+            prython_format_float(
+                x,
+                fill.as_ptr(),
+                fill.len(),
+                align,
+                sign,
+                flags,
+                width,
+                grouping,
+                precision,
+                ty,
+                buffer,
+                room,
+            )
         }
-        let split = body.find(|c: char| !c.is_ascii_digit()).unwrap_or(body.len());
-        if let Some((digits, rest)) = body.split_at_checked(split) {
-            body = format!("{}{rest}", group(digits, sep, 3));
+    })
+    .map_err(|(code, detail)| {
+        if code == NO_ROOM {
+            return Ex::Unsupported("width exceeds native allocation limits".into());
         }
-    }
-    pad(&body, sign_text(x.is_sign_negative() && !x.is_nan(), s.sign), s, s.number_align())
+        float_refusal(code, "", s.ty, detail)
+    })
+}
+
+/// `round(x, digits)` for a finite float: the correctly rounded decimal, read back.
+pub fn round_float(x: f64, digits: usize) -> f64 {
+    // SAFETY: a plain function of two numbers.
+    unsafe { prython_format_round(x, u64::try_from(digits).unwrap_or(u64::MAX)) }
 }
 
 fn percent_spec(text: &mut &str, mut next_arg: impl FnMut() -> R<i64>) -> R<Spec> {
@@ -593,7 +718,10 @@ fn percent_decimal(value: &Value, ty: char, spec: &Spec) -> R<String> {
             let (digits, negative) = integer_digits(value, 'd', &mut buffer);
             (digits.into_owned(), negative)
         }
-        Value::Float(f) if f.abs() < 9.2e18 => (fixed(f.abs().trunc(), 0), *f <= -1.0),
+        Value::Float(f) if f.abs() < 9.2e18 => {
+            let whole = num_traits::ToPrimitive::to_u64(&f.abs().trunc()).unwrap_or_default();
+            (itoa::Buffer::new().format(whole).to_owned(), *f <= -1.0)
+        }
         Value::Float(f) if f.is_finite() => return unsupported("%d of a large float"),
         Value::Float(f) if f.is_nan() => {
             return Err(Interp::exc(ExcKind::ValueError, "cannot convert float NaN to integer"));
@@ -721,7 +849,14 @@ pub fn percent_format(interp: &mut Interp, fmt: &str, args: &Value) -> R<String>
             }
             value
         };
-        out.push_str(&percent_value(interp, arg, &spec, ty)?);
+        if let Value::Float(x) = arg
+            && matches!(ty, 'f' | 'F' | 'e' | 'E' | 'g' | 'G')
+        {
+            // A float goes straight into the result.
+            format_float_into(&mut out, *x, &spec)?;
+        } else {
+            out.push_str(&percent_value(interp, arg, &spec, ty)?);
+        }
     }
     if !mapping && items.len() > 0 {
         let counts = format!("required {}, got {all}", all.saturating_sub(items.len()));

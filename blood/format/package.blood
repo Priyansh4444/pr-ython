@@ -1,0 +1,6 @@
+/// Number formatting for `format()`, f-strings and `%`.
+Package {
+    name: "prython.format"
+    src: "."
+    ffi: Ffi { symbols: ["prython_format_*"] }
+}

@@ -59,6 +59,24 @@ type Slice = (Option<i64>, Option<i64>, Option<i64>);
 #[derive(Default)]
 struct FString(SmallVec<[u8; 32]>);
 
+impl super::format::TextSink for FString {
+    fn push_str(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+    }
+    fn try_reserve_bytes(&mut self, additional: usize) -> bool {
+        self.0.try_reserve(additional).is_ok()
+    }
+    fn spare(&mut self) -> (*mut u8, usize) {
+        let (length, capacity) = (self.0.len(), self.0.capacity());
+        // SAFETY: the pointer stays inside the buffer's allocation.
+        (unsafe { self.0.as_mut_ptr().add(length) }, capacity.saturating_sub(length))
+    }
+    unsafe fn commit(&mut self, written: usize) {
+        // SAFETY: the caller promises the new bytes are initialized UTF-8.
+        unsafe { self.0.set_len(self.0.len().saturating_add(written)) };
+    }
+}
+
 impl FString {
     fn push_str(&mut self, text: &str) {
         self.0.extend_from_slice(text.as_bytes());
@@ -3666,7 +3684,7 @@ impl Interp {
                         Some(spec_parts) => {
                             let mut spec_text = FString::default();
                             self.fstring(spec_parts, f, &mut spec_text)?;
-                            out.push_str(&super::format::format_value(self, &value, spec_text.as_str())?);
+                            super::format::format_value_into(self, out, &value, spec_text.as_str())?;
                         }
                         None => match &value {
                             Value::Int(n) => out.push_str(itoa::Buffer::new().format(*n)),

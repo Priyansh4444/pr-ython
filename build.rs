@@ -12,9 +12,50 @@ fn class(source: &str) -> Result<ClassUnicode> {
     }
 }
 
+/// Builds the Blood packages in `blood/` into the static library pr-ython links.
+fn blood(dir: &Path) -> Result<()> {
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    for input in ["blood/workspace.blood", "blood/format", "scripts/setup-blood.sh"] {
+        println!("cargo::rerun-if-changed={}", root.join(input).display());
+    }
+    let (host, target) = (std::env::var("HOST")?, std::env::var("TARGET")?);
+    if host != target {
+        return Err(format!("the Blood code builds only for the machine it runs on ({host}), not {target}").into());
+    }
+    let setup = Command::new("sh").arg(root.join("scripts/setup-blood.sh")).output()?;
+    if !setup.status.success() {
+        return Err(String::from_utf8_lossy(&setup.stderr).into());
+    }
+    let toolchain = PathBuf::from(String::from_utf8(setup.stdout)?.trim());
+    let library = dir.join("libprython_format.a");
+    let mut command = Command::new(toolchain.join("blood"));
+    command.current_dir(root.join("blood")).args(["build", "prython.format.abi", "--emit", "staticlib"]);
+    // A unique runtime prefix keeps this library's runtime apart from any other Blood library.
+    command.args(["--rt-prefix", "prython_format_rt", "-o"]).arg(&library);
+    // Release binaries run on any x86-64, as the Rust code does.
+    command.env("BLOOD_CPU", "generic");
+    if target.ends_with("apple-darwin") {
+        // The oldest macOS Blood code supports.
+        command.env("MACOSX_DEPLOYMENT_TARGET", "14.4");
+    }
+    let built = command.output()?;
+    if !built.status.success() {
+        return Err(format!(
+            "blood build failed (it needs Clang 16 or newer):\n{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        )
+        .into());
+    }
+    println!("cargo::rustc-link-search=native={}", dir.display());
+    println!("cargo::rustc-link-lib=static=prython_format");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
     let dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    blood(&dir)?;
     println!("cargo::rustc-check-cfg=cfg(scalar_entry)");
     println!("cargo::rerun-if-changed=src/startup");
     let target = std::env::var("TARGET")?;

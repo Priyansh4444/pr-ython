@@ -192,15 +192,22 @@ programs too short to compile them).
 
 ## Install and enable
 
-On Linux or macOS (x86_64 or arm64), with Python 3 installed. Any x86-64 processor will do, and any
-Linux distribution, Alpine included. Windows needs WSL.
+On Linux (x86_64 or arm64) or an Apple Silicon Mac on macOS 14.4 or newer, with Python 3
+installed. Any x86-64 processor will do, and any glibc Linux distribution. Windows needs WSL.
+Intel Macs, Macs on macOS before 14.4 and musl distributions such as Alpine get 0.5.0, the last
+release built for them: later versions link code written in Blood, which has no Intel Mac build,
+needs macOS 14.4, and whose compiler needs glibc. The installer downloads 0.5.0 on those Macs and
+builds it from source on Alpine.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Priyansh4444/pr-ython/main/install.sh | sh
 ```
 
 The installer downloads a release binary and checks its sha256, or builds
-from source with Rust 1.97+ when no release fits. It puts `python3` (and
+from source with Rust 1.97+ and Clang 16+ when no release fits. A source build
+also downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler
+(`scripts/setup-blood.sh` checks its sha256), which needs glibc on x86-64 or arm64
+Linux, or an Apple Silicon Mac. It puts `python3` (and
 `python`, if you already have one) shims in `~/.local/share/pr-ython/shims`,
 smoke-tests them, and only then adds that directory to the front of PATH in
 your bash, zsh and fish startup files, inside a marked block. Every program
