@@ -394,7 +394,13 @@ pub fn blank_instance(class: &Rc<ClassObj>) -> Rc<Instance> {
 
 pub fn run_init(interp: &mut Interp, init: Value, receiver: &Value, args: Vec<Value>, kw: Kw) -> R<()> {
     let result = if let Value::Func(func) = init {
-        interp.invoke(&func, Some(receiver.clone()), args, kw)?
+        if kw.is_empty()
+            && let [arg] = args.as_slice()
+        {
+            interp.invoke_pair(&func, receiver.clone(), arg.clone())?
+        } else {
+            interp.invoke(&func, Some(receiver.clone()), args, kw)?
+        }
     } else {
         let mut call_args = Vec::with_capacity(args.len().saturating_add(1));
         call_args.push(receiver.clone());
@@ -908,7 +914,14 @@ pub fn call_special(
 ) -> R<Option<Value>> {
     let Some((class, method)) = special_method(receiver, name) else { return Ok(None) };
     if let Value::Func(function) = &method {
-        return interp.invoke(function, Some(receiver.clone()), args, Vec::new()).map(Some);
+        let mut args = args.into_iter();
+        return match (args.next(), args.next()) {
+            (Some(arg), None) => interp.invoke_pair(function, receiver.clone(), arg).map(Some),
+            (first, second) => {
+                let args = first.into_iter().chain(second).chain(args);
+                interp.invoke(function, Some(receiver.clone()), args, Vec::new()).map(Some)
+            }
+        };
     }
     let callee = bind_descriptor(method, Some((interp, receiver)), class)?;
     interp.call(callee, args.into_iter().collect(), Vec::new()).map(Some)
