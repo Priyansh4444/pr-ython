@@ -108,7 +108,9 @@ priv fn put_plain(mut out: [u8], end: u64, value: u64, width: u64) {
 
 /// The exact 128-bit path: `mantissa * 10^p` fits, and the value is below
 /// 2^63 (`up - 1074 <= 10`).
-priv fn small(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) -> u64 {
+/// `mantissa * 2^(up - 1074) * 10^precision` rounded half to even, as a
+/// 128-bit integer (high, low). Needs `precision <= 17` and `up <= 1084`.
+priv fn rounded_scaled(mantissa: u64, up: u64, precision: u64) -> (u64, u64) {
     let scaled = std.u64.mul_wide(mantissa, POW10[precision])
     let hi: u64 = 0
     let lo: u64 = 0
@@ -150,6 +152,11 @@ priv fn small(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) ->
             }
         }
     }
+    (hi, lo)
+}
+
+priv fn small(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) -> u64 {
+    let (hi, lo) = rounded_scaled(mantissa, up, precision)
     if hi == 0u64 {
         // The common case: fraction digits from the right, then the point,
         // then the integer part, all with constant divisors.
@@ -270,8 +277,27 @@ priv fn exact(mantissa: u64, up: u64, precision: u64, mut out: [u8], at: u64) ->
 /// Python's `round(x, digits)` for a finite float: the correctly rounded
 /// fixed-point text, read back as the nearest double. `x` itself when the
 /// text does not read back.
+priv const POW10_F64: [f64; 18] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0,
+    1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0,
+    100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0,
+]
+
 pub fn round(x: f64, digits: u64) -> f64 {
     if digits <= 17 {
+        let bits = x.to_bits()
+        let biased = (bits >> MANTISSA_BITS) & 2047u64
+        if biased != 2047u64 && biased <= 1085u64 {
+            let fraction = bits & FRACTION_MASK
+            let mantissa = if biased == 0u64 { fraction } else { fraction | (1u64 << MANTISSA_BITS) }
+            let up = if biased == 0u64 { 0u64 } else { biased - 1u64 }
+            let (hi, lo) = rounded_scaled(mantissa, up, digits)
+            // Both exact doubles, so one division rounds correctly, as parsing the text would.
+            if hi == 0u64 && lo <= 9007199254740992u64 {
+                let v = std.u64.to_f64(lo) / POW10_F64[digits]
+                return if (bits >> 63) != 0u64 { -v } else { v }
+            }
+        }
         let room: [u8; 48] = [0u8; 48]
         let n = fixed(x, digits, mut room)
         return std.num.parse_f64_bytes(room[0..n]) ?? x
