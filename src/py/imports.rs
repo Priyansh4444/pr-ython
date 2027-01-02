@@ -21,7 +21,7 @@ use std::time::SystemTime;
 pub const SEARCH_PATH: &str = "path for imports";
 
 /// Modules that run from the source in `CPython`'s own library.
-const LIBRARY: &[&str] = &[
+pub(super) const LIBRARY: &[&str] = &[
     "_markupbase",
     "argparse",
     "colorsys",
@@ -50,7 +50,7 @@ const LIBRARY: &[&str] = &[
 ];
 
 /// The module that `CPython` has in `_collections_abc.py`, of which some classes come from there.
-const MIXINS: &str = "collections.abc";
+pub(super) const MIXINS: &str = "collections.abc";
 
 /// Modules of other systems, which the library tries to import.
 const ABSENT: &[&str] = &["_uuid", "_winapi", "_wmi", "msvcrt", "nt", "winreg"];
@@ -383,9 +383,12 @@ const EDITS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// The part of a module's source that is not built in.
-fn needed(module: &str, mut source: String) -> String {
+pub(super) fn needed(module: &str, mut source: String) -> String {
     if module == MIXINS {
         return super::abcs::mixin_source(&source);
+    }
+    if module == "html.entities" && super::html::entities_source(&source) {
+        return super::html::ENTITIES_STUB.to_string();
     }
     let end = match module {
         "urllib.parse" => source.find("\n_hexdig = "),
@@ -679,8 +682,13 @@ impl Interp {
         }
         let package =
             if file.ends_with("/__init__.py") { name } else { name.rsplit_once('.').map_or("", |(top, _)| top) };
-        let mut module = super::parser::parse_module_at(&source, first_line | 1, library, package)
-            .map_err(|(line, reason)| failed(format!("line {}: {reason}", place(line).1)))?;
+        let parsed = library.then(|| super::freeze::restore(name, &source, first_line)).flatten();
+        let mut module = if let Some(module) = parsed {
+            module
+        } else {
+            super::parser::parse_module_at(&source, first_line | 1, library, package)
+                .map_err(|(line, reason)| failed(format!("line {}: {reason}", place(line).1)))?
+        };
         if !super::lexer::take_warnings().is_empty() {
             return Err(failed("a warning that depends on the bytecode cache".into()));
         }
@@ -1083,7 +1091,14 @@ impl Interp {
         }
         self.set_state(index, State::Running);
         self.stack.push(("<module>", 0));
-        let result = self.block(&body.body, &mut Frame::empty());
+        let stub = self.imports.get(index).is_some_and(|module| {
+            *module.name == "html.entities" && module.source == super::html::ENTITIES_STUB
+        });
+        let result = if stub {
+            self.bind_entity_tables(index).map(|()| super::interp::Flow::Normal)
+        } else {
+            self.block(&body.body, &mut Frame::empty())
+        };
         self.stack.pop();
         match result {
             Ok(_) => {
@@ -1103,6 +1118,21 @@ impl Interp {
                     }
                 }
                 return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds the tables of `html.entities` without walking the assignments in its source.
+    fn bind_entity_tables(&mut self, index: usize) -> R<()> {
+        let Some(module) = self.imports.get(index) else { return unsupported("an unknown module") };
+        let slots: Vec<_> = super::html::entity_bindings()
+            .into_iter()
+            .filter_map(|(name, value)| module.names.get(name).copied().map(|slot| (slot, value)))
+            .collect();
+        for (slot, value) in slots {
+            if let Some(global) = self.globals.get_mut(index_of(slot)) {
+                *global = value;
             }
         }
         Ok(())

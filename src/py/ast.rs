@@ -184,6 +184,11 @@ impl Body {
         self.statements.get().map(Vec::as_slice)
     }
 
+    /// The statements, if they are parsed and can still be changed.
+    pub fn parsed_mut(&mut self) -> Option<&mut [Stmt]> {
+        self.statements.get_mut().map(Vec::as_mut_slice)
+    }
+
     /// Where the statements are that are not parsed yet.
     pub fn later(&self) -> Option<&Later> {
         self.later.as_ref().filter(|_| self.statements.get().is_none())
