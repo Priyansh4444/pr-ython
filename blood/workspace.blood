@@ -1,4 +1,4 @@
 Workspace {
-    members: ["format"]
+    members: ["deflate", "format"]
     toolchain: "0.0.30"
 }

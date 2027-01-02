@@ -1,0 +1,47 @@
+/// Expected bytes come from CPython's `zlib.compress`, without its 2-byte
+/// header and 4-byte checksum, not from this code.
+namespace prython.deflate
+
+priv fn packed(text: str, level: u8) -> Vec<u8> {
+    let data: [u8] = text
+    let out: Vec<u8> = Vec.filled(bound(data.len()), 0u8)
+    let n = compress(data, level, mut out)
+    out.slice(0, n.to_u64())
+}
+
+priv fn bytes_of(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { out.push(values[i].to_u8()) }
+    out
+}
+
+test "empty input is one empty fixed block" {
+    assert packed("", 6) == bytes_of([3u64, 0u64])
+}
+
+test "a single byte at level 1" {
+    assert packed("a", 1) == bytes_of([75u64, 4u64, 0u64])
+}
+
+test "repeats become matches" {
+    assert packed("hello hello hello hello", 6) == bytes_of([203u64, 72u64, 205u64, 201u64, 201u64, 87u64, 200u64, 64u64, 39u64, 1u64])
+    assert packed("abcabcabcabcabcabcabcabcabcabc", 9) == bytes_of([75u64, 76u64, 74u64, 78u64, 196u64, 141u64, 0u64])
+}
+
+test "too little room asks for more" {
+    let data: [u8] = "hello hello hello hello"
+    let exact: Vec<u8> = Vec.filled(10, 0u8)
+    assert compress(data, 6, mut exact) == 10
+    let small: Vec<u8> = Vec.filled(9, 0u8)
+    assert compress(data, 6, mut small) == -1
+    assert std.bytes.load_u64_le(small.view_of(), 0) == 10u64
+}
+
+test "adler-32 checksums" {
+    assert adler("") == 1u32
+    assert adler("a") == 6422626u32
+    assert adler("hello hello hello hello") == 1745029297u32
+    let ramp: Vec<u8> = Vec.with_capacity(76800)
+    for _ in 0..300 { for b in 0..256 { ramp.push(b.to_u8()) } }
+    assert adler(ramp.view_of()) == 167277244u32
+}

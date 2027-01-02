@@ -1,0 +1,6 @@
+/// zlib-compatible compression for `zlib`, `gzip` and `zipfile`.
+Package {
+    name: "prython.deflate"
+    src: "."
+    ffi: Ffi { symbols: ["prython_deflate_*"] }
+}

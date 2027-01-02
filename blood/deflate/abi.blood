@@ -1,0 +1,21 @@
+/// The C interface pr-ython links.
+namespace prython.deflate.abi
+
+/// Compresses `data` at `level` (1 to 9) into `out`: the length, or -1 with
+/// the room needed in the first 8 bytes of `out`.
+@export("prython_deflate_compress")
+pub fn compress(data: [u8], level: u8, mut out: [u8]) -> i64 {
+    prython.deflate.compress(data, level, mut out)
+}
+
+/// Room that `compress` never exceeds for `n` bytes.
+@export("prython_deflate_bound")
+pub fn bound(n: u64) -> u64 {
+    prython.deflate.bound(n)
+}
+
+/// The Adler-32 checksum of `data`.
+@export("prython_deflate_adler")
+pub fn adler(data: [u8]) -> u32 {
+    prython.deflate.adler(data)
+}

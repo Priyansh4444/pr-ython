@@ -1,0 +1,651 @@
+/// Compression to the very bytes that zlib gives, which programs measure and
+/// compare: the same hash chains, lazy matching, block splitting and code
+/// lengths as zlib 1.3's deflate.
+namespace prython.deflate
+
+priv const MIN_MATCH: u64 = 3
+priv const MAX_MATCH: u64 = 258
+priv const WINDOW: u64 = 32768
+priv const MASK: u64 = 32767
+/// The furthest that a match may start before its copy.
+priv const MAX_DISTANCE: u64 = 32506
+/// A match of three bytes further back than this takes more room than they do.
+priv const TOO_FAR: u64 = 4096
+/// Symbols in a block.
+priv const BLOCK: u64 = 16383
+priv const MAX_STORED: u64 = 65535
+
+priv const LITERALS: u64 = 256
+priv const END_OF_BLOCK: u64 = 256
+priv const LENGTH_CODES: u64 = 29
+priv const DISTANCE_CODES: u64 = 30
+priv const LITERAL_CODES: u64 = 286
+priv const BIT_LENGTH_CODES: u64 = 19
+
+/// The order in which the lengths of the codes for code lengths are sent.
+priv const ORDER: [u64; 19] = [16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64, 11u64, 4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64]
+
+/// Room that `compress` never exceeds for `n` bytes of input: fixed codes
+/// take at most 9 bits a byte, and each block adds a few bytes.
+pub fn bound(n: u64) -> u64 { n + n / 8 + n / 4096 + 64 }
+
+/// The codes for the symbols of an alphabet.
+priv struct Codes {
+    lengths: Vec<u32>
+    bits: Vec<u32>
+    /// The last symbol that has a code.
+    last: u64
+}
+
+/// The codes that follow from their lengths.
+priv fn codes_from(move lengths: Vec<u32>, last: u64) -> Codes {
+    let next: [u64; 17] = [0u64; 17]
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length != 0u64 && length + 1u64 < 17u64 { next[length + 1u64] = next[length + 1u64] + 1u64 }
+    }
+    let code: u64 = 0
+    for i in 0..17 {
+        code = ((code + next[i]) << 1) & 4294967295u64
+        next[i] = code
+    }
+    let bits: Vec<u32> = Vec.filled(lengths.len(), 0u32)
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length != 0u64 && length <= 16u64 {
+            let c = next[length]
+            next[length] = c + 1u64
+            bits[i] = std.u32.reverse_bits((c & 4294967295u64).to_u32()) >> (32u64 - length).to_u32()
+        }
+    }
+    Codes { lengths: lengths, bits: bits, last: last }
+}
+
+/// Weights sort by frequency, then by depth: frequency in the high half.
+priv fn heap_key(weights: [u64], nodes: [u64], index: u64) -> u64 { weights[nodes[index]] }
+
+priv fn sift(mut nodes: Vec<u64>, weights: [u64], start: u64) {
+    let index = start
+    let node = nodes[index]
+    let weight = weights[node]
+    let n = nodes.len()
+    while true {
+        let child = index * 2u64
+        if child >= n { break }
+        let right = child + 1u64
+        if right < n && weights[nodes[right]] <= weights[nodes[child]] { child = right }
+        if weight <= weights[nodes[child]] { break }
+        nodes[index] = nodes[child]
+        index = child
+    }
+    nodes[index] = node
+}
+
+/// The best codes for symbols that are this frequent, none longer than `limit`.
+priv fn best_codes(frequencies: [u32], limit: u64) -> Codes {
+    let symbols = frequencies.len()
+    let nodes: Vec<u64> = Vec.with_capacity(symbols + 3)
+    nodes.push(0u64)
+    let weights: Vec<u64> = Vec.with_capacity(symbols * 2 + 4)
+    let last: u64 = 0
+    for symbol in 0..symbols {
+        let f = frequencies[symbol].to_u64()
+        weights.push(f << 32)
+        if f != 0u64 {
+            nodes.push(symbol)
+            last = symbol
+        }
+    }
+    // There must be two codes.
+    while nodes.len() < 3 {
+        let symbol: u64 = if last < 2u64 { last + (if nodes.len() > 1 || last > 0u64 { 1u64 } else { 0u64 }) } else { 0u64 }
+        if nodes.len() == 1 { symbol = 0u64 }
+        if symbol > last { last = symbol }
+        if symbol < weights.len() { weights[symbol] = 1u64 << 32 }
+        nodes.push(symbol)
+    }
+    let first_parent = (nodes.len() - 1u64) / 2u64
+    let i = first_parent
+    while i >= 1u64 {
+        sift(mut nodes, weights.view_of(), i)
+        i = i - 1u64
+    }
+    let parents: Vec<u64> = Vec.filled(weights.len(), 0u64)
+    let order: Vec<u64> = Vec.with_capacity(weights.len() * 2)
+    while nodes.len() > 2 {
+        let first = nodes[1]
+        let end = nodes.pop() ?? 0u64
+        nodes[1] = end
+        sift(mut nodes, weights.view_of(), 1)
+        let second = nodes[1]
+        order.push(first)
+        order.push(second)
+        let node = weights.len()
+        let a = weights[first]
+        let b = weights[second]
+        let da = a & 4294967295u64
+        let db = b & 4294967295u64
+        let sum = ((a >> 32) + (b >> 32)) & 4294967295u64
+        let depth = (if da > db { da } else { db }) + 1u64
+        weights.push((sum << 32) | (depth & 4294967295u64))
+        parents.push(0u64)
+        parents[first] = node
+        parents[second] = node
+        nodes[1] = node
+        sift(mut nodes, weights.view_of(), 1)
+    }
+    let lengths = limited(order.view_of(), parents.view_of(), symbols, limit)
+    codes_from(move lengths, last)
+}
+
+/// The lengths of the codes of a tree, whose nodes are in this order from the
+/// least frequent, when those that are too long are shortened at the cost of
+/// others.
+priv fn limited(order: [u64], parents: [u64], symbols: u64, limit: u64) -> Vec<u32> {
+    let lengths: Vec<u32> = Vec.filled(parents.len(), 0u32)
+    let counts: [i64; 17] = [0i64; 17]
+    let over: i64 = 0
+    let k = order.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let node = order[k]
+        let wanted = lengths[parents[node]].to_u64() + 1u64
+        let length = if wanted < limit { wanted } else { limit }
+        if wanted > limit { over = over + 1 }
+        lengths[node] = length.to_u32()
+        if node < symbols { counts[length] = counts[length] + 1 }
+    }
+    if over > 0 {
+        let longest = limit
+        while over > 0 {
+            let bits = longest - 1u64
+            while bits > 0u64 && counts[bits] == 0 { bits = bits - 1u64 }
+            counts[bits] = counts[bits] - 1
+            counts[bits + 1u64] = counts[bits + 1u64] + 2
+            counts[longest] = counts[longest] - 1
+            over = over - 2
+        }
+        let leaf: u64 = 0
+        let bits = limit
+        while bits >= 1u64 {
+            let c = counts[bits]
+            while c > 0 {
+                while leaf < order.len() && order[leaf] >= symbols { leaf = leaf + 1u64 }
+                if leaf < order.len() {
+                    lengths[order[leaf]] = bits.to_u32()
+                    leaf = leaf + 1u64
+                }
+                c = c - 1
+            }
+            bits = bits - 1u64
+        }
+    }
+    lengths.truncate(symbols)
+    lengths
+}
+
+/// The bits of `codes`' lengths and extra bits for these frequencies.
+/// `extra` picks the alphabet: 0 literals and lengths, 1 distances, 2 code lengths.
+priv fn cost(codes: Codes, frequencies: [u32], extra: u8) -> u64 {
+    let n = if frequencies.len() < codes.lengths.len() { frequencies.len() } else { codes.lengths.len() }
+    let total: u64 = 0
+    for code in 0..n {
+        let e = if extra == 0u8 { literal_extra(code) } else if extra == 1u8 { distance_extra(code) } else { repeat_extra(code) }
+        total = total + frequencies[code].to_u64() * (codes.lengths[code].to_u64() + e)
+    }
+    total
+}
+
+priv fn literal_extra(code: u64) -> u64 {
+    if code < LITERALS + 1u64 { return 0u64 }
+    let c = code - LITERALS - 1u64
+    if c >= 8u64 && c < LENGTH_CODES - 1u64 { (c >> 2) - 1u64 } else { 0u64 }
+}
+
+priv fn distance_extra(code: u64) -> u64 {
+    if code < 4u64 { 0u64 } else { (code >> 1) - 1u64 }
+}
+
+priv fn repeat_extra(code: u64) -> u64 {
+    if code == 16u64 { 2u64 } else if code == 17u64 { 3u64 } else if code == 18u64 { 7u64 } else { 0u64 }
+}
+
+priv fn fixed_length(code: u64) -> u32 {
+    if code <= 143u64 || code >= 280u64 { 8u32 } else if code <= 255u64 { 9u32 } else { 7u32 }
+}
+
+/// Finds the code of a value where each group of `1 << bits` codes has twice
+/// the range of the last: the code, the number of extra bits and their value.
+@inline
+@overflow(wrap)
+priv fn split(value: u64, bits: u64) -> (u64, u64, u64) {
+    let first = 1u64 << bits
+    if value < first * 2u64 { return (value, 0u64, 0u64) }
+    let extra = 64u64 - std.u64.leading_zeros(value) - bits - 1u64
+    let above = value >> extra
+    (extra * first + above, extra, value - (above << extra))
+}
+
+@inline
+@overflow(wrap)
+priv fn length_code(length: u64) -> (u64, u64, u64) {
+    if length == MAX_MATCH { return (LENGTH_CODES - 1u64, 0u64, 0u64) }
+    split(length - MIN_MATCH, 2)
+}
+
+@inline
+@overflow(wrap)
+priv fn distance_code(distance: u64) -> (u64, u64, u64) { split(distance - 1u64, 1) }
+
+/// The lengths of codes as they are sent: a code, the number of its extra
+/// bits and their value, packed as code | extra << 8 | value << 16.
+priv fn runs(lengths: [u32], last: u64, mut out: Vec<u64>) {
+    let previous: u64 = 99
+    let index: u64 = 0
+    let end = last + 1u64
+    while index < end {
+        let length = lengths[index].to_u64()
+        let most: u64 = if length == 0u64 { 138u64 } else if previous == length { 6u64 } else { 7u64 }
+        let same: u64 = 1
+        while index + same < end && lengths[index + same].to_u64() == length { same = same + 1u64 }
+        let count = if same < most { same } else { most }
+        if length == 0u64 && count >= 3u64 && count <= 10u64 {
+            out.push(17u64 | (3u64 << 8) | ((count - 3u64) << 16))
+        } else if length == 0u64 && count >= 11u64 {
+            out.push(18u64 | (7u64 << 8) | ((count - 11u64) << 16))
+        } else if length != 0u64 && count >= 3u64 && previous == length {
+            out.push(16u64 | (2u64 << 8) | ((count - 3u64) << 16))
+        } else if length != 0u64 && count >= 4u64 {
+            out.push(length)
+            out.push(16u64 | (2u64 << 8) | ((count - 4u64) << 16))
+        } else {
+            if count > 3u64 { count = 3u64 }
+            for _ in 0..count { out.push(length) }
+        }
+        previous = length
+        index = index + count
+    }
+}
+
+priv struct Deflater {
+    good: u64
+    lazy: u64
+    nice: u64
+    chain: u64
+    /// Bytes written to `out` so far, counted past its end when it is too short.
+    pos: u64
+    pending: u64
+    count: u64
+    /// Symbols in the block so far, kept in the caller's `syms`: matches as
+    /// length << 16 | distance, other bytes with a distance of zero.
+    nsym: u64
+    /// Where the block starts.
+    start: u64
+    fixed: Codes
+    fixed_distances: Codes
+}
+
+@inline
+@overflow(wrap)
+priv fn put_bits(mut d: Deflater, mut out: [u8], value: u64, count: u64) {
+    d.pending = d.pending | (value << d.count)
+    d.count = d.count + count
+    while d.count >= 8u64 {
+        if d.pos < out.len() { out[d.pos] = (d.pending & 255u64).to_u8() }
+        d.pos = d.pos + 1u64
+        d.pending = d.pending >> 8
+        d.count = d.count - 8u64
+    }
+}
+
+priv fn put_byte(mut d: Deflater, mut out: [u8], byte: u64) {
+    if d.pos < out.len() { out[d.pos] = (byte & 255u64).to_u8() }
+    d.pos = d.pos + 1u64
+}
+
+@inline
+@overflow(wrap)
+priv fn put_code(mut d: Deflater, mut out: [u8], codes: Codes, symbol: u64) {
+    if symbol < codes.bits.len() {
+        put_bits(mut d, mut out, codes.bits[symbol].to_u64(), codes.lengths[symbol].to_u64())
+    }
+}
+
+priv fn align(mut d: Deflater, mut out: [u8]) {
+    let left = (8u64 - (d.count & 7u64)) & 7u64
+    put_bits(mut d, mut out, 0u64, left)
+}
+
+/// Enters the three bytes at a position and gives the last position with the
+/// same hash. `heads` holds the last position with each hash and `links` the
+/// one before every position. Zlib has zero for none, so nothing matches the
+/// start.
+@inline(always)
+@overflow(wrap)
+priv fn enter(mut heads: [u32], mut links: [u32], data: [u8], position: u64) -> u64 {
+    if position + 3u64 > data.len() || position > 4294967295u64 { return 0u64 }
+    let hash = ((data[position].to_u64() << 10) ^ (data[position + 1u64].to_u64() << 5) ^ data[position + 2u64].to_u64()) & MASK
+    let last = heads[hash]
+    heads[hash] = position.to_u32()
+    links[position & MASK] = last
+    last.to_u64()
+}
+
+/// How many of the `n` bytes at `p` and `q` are the same, from the start.
+@inline
+@overflow(wrap)
+priv fn common(data: [u8], p: u64, q: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        let a = std.bytes.load_u64_le(data, p + i)
+        let b = std.bytes.load_u64_le(data, q + i)
+        if a != b { return i + (std.u64.trailing_zeros(a ^ b) >> 3) }
+        i = i + 8u64
+    }
+    while i < n && data[p + i] == data[q + i] { i = i + 1u64 }
+    i
+}
+
+/// Looks for a match longer than `length` from `candidate` backwards: its
+/// length and start.
+@overflow(wrap)
+priv fn longest(d: Deflater, links: [u32], data: [u8], position: u64, from: u64, shortest: u64, first_start: u64) -> (u64, u64) {
+    if position > data.len() { return (0u64, 0u64) }
+    let left = data.len() - position
+    let rest = if left < MAX_MATCH { left } else { MAX_MATCH }
+    let candidate = from
+    let length = shortest
+    let start = first_start
+    let chain = if length >= d.good { d.chain >> 2 } else { d.chain }
+    let nice = if d.nice < rest { d.nice } else { rest }
+    let limit = if position > MAX_DISTANCE { position - MAX_DISTANCE } else { 0u64 }
+    // The two bytes that end the best match so far, which a longer one must
+    // also have: zlib's scan_end test, read as one 16-bit load.
+    let tail: u64 = if length < rest { std.bytes.load_u16_le(data, position + length - 1u64).to_u64() } else { 0u64 }
+    while true {
+        let worth = if length < rest {
+            std.bytes.load_u16_le(data, candidate + length - 1u64).to_u64() == tail
+        } else {
+            length - 1u64 >= rest || data[candidate + length - 1u64] == data[position + length - 1u64]
+        }
+        if worth && candidate + rest <= data.len() {
+            let found = common(data, position, candidate, rest)
+            if found > length {
+                length = found
+                start = candidate
+                if found >= nice { break }
+                if length < rest { tail = std.bytes.load_u16_le(data, position + length - 1u64).to_u64() }
+            }
+        }
+        candidate = links[candidate & MASK].to_u64()
+        chain = chain - 1u64
+        if chain == 0u64 || candidate <= limit { break }
+    }
+    (if length < rest { length } else { rest }, start)
+}
+
+@inline
+@overflow(wrap)
+priv fn near(position: u64, candidate: u64) -> bool {
+    candidate != 0u64 && position - candidate <= MAX_DISTANCE
+}
+
+@inline(always)
+@overflow(wrap)
+/// `freq` counts the literal and length codes, then the distance codes.
+priv fn literal(mut d: Deflater, mut syms: [u32], mut freq: [u32], data: [u8], position: u64) -> bool {
+    let byte = data[position].to_u64()
+    syms[d.nsym] = byte.to_u32() << 16
+    d.nsym = d.nsym + 1u64
+    freq[byte] = freq[byte] + 1u32
+    d.nsym == BLOCK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy(mut d: Deflater, mut syms: [u32], mut freq: [u32], length: u64, distance: u64) -> bool {
+    syms[d.nsym] = ((length << 16) | distance).to_u32()
+    d.nsym = d.nsym + 1u64
+    let (lc, _, _) = length_code(length)
+    let (dc, _, _) = distance_code(distance)
+    freq[lc + LITERALS + 1u64] = freq[lc + LITERALS + 1u64] + 1u32
+    freq[LITERAL_CODES + dc] = freq[LITERAL_CODES + dc] + 1u32
+    d.nsym == BLOCK
+}
+
+/// Takes every match that it finds.
+@overflow(wrap)
+priv fn run_quick(mut d: Deflater, mut out: [u8], mut heads: [u32], mut links: [u32], mut syms: [u32], mut freq: [u32], data: [u8]) {
+    let position: u64 = 0
+    let n = data.len()
+    while position < n {
+        let candidate = enter(mut heads, mut links, data, position)
+        let (length, start) = if near(position, candidate) { longest(d, links, data, position, candidate, MIN_MATCH - 1u64, 0u64) } else { (0u64, 0u64) }
+        let full = false
+        if length >= MIN_MATCH {
+            full = copy(mut d, mut syms, mut freq, length, position - start)
+            let end = position + length
+            if length <= d.lazy && n - end >= MIN_MATCH {
+                let inside = position + 1u64
+                while inside < end {
+                    enter(mut heads, mut links, data, inside)
+                    inside = inside + 1u64
+                }
+            }
+            position = end
+        } else {
+            full = literal(mut d, mut syms, mut freq, data, position)
+            position = position + 1u64
+        }
+        if full { flush(mut d, mut out, syms, mut freq, data, position, false) }
+    }
+}
+
+/// Takes a match only if there is no longer one at the next position.
+@overflow(wrap)
+priv fn run_lazy(mut d: Deflater, mut out: [u8], mut heads: [u32], mut links: [u32], mut syms: [u32], mut freq: [u32], data: [u8]) {
+    let position: u64 = 0
+    let length = MIN_MATCH - 1u64
+    let start: u64 = 0
+    let waiting = false
+    let n = data.len()
+    while position < n {
+        let candidate = enter(mut heads, mut links, data, position)
+        let before = length
+        let before_start = start
+        length = MIN_MATCH - 1u64
+        if before < d.lazy && near(position, candidate) {
+            let (l, s) = longest(d, links, data, position, candidate, before, start)
+            length = l
+            start = s
+            if length == MIN_MATCH && position - start > TOO_FAR { length = MIN_MATCH - 1u64 }
+        }
+        if before >= MIN_MATCH && length <= before {
+            let from = position - 1u64
+            let full = copy(mut d, mut syms, mut freq, before, from - before_start)
+            let end = from + before
+            let inside = position + 1u64
+            while inside < end {
+                enter(mut heads, mut links, data, inside)
+                inside = inside + 1u64
+            }
+            position = end
+            length = MIN_MATCH - 1u64
+            waiting = false
+            if full { flush(mut d, mut out, syms, mut freq, data, position, false) }
+            continue
+        }
+        let was_waiting = waiting
+        waiting = true
+        if was_waiting && literal(mut d, mut syms, mut freq, data, position - 1u64) { flush(mut d, mut out, syms, mut freq, data, position, false) }
+        position = position + 1u64
+    }
+    if waiting { let _ = literal(mut d, mut syms, mut freq, data, position - 1u64) }
+}
+
+/// Writes the block that ends before `end` in the shortest way.
+priv fn flush(mut d: Deflater, mut out: [u8], syms: [u32], mut freq: [u32], data: [u8], end: u64, last: bool) {
+    freq[END_OF_BLOCK] = 1u32
+    let literal_freq = freq[0..LITERAL_CODES]
+    let distance_freq = freq[LITERAL_CODES..LITERAL_CODES + DISTANCE_CODES]
+    let literals = best_codes(literal_freq, 15)
+    let distances = best_codes(distance_freq, 15)
+    let lengths: Vec<u64> = Vec.with_capacity(320)
+    runs(literals.lengths.view_of(), literals.last, mut lengths)
+    runs(distances.lengths.view_of(), distances.last, mut lengths)
+    let counts: Vec<u32> = Vec.filled(BIT_LENGTH_CODES, 0u32)
+    for i in 0..lengths.len() {
+        let code = lengths[i] & 255u64
+        counts[code] = counts[code] + 1u32
+    }
+    let repeats = best_codes(counts.view_of(), 7)
+    let sent: u64 = 0
+    let k: u64 = 19
+    while k > 0u64 {
+        k = k - 1u64
+        if repeats.lengths[ORDER[k]] != 0u32 {
+            sent = k
+            break
+        }
+    }
+    if sent < 3u64 { sent = 3u64 }
+    sent = sent + 1u64
+    let head = cost(repeats, counts.view_of(), 2u8) + sent * 3u64 + 14u64
+    let best = (cost(literals, literal_freq, 0u8) + cost(distances, distance_freq, 1u8) + head + 10u64) >> 3
+    let plain = (cost(d.fixed, literal_freq, 0u8) + cost(d.fixed_distances, distance_freq, 1u8) + 10u64) >> 3
+    let raw = end - d.start
+    let last_bit: u64 = if last { 1u64 } else { 0u64 }
+    let smaller = if best < plain { best } else { plain }
+    if raw + 4u64 <= smaller && raw <= MAX_STORED {
+        put_bits(mut d, mut out, last_bit, 3)
+        align(mut d, mut out)
+        put_byte(mut d, mut out, raw)
+        put_byte(mut d, mut out, raw >> 8)
+        let inverse = 65535u64 - raw
+        put_byte(mut d, mut out, inverse)
+        put_byte(mut d, mut out, inverse >> 8)
+        if d.pos + raw <= out.len() {
+            std.slice.copy_from(mut out[d.pos..d.pos + raw], data[d.start..end])
+        }
+        d.pos = d.pos + raw
+    } else if plain <= best {
+        put_bits(mut d, mut out, (1u64 << 1) | last_bit, 3)
+        let f = d.fixed
+        let fd = d.fixed_distances
+        write_symbols(mut d, mut out, syms, f, fd)
+    } else {
+        put_bits(mut d, mut out, (2u64 << 1) | last_bit, 3)
+        put_bits(mut d, mut out, literals.last - 256u64, 5)
+        put_bits(mut d, mut out, distances.last, 5)
+        put_bits(mut d, mut out, sent - 4u64, 4)
+        for i in 0..sent { put_bits(mut d, mut out, repeats.lengths[ORDER[i]].to_u64(), 3) }
+        for i in 0..lengths.len() {
+            let packed = lengths[i]
+            put_code(mut d, mut out, repeats, packed & 255u64)
+            put_bits(mut d, mut out, packed >> 16, (packed >> 8) & 255u64)
+        }
+        write_symbols(mut d, mut out, syms, literals, distances)
+    }
+    d.nsym = 0u64
+    for i in 0..freq.len() { freq[i] = 0u32 }
+    d.start = end
+}
+
+@overflow(wrap)
+priv fn write_symbols(mut d: Deflater, mut out: [u8], syms: [u32], literals: Codes, distances: Codes) {
+    for i in 0..d.nsym {
+        let symbol = syms[i].to_u64()
+        let length = symbol >> 16
+        let distance = symbol & 65535u64
+        if distance == 0u64 {
+            put_code(mut d, mut out, literals, length)
+            continue
+        }
+        let (code, extra, value) = length_code(length)
+        put_code(mut d, mut out, literals, code + LITERALS + 1u64)
+        put_bits(mut d, mut out, value, extra)
+        let (dcode, dextra, dvalue) = distance_code(distance)
+        put_code(mut d, mut out, distances, dcode)
+        put_bits(mut d, mut out, dvalue, dextra)
+    }
+    put_code(mut d, mut out, literals, END_OF_BLOCK)
+}
+
+/// The compressed bytes of `data` without a header, at a level from 1 to 9,
+/// written into `out`: their length, or -1 with the room needed in the first
+/// 8 bytes of `out` when it is too small.
+pub fn compress(data: [u8], level: u8, mut out: [u8]) -> i64 {
+    let good: u64 = 32
+    let lazy: u64 = 258
+    let nice: u64 = 258
+    let chain: u64 = 4096
+    if level == 1u8 { good = 4u64; lazy = 4u64; nice = 8u64; chain = 4u64 }
+    else if level == 2u8 { good = 4u64; lazy = 5u64; nice = 16u64; chain = 8u64 }
+    else if level == 3u8 { good = 4u64; lazy = 6u64; nice = 32u64; chain = 32u64 }
+    else if level == 4u8 { good = 4u64; lazy = 4u64; nice = 16u64; chain = 16u64 }
+    else if level == 5u8 { good = 8u64; lazy = 16u64; nice = 32u64; chain = 32u64 }
+    else if level == 6u8 { good = 8u64; lazy = 16u64; nice = 128u64; chain = 128u64 }
+    else if level == 7u8 { good = 8u64; lazy = 32u64; nice = 128u64; chain = 256u64 }
+    else if level == 8u8 { good = 32u64; lazy = 128u64; nice = 258u64; chain = 1024u64 }
+    let fixed_lengths: Vec<u32> = Vec.filled(LITERAL_CODES + 2u64, 0u32)
+    for i in 0..fixed_lengths.len() { fixed_lengths[i] = fixed_length(i) }
+    let d = Deflater {
+        good: good, lazy: lazy, nice: nice, chain: chain,
+        pos: 0u64,
+        pending: 0u64, count: 0u64,
+        nsym: 0u64,
+        start: 0u64,
+        fixed: codes_from(move fixed_lengths, LITERAL_CODES),
+        fixed_distances: codes_from(move Vec.filled(DISTANCE_CODES, 5u32), DISTANCE_CODES),
+    }
+    let heads: Vec<u32> = Vec.filled(WINDOW, 0u32)
+    let links: Vec<u32> = Vec.filled(WINDOW, 0u32)
+    let syms: Vec<u32> = Vec.filled(BLOCK, 0u32)
+    let freq: Vec<u32> = Vec.filled(LITERAL_CODES + DISTANCE_CODES, 0u32)
+    if level <= 3u8 {
+        run_quick(mut d, mut out, mut heads.view_of_mut(), mut links.view_of_mut(), mut syms.view_of_mut(), mut freq.view_of_mut(), data)
+    } else {
+        run_lazy(mut d, mut out, mut heads.view_of_mut(), mut links.view_of_mut(), mut syms.view_of_mut(), mut freq.view_of_mut(), data)
+    }
+    flush(mut d, mut out, syms.view_of(), mut freq.view_of_mut(), data, data.len(), true)
+    align(mut d, mut out)
+    let n = d.pos
+    if n > out.len() {
+        if out.len() >= 8u64 { std.bytes.store_u64_le_slice(mut out, 0, n) }
+        return -1
+    }
+    n.to_i64()
+}
+
+/// The checksum at the end of a zlib stream.
+@overflow(wrap)
+pub fn adler(data: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let stop = if n - i > 5552u64 { i + 5552u64 } else { n }
+        // Eight bytes a step: b gains 8a plus the bytes weighted 8 down to 1.
+        // The even and odd bytes sit in 16-bit lanes, and one multiply
+        // gathers each lane sum or weighted sum in the top lane.
+        while i + 8u64 <= stop {
+            let x = std.bytes.load_u64_le(data, i)
+            let even = x & 71777214294589695u64
+            let odd = (x >> 8) & 71777214294589695u64
+            let sum = ((even * 281479271743489u64) >> 48) + ((odd * 281479271743489u64) >> 48)
+            let weighted = ((even * 2251825583751170u64) >> 48) + ((odd * 1970346312007681u64) >> 48)
+            b = b + 8u64 * a + weighted
+            a = a + sum
+            i = i + 8u64
+        }
+        while i < stop {
+            a = a + data[i].to_u64()
+            b = b + a
+            i = i + 1u64
+        }
+        a = a % 65521u64
+        b = b % 65521u64
+    }
+    ((b << 16) | a).to_u32()
+}
